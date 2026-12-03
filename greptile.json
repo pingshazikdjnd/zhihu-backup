@@ -1,0 +1,7 @@
+{
+  "effort": "base",
+  "autoReview": ["open"],
+  "triggerOnDrafts": false,
+  "excludeAuthors": ["dependabot[bot]", "renovate[bot]", "rick-release-bot[bot]"],
+  "ignorePatterns": "**/package-lock.json\n**/Cargo.lock\n**/pnpm-lock.yaml\n**/yarn.lock\n**/CHANGELOG.md\n**/*.generated.json"
+}
