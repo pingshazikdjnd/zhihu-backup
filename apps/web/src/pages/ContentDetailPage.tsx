@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams, useNavigate } from "react-router-dom";
+import { useParams } from "react-router-dom";
 import { api, fetchRootComments } from "../lib/api.js";
+import { formatDateTimeZh, formatSourceType } from "../lib/format.js";
+import { useSafeBack } from "../lib/navigation.js";
 import { sanitizeHtml } from "../lib/sanitize.js";
 import CommentTree from "../components/CommentTree.js";
 
@@ -12,9 +14,10 @@ const fmtNum = (n: any) => {
 
 export default function ContentDetailPage() {
   const { pk = "" } = useParams();
-  const navigate = useNavigate();
+  const handleBack = useSafeBack("/contents");
   const [detail, setDetail] = useState<any>(null);
   const [comments, setComments] = useState<any[]>([]);
+  const [commentsHasMore, setCommentsHasMore] = useState<boolean | undefined>(undefined);
   const [syncMsg, setSyncMsg] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -41,6 +44,7 @@ export default function ContentDetailPage() {
       const res = await fetchRootComments(pk, { limit: 20, offset: 0 });
       if (requestIdRef.current !== reqId) return;
       setComments(res.data || []);
+      setCommentsHasMore(typeof res.hasMore === "boolean" ? res.hasMore : undefined);
     } catch (e: any) {
       if (requestIdRef.current !== reqId) return;
       setCommentError(e?.message || "评论加载失败");
@@ -54,6 +58,7 @@ export default function ContentDetailPage() {
     const reqId = ++requestIdRef.current;
     setDetail(null);
     setComments([]);
+    setCommentsHasMore(undefined);
     setSyncMsg("");
     setLoading(true);
     setError("");
@@ -113,19 +118,11 @@ export default function ContentDetailPage() {
   if (!detail?.content) return <div className="empty-state">内容不存在，或已被删除。</div>;
 
   const c = detail.content;
-  const editTime = (() => {
-    if (!c.updated_time) return "";
-    if (typeof c.updated_time === "string" && c.updated_time.includes("T")) {
-      return new Date(c.updated_time).toLocaleString();
-    }
-    const num = Number(c.updated_time);
-    if (Number.isNaN(num)) return "";
-    return new Date(num * (num < 10000000000 ? 1000 : 1)).toLocaleString();
-  })();
+  const editTime = formatDateTimeZh(c.updated_time);
 
   return (
     <>
-      <button className="back-fab" onClick={() => navigate(-1)}>
+      <button type="button" className="back-fab" onClick={handleBack}>
         ← <span>返回</span>
       </button>
 
@@ -133,7 +130,7 @@ export default function ContentDetailPage() {
         <h1 className="question-title">{c.title || c.question_title || c.pk}</h1>
 
         <div style={{ marginBottom: 12 }}>
-          <span className="detail-tag blue">{c.source_type === "answer" ? "回答" : c.source_type === "article" ? "文章" : c.source_type}</span>
+          <span className="detail-tag blue">{formatSourceType(c.source_type)}</span>
           {c.is_deleted === 1 && <span className="detail-tag red">已删除</span>}
           {c.is_collapsed === 1 && <span className="detail-tag orange">该回答被建议折叠</span>}
           {c.is_labeled === 1 && <span className="detail-tag orange">存在争议/特定标签</span>}
@@ -205,7 +202,7 @@ export default function ContentDetailPage() {
         {commentLoading && comments.length === 0 && (
           <p className="loading-state">评论加载中…</p>
         )}
-        <CommentTree key={pk} comments={comments} contentPk={pk} />
+        <CommentTree key={pk} comments={comments} contentPk={pk} initialHasMore={commentsHasMore} />
       </div>
     </>
   );

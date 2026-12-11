@@ -4,7 +4,7 @@ import {
   getChildComments,
   probeIncompleteLiveRoot,
   listComments,
-  listRootComments
+  listRootCommentsPage
 } from "../services/comments.js";
 import {
   listReadableCommentOffloadTargets,
@@ -126,9 +126,10 @@ contentRoutes.get("/:pk/root-comments", async c => {
   const offset = parseInt(c.req.query("offset") || "0", 10);
   const liveOnlyParam = (c.req.query("live_only") || "").trim().toLowerCase();
   const liveOnly = liveOnlyParam === "1" || liveOnlyParam === "true";
-  const data = await listRootComments(c.env.DB, pk, { limit, offset, liveOnly }, c.env.BUCKET);
+  const { data, hasMore } = await listRootCommentsPage(c.env.DB, pk, { limit, offset, liveOnly }, c.env.BUCKET);
   const body: Record<string, unknown> = {
     data,
+    hasMore,
     limit: Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 100) : 20,
     offset: Number.isFinite(offset) ? Math.max(offset, 0) : 0
   };

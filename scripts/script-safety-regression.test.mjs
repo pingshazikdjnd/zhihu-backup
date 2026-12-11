@@ -23,7 +23,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 
 function readScript(relPath) {
-  return fs.readFileSync(path.join(ROOT, relPath), "utf8");
+  return fs.readFileSync(path.join(ROOT, relPath), "utf8").replace(/\r\n/g, "\n");
 }
 
 /** 提取顶层函数源码（以行首 `}` 结束，内部嵌套括号都带缩进） */

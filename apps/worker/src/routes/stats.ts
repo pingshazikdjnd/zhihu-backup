@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { db } from "../db.js";
+import type { Bindings } from "../types.js";
 
-export const statsRoutes = new Hono();
+export const statsRoutes = new Hono<{ Bindings: Bindings }>();
 
 // 8 条 COUNT(*) 全表扫描，每次页面刷新都跑一遍会放大 D1 读取；
 // 60 秒内的重复请求直接返回缓存（统计数字对分钟级延迟不敏感）。
@@ -27,6 +28,27 @@ statsRoutes.get("/", async c => {
   const collectionItemsCount = await db.prepare(`SELECT count(*) as c FROM collection_items WHERE is_removed = 0`).get() as { c: number };
   const followedUsersCount = await db.prepare(`SELECT count(*) as c FROM followed_users`).get() as { c: number };
 
+  let owner = String(c.env?.ZHIHU_USERNAME || "").trim();
+  if (!owner) {
+    try {
+      const ownerRow = await db.prepare(
+        `SELECT value FROM app_settings WHERE key = 'zhihu_username'`
+      ).get<{ value?: string }>();
+      owner = String(ownerRow?.value || "").trim();
+    } catch { /* ignore */ }
+  }
+  let myAnswersCount: number | null = null;
+  if (owner) {
+    try {
+      const myRow = await db.prepare(
+        `SELECT count(*) as c FROM contents WHERE (author_name = ? OR author_url_token = ?) AND is_deleted = 0`
+      ).get<{ c: number }>(owner, owner);
+      myAnswersCount = myRow?.c ?? 0;
+    } catch {
+      myAnswersCount = null;
+    }
+  }
+
   const data = {
     total_contents: contentsCount.c,
     total_answers: answersCount.c,
@@ -36,7 +58,8 @@ statsRoutes.get("/", async c => {
     total_collections: collectionsCount.c,
     total_collection_items: collectionItemsCount.c,
     // 附加字段：本地采集编排据此判断关注答主阶段是否有新增
-    total_followed_users: followedUsersCount.c
+    total_followed_users: followedUsersCount.c,
+    my_answers_count: myAnswersCount
   };
   cachedStats = { at: Date.now(), data };
   return c.json(data);

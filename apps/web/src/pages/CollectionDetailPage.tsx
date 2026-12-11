@@ -1,14 +1,13 @@
 import { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { api } from "../lib/api.js";
+import { formatDateTimeZh, formatSourceType } from "../lib/format.js";
+import { useSafeBack } from "../lib/navigation.js";
 import { collectionsStore } from "../lib/store.js";
 
 const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, '').substring(0, 150) + '...' : '';
 
-const fmtTime = (iso: string) => {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString("zh-CN", { hour12: false });
-};
+const fmtTime = (iso: string) => formatDateTimeZh(iso) || iso;
 
 const fmtNum = (n: any) => {
   const num = Number(n) || 0;
@@ -41,6 +40,7 @@ export default function CollectionDetailPage() {
 }
 
 function CollectionDetail({ id }: { id: string }) {
+  const handleBack = useSafeBack("/collections");
   const cached = collectionsStore[id] || { data: null, scrollPosition: 0, visibleCount: 50 };
   
   const [detail, setDetail] = useState<any>(cached.data);
@@ -87,7 +87,7 @@ function CollectionDetail({ id }: { id: string }) {
     let alive = true;
     setDetail(null);
     setLoadError("");
-    api<{ collection: any; items: any[]; snapshots: any[] }>(`/api/collections/${id}`).then(data => {
+    api<{ collection: any; items: any[]; snapshots: any[] }>(`/api/collections/${encodeURIComponent(id)}`).then(data => {
       if (!alive) return;
       // Worker 对未知 id 返回 { collection: null, ...}：与网络错误区分开
       if (!data?.collection) {
@@ -145,7 +145,7 @@ function CollectionDetail({ id }: { id: string }) {
 
   return (
     <>
-      <button className="back-fab" onClick={() => window.history.back()}>
+      <button type="button" className="back-fab" onClick={handleBack}>
         ← <span>返回</span>
       </button>
 
@@ -197,7 +197,7 @@ function CollectionDetail({ id }: { id: string }) {
               <span className="stat">💬 <span className="stat-num">{fmtNum(item.comment_count)}</span> 条评论</span>
               {Number(item.favorite_count) > 0 && <span className="stat">⭐ <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>}
               {Number(item.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
-              <span className="stat">{item.source_type === "answer" ? "回答" : item.source_type === "article" ? "文章" : item.source_type}</span>
+              <span className="stat">{formatSourceType(item.source_type)}</span>
             </div>
           </Link>
         ))}

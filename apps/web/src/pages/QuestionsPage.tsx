@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../lib/api.js";
-import { questionsStore } from "../lib/store.js";
+import { formatDateZh } from "../lib/format.js";
+import { useSafeBack } from "../lib/navigation.js";
+import { isStoreFresh, questionsStore } from "../lib/store.js";
 
 type QuestionRow = {
   question_id: string;
@@ -18,11 +20,7 @@ const fmtNum = (n: any) => {
   return String(num);
 };
 
-const fmtDate = (val: any) => {
-  if (!val) return "";
-  const d = new Date(val);
-  return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString();
-};
+const fmtDate = (val: any) => formatDateZh(val);
 
 function SourceTags({ upvoted, faved }: { upvoted: number; faved: number }) {
   return (
@@ -98,6 +96,7 @@ function QuestionList() {
       setActiveQ(committedQ);
       questionsStore.page = p;
       questionsStore.q = committedQ;
+      questionsStore.fetchedAt = Date.now();
       if (typeof res.total === "number") {
         setTotal(res.total);
         questionsStore.total = res.total;
@@ -111,8 +110,15 @@ function QuestionList() {
   };
 
   useEffect(() => {
-    if (rows.length === 0 || activeQ !== questionsStore.q) fetchPage(1, activeQ);
+    if (rows.length === 0 || activeQ !== questionsStore.q || !isStoreFresh(questionsStore.fetchedAt)) {
+      fetchPage(1, activeQ);
+    }
   }, []);
+
+  const handleRefresh = () => {
+    questionsStore.fetchedAt = 0;
+    fetchPage(1, activeQ);
+  };
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -141,24 +147,35 @@ function QuestionList() {
               你赞同或收藏过的回答，按所属问题聚合{total !== null ? ` · 共 ${total} 个问题` : ""}
             </p>
           </div>
-          <form onSubmit={handleSearch} style={{ display: "flex", gap: 6, flex: "0 1 280px" }}>
-            <input
-              className="search-input"
-              type="search"
-              placeholder="搜索问题标题..."
-              value={qInput}
-              onChange={e => setQInput(e.target.value)}
-            />
-            {activeQ && (
-              <button
-                type="button"
-                onClick={handleClearSearch}
-                style={{ padding: "6px 10px", border: "1px solid var(--zhihu-border)", borderRadius: 6, background: "#fff", cursor: "pointer", fontSize: 13, whiteSpace: "nowrap" }}
-              >
-                清除
-              </button>
-            )}
-          </form>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={handleRefresh}
+              disabled={isLoading}
+              style={{ padding: "5px 10px", fontSize: 12 }}
+            >
+              ↻ 刷新
+            </button>
+            <form onSubmit={handleSearch} style={{ display: "flex", gap: 6, flex: "0 1 280px" }}>
+              <input
+                className="search-input"
+                type="search"
+                placeholder="搜索问题标题..."
+                value={qInput}
+                onChange={e => setQInput(e.target.value)}
+              />
+              {activeQ && (
+                <button
+                  type="button"
+                  onClick={handleClearSearch}
+                  style={{ padding: "6px 10px", border: "1px solid var(--zhihu-border)", borderRadius: 6, background: "#fff", cursor: "pointer", fontSize: 13, whiteSpace: "nowrap" }}
+                >
+                  清除
+                </button>
+              )}
+            </form>
+          </div>
         </div>
       </div>
 
@@ -202,6 +219,7 @@ function QuestionList() {
 }
 
 function QuestionDetail({ questionId }: { questionId: string }) {
+  const handleBack = useSafeBack("/questions");
   const cached = questionsStore.detailCache[questionId];
   const [data, setData] = useState<any>(cached?.data || null);
   const [loadError, setLoadError] = useState("");
@@ -274,7 +292,7 @@ function QuestionDetail({ questionId }: { questionId: string }) {
 
   return (
     <>
-      <button className="back-fab" onClick={() => window.history.back()}>
+      <button type="button" className="back-fab" onClick={handleBack}>
         ← <span>返回</span>
       </button>
 

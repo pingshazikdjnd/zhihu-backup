@@ -183,7 +183,7 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 export async function fetchRootComments(contentPk: string, opts?: { limit?: number; offset?: number }) {
-  return api<{ data: any[]; limit: number; offset: number }>(
+  return api<{ data: any[]; limit: number; offset: number; hasMore?: boolean }>(
     `/api/contents/${encodeURIComponent(contentPk)}/root-comments?limit=${opts?.limit ?? 20}&offset=${opts?.offset ?? 0}`
   );
 }

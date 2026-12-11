@@ -2,6 +2,7 @@ import { db, FAV_JOIN_SQL } from "../db.js";
 import { evaluateContentRisk } from "./risk.js";
 import { getFollowedUsersMap } from "./following.js";
 import { getSyncConfig, getFallbackAiConfig, listReadableContentOffloadTargets, readOffloadedContentHtml } from "../routes/auth.js";
+import { validateOutboundUrl } from "../utils/ssrf.js";
 import { sha256 } from "../utils/hash.js";
 import type { Bindings } from "../types.js";
 
@@ -195,25 +196,55 @@ let fallbackAiCoolDownUntil = 0;
 
 /**
  * 反代地址安全校验（防 SSRF）：
- * - https:// 任意域名允许：云端生产显式配置的公网反代；
- * - http:// 仅允许本机回环：本地 Worker → 127.0.0.1 / localhost 反代；
- * - 其余 http 地址（云厂商元数据 169.254.169.254、内网网段、公网明文 http）一律拒绝。
- * 未配置时 auth.ts 会给出本机默认地址，因此云端部署下这里是「允许但连不上」的快速失败。
+ * 统一复用 utils/ssrf.ts 的 validateOutboundUrl：
+ * - 任何环境一律拒绝云元数据、链路本地、未指定地址、IPv6 回环及映射形式；
+ * - 私有内网/回环地址在生产环境一律拒绝，本地开发（allowLocalLoopback=true）仅放行 127.0.0.1 / localhost；
+ * - 公网地址必须使用 https:// 协议。
  */
-function resolveFallbackEndpoint(rawBaseUrl: string): string {
+export function resolveFallbackEndpoint(rawBaseUrl: string, allowLocalLoopback = false): string {
   const raw = String(rawBaseUrl || "").trim();
   if (!raw) return "";
-  let url: URL;
+  const err = validateOutboundUrl(raw, {
+    allowLocalLoopback,
+    allowHttpPublic: false
+  });
+  if (err) return "";
   try {
-    url = new URL(raw);
+    return new URL(raw).toString().replace(/\/+$/, "");
   } catch {
     return "";
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return "";
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "0.0.0.0";
-  if (url.protocol !== "https:" && !isLoopback) return "";
-  return url.toString().replace(/\/+$/, "");
+}
+
+function formatFallbackWarning(modelUsed: string, fallbackError?: string): string {
+  if (fallbackError === "fallback-http-429") {
+    return "替补 AI 接口触发限流（HTTP 429），已降级为本地规则分析";
+  }
+  if (fallbackError === "fallback-http-401" || fallbackError === "fallback-http-403") {
+    return `替补 AI 凭据鉴权失败（HTTP ${fallbackError.slice("fallback-http-".length)}），已降级为本地规则分析`;
+  }
+  if (fallbackError?.startsWith("fallback-http-")) {
+    return `替补 AI 接口返回异常（HTTP ${fallbackError.slice("fallback-http-".length)}），已降级为本地规则分析`;
+  }
+  if (fallbackError === "fallback-empty-response") {
+    return "替补 AI 返回内容异常，已降级为本地规则分析";
+  }
+  if (fallbackError === "fallback-redirect-blocked") {
+    return "替补 AI 接口触发重定向（已被安全策略拦截），已降级为本地规则分析";
+  }
+  if (fallbackError === "fallback-network-error") {
+    return "替补 AI 接口连接失败或超时，已降级为本地规则分析";
+  }
+  if (fallbackError === "fallback-cooldown") {
+    return "替补 AI 处于故障冷却期，已降级为本地规则分析";
+  }
+  if (fallbackError === "fallback-not-configured") {
+    return "未配置可用的替补 AI 服务地址，已降级为本地规则分析";
+  }
+  if (modelUsed === "budget-exhausted") {
+    return "今日 Workers AI 免费额度已用尽且替补引擎不可用，已降级为本地规则分析";
+  }
+  return "AI 引擎暂不可用，已降级为本地规则分析";
 }
 
 export type FallbackChatResult = {
@@ -231,7 +262,8 @@ export type FallbackChatResult = {
 export async function runFallbackOpenAiChat(
   env: Bindings,
   messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
-  maxTokens: number
+  maxTokens: number,
+  opts?: { allowLocalLoopback?: boolean }
 ): Promise<FallbackChatResult> {
   if (Date.now() < fallbackAiCoolDownUntil) {
     return { ok: false, text: "", model: "", error: "fallback-cooldown" };
@@ -242,7 +274,7 @@ export async function runFallbackOpenAiChat(
   } catch {
     return { ok: false, text: "", model: "", error: "fallback-config-error" };
   }
-  const endpoint = resolveFallbackEndpoint(cfg.baseUrl);
+  const endpoint = resolveFallbackEndpoint(cfg.baseUrl, Boolean(opts?.allowLocalLoopback));
   const model = cfg.model || "deepseek-v4.1-flash";
   if (!endpoint) {
     return { ok: false, text: "", model: "", error: "fallback-not-configured" };
@@ -258,6 +290,7 @@ export async function runFallbackOpenAiChat(
   try {
     res = await fetch(`${endpoint}/chat/completions`, {
       method: "POST",
+      redirect: "manual",
       headers,
       body: JSON.stringify({
         model,
@@ -272,6 +305,9 @@ export async function runFallbackOpenAiChat(
     return { ok: false, text: "", model: "", error: "fallback-network-error" };
   } finally {
     clearTimeout(timer);
+  }
+  if (String(res.type) === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+    return { ok: false, text: "", model: "", error: "fallback-redirect-blocked" };
   }
   if (!res.ok) {
     // 4xx（Key 错误/模型不存在）不冷却：用户修正配置后应立刻恢复；5xx 视为反代不可用
@@ -608,7 +644,11 @@ export async function getSimilarContents(pk: string) {
  * 受每日 neurons 预算与失败冷却保护；预算耗尽 / AI 未绑定 / 模型链失败时
  * 自动改走反代 DeepSeek（OpenAI 兼容），只有反代也不可用才规则兜底。
  */
-export async function assessContentWithWorkersAI(env: Bindings, pk: string) {
+export async function assessContentWithWorkersAI(
+  env: Bindings,
+  pk: string,
+  opts?: { allowLocalLoopback?: boolean }
+) {
   const row = await db.prepare(`
     SELECT pk, source_type, source_id, title, question_title, author_name,
            excerpt, content_hash, voteup_count, MAX(comment_count, COALESCE(archived_comment_count, 0)) AS comment_count, comment_count AS live_comment_count, archived_comment_count, favorite_count,
@@ -750,6 +790,7 @@ export async function assessContentWithWorkersAI(env: Bindings, pk: string) {
 
   // 3. 兜底：Workers AI 未绑定 / 每日额度耗尽 / 模型链全部失败 → 反代 DeepSeek（OpenAI 兼容）。
   //    成功则直接采用其结论并写入 R2 缓存，且完全不消耗 CF neurons 预算。
+  let fallbackError: string | undefined;
   if (!aiText) {
     const fb = await runFallbackOpenAiChat(
       env,
@@ -757,11 +798,14 @@ export async function assessContentWithWorkersAI(env: Bindings, pk: string) {
         { role: "system", content: ASSESS_SYSTEM_PROMPT },
         { role: "user", content: buildAssessmentPrompt(await getBodySnippet()) }
       ],
-      360
+      360,
+      opts
     );
     if (fb.ok && fb.text) {
       aiText = fb.text;
       modelUsed = fb.model;
+    } else if (fb.error) {
+      fallbackError = fb.error;
     }
   }
 
@@ -769,15 +813,23 @@ export async function assessContentWithWorkersAI(env: Bindings, pk: string) {
     aiText = buildRuleFallbackAnalysis();
   }
 
+  const isRealModel = modelUsed.startsWith("@cf/") || modelUsed.startsWith("fallback:");
   const aiResult = {
     analysis: aiText,
     model: modelUsed,
     modelUsed,
-    evaluated_at: new Date().toISOString()
+    evaluated_at: new Date().toISOString(),
+    ...(!isRealModel
+      ? {
+          degraded: true as const,
+          ...(fallbackError ? { fallbackError } : {}),
+          warning: formatFallbackWarning(modelUsed, fallbackError)
+        }
+      : {})
   };
 
   // 只有真实模型结论才缓存（CF 模型或反代 DeepSeek）；规则兜底 / 预算耗尽不写，恢复后仍可重新鉴定
-  if (env.BUCKET && (modelUsed.startsWith("@cf/") || modelUsed.startsWith("fallback:"))) {
+  if (env.BUCKET && isRealModel) {
     try {
       await env.BUCKET.put(cacheKey, JSON.stringify(aiResult), {
         httpMetadata: { contentType: "application/json; charset=utf-8" }
@@ -941,7 +993,8 @@ function resolveFollowingEvalItem(row: ParsedFollowingAiRow, misses: FollowingEv
 export async function evaluateFollowingWithAI(
   env: Bindings,
   items: FollowingEvalItem[],
-  sensitivity: FollowingSensitivity = "standard"
+  sensitivity: FollowingSensitivity = "standard",
+  opts?: { allowLocalLoopback?: boolean }
 ) {
   const capped = items.slice(0, 10);
   const resultMap = new Map<string, FollowingEvalResult & { cached: boolean }>();
@@ -1114,7 +1167,8 @@ ${JSON.stringify(promptItems)}
           { role: "system", content: FOLLOWING_SYSTEM_PROMPT },
           { role: "user", content: prompt }
         ],
-        900
+        900,
+        opts
       );
       if (fb.ok && fb.text) {
         const parsed = parseFollowingAiArray(fb.text);

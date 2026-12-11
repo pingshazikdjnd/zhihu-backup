@@ -580,9 +580,7 @@ function RootCommentList({
         ];
       });
       setOffset(prev => prev + newItems.length);
-      if (newItems.length < limit) {
-        setHasMore(false);
-      }
+      setHasMore(typeof res.hasMore === "boolean" ? res.hasMore : newItems.length >= limit);
     } catch (e: any) {
       if (reqPk !== resolvedPkRef.current || reqSeq !== loadMoreSeqRef.current) return;
       setLoadError(e?.message || "加载更多评论失败");

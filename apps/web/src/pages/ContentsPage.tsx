@@ -1,7 +1,8 @@
 import { useEffect, useState, useRef, useCallback } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../lib/api.js";
-import { contentsStore } from "../lib/store.js";
+import { formatDateZh, formatSourceType } from "../lib/format.js";
+import { contentsStore, isStoreFresh } from "../lib/store.js";
 
 const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, '').substring(0, 150) + '...' : '';
 
@@ -40,14 +41,24 @@ export default function ContentsPage() {
   // 全文搜索（命中标题/问题标题/正文纯文本）
   const [keyword, setKeyword] = useState(urlQ);
   const [searchResults, setSearchResults] = useState<any[] | null>(null);
+  const [searchPage, setSearchPage] = useState(1);
+  const [hasMoreSearch, setHasMoreSearch] = useState(false);
   const [searchTotal, setSearchTotal] = useState(0);
   const [searchError, setSearchError] = useState("");
   const [answersTotal, setAnswersTotal] = useState<number | null>(contentsStore.answersTotal);
   const searchSeqRef = useRef(0);
+  const searchInFlightRef = useRef<string | null>(null);
+  const searchResultsRef = useRef<any[]>([]);
+  const sortByRef = useRef<"time" | "vote">(sortBy);
+  sortByRef.current = sortBy;
 
   useEffect(() => () => {
     answersReqRef.current++;
     upvotesReqRef.current++;
+  }, []);
+
+  useEffect(() => () => {
+    searchSeqRef.current++;
   }, []);
 
   // 顶部搜索框提交 / 浏览器前进后退导致 ?q= 变化时，同步到页内 keyword 触发搜索。
@@ -72,36 +83,78 @@ export default function ContentsPage() {
     setSearchParams(params, { replace: true });
   }, [searchParams, setSearchParams]);
 
+  const fetchSearch = useCallback(async (kw: string, page: number, sort: "time" | "vote" = sortByRef.current) => {
+    const trimmed = kw.trim();
+    if (!trimmed) return;
+    const reqKey = `search:${trimmed}:${page}:${sort}`;
+    if (page > 1 && searchInFlightRef.current === reqKey) return;
+    const seq = ++searchSeqRef.current;
+    searchInFlightRef.current = reqKey;
+    setSearchLoading(true);
+    setSearchError("");
+    try {
+      const res = await api<{ data: any[]; total?: number }>(
+        `/api/contents?q=${encodeURIComponent(trimmed)}&page=${page}&sort=${sort}`
+      );
+      if (seq !== searchSeqRef.current) return;
+      const incoming = res.data || [];
+      const prevList = page === 1 ? [] : searchResultsRef.current;
+      const seen = new Set(prevList.map(x => x.pk));
+      const nextResults =
+        page === 1
+          ? incoming
+          : [
+              ...prevList,
+              ...incoming.filter(x => {
+                if (seen.has(x.pk)) return false;
+                seen.add(x.pk);
+                return true;
+              })
+            ];
+      const total = typeof res.total === "number" ? res.total : nextResults.length;
+      searchResultsRef.current = nextResults;
+      setSearchResults(nextResults);
+      setSearchTotal(total);
+      setSearchPage(page);
+      setHasMoreSearch(nextResults.length < total && incoming.length > 0);
+    } catch (e: any) {
+      if (seq === searchSeqRef.current) {
+        setSearchError(e?.message || "搜索请求失败");
+        if (page === 1) {
+          searchResultsRef.current = [];
+          setSearchResults(null);
+          setHasMoreSearch(false);
+        }
+      }
+    } finally {
+      // 只结束自己这一轮搜索，绝不触碰列表 loading
+      if (seq === searchSeqRef.current) {
+        searchInFlightRef.current = null;
+      }
+      if (seq === searchSeqRef.current) setSearchLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     const kw = keyword.trim();
     // 每次输入变化（含清空）都作废上一轮搜索，避免慢请求回包覆盖新关键字的结果
-    const seq = ++searchSeqRef.current;
+    searchSeqRef.current++;
+    searchInFlightRef.current = null;
     setSearchError("");
     if (!kw) {
+      searchResultsRef.current = [];
       setSearchResults(null);
+      setSearchPage(1);
+      setHasMoreSearch(false);
       // 清空关键字会作废在途请求，它回包后不会再清搜索 loading，这里主动收尾
       setSearchLoading(false);
       return;
     }
-    const timer = setTimeout(async () => {
-      setSearchLoading(true);
-      try {
-        const res = await api<{ data: any[]; total?: number }>(`/api/contents?q=${encodeURIComponent(kw)}`);
-        if (seq !== searchSeqRef.current) return;
-        setSearchResults(res.data);
-        setSearchTotal(res.total ?? res.data.length);
-      } catch (e: any) {
-        if (seq === searchSeqRef.current) {
-          setSearchError(e?.message || "搜索请求失败");
-          setSearchResults(null);
-        }
-      } finally {
-        // 只结束自己这一轮搜索，绝不触碰列表 loading
-        if (seq === searchSeqRef.current) setSearchLoading(false);
-      }
+    const timer = setTimeout(() => {
+      fetchSearch(kw, 1, sortByRef.current);
     }, 300);
     return () => clearTimeout(timer);
-  }, [keyword]);
+  }, [keyword, fetchSearch]);
 
   // Scroll position save and restore
   useEffect(() => {
@@ -161,6 +214,8 @@ export default function ContentsPage() {
       const nextAnswers = page === 1 ? myAnswers : [...contentsStore.answersData, ...myAnswers];
       contentsStore.answersData = nextAnswers;
       contentsStore.answersPage = page;
+      contentsStore.answersFetchedAt = Date.now();
+      contentsStore.fetchedAt = contentsStore.answersFetchedAt;
 
       setAnswersData(prev => {
         if (!isCurrentRequest(seq, answersReqRef, "answers")) return prev;
@@ -199,6 +254,8 @@ export default function ContentsPage() {
       const nextUpvotes = page === 1 ? res.data : [...contentsStore.upvotesData, ...res.data];
       contentsStore.upvotesData = nextUpvotes;
       contentsStore.upvotesPage = page;
+      contentsStore.upvotesFetchedAt = Date.now();
+      contentsStore.fetchedAt = contentsStore.upvotesFetchedAt;
 
       setUpvotesData(prev => {
         if (!isCurrentRequest(seq, upvotesReqRef, "upvotes")) return prev;
@@ -217,9 +274,28 @@ export default function ContentsPage() {
     }
   };
 
-  // 切 tab 时作废旧 tab 在途请求，并复位列表 loading，避免旧请求的 finally 永远清不到新 tab
+  // 切 tab 时作废旧 tab 在途请求，并复位列表 loading，避免旧请求的 finally 永远清不到新 tab；
+  // 若当前处于搜索态，点击任一 Tab（包括当前已激活的 Tab）都立即清空搜索并回到正常 Tab 列表视图
   const handleTabChange = (nextTab: "answers" | "upvotes") => {
-    if (nextTab === activeTab) return;
+    const inSearch = keyword.trim() !== "" || searchResults !== null;
+    if (inSearch) {
+      searchSeqRef.current++;
+      searchInFlightRef.current = null;
+      searchResultsRef.current = [];
+      setSearchResults(null);
+      setSearchPage(1);
+      setHasMoreSearch(false);
+      setSearchLoading(false);
+      setSearchError("");
+      applyKeyword("");
+    }
+    if (nextTab === activeTab) {
+      if (inSearch) {
+        if (nextTab === "answers" && answersData.length === 0) fetchAnswers(1);
+        if (nextTab === "upvotes" && upvotesData.length === 0) fetchUpvotes(1);
+      }
+      return;
+    }
     answersReqRef.current++;
     upvotesReqRef.current++;
     inFlightRef.current = null;
@@ -233,6 +309,7 @@ export default function ContentsPage() {
   const handleSortChange = (nextSort: "time" | "vote") => {
     if (nextSort === sortBy) return;
     setSortBy(nextSort);
+    sortByRef.current = nextSort;
     contentsStore.sortBy = nextSort;
     contentsStore.scrollPosition = 0;
     window.scrollTo(0, 0);
@@ -252,12 +329,38 @@ export default function ContentsPage() {
     contentsStore.upvotesPage = 1;
     contentsStore.hasMoreAnswers = true;
     contentsStore.hasMoreUpvotes = true;
+    contentsStore.answersFetchedAt = 0;
+    contentsStore.upvotesFetchedAt = 0;
     setListLoading(false);
     setError("");
+    const kw = keyword.trim();
+    if (kw) {
+      searchResultsRef.current = [];
+      setSearchPage(1);
+      setHasMoreSearch(false);
+      fetchSearch(kw, 1, nextSort);
+      return;
+    }
     if (activeTab === "answers") {
       fetchAnswers(1, nextSort);
     } else {
       fetchUpvotes(1, nextSort);
+    }
+  };
+
+  const handleRefresh = () => {
+    const kw = keyword.trim();
+    if (kw) {
+      fetchSearch(kw, 1, sortBy);
+      return;
+    }
+    contentsStore.fetchedAt = 0;
+    if (activeTab === "answers") {
+      contentsStore.answersFetchedAt = 0;
+      fetchAnswers(1, sortBy);
+    } else {
+      contentsStore.upvotesFetchedAt = 0;
+      fetchUpvotes(1, sortBy);
     }
   };
 
@@ -266,6 +369,16 @@ export default function ContentsPage() {
     if (activeTab === "answers" && answersData.length === 0) fetchAnswers(1);
     if (activeTab === "upvotes" && upvotesData.length === 0) fetchUpvotes(1);
   }, [activeTab]);
+
+  // 缓存 TTL 超时后挂载自动刷新第 1 页（未超时保留滚动位置与缓存）
+  useEffect(() => {
+    if (keyword.trim()) return;
+    if (activeTab === "answers" && answersData.length > 0 && !isStoreFresh(contentsStore.answersFetchedAt)) {
+      fetchAnswers(1, sortBy);
+    } else if (activeTab === "upvotes" && upvotesData.length > 0 && !isStoreFresh(contentsStore.upvotesFetchedAt)) {
+      fetchUpvotes(1, sortBy);
+    }
+  }, []);
 
   // Load more trigger
   const lastElementRef = useCallback((node: HTMLAnchorElement | null) => {
@@ -277,10 +390,17 @@ export default function ContentsPage() {
     }
     // 上一次请求失败时不能再挂 observer：否则哨兵元素持续可见，
     // 失败 -> 重挂 -> 再失败，形成无限请求风暴
-    if (listLoading || searchLoading || error || keyword.trim()) return;
+    if (listLoading || searchLoading || error || searchError) return;
     if (observer.current) observer.current.disconnect();
     observer.current = new IntersectionObserver(entries => {
-      if (!entries[0]?.isIntersecting || listLoading || searchLoading || error || keyword.trim()) return;
+      if (!entries[0]?.isIntersecting || listLoading || searchLoading || error || searchError) return;
+      const kw = keyword.trim();
+      if (kw && searchResults !== null) {
+        if (hasMoreSearch) {
+          fetchSearch(kw, searchPage + 1, sortBy);
+        }
+        return;
+      }
       // 页码只在请求成功后由 fetchAnswers/fetchUpvotes 提交。
       // 之前在 setState updater 里 +1 并顺带 fetch：updater 同步执行而
       // 页码回滚只在成功时——一次网络失败就永久跳过那一页（50 条无感丢失），
@@ -296,22 +416,13 @@ export default function ContentsPage() {
       }
     });
     if (node) observer.current.observe(node);
-  }, [listLoading, searchLoading, error, keyword, hasMoreAnswers, hasMoreUpvotes, activeTab, answersPage, upvotesPage, sortBy]);
+  }, [listLoading, searchLoading, error, searchError, keyword, searchResults, hasMoreSearch, searchPage, hasMoreAnswers, hasMoreUpvotes, activeTab, answersPage, upvotesPage, sortBy, fetchSearch]);
 
   const currentItems = searchResults !== null ? searchResults : (activeTab === "answers" ? answersData : upvotesData);
   const sortedItems = currentItems;
   const loadingVisible = searchResults !== null ? searchLoading : listLoading;
 
-  const parseDateStr = (val: any) => {
-    if (!val) return "";
-    if (typeof val === "string" && val.includes("T")) {
-      const d = new Date(val);
-      return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString();
-    }
-    const num = Number(val);
-    if (Number.isNaN(num)) return "";
-    return new Date(num * (num < 10000000000 ? 1000 : 1)).toLocaleDateString();
-  };
+  const parseDateStr = (val: any) => formatDateZh(val);
 
   const fmtNum = (n: any) => {
     const num = Number(n) || 0;
@@ -351,8 +462,11 @@ export default function ContentsPage() {
           {searchResults !== null && (
             <span style={{ fontSize: 13, color: "var(--zhihu-meta)" }}>命中 {searchTotal} 条</span>
           )}
-          <button className={`sort-chip ${sortBy === "time" ? "active" : ""}`} onClick={() => handleSortChange("time")} aria-pressed={sortBy === "time"}>最新</button>
-          <button className={`sort-chip ${sortBy === "vote" ? "active" : ""}`} onClick={() => handleSortChange("vote")} aria-pressed={sortBy === "vote"}>赞数最多</button>
+          <button type="button" className={`sort-chip ${sortBy === "time" ? "active" : ""}`} onClick={() => handleSortChange("time")} aria-pressed={sortBy === "time"}>最新</button>
+          <button type="button" className={`sort-chip ${sortBy === "vote" ? "active" : ""}`} onClick={() => handleSortChange("vote")} aria-pressed={sortBy === "vote"}>赞数最多</button>
+          <button type="button" className="btn-ghost" onClick={handleRefresh} disabled={loadingVisible} style={{ padding: "4px 10px", fontSize: 12 }}>
+            ↻ 刷新
+          </button>
           <input
             type="search"
             className="search-input"
@@ -371,7 +485,7 @@ export default function ContentsPage() {
 
       <div className="cards">
         {sortedItems.map((item, index) => {
-          const isLast = index === sortedItems.length - 1 && searchResults === null;
+          const isLast = index === sortedItems.length - 1;
           return (
             <Link 
               className="card" 
@@ -398,7 +512,7 @@ export default function ContentsPage() {
                 <span className="stat">⭐ <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>
                 {Number(item.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
                 <span className="stat" style={{ color: "var(--zhihu-meta)" }}>
-                  {item.source_type === "answer" ? "回答" : item.source_type === "article" ? "文章" : item.source_type}
+                  {formatSourceType(item.source_type)}
                 </span>
                 <span className="footer-right">
                   {item.upvote_time ? "赞同于 " : (item.updated_time ? "编辑于 " : "")}
@@ -409,6 +523,17 @@ export default function ContentsPage() {
           );
         })}
         {loadingVisible && <p className="loading-state">加载中...</p>}
+        {!loadingVisible && searchResults !== null && hasMoreSearch && !searchError && (
+          <div style={{ textAlign: "center", padding: "12px 0" }}>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => fetchSearch(keyword.trim(), searchPage + 1, sortBy)}
+            >
+              加载更多（已加载 {searchResults.length} / 共 {searchTotal} 条）
+            </button>
+          </div>
+        )}
         {!loadingVisible && sortedItems.length === 0 && !searchError && (
           <p className="empty-state">
             {searchResults !== null ? `没有找到匹配「${keyword}」的内容` : "这里空空如也~"}

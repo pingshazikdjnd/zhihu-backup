@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api.js";
+import { formatDateTimeZh } from "../lib/format.js";
 
 export default function DashboardPage() {
   const [changes, setChanges] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -17,6 +19,8 @@ export default function DashboardPage() {
       })
     ]).catch(e => {
       if (alive) setError(e?.message || "加载失败");
+    }).finally(() => {
+      if (alive) setLoading(false);
     });
     return () => { alive = false; };
   }, []);
@@ -62,11 +66,12 @@ export default function DashboardPage() {
           {changes.map(item => (
             <li key={item.id}>
               <span className="event-pill">{item.event_type}</span>
-              <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{item.summary}</span>
-              <span className="event-time">{new Date(item.created_at).toLocaleString('zh-CN', { hour12: false })}</span>
+              <span className="event-summary">{item.summary}</span>
+              <span className="event-time">{formatDateTimeZh(item.created_at)}</span>
             </li>
           ))}
-          {changes.length === 0 && <p className="empty-state">暂无变更记录</p>}
+          {loading && changes.length === 0 && <p className="loading-state">加载中...</p>}
+          {!loading && !error && changes.length === 0 && <p className="empty-state">暂无变更记录</p>}
         </ul>
       </div>
     </div>

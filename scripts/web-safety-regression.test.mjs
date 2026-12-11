@@ -18,7 +18,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 
 function read(relPath) {
-  return fs.readFileSync(path.join(ROOT, relPath), "utf8");
+  return fs.readFileSync(path.join(ROOT, relPath), "utf8").replace(/\r\n/g, "\n");
 }
 
 /** 从 TS 源码中提取函数体（函数体本身必须是纯 JS，不含类型注解） */
@@ -828,4 +828,75 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
   assert.match(commentTreeSrc, /comment\.is_deleted === 1[\s\S]{0,200}已删除/);
   assert.match(commentTreeSrc, /\{reply\.isDeleted\s*&&\s*<span[^>]*>已删除<\/span>\}/);
   assert.match(commentTreeSrc, /child\.isDeleted[\s\S]{0,200}已删除/);
+});
+
+// ---------------------------------------------------------------------------
+// 全链路修复回归（批次 2~4）：编码、分页联动、语义 DOM、设置页与布局/TTL
+// ---------------------------------------------------------------------------
+test("全链路前端回归：收藏夹编码/排序闭包、内容搜索分页与 Tab 联动、关注分页与搜索恢复、语义 DOM、设置页与布局", () => {
+  const collectionsSrc = read("apps/web/src/pages/CollectionsPage.tsx");
+  const authSrc = read("apps/web/src/pages/AuthPage.tsx");
+  const layoutSrc = read("apps/web/src/components/Layout.tsx");
+  const cssSrc = read("apps/web/src/index.css");
+  const dashboardSrc = read("apps/web/src/pages/DashboardPage.tsx");
+  const storeSrc = read("apps/web/src/lib/store.ts");
+  const contentDetailSrc = read("apps/web/src/pages/ContentDetailPage.tsx");
+  const commentTreeSrc = read("apps/web/src/components/CommentTree.tsx");
+
+  // 1) 收藏夹 ID 特殊字符编码 & 无限滚动 sortBy 依赖
+  assert.match(collectionsSrc, /to=\{`\/collections\/\$\{encodeURIComponent\(item\.id\)\}`\}/);
+  assert.match(collectionSrc, /\/api\/collections\/\$\{encodeURIComponent\(id\)\}/);
+  assert.match(collectionsSrc, /fetchItems\(nextPage, sortBy\)/);
+  assert.match(collectionsSrc, /\}, \[isLoading, error, hasMoreItems, itemsPage, sortBy\]\);/);
+
+  // 2) ContentsPage 搜索分页、排序透传、Tab 退出搜索态
+  assert.match(contentsSrc, /\/api\/contents\?q=\$\{encodeURIComponent\(trimmed\)\}&page=\$\{page\}&sort=\$\{sort\}/);
+  assert.match(contentsSrc, /setHasMoreSearch\(nextResults\.length < total && incoming\.length > 0\)/);
+  assert.match(contentsSrc, /const inSearch = keyword\.trim\(\) !== "" \|\| searchResults !== null;/);
+  assert.match(contentsSrc, /fetchSearch\(kw, 1, nextSort\)/);
+
+  // 3) FollowingPage 动态流/详情分页与搜索清空自动恢复
+  assert.match(followingSrc, /\/api\/following\/feed\?page=\$\{page\}/);
+  assert.match(followingSrc, /nextItems\.length < nextTotal && incoming\.length > 0/);
+  assert.match(followingSrc, /\/api\/following\/users\/\$\{encodeURIComponent\(requestToken\)\}\?page=\$\{targetPage\}/);
+  assert.match(followingSrc, /nextList\.length < nextTotal && incoming\.length > 0/);
+  assert.match(followingSrc, /if \(val\.trim\(\) === ""\)[\s\S]{0,160}loadUsers\("", modeFilter\)/);
+
+  // 4) 语义 DOM：RecommendPage 与 FollowingPage 卡片外层为 <article className="card">，无 <div role="link">
+  assert.match(recommendSrc, /<article className="card" key=\{item\.pk\}>/);
+  assert.match(recommendSrc, /<Link className="card-main-link"/);
+  assert.doesNotMatch(recommendSrc, /role="link"/);
+  assert.match(followingSrc, /<article className="card" key=\{item\.pk\}>/);
+  assert.match(followingSrc, /<Link className="card-main-link"/);
+
+  // 5) 替补 AI 失败与降级提示
+  assert.match(aiAssessSrc, /AI 服务未返回有效鉴定结果/);
+  assert.match(recommendSrc, /AI 引擎暂不可用（已降级为本地规则分析）/);
+  assert.match(followingSrc, /AI 引擎暂不可用（已降级为本地规则分析）/);
+
+  // 6) 根评论精确 hasMore
+  assert.match(contentDetailSrc, /initialHasMore=\{commentsHasMore\}/);
+  assert.match(commentTreeSrc, /typeof res\.hasMore === "boolean" \? res\.hasMore : newItems\.length >= limit/);
+
+  // 7) AuthPage 真伪校验、清除密码、分区提示、动态统计（无硬编码 562 / 1,099）
+  assert.match(authSrc, /\/api\/auth\/verify-token/);
+  assert.match(authSrc, /clearSavedToken/);
+  assert.match(authSrc, /cfgMsg\?\.section === "comments"/);
+  assert.match(authSrc, /cfgMsg\?\.section === "image"/);
+  assert.match(authSrc, /cfgMsg\?\.section === "ai"/);
+  assert.doesNotMatch(authSrc, /共 562 篇|收藏的 1,099 篇/);
+  assert.match(authSrc, /页面顶部【管理员操作密码验证】框/);
+
+  // 8) Layout、CSS 导航与移动端、Dashboard 空状态、Store TTL
+  assert.match(layoutSrc, /aria-expanded=\{syncInfoOpen\}/);
+  assert.match(layoutSrc, /aria-haspopup="true"/);
+  assert.match(layoutSrc, /scrollIntoView\(\{ inline: "nearest", block: "nearest" \}\)/);
+  assert.doesNotMatch(cssSrc, /\.sync-dropdown:hover \.sync-dropdown-content/);
+  assert.match(cssSrc, /\.zhihu-header-inner \{[\s\S]{0,120}max-width:\s*1160px/);
+  assert.match(cssSrc, /\.zhihu-nav a \{[\s\S]{0,260}white-space:\s*nowrap/);
+  assert.match(cssSrc, /\.timeline \.event-summary/);
+  assert.match(dashboardSrc, /className="event-summary"/);
+  assert.match(dashboardSrc, /!loading && !error && changes\.length === 0/);
+  assert.match(storeSrc, /export const STORE_TTL_MS = 3 \* 60 \* 1000/);
+  assert.match(storeSrc, /export function isStoreFresh\(/);
 });

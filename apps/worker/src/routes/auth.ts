@@ -1,7 +1,10 @@
 import { Hono } from "hono";
 import { db } from "../db.js";
 import { withKeyLock } from "../services/lock.js";
+import { isPrivateOrLoopbackHost, validateOutboundUrl } from "../utils/ssrf.js";
 import type { Bindings } from "../types.js";
+
+export { isPrivateOrLoopbackHost, validateOutboundUrl };
 
 export const authRoutes = new Hono<{ Bindings: Bindings }>();
 
@@ -1234,54 +1237,14 @@ export function isOriginAllowed(c: any, requireHeader = false): boolean {
   return false;
 }
 
-// ---------- 外部存储目标 SSRF 防护 ----------
-
-// 云厂商元数据地址：任何环境都必须拦截（包括本地开发，没有任何合法用途）
-const ALWAYS_BLOCKED_HOSTS = new Set([
-  "169.254.169.254",        // AWS / GCP / Azure / 阿里云元数据
-  "100.100.100.200",        // 阿里云元数据
-  "fd00:ec2::254",          // AWS IPv6 元数据
-  "::ffff:a9fe:a9fe",       // 169.254.169.254 的 IPv4-mapped IPv6 归一化形式
-  "::ffff:169.254.169.254",
-  "::ffff:6464:64c8",       // 100.100.100.200 的 IPv4-mapped IPv6 归一化形式
-  "::ffff:100.100.100.200",
-  "metadata.google.internal",
-  "metadata"
-]);
-
-/** 归一化 SSRF 检查用 host：小写、剥离 IPv6 方括号及域名尾点 */
-function normalizeHostForSsrf(host: string): string {
-  return host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-}
-
-/** 是否为内网 / 回环 / 链路本地地址（不含元数据判断）。 */
-export function isPrivateOrLoopbackHost(host: string): boolean {
-  const h = normalizeHostForSsrf(host);
-  if (h === "localhost" || h.endsWith(".localhost")) return true;
-  // IPv6 字面量必须带冒号：否则 "fc-xxx.turso.io" 这类正常域名会被误判为 fc00::/7
-  if (h.includes(":")) {
-    if (h === "::1" || h === "::") return true;
-    if (/^::ffff:/i.test(h)) return true;
-    if (/^(fc|fd|fe[89ab]|64:ff9b:)/.test(h)) return true;
-  }
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (!m) return false;
-  const a = Number(m[1]);
-  const b = Number(m[2]);
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  return false;
-}
+// ---------- 外部存储目标与出站请求 SSRF 防护 ----------
 
 /**
  * 当前请求是否来自本地开发（浏览器/脚本直连 localhost 或 127.0.0.1）。
  * 生产环境（Pages/worker 域名）返回 false，此时内网地址一律拦截；
- * 本地联调 Webhook 或自建 mock Turso 时允许 127.0.0.1。
+ * 本地联调 Webhook 或自建 mock Turso / mock OpenAI 时仅放行 127.0.0.1 / localhost。
  */
-function isLocalDevRequest(c: any): boolean {
+export function isLocalDevRequest(c: any): boolean {
   try {
     const h = new URL(c.req.url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
     return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "0.0.0.0";
@@ -1292,26 +1255,10 @@ function isLocalDevRequest(c: any): boolean {
 
 /** 校验外部存储目标 URL，返回错误文案；合法返回 null。 */
 function validateExternalTargetUrl(c: any, rawUrl: string): string | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return "无效的 URL 格式";
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return "连接地址必须是合法的 http:// 或 https:// URL";
-  }
-  if (parsed.username || parsed.password) {
-    return "连接地址不能包含账号密码，请把凭据填写到访问凭据( authToken )中";
-  }
-  const host = normalizeHostForSsrf(parsed.hostname);
-  if (ALWAYS_BLOCKED_HOSTS.has(host)) {
-    return "不允许访问云元数据或链路本地地址";
-  }
-  if (!isLocalDevRequest(c) && isPrivateOrLoopbackHost(host)) {
-    return "不允许访问内网/回环地址（仅本地开发环境允许）";
-  }
-  return null;
+  return validateOutboundUrl(rawUrl, {
+    allowLocalLoopback: isLocalDevRequest(c),
+    allowHttpPublic: true
+  });
 }
 
 /**
@@ -1619,6 +1566,16 @@ authRoutes.get("/zhihu-status", async c => {
 });
 
 /**
+ * 验证管理员操作密码是否有效（只读校验，不写入也不返回任何密钥）
+ */
+authRoutes.post("/verify-token", async c => {
+  if (!(await authorizeWrite(c)).ok) {
+    return denyWrite(c, "操作密码错误，请重新核对");
+  }
+  return c.json({ ok: true });
+});
+
+/**
  * 读取与更新全局同步与评论抓取策略设置
  */
 authRoutes.get("/settings", async c => {
@@ -1635,6 +1592,18 @@ authRoutes.post("/settings", async c => {
   const body = await c.req.json().catch(() => null) as SyncConfigPatch | null;
   if (!body || typeof body !== "object") {
     return c.json({ error: "invalid body" }, 400);
+  }
+  if (typeof body.fallbackAiBaseUrl === "string") {
+    const trimmedBaseUrl = body.fallbackAiBaseUrl.trim();
+    if (trimmedBaseUrl) {
+      const urlError = validateOutboundUrl(trimmedBaseUrl, {
+        allowLocalLoopback: isLocalDevRequest(c),
+        allowHttpPublic: false
+      });
+      if (urlError) {
+        return c.json({ error: urlError }, 400);
+      }
+    }
   }
   const saved = await saveSyncConfig(c.env.BUCKET, body);
   const hasFallbackAiKey =

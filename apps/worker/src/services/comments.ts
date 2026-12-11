@@ -1411,12 +1411,12 @@ async function replaceCommentsByRootInner(
  * 传了 bucket 时会透明回源外部扩容库：主 D1 为空（评论被 offload 到外部库）时直接读外部库；
  * overflow 模式下主库返回不足一页时，再合并外部库的新根评论并去重。
  */
-export async function listRootComments(
+export async function listRootCommentsPage(
   database: D1Database,
   contentPk: string,
   opts: { limit?: number; offset?: number; liveOnly?: boolean } = {},
   bucket?: any
-): Promise<RootCommentRow[]> {
+): Promise<{ data: RootCommentRow[]; hasMore: boolean }> {
   // 上限 50：D1 单条 SQL 最多 100 个绑定参数，历史预览兜底查询要为每个根绑定
   // 一个 id（50 个根 = 50 参数，加外层查询参数仍在 100 以内），留足安全余量；
   // 前端每页只取 20，完全兼容。
@@ -1437,6 +1437,8 @@ export async function listRootComments(
          0
        )`;
 
+  // 主 D1 探测 limit + 1 条以精确判断 hasMore，截断为 ≤ limit（≤ 50）后再做 needsFallback 预览查询，
+  // 保证后续 IN (...) 绑定参数数仍严格 ≤ 50。
   const result = await database.prepare(`
     SELECT c.id, c.content_pk, c.author_name, c.author_avatar, c.be_replied,
            c.content_md, c.img_url, c.time_text, c.location, c.likes,
@@ -1452,9 +1454,11 @@ export async function listRootComments(
     WHERE c.content_pk = ? AND c.parent_comment_id IS NULL${liveFilter}
     ORDER BY c.is_top DESC, c.likes DESC, c.id DESC
     LIMIT ? OFFSET ?
-  `).bind(contentPk, limit, offset).all<RootCommentRow>();
+  `).bind(contentPk, limit + 1, offset).all<RootCommentRow>();
 
-  const rows = result.results ?? [];
+  const rawRows = result.results ?? [];
+  let hasMore = rawRows.length > limit;
+  const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
   const offloadTargets = bucket ? await listReadableCommentOffloadTargets(bucket).catch(() => []) : [];
 
   // 主 D1 一条都没有：评论整批被 offload 到外部扩容库（或位于主 D1 末尾之后），直接透明回源
@@ -1467,10 +1471,11 @@ export async function listRootComments(
         (mainIdsResult.results ?? []).map(r => r.id).filter(Boolean)
       );
       if (mainIds.size > 0) {
-        // 混合过渡态：主 D1 有旧根、外部库可能重存过同一根；跨目标累积去重后再按真实偏移切片
+        // 混合过渡态：主 D1 有旧根、外部库可能重存过同一根；跨目标累积去重多探测 1 条判断真实 hasMore
         const priorRemoteNeeded = Math.max(0, offset - mainIds.size);
         const targetRemoteTotal = priorRemoteNeeded + limit;
-        const fetchLimit = targetRemoteTotal + mainIds.size;
+        const probeRemoteTotal = targetRemoteTotal + 1;
+        const fetchLimit = probeRemoteTotal + mainIds.size;
         const seen = new Set(mainIds);
         const dedupedRemote: RootCommentRow[] = [];
         for (const target of offloadTargets) {
@@ -1479,18 +1484,26 @@ export async function listRootComments(
             if (seen.has(row.id)) continue;
             seen.add(row.id);
             dedupedRemote.push(row);
-            if (dedupedRemote.length >= targetRemoteTotal) break;
+            if (dedupedRemote.length >= probeRemoteTotal) break;
           }
-          if (dedupedRemote.length >= targetRemoteTotal) break;
+          if (dedupedRemote.length >= probeRemoteTotal) break;
         }
-        return dedupedRemote.slice(priorRemoteNeeded, targetRemoteTotal);
+        return {
+          data: dedupedRemote.slice(priorRemoteNeeded, targetRemoteTotal),
+          hasMore: dedupedRemote.length > targetRemoteTotal
+        };
       }
     }
     for (const target of offloadTargets) {
-      const remoteRows = await fetchOffloadRootComments(target, contentPk, limit, offset, liveOnly);
-      if (remoteRows.length > 0) return remoteRows;
+      const remoteRows = await fetchOffloadRootComments(target, contentPk, limit + 1, offset, liveOnly);
+      if (remoteRows.length > 0) {
+        return {
+          data: remoteRows.slice(0, limit),
+          hasMore: remoteRows.length > limit
+        };
+      }
     }
-    return rows;
+    return { data: [], hasMore: false };
   }
 
   const previews = new Map<string, PreviewReply[]>();
@@ -1552,8 +1565,8 @@ export async function listRootComments(
   }));
 
   // overflow 水位附近的过渡态：主库里是旧根评论、外部库里有新根评论。
-  // 主库当前页不足 limit 时，从外部库按总分页水位补齐并排除已在主库出现过的根评论。
-  if (finalRows.length < limit && offloadTargets.length > 0) {
+  // 主库未发现下一页时，若存在外部可读分流库，按总分页水位补齐并多探测 1 条确定真实 hasMore。
+  if (!hasMore && offloadTargets.length > 0) {
     const seen = new Set(finalRows.map(row => row.id));
     if (offset > 0) {
       const mainIdsResult = await database.prepare(
@@ -1564,18 +1577,32 @@ export async function listRootComments(
       }
     }
     for (const target of offloadTargets) {
-      const remoteRows = await fetchOffloadRootComments(target, contentPk, limit + offset, 0, liveOnly);
+      const remoteRows = await fetchOffloadRootComments(target, contentPk, limit + offset + 1, 0, liveOnly);
       for (const row of remoteRows) {
         if (seen.has(row.id)) continue;
         seen.add(row.id);
-        finalRows.push(row);
-        if (finalRows.length >= limit) break;
+        if (finalRows.length < limit) {
+          finalRows.push(row);
+        } else {
+          hasMore = true;
+          break;
+        }
       }
-      if (finalRows.length >= limit) break;
+      if (hasMore) break;
     }
   }
 
-  return finalRows;
+  return { data: finalRows, hasMore };
+}
+
+export async function listRootComments(
+  database: D1Database,
+  contentPk: string,
+  opts: { limit?: number; offset?: number; liveOnly?: boolean } = {},
+  bucket?: any
+): Promise<RootCommentRow[]> {
+  const { data } = await listRootCommentsPage(database, contentPk, opts, bucket);
+  return data;
 }
 
 // 与主 D1 查询同构：外部库的 comments 存根评论行，comment_threads 存子评论数与预览

@@ -17,6 +17,21 @@ function safeSetStorage(key: string, value: string): void {
   }
 }
 
+function safeRemoveStorage(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    /* 无痕模式或禁用存储时忽略移除失败 */
+  }
+}
+
+type CfgSection = "comments" | "image" | "ai";
+
+type SettingsStats = {
+  my_answers_count?: number | null;
+  total_collection_items?: number | null;
+};
+
 type CommentSyncMode = "full" | "hot" | "none";
 // 图片备份质量：original=原图，high=图床 1440w 官方尺寸，compressed=图床 720w 官方尺寸
 type ImageQuality = "original" | "high" | "compressed";
@@ -120,13 +135,14 @@ function extractErrText(e: any, fallback: string): string {
 
 export default function AuthPage() {
   const [status, setStatus] = useState<ZhihuStatus | null>(null);
+  const [stats, setStats] = useState<SettingsStats | null>(null);
   const [cfg, setCfg] = useState<SyncConfig>(DEFAULT_CFG);
   // 用 ref 而不是 state 做闸门：8 秒轮询的闭包永远读不到最新的 state
   const cfgInitRef = useRef(false);
   const cfgDirtyRef = useRef(false);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [savingCfg, setSavingCfg] = useState(false);
-  const [cfgMsg, setCfgMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [cfgMsg, setCfgMsg] = useState<{ section: CfgSection; type: "ok" | "err"; text: string } | null>(null);
   // 替补引擎 Key 只写不读：明文绝不进 state 之外的地方，保存后立即清空输入框
   const [fallbackKeyInput, setFallbackKeyInput] = useState("");
   const [clearFallbackKey, setClearFallbackKey] = useState(false);
@@ -137,6 +153,8 @@ export default function AuthPage() {
   );
   const [showToken, setShowToken] = useState(false);
   const [needToken, setNeedToken] = useState(true);
+  const [verifyingToken, setVerifyingToken] = useState(false);
+  const [tokenMsg, setTokenMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
@@ -199,9 +217,16 @@ export default function AuthPage() {
   };
 
   useEffect(() => {
+    let alive = true;
     load(true);
+    api<SettingsStats>("/api/stats")
+      .then(res => {
+        if (alive) setStats(res);
+      })
+      .catch(() => {});
     const t = setInterval(() => load(false), 8000);
     return () => {
+      alive = false;
       clearInterval(t);
       if (resetTimerRef.current) {
         clearTimeout(resetTimerRef.current);
@@ -216,19 +241,45 @@ export default function AuthPage() {
     return headers;
   };
 
-  const rememberToken = () => {
+  const rememberToken = async () => {
     const t = token.trim();
     if (!t) {
-      setMsg({ type: "err", text: "请先在密码框中输入操作密码" });
+      setTokenMsg({ type: "err", text: "请先在密码框中输入操作密码" });
       return;
     }
-    safeSetStorage("cookie_write_token", t);
-    setMsg({ type: "ok", text: "已在本浏览器记住操作密码，保存设置或更新 Cookie 时将自动验证。" });
+    setVerifyingToken(true);
+    setTokenMsg(null);
+    try {
+      const res = await api<{ ok: boolean }>("/api/auth/verify-token", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${t}`
+        }
+      });
+      if (res?.ok) {
+        safeSetStorage("cookie_write_token", t);
+        setTokenMsg({ type: "ok", text: "密码验证通过，已在本浏览器记住操作密码。" });
+      } else {
+        setTokenMsg({ type: "err", text: "操作密码错误，请重新核对" });
+      }
+    } catch (e: any) {
+      setTokenMsg({ type: "err", text: extractErrText(e, "操作密码错误，请重新核对") });
+    } finally {
+      setVerifyingToken(false);
+    }
   };
 
-  const saveConfig = async () => {
+  const clearSavedToken = () => {
+    safeRemoveStorage("cookie_write_token");
+    safeRemoveStorage("zhihu_write_token");
+    setToken("");
+    setTokenMsg({ type: "ok", text: "已清除本浏览器保存的操作密码。" });
+  };
+
+  const saveConfig = async (section: CfgSection) => {
     if (needToken && !token.trim()) {
-      setCfgMsg({ type: "err", text: "请先在下方【操作密码验证】框中输入你设置的操作密码" });
+      setCfgMsg({ section, type: "err", text: "请先在页面顶部【管理员操作密码验证】框中输入你设置的操作密码" });
       return;
     }
     setSavingCfg(true);
@@ -250,10 +301,10 @@ export default function AuthPage() {
       setFallbackKeyInput("");
       setClearFallbackKey(false);
       cfgDirtyRef.current = false;
-      setCfgMsg({ type: "ok", text: "设置已保存生效！下次自动或手动同步将按新策略执行。" });
+      setCfgMsg({ section, type: "ok", text: "设置已保存生效！下次自动或手动同步将按新策略执行。" });
       load(false);
     } catch (e: any) {
-      setCfgMsg({ type: "err", text: extractErrText(e, "保存设置失败") });
+      setCfgMsg({ section, type: "err", text: extractErrText(e, "保存设置失败") });
     } finally {
       setSavingCfg(false);
     }
@@ -660,6 +711,8 @@ export default function AuthPage() {
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <input
+              id="auth-write-token"
+              aria-label="管理员操作密码"
               type={showToken ? "text" : "password"}
               placeholder="输入操作密码..."
               value={token}
@@ -685,9 +738,19 @@ export default function AuthPage() {
               type="button"
               className="btn-ghost"
               onClick={rememberToken}
+              disabled={verifyingToken}
               style={{ padding: "7px 12px", fontSize: 13 }}
             >
-              记住密码
+              {verifyingToken ? "验证中…" : "记住密码"}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={clearSavedToken}
+              disabled={verifyingToken}
+              style={{ padding: "7px 12px", fontSize: 13 }}
+            >
+              清除密码
             </button>
             <button
               type="button"
@@ -699,6 +762,19 @@ export default function AuthPage() {
             </button>
           </div>
         </div>
+
+        {tokenMsg && (
+          <div
+            role="status"
+            style={{
+              marginTop: 10,
+              fontSize: 13,
+              color: tokenMsg.type === "ok" ? "#16a34a" : "#dc2626"
+            }}
+          >
+            {tokenMsg.text}
+          </div>
+        )}
 
         {status?.tokenSource === "api_secret" && (
           <div
@@ -727,6 +803,8 @@ export default function AuthPage() {
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
               {needToken && (
                 <input
+                  id="auth-current-pwd"
+                  aria-label="当前密码"
                   type={showToken ? "text" : "password"}
                   placeholder="当前密码"
                   value={currentPwdInput}
@@ -735,6 +813,8 @@ export default function AuthPage() {
                 />
               )}
               <input
+                id="auth-new-pwd"
+                aria-label="新密码（至少 4 位）"
                 type={showToken ? "text" : "password"}
                 placeholder="新密码（至少 4 位）"
                 value={newPwdInput}
@@ -771,10 +851,17 @@ export default function AuthPage() {
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
             <div>
-              <div style={{ fontWeight: 600, fontSize: 14 }}>1. 「我的回答」评论区抓取策略</div>
-              <div style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>你自己的回答（共 562 篇）下的读者评论与你的回复</div>
+              <label htmlFor="cfg-comments-my-answers" style={{ display: "block", fontWeight: 600, fontSize: 14 }}>
+                1. 「我的回答」评论区抓取策略
+              </label>
+              <div style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>
+                {stats?.my_answers_count != null
+                  ? `你自己的回答（共 ${stats.my_answers_count.toLocaleString("zh-CN")} 篇）下的读者评论与你的回复`
+                  : "你自己的回答下的读者评论与你的回复"}
+              </div>
             </div>
             <select
+              id="cfg-comments-my-answers"
               style={selectStyle}
               value={cfg.commentsMyAnswers}
               onChange={e => updateCfg({ commentsMyAnswers: e.target.value as CommentSyncMode })}
@@ -787,10 +874,17 @@ export default function AuthPage() {
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
             <div>
-              <div style={{ fontWeight: 600, fontSize: 14 }}>2. 「我的收藏夹」回答/文章评论策略</div>
-              <div style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>你收藏的 1,099 篇内容下的评论区抓取范围</div>
+              <label htmlFor="cfg-comments-collections" style={{ display: "block", fontWeight: 600, fontSize: 14 }}>
+                2. 「我的收藏夹」回答/文章评论策略
+              </label>
+              <div style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>
+                {stats?.total_collection_items != null
+                  ? `你收藏的 ${stats.total_collection_items.toLocaleString("zh-CN")} 篇内容下的评论区抓取范围`
+                  : "你收藏的内容下的评论区抓取范围"}
+              </div>
             </div>
             <select
+              id="cfg-comments-collections"
               style={selectStyle}
               value={cfg.commentsCollections}
               onChange={e => updateCfg({ commentsCollections: e.target.value as CommentSyncMode })}
@@ -803,10 +897,13 @@ export default function AuthPage() {
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
             <div>
-              <div style={{ fontWeight: 600, fontSize: 14 }}>3. 「我赞同的内容」评论策略</div>
+              <label htmlFor="cfg-comments-upvotes" style={{ display: "block", fontWeight: 600, fontSize: 14 }}>
+                3. 「我赞同的内容」评论策略
+              </label>
               <div style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>你点赞的回答/文章下的评论区抓取范围</div>
             </div>
             <select
+              id="cfg-comments-upvotes"
               style={selectStyle}
               value={cfg.commentsUpvotes}
               onChange={e => updateCfg({ commentsUpvotes: e.target.value as CommentSyncMode })}
@@ -819,10 +916,13 @@ export default function AuthPage() {
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
             <div>
-              <div style={{ fontWeight: 600, fontSize: 14 }}>4. 「关注的人」回答评论策略</div>
+              <label htmlFor="cfg-comments-following" style={{ display: "block", fontWeight: 600, fontSize: 14 }}>
+                4. 「关注的人」回答评论策略
+              </label>
               <div style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>自动抢救或全量备份关注答主回答时的评论抓取范围</div>
             </div>
             <select
+              id="cfg-comments-following"
               style={selectStyle}
               value={cfg.commentsFollowing}
               onChange={e => updateCfg({ commentsFollowing: e.target.value as CommentSyncMode })}
@@ -835,10 +935,13 @@ export default function AuthPage() {
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
             <div>
-              <div style={{ fontWeight: 600, fontSize: 14 }}>5. 「关注的人」高危易和谐自动抢救灵敏度</div>
+              <label htmlFor="cfg-following-sensitivity" style={{ display: "block", fontWeight: 600, fontSize: 14 }}>
+                5. 「关注的人」高危易和谐自动抢救灵敏度
+              </label>
               <div style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>未开启单人全量备份时，按风险与质量分数自动筛选入库的门槛</div>
             </div>
             <select
+              id="cfg-following-sensitivity"
               style={selectStyle}
               value={cfg.followingSensitivity}
               onChange={e => updateCfg({ followingSensitivity: e.target.value as any })}
@@ -851,10 +954,10 @@ export default function AuthPage() {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 18, flexWrap: "wrap" }}>
-          <button className="btn-primary" onClick={saveConfig} disabled={savingCfg}>
+          <button type="button" className="btn-primary" onClick={() => saveConfig("comments")} disabled={savingCfg}>
             {savingCfg ? "保存中…" : "💾 保存同步与评论策略"}
           </button>
-          {cfgMsg && (
+          {cfgMsg?.section === "comments" && (
             <span style={{ fontSize: 13, color: cfgMsg.type === "ok" ? "#16a34a" : "#dc2626" }}>
               {cfgMsg.text}
             </span>
@@ -874,12 +977,15 @@ export default function AuthPage() {
 
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
           <div>
-            <div style={{ fontWeight: 600, fontSize: 14 }}>图片备份质量</div>
+            <label htmlFor="cfg-image-quality" style={{ display: "block", fontWeight: 600, fontSize: 14 }}>
+              图片备份质量
+            </label>
             <div style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>
               默认原图，备份完整度最高；空间紧张时可选省空间
             </div>
           </div>
           <select
+            id="cfg-image-quality"
             style={selectStyle}
             value={cfg.imageQuality}
             onChange={e => updateCfg({ imageQuality: e.target.value as ImageQuality })}
@@ -891,10 +997,10 @@ export default function AuthPage() {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 18, flexWrap: "wrap" }}>
-          <button className="btn-primary" onClick={saveConfig} disabled={savingCfg}>
+          <button type="button" className="btn-primary" onClick={() => saveConfig("image")} disabled={savingCfg}>
             {savingCfg ? "保存中…" : "💾 保存图片备份质量"}
           </button>
-          {cfgMsg && (
+          {cfgMsg?.section === "image" && (
             <span style={{ fontSize: 13, color: cfgMsg.type === "ok" ? "#16a34a" : "#dc2626" }}>
               {cfgMsg.text}
             </span>
@@ -908,10 +1014,13 @@ export default function AuthPage() {
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
             <div>
-              <div style={{ fontWeight: 600, fontSize: 14 }}>Cloudflare Workers AI 首选鉴定模型</div>
+              <label htmlFor="cfg-preferred-ai-model" style={{ display: "block", fontWeight: 600, fontSize: 14 }}>
+                Cloudflare Workers AI 首选鉴定模型
+              </label>
               <div style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>用于「推荐页」与「关注页」的单篇回答和谐风险与核心看点深度评估（每天 10,000 Neurons 免费额度）</div>
             </div>
             <select
+              id="cfg-preferred-ai-model"
               style={selectStyle}
               value={cfg.preferredAiModel}
               onChange={e => updateCfg({ preferredAiModel: e.target.value })}
@@ -949,8 +1058,9 @@ export default function AuthPage() {
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10, marginTop: 10 }}>
               <div>
-                <label style={fallbackLabelStyle}>Base URL</label>
+                <label htmlFor="cfg-fallback-base-url" style={fallbackLabelStyle}>Base URL</label>
                 <input
+                  id="cfg-fallback-base-url"
                   type="text"
                   placeholder="例如 http://127.0.0.1:8788/v1 或公网反代地址"
                   value={cfg.fallbackAiBaseUrl || ""}
@@ -959,8 +1069,9 @@ export default function AuthPage() {
                 />
               </div>
               <div>
-                <label style={fallbackLabelStyle}>模型名称</label>
+                <label htmlFor="cfg-fallback-model" style={fallbackLabelStyle}>模型名称</label>
                 <input
+                  id="cfg-fallback-model"
                   type="text"
                   placeholder="deepseek-v4.1-flash"
                   value={cfg.fallbackAiModel || ""}
@@ -969,8 +1080,9 @@ export default function AuthPage() {
                 />
               </div>
               <div>
-                <label style={fallbackLabelStyle}>API Key</label>
+                <label htmlFor="cfg-fallback-key" style={fallbackLabelStyle}>API Key</label>
                 <input
+                  id="cfg-fallback-key"
                   type="password"
                   placeholder={cfg.hasFallbackAiKey ? "已保存密钥，留空则保持不变" : "本地免 Key 可留空"}
                   value={fallbackKeyInput}
@@ -978,8 +1090,9 @@ export default function AuthPage() {
                   disabled={clearFallbackKey}
                   style={{ ...fallbackInputStyle, opacity: clearFallbackKey ? 0.5 : 1 }}
                 />
-                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginTop: 6, color: "var(--zhihu-meta)" }}>
+                <label htmlFor="cfg-clear-fallback-key" style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginTop: 6, color: "var(--zhihu-meta)" }}>
                   <input
+                    id="cfg-clear-fallback-key"
                     type="checkbox"
                     checked={clearFallbackKey}
                     onChange={e => setClearFallbackKey(e.target.checked)}
@@ -999,9 +1112,16 @@ export default function AuthPage() {
                   : "当前无未完成断点（已全量追平或从头扫描）"}
               </div>
             </div>
-            <button className="btn-secondary" onClick={saveConfig} disabled={savingCfg}>
-              {savingCfg ? "保存中…" : "保存 AI 与扩展设置"}
-            </button>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+              {cfgMsg?.section === "ai" && (
+                <span style={{ fontSize: 13, color: cfgMsg.type === "ok" ? "#16a34a" : "#dc2626" }}>
+                  {cfgMsg.text}
+                </span>
+              )}
+              <button type="button" className="btn-secondary" onClick={() => saveConfig("ai")} disabled={savingCfg}>
+                {savingCfg ? "保存中…" : "保存 AI 与扩展设置"}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1092,10 +1212,11 @@ export default function AuthPage() {
 
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 14 }}>
               <div>
-                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                <label htmlFor="ext-target-provider" style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                   存储源类型 (Provider)
                 </label>
                 <select
+                  id="ext-target-provider"
                   style={{ ...selectStyle, width: "100%", minWidth: "auto", boxSizing: "border-box" }}
                   value={targetProvider}
                   onChange={e => {
@@ -1115,10 +1236,11 @@ export default function AuthPage() {
               </div>
 
               <div>
-                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                <label htmlFor="ext-target-name" style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                   存储源名称 (Name)
                 </label>
                 <input
+                  id="ext-target-name"
                   type="text"
                   placeholder="例如：备用 Turso 评论库 / 跨账号备份 D1"
                   value={targetName}
@@ -1135,10 +1257,11 @@ export default function AuthPage() {
               </div>
 
               <div style={{ gridColumn: "1 / -1" }}>
-                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                <label htmlFor="ext-target-endpoint" style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                   连接地址 (Endpoint URL)
                 </label>
                 <input
+                  id="ext-target-endpoint"
                   type="text"
                   placeholder={
                     targetProvider === "turso"
@@ -1166,7 +1289,7 @@ export default function AuthPage() {
               </div>
 
               <div>
-                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                <label htmlFor="ext-target-db-id" style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                   {targetProvider === "cloudflare_d1"
                     ? "数据库标识 (AccountId/DatabaseId)"
                     : targetProvider === "s3_r2"
@@ -1174,6 +1297,7 @@ export default function AuthPage() {
                     : "数据库标识 / 前缀 (可选)"}
                 </label>
                 <input
+                  id="ext-target-db-id"
                   type="text"
                   placeholder={
                     targetProvider === "cloudflare_d1"
@@ -1196,10 +1320,11 @@ export default function AuthPage() {
               </div>
 
               <div>
-                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                <label htmlFor="ext-target-token" style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                   访问凭据 / Token (Auth Token / Secret)
                 </label>
                 <input
+                  id="ext-target-token"
                   type="password"
                   placeholder={editingTargetId ? "已保存密钥，留空则保持不变" : "Database Auth Token / CF API Token / Bearer Secret"}
                   value={targetAuthToken}
@@ -1217,9 +1342,9 @@ export default function AuthPage() {
             </div>
 
             <div style={{ marginTop: 14 }}>
-              <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+              <div style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
                 工作模式 (storageRole) — 决定这个外部库是「真扩容」还是「只备份」
-              </label>
+              </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {[
                   {
@@ -1240,6 +1365,7 @@ export default function AuthPage() {
                 ].map(item => (
                   <label
                     key={item.role}
+                    htmlFor={`ext-role-${item.role}`}
                     style={{
                       display: "flex",
                       alignItems: "flex-start",
@@ -1252,6 +1378,7 @@ export default function AuthPage() {
                     }}
                   >
                     <input
+                      id={`ext-role-${item.role}`}
                       type="radio"
                       name="storageRole"
                       checked={targetStorageRole === item.role}
@@ -1270,10 +1397,11 @@ export default function AuthPage() {
 
               {targetStorageRole === "overflow" && (
                 <div style={{ marginTop: 10 }}>
-                  <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                  <label htmlFor="ext-overflow-threshold" style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                     主库溢出水位线（评论行数）
                   </label>
                   <input
+                    id="ext-overflow-threshold"
                     type="number"
                     min={1}
                     step={1}
@@ -1296,9 +1424,9 @@ export default function AuthPage() {
             </div>
 
             <div style={{ marginTop: 14 }}>
-              <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+              <div style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
                 同步分流范围 (Sync Scopes)
-              </label>
+              </div>
               <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
                 {[
                   { scope: "contents" as const, label: "回答与文章正文 (contents)" },
@@ -1306,8 +1434,9 @@ export default function AuthPage() {
                   { scope: "collections" as const, label: "收藏夹快照 (collections)" },
                   { scope: "upvotes" as const, label: "赞同记录 (upvotes)" }
                 ].map(item => (
-                  <label key={item.scope} style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, cursor: "pointer" }}>
+                  <label key={item.scope} htmlFor={`ext-scope-${item.scope}`} style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, cursor: "pointer" }}>
                     <input
+                      id={`ext-scope-${item.scope}`}
                       type="checkbox"
                       checked={targetSyncScopes.includes(item.scope)}
                       onChange={() => toggleTargetScope(item.scope)}
@@ -1319,8 +1448,9 @@ export default function AuthPage() {
             </div>
 
             <div style={{ marginTop: 14, display: "flex", alignItems: "center", gap: 8 }}>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, cursor: "pointer" }}>
+              <label htmlFor="ext-target-enabled" style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, cursor: "pointer" }}>
                 <input
+                  id="ext-target-enabled"
                   type="checkbox"
                   checked={targetEnabled}
                   onChange={e => setTargetEnabled(e.target.checked)}
@@ -1588,7 +1718,11 @@ export default function AuthPage() {
           复制冒号后面<strong>整行</strong>粘贴到下面
         </div>
 
+        <label htmlFor="zhihu-cookie-input" style={{ display: "block", fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
+          知乎 Cookie 内容
+        </label>
         <textarea
+          id="zhihu-cookie-input"
           placeholder="z_c0=...; _xsrf=...; d_c0=...; （整行粘贴，不用手动删减）"
           value={cookieInput}
           onChange={e => setCookieInput(e.target.value)}
