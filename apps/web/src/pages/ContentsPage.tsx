@@ -151,6 +151,14 @@ export default function ContentsPage() {
     if (!kw) {
       // 清空关键字会作废在途请求，它回包后不会再清搜索 loading，这里主动收尾
       setSearchLoading(false);
+      // 若在搜索态下切换过排序，普通列表缓存已被清空；退出搜索态后自动按当前排序补拉第 1 页
+      if (!inFlightRef.current) {
+        if (activeTabRef.current === "answers" && contentsStore.answersData.length === 0) {
+          fetchAnswers(1, sortByRef.current);
+        } else if (activeTabRef.current === "upvotes" && contentsStore.upvotesData.length === 0) {
+          fetchUpvotes(1, sortByRef.current);
+        }
+      }
       return;
     }
     const timer = setTimeout(() => {
@@ -217,8 +225,10 @@ export default function ContentsPage() {
       const nextAnswers = page === 1 ? myAnswers : [...contentsStore.answersData, ...myAnswers];
       contentsStore.answersData = nextAnswers;
       contentsStore.answersPage = page;
-      contentsStore.answersFetchedAt = Date.now();
-      contentsStore.fetchedAt = contentsStore.answersFetchedAt;
+      if (page === 1) {
+        contentsStore.answersFetchedAt = Date.now();
+        contentsStore.fetchedAt = contentsStore.answersFetchedAt;
+      }
 
       setAnswersData(prev => {
         if (!isCurrentRequest(seq, answersReqRef, "answers")) return prev;
@@ -259,8 +269,10 @@ export default function ContentsPage() {
       const nextUpvotes = page === 1 ? res.data : [...contentsStore.upvotesData, ...res.data];
       contentsStore.upvotesData = nextUpvotes;
       contentsStore.upvotesPage = page;
-      contentsStore.upvotesFetchedAt = Date.now();
-      contentsStore.fetchedAt = contentsStore.upvotesFetchedAt;
+      if (page === 1) {
+        contentsStore.upvotesFetchedAt = Date.now();
+        contentsStore.fetchedAt = contentsStore.upvotesFetchedAt;
+      }
 
       setUpvotesData(prev => {
         if (!isCurrentRequest(seq, upvotesReqRef, "upvotes")) return prev;
@@ -373,6 +385,7 @@ export default function ContentsPage() {
 
   // Initial load（只在切 tab 时触发；搜索输入变化不会误触列表请求）
   useEffect(() => {
+    if (inFlightRef.current) return;
     if (activeTab === "answers" && answersData.length === 0) fetchAnswers(1);
     if (activeTab === "upvotes" && upvotesData.length === 0) fetchUpvotes(1);
   }, [activeTab]);

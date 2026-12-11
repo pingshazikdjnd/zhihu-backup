@@ -888,11 +888,13 @@ test("全链路前端回归：收藏夹编码/排序闭包、内容搜索分页�
   assert.match(authSrc, /cfgMsg\?\.section === "ai"/);
   assert.doesNotMatch(authSrc, /共 562 篇|收藏的 1,099 篇/);
   assert.match(authSrc, /页面顶部【管理员操作密码验证】框/);
-  assert.match(authSrc, /const CFG_SECTION_FIELDS: Record<CfgSection/);
-  assert.match(authSrc, /function mergeCleanSections\(/);
+  assert.match(authSrc, /from "\.\.\/lib\/settings-sections\.js"/);
+  assert.match(authSrc, /getDirtySectionsFromPatch\(patch\)/);
   assert.match(authSrc, /dirtySectionsRef\.current\.delete\(section\)/);
   assert.match(authSrc, /setCfg\(prev => mergeCleanSections\(prev, res\.syncConfig, \[section\]\)\)/);
   assert.doesNotMatch(authSrc, /setCfg\(res\.syncConfig\)/);
+  assert.match(authSrc, /const tokenRef = useRef\(token\)/);
+  assert.match(authSrc, /tokenRef\.current\.trim\(\) === reqToken/);
 
   // 8) Layout、CSS 导航与移动端、Dashboard 空状态、Store TTL
   assert.match(layoutSrc, /aria-expanded=\{syncInfoOpen\}/);
@@ -907,4 +909,59 @@ test("全链路前端回归：收藏夹编码/排序闭包、内容搜索分页�
   assert.match(dashboardSrc, /!changesLoading && !changesError && changes\.length === 0/);
   assert.match(storeSrc, /export const STORE_TTL_MS = 3 \* 60 \* 1000/);
   assert.match(storeSrc, /export function isStoreFresh\(/);
+});
+
+test("AuthPage 分区脏状态追踪与局部合并纯函数真实行为回归 (settings-sections.ts)", async () => {
+  const settingsSectionsSrc = read("apps/web/src/lib/settings-sections.ts");
+  const { createRequire } = await import("node:module");
+  const webRequire = createRequire(path.join(ROOT, "apps", "web", "package.json"));
+  const tsMod = await import(pathToFileURL(webRequire.resolve("typescript")).href);
+  const ts = tsMod.default ?? tsMod;
+  const transpiled = ts.transpileModule(settingsSectionsSrc, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext
+    }
+  }).outputText.replace(/\bexport\s+/g, "");
+
+  const sandbox = {};
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(
+    `${transpiled}\nglobalThis.__sections = { DEFAULT_CFG, CFG_SECTION_FIELDS, ALL_CFG_SECTIONS, getDirtySectionsFromPatch, mergeCleanSections };`,
+    ctx
+  );
+  const { DEFAULT_CFG, getDirtySectionsFromPatch, mergeCleanSections } = sandbox.__sections;
+
+  // 1) 仅修改 image 分区时只返回 ["image"]
+  assert.deepEqual(Array.from(getDirtySectionsFromPatch({ imageQuality: "compressed" })), ["image"]);
+
+  // 2) 保存 comments 分区回包时：comments 字段与 updatedAt 更新为服务端值，未保存的 localCfg.imageQuality 完整保留
+  const localCfg = {
+    ...DEFAULT_CFG,
+    commentsMyAnswers: "hot",
+    imageQuality: "compressed",
+    fallbackAiModel: "local-draft-model"
+  };
+  const serverCfg = {
+    ...DEFAULT_CFG,
+    commentsMyAnswers: "none",
+    commentsUpvotes: "full",
+    imageQuality: "original",
+    fallbackAiModel: "server-model",
+    hasFallbackAiKey: true,
+    updatedAt: "2026-12-11T12:00:00Z"
+  };
+  const afterSaveComments = mergeCleanSections(localCfg, serverCfg, ["comments"]);
+  assert.equal(afterSaveComments.commentsMyAnswers, "none");
+  assert.equal(afterSaveComments.commentsUpvotes, "full");
+  assert.equal(afterSaveComments.updatedAt, "2026-12-11T12:00:00Z");
+  assert.equal(afterSaveComments.imageQuality, "compressed", "保存 comments 分区不得覆盖未保存的 imageQuality");
+  assert.equal(afterSaveComments.fallbackAiModel, "local-draft-model", "保存 comments 分区不得覆盖未保存的 ai 分区");
+
+  // 3) 轮询同步仅传入干净分区 ["comments", "ai"] 时：脏分区 image 保留本地编辑，干净分区接受服务端新值
+  const afterPollSync = mergeCleanSections(localCfg, serverCfg, ["comments", "ai"]);
+  assert.equal(afterPollSync.imageQuality, "compressed", "脏分区 image 必须保留本地编辑值");
+  assert.equal(afterPollSync.commentsMyAnswers, "none");
+  assert.equal(afterPollSync.fallbackAiModel, "server-model");
+  assert.equal(afterPollSync.hasFallbackAiKey, true);
 });

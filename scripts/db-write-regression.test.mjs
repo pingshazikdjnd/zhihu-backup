@@ -9864,6 +9864,8 @@ test("[E2E-FIX-1.3] GET /:pk/root-comments 精确返回 hasMore（20 条=false�
       VALUES (?, ?, NULL, 'U', 'body', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 1)
     `).run(`rc-${i}`, pk, 1, `h-${i}`);
   }
+  // 让全部 55 条根评论均触发 needsFallback，验证第 51 条探测行不会泄漏进预览 IN (...) 查询
+  sqlite.prepare("UPDATE comments SET child_count = 1 WHERE content_pk = ?").run(pk);
   let maxBindLen = 0;
   const origPrepare = d1.prepare.bind(d1);
   d1.prepare = sql => {
@@ -9880,7 +9882,7 @@ test("[E2E-FIX-1.3] GET /:pk/root-comments 精确返回 hasMore（20 条=false�
   );
   assert.equal(page50.data.length, 50);
   assert.equal(page50.hasMore, true);
-  assert.ok(maxBindLen <= 50, `needsFallback 批量查询绑定参数数必须 ≤ 50，实际 ${maxBindLen}`);
+  assert.equal(maxBindLen, 50, `全部 55 条均需兜底预览时，IN (...) 绑定参数数必须严格等于 50（不得泄漏第 51 条探测行），实际 ${maxBindLen}`);
 });
 
 test("[E2E-FIX-1.5] D1 0007_query_indexes 生效：问题详情走 idx_contents_question_id，根评论排序走 idx_comments_root_rank 无 TEMP B-TREE", () => {
@@ -10304,6 +10306,53 @@ test("[PR-REVIEW-23] listRootCommentsPage 超大 offset 有界保护（超 1000 
     assert.deepEqual(routeRes.body.data, []);
     assert.equal(routeRes.body.hasMore, false);
     assert.equal(remoteFetchCount, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
+
+test("[PR-REVIEW-24] 越界 offset (> MAX_ROOT_COMMENT_OFFSET) 直接短路空页，且满页远端探测失败保守保留 hasMore=true", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  const { d1, sqlite } = createMemoryDb();
+  const pk = "answer:out-of-range-and-remote-fail";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'out-of-range-and-remote-fail', 'T', 'https://zhihu.com/3', 'A', '<p>x</p>', 'x', 'x', 'h-rf', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+  `).run(pk);
+  const ins = sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+    VALUES (?, ?, NULL, 'U', 'body', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 0)
+  `);
+  for (let i = 1; i <= 20; i++) {
+    ins.run(`rf-${String(i).padStart(2, "0")}`, pk, 100 - i, `h-rf-${i}`);
+  }
+
+  // 1) 越界 offset = MAX_ROOT_COMMENT_OFFSET + 20：直接短路返回空页且 hasMore=false
+  const outOfRange = await runWithDb(d1, () =>
+    commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset: commentsModule.MAX_ROOT_COMMENT_OFFSET + 20 })
+  );
+  assert.deepEqual(outOfRange, { data: [], hasMore: false });
+
+  // 2) 主库恰好 20 条根评论 + 外部 offload 目标查询抛错：保守保留 hasMore=true
+  const targets = [makeTursoTarget("fail-offload", "https://fail-offload.example.com")];
+  const nowIso = new Date().toISOString();
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify(targets), nowIso);
+  const bucket = makeE2eR2();
+  await bucket.put(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify(targets));
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error("simulated remote outage");
+  };
+  try {
+    const res = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset: 0 }, bucket)
+    );
+    assert.equal(res.data.length, 20);
+    assert.equal(res.hasMore, true, "主库恰好满页且外部探测抛错时必须保守保留 hasMore=true");
   } finally {
     globalThis.fetch = originalFetch;
     auth.invalidateExternalTargetsCache();

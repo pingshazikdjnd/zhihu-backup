@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api.js";
+import {
+  ALL_CFG_SECTIONS,
+  DEFAULT_CFG,
+  getDirtySectionsFromPatch,
+  mergeCleanSections,
+  type CfgSection,
+  type CommentSyncMode,
+  type ImageQuality,
+  type SyncConfig
+} from "../lib/settings-sections.js";
 
 function safeGetStorage(key: string): string | null {
   try {
@@ -25,16 +35,10 @@ function safeRemoveStorage(key: string): void {
   }
 }
 
-type CfgSection = "comments" | "image" | "ai";
-
 type SettingsStats = {
   my_answers_count?: number | null;
   total_collection_items?: number | null;
 };
-
-type CommentSyncMode = "full" | "hot" | "none";
-// 图片备份质量：original=原图，high=图床 1440w 官方尺寸，compressed=图床 720w 官方尺寸
-type ImageQuality = "original" | "high" | "compressed";
 
 type ExternalProviderType = "turso" | "cloudflare_d1" | "supabase" | "s3_r2" | "webhook";
 type ExternalSyncScope = "contents" | "comments" | "collections" | "upvotes";
@@ -62,23 +66,6 @@ type ClientExternalStorageTarget = {
   lastTestMsg?: string | null;
 };
 
-type SyncConfig = {
-  commentsMyAnswers: CommentSyncMode;
-  commentsCollections: CommentSyncMode;
-  commentsUpvotes: CommentSyncMode;
-  commentsFollowing: CommentSyncMode;
-  followingSensitivity: "strict" | "standard" | "relaxed";
-  preferredAiModel: string;
-  // 正文图片备份质量（Worker 端 processContentImages 读取）
-  imageQuality: ImageQuality;
-  // Workers AI 额度耗尽/不可用时的替补引擎（OpenAI 兼容，反代 DeepSeek）
-  fallbackAiBaseUrl?: string;
-  fallbackAiModel?: string;
-  // 只读标记：后端只返回「有没有配 Key」，明文 Key 永不下发
-  hasFallbackAiKey?: boolean;
-  updatedAt?: string | null;
-};
-
 type ZhihuStatus = {
   hasCookie: boolean;
   source: "db" | "env" | "none";
@@ -99,48 +86,6 @@ type ZhihuStatus = {
   upvotesCursor?: string | null;
   externalTargetsCount?: number;
 };
-
-const DEFAULT_CFG: SyncConfig = {
-  commentsMyAnswers: "full",
-  commentsCollections: "full",
-  commentsUpvotes: "hot",
-  commentsFollowing: "hot",
-  followingSensitivity: "standard",
-  preferredAiModel: "@cf/qwen/qwen3-30b-a3b-fp8",
-  imageQuality: "original",
-  fallbackAiBaseUrl: "",
-  fallbackAiModel: "deepseek-v4.1-flash",
-  hasFallbackAiKey: false
-};
-
-const CFG_SECTION_FIELDS: Record<CfgSection, readonly (keyof SyncConfig)[]> = {
-  comments: ["commentsMyAnswers", "commentsCollections", "commentsUpvotes", "commentsFollowing", "followingSensitivity"],
-  image: ["imageQuality"],
-  ai: ["preferredAiModel", "fallbackAiBaseUrl", "fallbackAiModel", "hasFallbackAiKey"]
-};
-
-const ALL_CFG_SECTIONS: readonly CfgSection[] = ["comments", "image", "ai"];
-
-function mergeCleanSections(
-  prev: SyncConfig,
-  incoming: SyncConfig,
-  sectionsToApply: readonly CfgSection[]
-): SyncConfig {
-  const mergedIncoming: SyncConfig = { ...DEFAULT_CFG, ...incoming };
-  const next: SyncConfig = { ...prev };
-  for (const section of sectionsToApply) {
-    for (const field of CFG_SECTION_FIELDS[section]) {
-      (next as Record<string, unknown>)[field] = mergedIncoming[field];
-    }
-  }
-  if (incoming.updatedAt !== undefined) {
-    next.updatedAt = incoming.updatedAt;
-  }
-  if (incoming.hasFallbackAiKey !== undefined) {
-    next.hasFallbackAiKey = incoming.hasFallbackAiKey;
-  }
-  return next;
-}
 
 function fmtTime(iso: string | null | undefined) {
   if (!iso) return "—";
@@ -181,6 +126,8 @@ export default function AuthPage() {
   const [token, setToken] = useState(
     () => safeGetStorage("cookie_write_token") || safeGetStorage("zhihu_write_token") || ""
   );
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
   const [showToken, setShowToken] = useState(false);
   const [needToken, setNeedToken] = useState(true);
   const [verifyingToken, setVerifyingToken] = useState(false);
@@ -243,11 +190,8 @@ export default function AuthPage() {
 
   // 所有修改同步策略的入口都走这里，按修改字段自动标记对应分区为脏状态
   const updateCfg = (patch: Partial<SyncConfig>) => {
-    const keys = Object.keys(patch) as (keyof SyncConfig)[];
-    for (const section of ALL_CFG_SECTIONS) {
-      if (keys.some(k => CFG_SECTION_FIELDS[section].includes(k))) {
-        dirtySectionsRef.current.add(section);
-      }
+    for (const section of getDirtySectionsFromPatch(patch)) {
+      dirtySectionsRef.current.add(section);
     }
     setCfg(prev => ({ ...prev, ...patch }));
   };
@@ -275,15 +219,23 @@ export default function AuthPage() {
     };
   }, []);
 
-  const buildHeaders = () => {
+  const buildHeaders = (reqToken = token.trim()) => {
     const headers: Record<string, string> = { "content-type": "application/json" };
-    if (token.trim()) headers.authorization = `Bearer ${token.trim()}`;
+    if (reqToken) headers.authorization = `Bearer ${reqToken}`;
     return headers;
   };
 
+  const persistTokenIfUnchanged = (reqToken: string): boolean => {
+    if (reqToken && tokenRef.current.trim() === reqToken) {
+      safeSetStorage("cookie_write_token", reqToken);
+      return true;
+    }
+    return false;
+  };
+
   const rememberToken = async () => {
-    const t = token.trim();
-    if (!t) {
+    const reqToken = token.trim();
+    if (!reqToken) {
       setTokenMsg({ type: "err", text: "请先在密码框中输入操作密码" });
       return;
     }
@@ -294,14 +246,15 @@ export default function AuthPage() {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: `Bearer ${t}`
+          authorization: `Bearer ${reqToken}`
         }
       });
       if (res?.ok) {
-        safeSetStorage("cookie_write_token", t);
-        setTokenMsg({ type: "ok", text: "密码验证通过，已在本浏览器记住操作密码。" });
-        loadStats();
-        load(false);
+        if (persistTokenIfUnchanged(reqToken)) {
+          setTokenMsg({ type: "ok", text: "密码验证通过，已在本浏览器记住操作密码。" });
+          loadStats();
+          load(false);
+        }
       } else {
         setTokenMsg({ type: "err", text: "操作密码错误，请重新核对" });
       }
@@ -313,6 +266,7 @@ export default function AuthPage() {
   };
 
   const clearSavedToken = () => {
+    tokenRef.current = "";
     safeRemoveStorage("cookie_write_token");
     safeRemoveStorage("zhihu_write_token");
     setToken("");
@@ -320,7 +274,8 @@ export default function AuthPage() {
   };
 
   const saveConfig = async (section: CfgSection) => {
-    if (needToken && !token.trim()) {
+    const reqToken = token.trim();
+    if (needToken && !reqToken) {
       setCfgMsg({ section, type: "err", text: "请先在页面顶部【管理员操作密码验证】框中输入你设置的操作密码" });
       return;
     }
@@ -354,10 +309,10 @@ export default function AuthPage() {
             };
       const res = await api<{ ok: boolean; syncConfig: SyncConfig }>("/api/auth/settings", {
         method: "POST",
-        headers: buildHeaders(),
+        headers: buildHeaders(reqToken),
         body: JSON.stringify(payload)
       });
-      if (token.trim()) safeSetStorage("cookie_write_token", token.trim());
+      persistTokenIfUnchanged(reqToken);
       dirtySectionsRef.current.delete(section);
       if (res.syncConfig) {
         setCfg(prev => mergeCleanSections(prev, res.syncConfig, [section]));
@@ -377,11 +332,12 @@ export default function AuthPage() {
 
   const save = async () => {
     const value = cookieInput.trim();
+    const reqToken = token.trim();
     if (!value) {
       setMsg({ type: "err", text: "先把 cookie 粘贴进来" });
       return;
     }
-    if (needToken && !token.trim()) {
+    if (needToken && !reqToken) {
       setMsg({ type: "err", text: "请先在操作密码框中输入密码" });
       return;
     }
@@ -391,10 +347,10 @@ export default function AuthPage() {
     try {
       const r = await api<{ ok: boolean; cookieCount: number; updatedAt: string }>("/api/auth/zhihu-cookie", {
         method: "POST",
-        headers: buildHeaders(),
+        headers: buildHeaders(reqToken),
         body: JSON.stringify({ cookieString: value })
       });
-      if (token.trim()) safeSetStorage("cookie_write_token", token.trim());
+      persistTokenIfUnchanged(reqToken);
       setMsg({ type: "ok", text: `已保存 ${r.cookieCount} 项 cookie，下次同步就会用它。` });
       setCookieInput("");
       load(false);
@@ -412,14 +368,15 @@ export default function AuthPage() {
   };
 
   const clearCookie = async () => {
-    if (needToken && !token.trim()) {
+    const reqToken = token.trim();
+    if (needToken && !reqToken) {
       setMsg({ type: "err", text: "清除 Cookie 需要先输入操作密码" });
       return;
     }
     if (!window.confirm("确定清除已保存的知乎 cookie？（环境变量里的不受影响）")) return;
     try {
-      await api("/api/auth/zhihu-cookie/clear", { method: "POST", headers: buildHeaders() });
-      if (token.trim()) safeSetStorage("cookie_write_token", token.trim());
+      await api("/api/auth/zhihu-cookie/clear", { method: "POST", headers: buildHeaders(reqToken) });
+      persistTokenIfUnchanged(reqToken);
       setMsg({ type: "ok", text: "已清除。" });
       load(false);
     } catch (e: any) {
@@ -450,6 +407,7 @@ export default function AuthPage() {
           newToken: nextPwd
         })
       });
+      tokenRef.current = nextPwd;
       setToken(nextPwd);
       safeSetStorage("cookie_write_token", nextPwd);
       setCurrentPwdInput("");
@@ -547,12 +505,13 @@ export default function AuthPage() {
       return;
     }
 
+    const reqToken = token.trim();
     setSavingTarget(true);
     setTargetActionMsg(null);
     try {
       const res = await api<{ ok: boolean; targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets", {
         method: "POST",
-        headers: buildHeaders(),
+        headers: buildHeaders(reqToken),
         body: JSON.stringify({
           id: editingTargetId || undefined,
           name,
@@ -569,7 +528,7 @@ export default function AuthPage() {
           enabled: targetEnabled
         })
       });
-      if (token.trim()) safeSetStorage("cookie_write_token", token.trim());
+      persistTokenIfUnchanged(reqToken);
       setTargets(res.targets || []);
       setTargetActionMsg({ type: "ok", text: "外部存储源保存成功！" });
       clearResetTimer();
@@ -586,7 +545,8 @@ export default function AuthPage() {
   };
 
   const testConnection = async (targetId?: string) => {
-    if (needToken && !token.trim()) {
+    const reqToken = token.trim();
+    if (needToken && !reqToken) {
       setTargetActionMsg({ type: "err", text: "测试连接需要先输入操作密码" });
       return;
     }
@@ -624,12 +584,12 @@ export default function AuthPage() {
         "/api/auth/external-targets/test",
         {
           method: "POST",
-          headers: buildHeaders(),
+          headers: buildHeaders(reqToken),
           body: JSON.stringify(reqBody)
         }
       );
 
-      if (token.trim()) safeSetStorage("cookie_write_token", token.trim());
+      persistTokenIfUnchanged(reqToken);
 
       const msgText = `${res.ok ? "🟢 连接成功" : "🔴 连接失败"} (${res.latencyMs}ms): ${res.message}`;
       if (targetId) {
@@ -655,14 +615,15 @@ export default function AuthPage() {
   };
 
   const toggleTargetEnabled = async (t: ClientExternalStorageTarget) => {
-    if (needToken && !token.trim()) {
+    const reqToken = token.trim();
+    if (needToken && !reqToken) {
       alert("操作需要先输入操作密码");
       return;
     }
     try {
       const res = await api<{ ok: boolean; targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets", {
         method: "POST",
-        headers: buildHeaders(),
+        headers: buildHeaders(reqToken),
         body: JSON.stringify({
           id: t.id,
           name: t.name,
@@ -673,7 +634,7 @@ export default function AuthPage() {
           enabled: !t.enabled
         })
       });
-      if (token.trim()) safeSetStorage("cookie_write_token", token.trim());
+      persistTokenIfUnchanged(reqToken);
       setTargets(res.targets || []);
       load(false);
     } catch (e: any) {
@@ -682,7 +643,8 @@ export default function AuthPage() {
   };
 
   const deleteTarget = async (t: ClientExternalStorageTarget) => {
-    if (needToken && !token.trim()) {
+    const reqToken = token.trim();
+    if (needToken && !reqToken) {
       alert("删除外部存储源需要先输入操作密码");
       return;
     }
@@ -690,10 +652,10 @@ export default function AuthPage() {
     try {
       const res = await api<{ ok: boolean; targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets/delete", {
         method: "POST",
-        headers: buildHeaders(),
+        headers: buildHeaders(reqToken),
         body: JSON.stringify({ id: t.id })
       });
-      if (token.trim()) safeSetStorage("cookie_write_token", token.trim());
+      persistTokenIfUnchanged(reqToken);
       setTargets(res.targets || []);
       if (editingTargetId === t.id) resetTargetForm();
       load(false);
@@ -781,7 +743,10 @@ export default function AuthPage() {
               type={showToken ? "text" : "password"}
               placeholder="输入操作密码..."
               value={token}
-              onChange={e => setToken(e.target.value)}
+              onChange={e => {
+                tokenRef.current = e.target.value;
+                setToken(e.target.value);
+              }}
               style={{
                 width: 200,
                 padding: "8px 12px",

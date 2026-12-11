@@ -108,8 +108,10 @@ export default function CollectionsPage() {
       allCollectionsStore.items = nextItems;
       allCollectionsStore.itemsPage = page;
       allCollectionsStore.itemsLoaded = true;
-      allCollectionsStore.itemsFetchedAt = Date.now();
-      allCollectionsStore.fetchedAt = allCollectionsStore.itemsFetchedAt;
+      if (page === 1) {
+        allCollectionsStore.itemsFetchedAt = Date.now();
+        allCollectionsStore.fetchedAt = allCollectionsStore.itemsFetchedAt;
+      }
       failedItemsPageRef.current = 1;
 
       setItems(prev => {

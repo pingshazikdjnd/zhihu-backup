@@ -193,8 +193,10 @@ function FollowingHome() {
         followingStore.riskFeed = nextItems;
         followingStore.riskFeedPage = page;
         followingStore.riskFeedTotal = nextTotal;
-        followingStore.riskFeedFetchedAt = now;
-        followingStore.fetchedAt = now;
+        if (page === 1) {
+          followingStore.riskFeedFetchedAt = now;
+          followingStore.fetchedAt = now;
+        }
       } else {
         setFeed(nextItems);
         setFeedPage(page);
@@ -203,8 +205,10 @@ function FollowingHome() {
         followingStore.feed = nextItems;
         followingStore.feedPage = page;
         followingStore.feedTotal = nextTotal;
-        followingStore.feedFetchedAt = now;
-        followingStore.fetchedAt = now;
+        if (page === 1) {
+          followingStore.feedFetchedAt = now;
+          followingStore.fetchedAt = now;
+        }
       }
     } catch (e: any) {
       if (seq !== listReqRef.current) return;
@@ -229,6 +233,10 @@ function FollowingHome() {
   };
 
   useEffect(() => {
+    if (userSearchTimerRef.current) {
+      clearTimeout(userSearchTimerRef.current);
+      userSearchTimerRef.current = null;
+    }
     if (activeTab === "users") {
       if (users.length === 0 || lastLoadedUsersKeyRef.current !== `${userQ}\0${modeFilter}`) {
         loadUsers();

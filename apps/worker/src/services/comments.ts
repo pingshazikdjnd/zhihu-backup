@@ -1436,6 +1436,10 @@ export async function listRootCommentsPage(
   // 一个 id（50 个根 = 50 参数，加外层查询参数仍在 100 以内），留足安全余量；
   // 前端每页只取 20，完全兼容。
   const limit = clampInt(opts.limit, 20, 1, 50);
+  const rawOffset = Number(opts.offset ?? 0);
+  if (Number.isFinite(rawOffset) && Math.trunc(rawOffset) > MAX_ROOT_COMMENT_OFFSET) {
+    return { data: [], hasMore: false };
+  }
   const offset = clampInt(opts.offset, 0, 0, MAX_ROOT_COMMENT_OFFSET);
   const liveOnly = Boolean(opts.liveOnly);
   const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
@@ -1472,8 +1476,8 @@ export async function listRootCommentsPage(
   `).bind(contentPk, limit + 1, offset).all<RootCommentRow>();
 
   const rawRows = result.results ?? [];
-  let hasMore = rawRows.length > limit;
-  const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
+  let hasMore = rawRows.length > limit && offset + limit < MAX_ROOT_COMMENT_OFFSET;
+  const rows = rawRows.length > limit ? rawRows.slice(0, limit) : rawRows;
   const offloadTargets = bucket ? await listReadableCommentOffloadTargets(bucket).catch(() => []) : [];
 
   // 主 D1 一条都没有：评论整批被 offload 到外部扩容库（或位于主 D1 末尾之后），直接透明回源
@@ -1518,7 +1522,7 @@ export async function listRootCommentsPage(
       if (remoteRows.length > 0) {
         return {
           data: remoteRows.slice(0, limit),
-          hasMore: remoteRows.length > limit
+          hasMore: remoteRows.length > limit && offset + limit < MAX_ROOT_COMMENT_OFFSET
         };
       }
     } else if (offloadTargets.length > 1) {
@@ -1624,8 +1628,16 @@ export async function listRootCommentsPage(
     const remainingSlots = Math.max(0, maxPageSize - finalRows.length);
     const probeLimit = Math.min(offset + limit + 1, MAX_MULTI_SOURCE_MERGE_ROWS + 1);
     const remoteMap = new Map<string, RootCommentRow>();
+    let anyRemoteFailed = false;
     for (const target of offloadTargets) {
-      const remoteRows = await fetchOffloadRootComments(target, contentPk, probeLimit, 0, liveOnly);
+      const { rows: remoteRows, failed } = await fetchOffloadRootCommentsWithStatus(
+        target,
+        contentPk,
+        probeLimit,
+        0,
+        liveOnly
+      );
+      if (failed) anyRemoteFailed = true;
       for (const row of remoteRows) {
         if (!row.id || seen.has(row.id)) continue;
         const existing = remoteMap.get(row.id);
@@ -1638,7 +1650,10 @@ export async function listRootCommentsPage(
     if (remainingSlots > 0) {
       finalRows.push(...sortedRemote.slice(0, remainingSlots));
     }
-    if (windowEnd < MAX_MULTI_SOURCE_MERGE_ROWS && sortedRemote.length > remainingSlots) {
+    if (
+      windowEnd < MAX_MULTI_SOURCE_MERGE_ROWS &&
+      (sortedRemote.length > remainingSlots || (finalRows.length >= limit && anyRemoteFailed))
+    ) {
       hasMore = true;
     }
   }
@@ -1722,6 +1737,23 @@ function normalizeRemoteRootRows(rows: Record<string, any>[]): RootCommentRow[] 
   return normalized;
 }
 
+/** 从外部扩容库读取一页根评论（带失败状态），供满页探测区分「确认为空」与「临时故障」 */
+async function fetchOffloadRootCommentsWithStatus(
+  target: ExternalStorageTarget,
+  contentPk: string,
+  limit: number,
+  offset: number,
+  liveOnly = false
+): Promise<{ rows: RootCommentRow[]; failed: boolean }> {
+  try {
+    const result = await executeRemoteSql(target, buildRemoteRootCommentsSql(liveOnly), [contentPk, limit, offset]);
+    return { rows: normalizeRemoteRootRows(result.rows), failed: false };
+  } catch (err) {
+    console.warn(`[comments] 外部扩容库读取根评论失败 (${target.name}):`, err);
+    return { rows: [], failed: true };
+  }
+}
+
 /** 从外部扩容库读取一页根评论；单个库失败只记日志并返回空，不能拖垮整个列表接口 */
 async function fetchOffloadRootComments(
   target: ExternalStorageTarget,
@@ -1730,13 +1762,8 @@ async function fetchOffloadRootComments(
   offset: number,
   liveOnly = false
 ): Promise<RootCommentRow[]> {
-  try {
-    const result = await executeRemoteSql(target, buildRemoteRootCommentsSql(liveOnly), [contentPk, limit, offset]);
-    return normalizeRemoteRootRows(result.rows);
-  } catch (err) {
-    console.warn(`[comments] 外部扩容库读取根评论失败 (${target.name}):`, err);
-    return [];
-  }
+  const { rows } = await fetchOffloadRootCommentsWithStatus(target, contentPk, limit, offset, liveOnly);
+  return rows;
 }
 
 // ---------------------------------------------------------------------------

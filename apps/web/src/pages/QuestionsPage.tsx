@@ -96,7 +96,9 @@ function QuestionList() {
       setActiveQ(committedQ);
       questionsStore.page = p;
       questionsStore.q = committedQ;
-      questionsStore.fetchedAt = Date.now();
+      if (p === 1) {
+        questionsStore.fetchedAt = Date.now();
+      }
       if (typeof res.total === "number") {
         setTotal(res.total);
         questionsStore.total = res.total;
