@@ -850,11 +850,14 @@ test("全链路前端回归：收藏夹编码/排序闭包、内容搜索分页�
   assert.match(collectionsSrc, /fetchItems\(nextPage, sortBy\)/);
   assert.match(collectionsSrc, /\}, \[isLoading, error, hasMoreItems, itemsPage, sortBy\]\);/);
 
-  // 2) ContentsPage 搜索分页、排序透传、Tab 退出搜索态
+  // 2) ContentsPage 搜索分页、排序透传、Tab 退出搜索态、分页失败可重试
   assert.match(contentsSrc, /\/api\/contents\?q=\$\{encodeURIComponent\(trimmed\)\}&page=\$\{page\}&sort=\$\{sort\}/);
   assert.match(contentsSrc, /setHasMoreSearch\(nextResults\.length < total && incoming\.length > 0\)/);
   assert.match(contentsSrc, /const inSearch = keyword\.trim\(\) !== "" \|\| searchResults !== null;/);
   assert.match(contentsSrc, /fetchSearch\(kw, 1, nextSort\)/);
+  assert.match(contentsSrc, /fetchSearch\(kw, failedSearchPageRef\.current, sortBy\)/);
+  assert.match(contentsSrc, /!loadingVisible && searchResults !== null && hasMoreSearch && \(/);
+  assert.doesNotMatch(contentsSrc, /hasMoreSearch && !searchError/);
 
   // 3) FollowingPage 动态流/详情分页与搜索清空自动恢复
   assert.match(followingSrc, /\/api\/following\/feed\?page=\$\{page\}/);

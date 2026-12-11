@@ -51,6 +51,7 @@ export default function ContentsPage() {
   const searchSeqRef = useRef(0);
   const searchInFlightRef = useRef<string | null>(null);
   const searchResultsRef = useRef<any[]>([]);
+  const failedSearchPageRef = useRef(1);
   const sortByRef = useRef<"time" | "vote">(sortBy);
   sortByRef.current = sortBy;
 
@@ -119,8 +120,10 @@ export default function ContentsPage() {
       setSearchTotal(total);
       setSearchPage(page);
       setHasMoreSearch(nextResults.length < total && incoming.length > 0);
+      failedSearchPageRef.current = 1;
     } catch (e: any) {
       if (seq === searchSeqRef.current) {
+        failedSearchPageRef.current = page;
         setSearchError(e?.message || "搜索请求失败");
         if (page === 1) {
           searchResultsRef.current = [];
@@ -143,6 +146,7 @@ export default function ContentsPage() {
     searchSeqRef.current++;
     searchInFlightRef.current = null;
     searchResultsRef.current = [];
+    failedSearchPageRef.current = 1;
     setSearchResults(null);
     setSearchPage(1);
     setHasMoreSearch(false);
@@ -301,6 +305,7 @@ export default function ContentsPage() {
       searchSeqRef.current++;
       searchInFlightRef.current = null;
       searchResultsRef.current = [];
+      failedSearchPageRef.current = 1;
       setSearchResults(null);
       setSearchPage(1);
       setHasMoreSearch(false);
@@ -355,6 +360,7 @@ export default function ContentsPage() {
     const kw = keyword.trim();
     if (kw) {
       searchResultsRef.current = [];
+      failedSearchPageRef.current = 1;
       setSearchPage(1);
       setHasMoreSearch(false);
       fetchSearch(kw, 1, nextSort);
@@ -498,8 +504,19 @@ export default function ContentsPage() {
       </div>
 
       {searchError && (
-        <div className="card" style={{ color: "#dc2626", fontSize: 14 }}>
-          搜索失败：{searchError}
+        <div className="card" style={{ color: "#dc2626", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <span>搜索失败：{searchError}</span>
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={searchLoading}
+            onClick={() => {
+              const kw = keyword.trim();
+              if (kw) fetchSearch(kw, failedSearchPageRef.current, sortBy);
+            }}
+          >
+            点击重试
+          </button>
         </div>
       )}
 
@@ -543,14 +560,20 @@ export default function ContentsPage() {
           );
         })}
         {loadingVisible && <p className="loading-state">加载中...</p>}
-        {!loadingVisible && searchResults !== null && hasMoreSearch && !searchError && (
+        {!loadingVisible && searchResults !== null && hasMoreSearch && (
           <div style={{ textAlign: "center", padding: "12px 0" }}>
             <button
               type="button"
               className="btn-primary"
-              onClick={() => fetchSearch(keyword.trim(), searchPage + 1, sortBy)}
+              disabled={searchLoading}
+              onClick={() => {
+                const kw = keyword.trim();
+                if (kw) fetchSearch(kw, searchError ? failedSearchPageRef.current : searchPage + 1, sortBy);
+              }}
             >
-              加载更多（已加载 {searchResults.length} / 共 {searchTotal} 条）
+              {searchError
+                ? `重试加载更多（已加载 ${searchResults.length} / 共 ${searchTotal} 条）`
+                : `加载更多（已加载 ${searchResults.length} / 共 ${searchTotal} 条）`}
             </button>
           </div>
         )}
