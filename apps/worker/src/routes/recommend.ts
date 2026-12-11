@@ -6,7 +6,7 @@ import {
   getSimilarContents
 } from "../services/recommend.js";
 import type { FollowingEvalItem, FollowingSensitivity } from "../services/recommend.js";
-import { getActiveWriteToken, isOriginAllowed } from "./auth.js";
+import { getActiveWriteToken, isLocalDevRequest, isOriginAllowed } from "./auth.js";
 import type { Bindings } from "../types.js";
 
 export const recommendRoutes = new Hono<{ Bindings: Bindings }>();
@@ -89,7 +89,7 @@ recommendRoutes.post("/ai-assess", async c => {
   const body = await c.req.json().catch(() => null) as { pk?: unknown } | null;
   const pk = typeof body?.pk === "string" ? body.pk.trim() : "";
   if (!pk) return c.json({ error: "pk is required" }, 400);
-  const res = await assessContentWithWorkersAI(c.env, pk);
+  const res = await assessContentWithWorkersAI(c.env, pk, { allowLocalLoopback: isLocalDevRequest(c) });
   if (!res.ok) return c.json(res, 404);
   return c.json(res);
 });
@@ -206,6 +206,6 @@ recommendRoutes.post("/evaluate-following", async c => {
   }
   enforceEvalCharBudget(items, MAX_EVAL_CHARS);
 
-  const res = await evaluateFollowingWithAI(c.env, items, sensitivity);
+  const res = await evaluateFollowingWithAI(c.env, items, sensitivity, { allowLocalLoopback: isLocalDevRequest(c) });
   return c.json({ ok: true, ...res });
 });

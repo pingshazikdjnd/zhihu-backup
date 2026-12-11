@@ -65,6 +65,8 @@ export async function assessContentRisk({
         recommendStore.aiCache = next;
         return next;
       });
+    } else {
+      alert(`${errorPrefix}: ${res?.error || res?.message || "AI 服务未返回有效鉴定结果，请稍后重试"}`);
     }
   } catch (err: any) {
     alert(`${errorPrefix}: ${err?.message || err}`);

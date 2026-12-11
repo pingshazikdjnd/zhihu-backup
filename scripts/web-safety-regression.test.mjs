@@ -18,7 +18,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 
 function read(relPath) {
-  return fs.readFileSync(path.join(ROOT, relPath), "utf8");
+  return fs.readFileSync(path.join(ROOT, relPath), "utf8").replace(/\r\n/g, "\n");
 }
 
 /** 从 TS 源码中提取函数体（函数体本身必须是纯 JS，不含类型注解） */
@@ -243,6 +243,59 @@ test("ContentsPage：IntersectionObserver 用 inFlight 防同页重复请求，�
   assert.match(contentsSrc, /inFlightRef\.current === requestKey\("answers", nextPage, sortBy\)/);
   assert.match(contentsSrc, /inFlightRef\.current === requestKey\("upvotes", nextPage, sortBy\)/);
   assert.match(contentsSrc, /if \(!node\) \{[\s\S]{0,120}observer\.current\?\.disconnect\(\)/);
+});
+
+test("ContentsPage：统一搜索态、防抖托管、排序清空与跨模式守卫隔离", () => {
+  // 1) 统一 inSearch 驱动 currentItems、loadingVisible、空态及普通列表错误横幅隔离
+  assert.match(contentsSrc, /const inSearch = keyword\.trim\(\) !== "" \|\| searchResults !== null;/);
+  assert.match(
+    contentsSrc,
+    /const currentItems = inSearch \? \(searchResults \?\? \[\]\) : \(activeTab === "answers" \? answersData : upvotesData\);/
+  );
+  assert.match(contentsSrc, /const loadingVisible = inSearch \? searchLoading : listLoading;/);
+  assert.match(contentsSrc, /\{!inSearch && error && \(/);
+  assert.match(
+    contentsSrc,
+    /\{inSearch[\s\S]{0,120}!loadingVisible && !searchError && searchResults !== null && searchResults\.length === 0[\s\S]{0,160}: !loadingVisible && !error && sortedItems\.length === 0/
+  );
+
+  // 2) 初始加载 useEffect([activeTab]) 跳过非空 keyword
+  assert.match(
+    contentsSrc,
+    /useEffect\(\(\) => \{\s*if \(keyword\.trim\(\)\) return;\s*if \(inFlightRef\.current\) return;[\s\S]{0,160}\}, \[activeTab\]\);/
+  );
+
+  // 3) searchTimerRef / clearSearchTimer 托管防抖清理
+  assert.match(contentsSrc, /const searchTimerRef = useRef<ReturnType<typeof setTimeout> \| null>\(null\);/);
+  assert.match(contentsSrc, /const clearSearchTimer = useCallback\(\(\) => \{[\s\S]{0,160}clearTimeout\(searchTimerRef\.current\)/);
+  assert.match(contentsSrc, /const fetchSearch = useCallback\(async[\s\S]{0,120}clearSearchTimer\(\);/);
+  assert.match(contentsSrc, /const handleTabChange =[\s\S]{0,120}if \(inSearch\) \{\s*clearSearchTimer\(\);/);
+  assert.match(contentsSrc, /searchTimerRef\.current = setTimeout\(\(\) => \{\s*searchTimerRef\.current = null;\s*fetchSearch\(kw, 1, sortByRef\.current\);\s*\}, 300\);\s*return clearSearchTimer;/);
+  assert.match(contentsSrc, /useEffect\(\(\) => \(\) => \{\s*clearSearchTimer\(\);\s*searchSeqRef\.current\+\+;\s*\}, \[clearSearchTimer\]\);/);
+
+  // 4) lastElementRef 按搜索态/列表态隔离 loading 与 error 守卫，清空关键词过渡帧不穿透到普通列表翻页
+  assert.match(contentsSrc, /const activeKw = keyword\.trim\(\);/);
+  assert.match(
+    contentsSrc,
+    /const blocked = inSearch\s*\?\s*\(!activeKw \|\| searchLoading \|\| Boolean\(searchError\)\)\s*:\s*\(listLoading \|\| Boolean\(error\)\);/
+  );
+  assert.match(contentsSrc, /if \(blocked\) return;/);
+  assert.match(contentsSrc, /if \(!entries\[0\]\?\.isIntersecting \|\| blocked\) return;/);
+  assert.match(
+    contentsSrc,
+    /if \(inSearch\) \{\s*if \(activeKw && searchResults !== null && hasMoreSearch\) \{\s*fetchSearch\(activeKw, searchPage \+ 1, sortBy\);\s*\}\s*return;\s*\}/
+  );
+  assert.match(contentsSrc, /\}, \[inSearch, listLoading, searchLoading, error, searchError,/);
+
+  // 5) handleSortChange 搜索分支同步清空 searchResults 与 searchTotal，第 1 页失败同步复位页码与总数
+  assert.match(
+    contentsSrc,
+    /if \(kw\) \{[\s\S]{0,160}setSearchResults\(null\);[\s\S]{0,100}setSearchTotal\(0\);[\s\S]{0,60}fetchSearch\(kw, 1, nextSort\);/
+  );
+  assert.match(
+    contentsSrc,
+    /if \(page === 1\) \{[\s\S]{0,120}setSearchResults\(null\);[\s\S]{0,80}setSearchPage\(1\);[\s\S]{0,80}setSearchTotal\(0\);/
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -518,7 +571,8 @@ test("前端边界与安全增强：ErrorBoundary 路由复位、sanitize 防御
 
   assert.match(authSrc, /function safeGetStorage\(/);
   assert.match(authSrc, /function safeSetStorage\(/);
-  assert.match(authSrc, /\(!cfgInitRef\.current \|\| syncForm\) && !cfgDirtyRef\.current/);
+  assert.match(authSrc, /dirtySectionsRef = useRef<Set<CfgSection>>\(new Set\(\)\)/);
+  assert.match(authSrc, /if \(s\.syncConfig && \(!cfgInitRef\.current \|\| syncForm\)\)/);
   assert.match(authSrc, /resetTimerRef\.current/);
 
   assert.match(questionsSrc, /questionsStore\.list = nextRows;/);
@@ -828,4 +882,142 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
   assert.match(commentTreeSrc, /comment\.is_deleted === 1[\s\S]{0,200}已删除/);
   assert.match(commentTreeSrc, /\{reply\.isDeleted\s*&&\s*<span[^>]*>已删除<\/span>\}/);
   assert.match(commentTreeSrc, /child\.isDeleted[\s\S]{0,200}已删除/);
+});
+
+// ---------------------------------------------------------------------------
+// 全链路修复回归（批次 2~4）：编码、分页联动、语义 DOM、设置页与布局/TTL
+// ---------------------------------------------------------------------------
+test("全链路前端回归：收藏夹编码/排序闭包、内容搜索分页与 Tab 联动、关注分页与搜索恢复、语义 DOM、设置页与布局", () => {
+  const collectionsSrc = read("apps/web/src/pages/CollectionsPage.tsx");
+  const authSrc = read("apps/web/src/pages/AuthPage.tsx");
+  const layoutSrc = read("apps/web/src/components/Layout.tsx");
+  const cssSrc = read("apps/web/src/index.css");
+  const dashboardSrc = read("apps/web/src/pages/DashboardPage.tsx");
+  const storeSrc = read("apps/web/src/lib/store.ts");
+  const contentDetailSrc = read("apps/web/src/pages/ContentDetailPage.tsx");
+  const commentTreeSrc = read("apps/web/src/components/CommentTree.tsx");
+
+  // 1) 收藏夹 ID 特殊字符编码 & 无限滚动 sortBy 依赖
+  assert.match(collectionsSrc, /to=\{`\/collections\/\$\{encodeURIComponent\(item\.id\)\}`\}/);
+  assert.match(collectionSrc, /\/api\/collections\/\$\{encodeURIComponent\(id\)\}/);
+  assert.match(collectionsSrc, /fetchItems\(nextPage, sortBy\)/);
+  assert.match(collectionsSrc, /\}, \[isLoading, error, hasMoreItems, itemsPage, sortBy\]\);/);
+
+  // 2) ContentsPage 搜索分页、排序透传、Tab 退出搜索态、分页失败可重试
+  assert.match(contentsSrc, /\/api\/contents\?q=\$\{encodeURIComponent\(trimmed\)\}&page=\$\{page\}&sort=\$\{sort\}/);
+  assert.match(contentsSrc, /setHasMoreSearch\(nextResults\.length < total && incoming\.length > 0\)/);
+  assert.match(contentsSrc, /const inSearch = keyword\.trim\(\) !== "" \|\| searchResults !== null;/);
+  assert.match(contentsSrc, /fetchSearch\(kw, 1, nextSort\)/);
+  assert.match(contentsSrc, /fetchSearch\(kw, failedSearchPageRef\.current, sortBy\)/);
+  assert.match(contentsSrc, /!loadingVisible && searchResults !== null && hasMoreSearch && \(/);
+  assert.doesNotMatch(contentsSrc, /hasMoreSearch && !searchError/);
+
+  // 3) FollowingPage 动态流/详情分页与搜索清空自动恢复
+  assert.match(followingSrc, /\/api\/following\/feed\?page=\$\{page\}/);
+  assert.match(followingSrc, /nextItems\.length < nextTotal && incoming\.length > 0/);
+  assert.match(followingSrc, /\/api\/following\/users\/\$\{encodeURIComponent\(requestToken\)\}\?page=\$\{targetPage\}/);
+  assert.match(followingSrc, /nextList\.length < nextTotal && incoming\.length > 0/);
+  assert.match(followingSrc, /if \(val\.trim\(\) === ""\)[\s\S]{0,160}loadUsers\("", modeFilter\)/);
+
+  // 4) 语义 DOM：RecommendPage 与 FollowingPage 卡片外层为 <article className="card">，无 <div role="link">
+  assert.match(recommendSrc, /<article className="card" key=\{item\.pk\}>/);
+  assert.match(recommendSrc, /<Link className="card-main-link"/);
+  assert.doesNotMatch(recommendSrc, /role=["']link["']/);
+  assert.match(followingSrc, /<article className="card" key=\{item\.pk\}>/);
+  assert.match(followingSrc, /<Link className="card-main-link"/);
+  assert.doesNotMatch(followingSrc, /role=["']link["']/);
+
+  // 5) 替补 AI 失败与降级提示
+  assert.match(aiAssessSrc, /AI 服务未返回有效鉴定结果/);
+  assert.match(recommendSrc, /AI 引擎暂不可用（已降级为本地规则分析）/);
+  assert.match(followingSrc, /AI 引擎暂不可用（已降级为本地规则分析）/);
+
+  // 6) 根评论精确 hasMore
+  assert.match(contentDetailSrc, /initialHasMore=\{commentsHasMore\}/);
+  assert.match(commentTreeSrc, /typeof res\.hasMore === "boolean" \? res\.hasMore : newItems\.length >= limit/);
+
+  // 7) AuthPage 真伪校验、清除密码、分区提示、动态统计（无硬编码 562 / 1,099）
+  assert.match(authSrc, /\/api\/auth\/verify-token/);
+  assert.match(authSrc, /clearSavedToken/);
+  assert.match(authSrc, /cfgMsg\?\.section === "comments"/);
+  assert.match(authSrc, /cfgMsg\?\.section === "image"/);
+  assert.match(authSrc, /cfgMsg\?\.section === "ai"/);
+  assert.doesNotMatch(authSrc, /共 562 篇|收藏的 1,099 篇/);
+  assert.match(authSrc, /页面顶部【管理员操作密码验证】框/);
+  assert.match(authSrc, /from "\.\.\/lib\/settings-sections\.js"/);
+  assert.match(authSrc, /getDirtySectionsFromPatch\(patch\)/);
+  assert.match(authSrc, /dirtySectionsRef\.current\.delete\(section\)/);
+  assert.match(authSrc, /setCfg\(prev => mergeCleanSections\(prev, res\.syncConfig, \[section\]\)\)/);
+  assert.doesNotMatch(authSrc, /setCfg\(res\.syncConfig\)/);
+  assert.match(authSrc, /const tokenRef = useRef\(token\)/);
+  assert.match(authSrc, /tokenRef\.current\.trim\(\) === reqToken/);
+
+  // 8) Layout、CSS 导航与移动端、Dashboard 空状态、Store TTL
+  assert.match(layoutSrc, /aria-expanded=\{syncInfoOpen\}/);
+  assert.match(layoutSrc, /aria-controls="sync-info-panel"/);
+  assert.doesNotMatch(layoutSrc, /aria-haspopup="true"/);
+  assert.match(layoutSrc, /scrollIntoView\(\{ inline: "nearest", block: "nearest" \}\)/);
+  assert.doesNotMatch(cssSrc, /\.sync-dropdown:hover \.sync-dropdown-content/);
+  assert.match(cssSrc, /\.zhihu-header-inner \{[\s\S]{0,120}max-width:\s*1160px/);
+  assert.match(cssSrc, /\.zhihu-nav a \{[\s\S]{0,260}white-space:\s*nowrap/);
+  assert.match(cssSrc, /\.timeline \.event-summary/);
+  assert.match(dashboardSrc, /className="event-summary"/);
+  assert.match(dashboardSrc, /!changesLoading && !changesError && changes\.length === 0/);
+  assert.match(storeSrc, /export const STORE_TTL_MS = 3 \* 60 \* 1000/);
+  assert.match(storeSrc, /export function isStoreFresh\(/);
+});
+
+test("AuthPage 分区脏状态追踪与局部合并纯函数真实行为回归 (settings-sections.ts)", async () => {
+  const settingsSectionsSrc = read("apps/web/src/lib/settings-sections.ts");
+  const { createRequire } = await import("node:module");
+  const webRequire = createRequire(path.join(ROOT, "apps", "web", "package.json"));
+  const tsMod = await import(pathToFileURL(webRequire.resolve("typescript")).href);
+  const ts = tsMod.default ?? tsMod;
+  const transpiled = ts.transpileModule(settingsSectionsSrc, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext
+    }
+  }).outputText.replace(/\bexport\s+/g, "");
+
+  const sandbox = {};
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(
+    `${transpiled}\nglobalThis.__sections = { DEFAULT_CFG, CFG_SECTION_FIELDS, ALL_CFG_SECTIONS, getDirtySectionsFromPatch, mergeCleanSections };`,
+    ctx
+  );
+  const { DEFAULT_CFG, getDirtySectionsFromPatch, mergeCleanSections } = sandbox.__sections;
+
+  // 1) 仅修改 image 分区时只返回 ["image"]
+  assert.deepEqual(Array.from(getDirtySectionsFromPatch({ imageQuality: "compressed" })), ["image"]);
+
+  // 2) 保存 comments 分区回包时：comments 字段与 updatedAt 更新为服务端值，未保存的 localCfg.imageQuality 完整保留
+  const localCfg = {
+    ...DEFAULT_CFG,
+    commentsMyAnswers: "hot",
+    imageQuality: "compressed",
+    fallbackAiModel: "local-draft-model"
+  };
+  const serverCfg = {
+    ...DEFAULT_CFG,
+    commentsMyAnswers: "none",
+    commentsUpvotes: "full",
+    imageQuality: "original",
+    fallbackAiModel: "server-model",
+    hasFallbackAiKey: true,
+    updatedAt: "2026-12-11T12:00:00Z"
+  };
+  const afterSaveComments = mergeCleanSections(localCfg, serverCfg, ["comments"]);
+  assert.equal(afterSaveComments.commentsMyAnswers, "none");
+  assert.equal(afterSaveComments.commentsUpvotes, "full");
+  assert.equal(afterSaveComments.updatedAt, "2026-12-11T12:00:00Z");
+  assert.equal(afterSaveComments.imageQuality, "compressed", "保存 comments 分区不得覆盖未保存的 imageQuality");
+  assert.equal(afterSaveComments.fallbackAiModel, "local-draft-model", "保存 comments 分区不得覆盖未保存的 ai 分区");
+
+  // 3) 轮询同步仅传入干净分区 ["comments", "ai"] 时：脏分区 image 保留本地编辑，干净分区接受服务端新值
+  const afterPollSync = mergeCleanSections(localCfg, serverCfg, ["comments", "ai"]);
+  assert.equal(afterPollSync.imageQuality, "compressed", "脏分区 image 必须保留本地编辑值");
+  assert.equal(afterPollSync.commentsMyAnswers, "none");
+  assert.equal(afterPollSync.fallbackAiModel, "server-model");
+  assert.equal(afterPollSync.hasFallbackAiKey, true);
 });

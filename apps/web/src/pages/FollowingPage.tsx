@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { assessContentRisk, safeSetWriteToken } from "../lib/ai-assess.js";
-import { followingStore, recommendStore } from "../lib/store.js";
+import { formatDateZh } from "../lib/format.js";
+import { useSafeBack } from "../lib/navigation.js";
+import { followingStore, isStoreFresh, recommendStore } from "../lib/store.js";
 
 const fmtNum = (n: any) => {
   const num = Number(n) || 0;
@@ -10,11 +12,7 @@ const fmtNum = (n: any) => {
   return String(num);
 };
 
-const fmtDate = (val: any) => {
-  if (!val) return "";
-  const d = new Date(val);
-  return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString();
-};
+const fmtDate = (val: any) => formatDateZh(val);
 
 const stripHtml = (html: string) =>
   html ? html.replace(/<[^>]+>/g, "").substring(0, 150) + "..." : "";
@@ -94,7 +92,17 @@ function FollowingHome() {
   const [userQ, setUserQ] = useState(followingStore.userQ);
   const [modeFilter, setModeFilter] = useState<"" | "full" | "backed">(followingStore.userModeFilter);
   const [feed, setFeed] = useState<any[]>(followingStore.feed);
+  const [feedPage, setFeedPage] = useState(followingStore.feedPage);
+  const [feedTotal, setFeedTotal] = useState(followingStore.feedTotal);
+  const [feedHasMore, setFeedHasMore] = useState(
+    followingStore.feed.length > 0 && followingStore.feed.length < followingStore.feedTotal
+  );
   const [riskFeed, setRiskFeed] = useState<any[]>(followingStore.riskFeed);
+  const [riskFeedPage, setRiskFeedPage] = useState(followingStore.riskFeedPage);
+  const [riskFeedTotal, setRiskFeedTotal] = useState(followingStore.riskFeedTotal);
+  const [riskFeedHasMore, setRiskFeedHasMore] = useState(
+    followingStore.riskFeed.length > 0 && followingStore.riskFeed.length < followingStore.riskFeedTotal
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [togglingToken, setTogglingToken] = useState<string | null>(null);
@@ -104,10 +112,18 @@ function FollowingHome() {
   // 关注列表与动态流共用 loading/error，因此共用一个请求序号：
   // 切 tab/搜索/切换 onlyRisk 时旧回包不得再覆盖新列表或清掉新请求的 loading
   const listReqRef = useRef(0);
+  const userSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 记录最后一次成功写回列表的筛选条件，切回已缓存 Tab 时若条件已变则自动重拉
   const lastLoadedUsersKeyRef = useRef<string | null>(
     followingStore.users.length > 0 ? `${followingStore.userQ}\0${followingStore.userModeFilter}` : null
   );
+
+  useEffect(() => () => {
+    if (userSearchTimerRef.current) {
+      clearTimeout(userSearchTimerRef.current);
+      userSearchTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     window.scrollTo(0, followingStore.scrollPosition);
@@ -132,6 +148,8 @@ function FollowingHome() {
       setSummary(res.summary || null);
       followingStore.users = res.users || [];
       followingStore.summary = res.summary || null;
+      followingStore.usersFetchedAt = Date.now();
+      followingStore.fetchedAt = followingStore.usersFetchedAt;
       lastLoadedUsersKeyRef.current = `${q}\0${mode}`;
     } catch (e: any) {
       if (seq !== listReqRef.current) return;
@@ -141,21 +159,56 @@ function FollowingHome() {
     }
   };
 
-  const loadFeed = async (onlyRisk: boolean) => {
+  const loadFeed = async (onlyRisk: boolean, page = 1) => {
     const seq = ++listReqRef.current;
     setLoading(true);
     setError("");
     try {
       const res = await api<{ data: any[]; total: number }>(
-        `/api/following/feed?page=1${onlyRisk ? "&only_risk=1" : ""}`
+        `/api/following/feed?page=${page}${onlyRisk ? "&only_risk=1" : ""}`
       );
       if (seq !== listReqRef.current) return;
+      const incoming = res.data || [];
+      const prevList = page === 1 ? [] : (onlyRisk ? followingStore.riskFeed : followingStore.feed);
+      const seen = new Set(prevList.map((item: any) => item.pk));
+      const nextItems =
+        page === 1
+          ? incoming
+          : [
+              ...prevList,
+              ...incoming.filter((item: any) => {
+                if (seen.has(item.pk)) return false;
+                seen.add(item.pk);
+                return true;
+              })
+            ];
+      const nextTotal = typeof res.total === "number" ? res.total : nextItems.length;
+      const nextHasMore = nextItems.length < nextTotal && incoming.length > 0;
+      const now = Date.now();
       if (onlyRisk) {
-        setRiskFeed(res.data || []);
-        followingStore.riskFeed = res.data || [];
+        setRiskFeed(nextItems);
+        setRiskFeedPage(page);
+        setRiskFeedTotal(nextTotal);
+        setRiskFeedHasMore(nextHasMore);
+        followingStore.riskFeed = nextItems;
+        followingStore.riskFeedPage = page;
+        followingStore.riskFeedTotal = nextTotal;
+        if (page === 1) {
+          followingStore.riskFeedFetchedAt = now;
+          followingStore.fetchedAt = now;
+        }
       } else {
-        setFeed(res.data || []);
-        followingStore.feed = res.data || [];
+        setFeed(nextItems);
+        setFeedPage(page);
+        setFeedTotal(nextTotal);
+        setFeedHasMore(nextHasMore);
+        followingStore.feed = nextItems;
+        followingStore.feedPage = page;
+        followingStore.feedTotal = nextTotal;
+        if (page === 1) {
+          followingStore.feedFetchedAt = now;
+          followingStore.fetchedAt = now;
+        }
       }
     } catch (e: any) {
       if (seq !== listReqRef.current) return;
@@ -165,20 +218,42 @@ function FollowingHome() {
     }
   };
 
+  const handleRefresh = () => {
+    followingStore.fetchedAt = 0;
+    if (activeTab === "users") {
+      followingStore.usersFetchedAt = 0;
+      loadUsers(userQ, modeFilter);
+    } else if (activeTab === "feed") {
+      followingStore.feedFetchedAt = 0;
+      loadFeed(false, 1);
+    } else {
+      followingStore.riskFeedFetchedAt = 0;
+      loadFeed(true, 1);
+    }
+  };
+
   useEffect(() => {
+    if (userSearchTimerRef.current) {
+      clearTimeout(userSearchTimerRef.current);
+      userSearchTimerRef.current = null;
+    }
     if (activeTab === "users") {
       if (users.length === 0 || lastLoadedUsersKeyRef.current !== `${userQ}\0${modeFilter}`) {
         loadUsers();
         return;
       }
+      if (!isStoreFresh(followingStore.usersFetchedAt)) {
+        loadUsers();
+        return;
+      }
     } else if (activeTab === "feed") {
-      if (feed.length === 0) {
-        loadFeed(false);
+      if (feed.length === 0 || !isStoreFresh(followingStore.feedFetchedAt)) {
+        loadFeed(false, 1);
         return;
       }
     } else if (activeTab === "risk") {
-      if (riskFeed.length === 0) {
-        loadFeed(true);
+      if (riskFeed.length === 0 || !isStoreFresh(followingStore.riskFeedFetchedAt)) {
+        loadFeed(true, 1);
         return;
       }
     }
@@ -220,6 +295,21 @@ function FollowingHome() {
     await assessContentRisk({
       pk,
       aiResults,
+      aiLoadingSetRef,
+      setAiLoadingPks,
+      setAiResults,
+      errorPrefix: "AI 评估失败"
+    });
+  };
+
+  const handleReassessAi = async (e: React.MouseEvent, pk: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const aiResultsForRetry = { ...aiResults };
+    delete aiResultsForRetry[pk];
+    await assessContentRisk({
+      pk,
+      aiResults: aiResultsForRetry,
       aiLoadingSetRef,
       setAiLoadingPks,
       setAiResults,
@@ -275,37 +365,68 @@ function FollowingHome() {
           ⚠️ 高危易和谐回答
         </button>
 
-        {activeTab === "users" && (
-          <div className="tab-right" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <select
-              value={modeFilter}
-              onChange={e => {
-                const v = e.target.value as "" | "full" | "backed";
-                setModeFilter(v);
-                followingStore.userModeFilter = v;
-                loadUsers(userQ, v);
-              }}
-              style={{ padding: "6px 10px", borderRadius: 6, border: "1px solid var(--zhihu-border)", fontSize: 13 }}
-            >
-              <option value="">全部答主</option>
-              <option value="backed">库内已有回答</option>
-              <option value="full">已开启全量备份</option>
-            </select>
-            <input
-              className="search-input"
-              type="search"
-              placeholder="搜索关注答主昵称/简介..."
-              value={userQ}
-              onChange={e => {
-                setUserQ(e.target.value);
-                followingStore.userQ = e.target.value;
-              }}
-              onKeyDown={e => {
-                if (e.key === "Enter") loadUsers(userQ, modeFilter);
-              }}
-            />
-          </div>
-        )}
+        <div className="tab-right" style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          {activeTab === "users" && (
+            <>
+              <select
+                value={modeFilter}
+                onChange={e => {
+                  const v = e.target.value as "" | "full" | "backed";
+                  if (userSearchTimerRef.current) {
+                    clearTimeout(userSearchTimerRef.current);
+                    userSearchTimerRef.current = null;
+                  }
+                  setModeFilter(v);
+                  followingStore.userModeFilter = v;
+                  loadUsers(userQ, v);
+                }}
+                style={{ padding: "6px 10px", borderRadius: 6, border: "1px solid var(--zhihu-border)", fontSize: 13 }}
+              >
+                <option value="">全部答主</option>
+                <option value="backed">库内已有回答</option>
+                <option value="full">已开启全量备份</option>
+              </select>
+              <input
+                className="search-input"
+                type="search"
+                placeholder="搜索关注答主昵称/简介..."
+                value={userQ}
+                onChange={e => {
+                  const val = e.target.value;
+                  setUserQ(val);
+                  followingStore.userQ = val;
+                  if (userSearchTimerRef.current) {
+                    clearTimeout(userSearchTimerRef.current);
+                    userSearchTimerRef.current = null;
+                  }
+                  if (val.trim() === "") {
+                    loadUsers("", modeFilter);
+                  } else {
+                    userSearchTimerRef.current = setTimeout(() => {
+                      userSearchTimerRef.current = null;
+                      loadUsers(val, modeFilter);
+                    }, 300);
+                  }
+                }}
+                onKeyDown={e => {
+                  if (e.key === "Enter") {
+                    if (userSearchTimerRef.current) clearTimeout(userSearchTimerRef.current);
+                    loadUsers(userQ, modeFilter);
+                  }
+                }}
+              />
+            </>
+          )}
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={handleRefresh}
+            disabled={loading}
+            style={{ padding: "4px 10px", fontSize: 12 }}
+          >
+            ↻ 刷新
+          </button>
+        </div>
       </div>
 
       {activeTab === "users" && (
@@ -403,94 +524,146 @@ function FollowingHome() {
         </div>
       )}
 
-      {(activeTab === "feed" || activeTab === "risk") && (
-        <div className="cards">
-          {(activeTab === "risk" ? riskFeed : feed).map(item => (
-            <Link className="card" key={item.pk} to={`/contents/${encodeURIComponent(item.pk)}`}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
-                <div className="card-author" style={{ marginBottom: 0 }}>
-                  {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
-                  <span className="author-name">{item.author_name}</span>
-                  {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
-                </div>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  <RiskBadges item={item} />
-                </div>
-              </div>
+      {(activeTab === "feed" || activeTab === "risk") && (() => {
+        const isRiskTab = activeTab === "risk";
+        const currentList = isRiskTab ? riskFeed : feed;
+        const currentPage = isRiskTab ? riskFeedPage : feedPage;
+        const currentTotal = isRiskTab ? riskFeedTotal : feedTotal;
+        const currentHasMore = isRiskTab ? riskFeedHasMore : feedHasMore;
+        return (
+          <div className="cards">
+            {currentList.map(item => {
+              const aiRes = aiResults[item.pk];
+              const isDegraded = Boolean(aiRes?.degraded);
+              return (
+                <article className="card" key={item.pk}>
+                  <Link className="card-main-link" to={`/contents/${encodeURIComponent(item.pk)}`}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+                      <div className="card-author" style={{ marginBottom: 0 }}>
+                        {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
+                        <span className="author-name">{item.author_name}</span>
+                        {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
+                      </div>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <RiskBadges item={item} />
+                      </div>
+                    </div>
 
-              <h3 style={{ margin: "6px 0" }}>{item.question_title || item.title}</h3>
-              {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
+                    <h3 style={{ margin: "6px 0" }}>{item.question_title || item.title}</h3>
+                    {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
+                  </Link>
 
-              {aiResults[item.pk] && (
-                <div
-                  onClick={e => { e.preventDefault(); e.stopPropagation(); }}
-                  style={{
-                    marginTop: 10,
-                    padding: "10px 14px",
-                    borderRadius: 8,
-                    background: "rgba(0,102,255,0.05)",
-                    border: "1px solid rgba(0,102,255,0.18)",
-                    fontSize: 13,
-                    lineHeight: 1.7,
-                    whiteSpace: "pre-line"
-                  }}
-                >
-                  <div style={{ fontWeight: 600, color: "var(--zhihu-blue)", marginBottom: 4 }}>
-                    🤖 Workers AI 风险与价值鉴定
+                  {aiRes && (
+                    <div
+                      style={{
+                        marginTop: 10,
+                        padding: "10px 14px",
+                        borderRadius: 8,
+                        background: isDegraded ? "rgba(234,88,12,0.06)" : "rgba(0,102,255,0.05)",
+                        border: isDegraded ? "1px solid rgba(234,88,12,0.35)" : "1px solid rgba(0,102,255,0.18)",
+                        fontSize: 13,
+                        lineHeight: 1.7,
+                        whiteSpace: "pre-line"
+                      }}
+                    >
+                      {isDegraded && aiRes.warning && (
+                        <div
+                          role="alert"
+                          style={{
+                            marginBottom: 8,
+                            padding: "6px 10px",
+                            borderRadius: 6,
+                            background: "rgba(220,38,38,0.1)",
+                            color: "#b91c1c",
+                            fontWeight: 600,
+                            fontSize: 12
+                          }}
+                        >
+                          ⚠️ {aiRes.warning}
+                        </div>
+                      )}
+                      <div style={{ fontWeight: 600, color: isDegraded ? "#c2410c" : "var(--zhihu-blue)", marginBottom: 4 }}>
+                        {isDegraded
+                          ? "⚠️ AI 引擎暂不可用（已降级为本地规则分析）"
+                          : "🤖 Workers AI 风险与价值鉴定"}
+                      </div>
+                      {aiRes.analysis}
+                    </div>
+                  )}
+
+                  <div className="card-footer" style={{ marginTop: 10 }}>
+                    <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
+                      ▲ {fmtNum(item.voteup_count)}
+                    </span>
+                    {item.upvote_time && (
+                      <span className="detail-tag" style={{ background: "var(--zhihu-blue-bg)", color: "var(--zhihu-blue)" }}>
+                        我赞同过
+                      </span>
+                    )}
+                    {Boolean(item.in_favorites) && (
+                      <span className="detail-tag" style={{ background: "rgba(46,125,50,0.08)", color: "#2e7d32" }}>
+                        已收藏
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={e => (isDegraded ? handleReassessAi(e, item.pk) : handleAiAssess(e, item.pk))}
+                      disabled={Boolean(aiLoadingPks[item.pk])}
+                      style={{
+                        padding: "2px 10px",
+                        borderRadius: 4,
+                        border: isDegraded ? "1px solid #ea580c" : "1px solid var(--zhihu-blue)",
+                        background: "#fff",
+                        color: isDegraded ? "#c2410c" : "var(--zhihu-blue)",
+                        fontSize: 12,
+                        cursor: "pointer"
+                      }}
+                    >
+                      {aiLoadingPks[item.pk]
+                        ? "AI 鉴定中…"
+                        : isDegraded
+                        ? "🔄 重新鉴定"
+                        : aiRes
+                        ? "✅ 已鉴定"
+                        : "🛡️ AI 风险鉴定"}
+                    </button>
+                    <span className="footer-right">
+                      {fmtDate(item.updated_time || item.created_time || item.last_seen_at)}
+                    </span>
                   </div>
-                  {aiResults[item.pk].analysis}
-                </div>
-              )}
-
-              <div className="card-footer" style={{ marginTop: 10 }}>
-                <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                  ▲ {fmtNum(item.voteup_count)}
-                </span>
-                {item.upvote_time && (
-                  <span className="detail-tag" style={{ background: "var(--zhihu-blue-bg)", color: "var(--zhihu-blue)" }}>
-                    我赞同过
-                  </span>
-                )}
-                {Boolean(item.in_favorites) && (
-                  <span className="detail-tag" style={{ background: "rgba(46,125,50,0.08)", color: "#2e7d32" }}>
-                    已收藏
-                  </span>
-                )}
+                </article>
+              );
+            })}
+            {loading && <p className="loading-state">加载中...</p>}
+            {currentHasMore && (
+              <div style={{ textAlign: "center", padding: "12px 0" }}>
                 <button
                   type="button"
-                  onClick={e => handleAiAssess(e, item.pk)}
-                  disabled={Boolean(aiLoadingPks[item.pk])}
-                  style={{
-                    padding: "2px 10px",
-                    borderRadius: 4,
-                    border: "1px solid var(--zhihu-blue)",
-                    background: "#fff",
-                    color: "var(--zhihu-blue)",
-                    fontSize: 12,
-                    cursor: "pointer"
-                  }}
+                  className="btn-primary"
+                  disabled={loading}
+                  onClick={() => loadFeed(isRiskTab, currentPage + 1)}
                 >
-                  {aiLoadingPks[item.pk] ? "AI 鉴定中…" : aiResults[item.pk] ? "✅ 已鉴定" : "🛡️ AI 风险鉴定"}
+                  {loading ? "加载中…" : `加载更多（已加载 ${currentList.length} / 共 ${currentTotal} 条）`}
                 </button>
-                <span className="footer-right">
-                  {fmtDate(item.updated_time || item.created_time || item.last_seen_at)}
-                </span>
               </div>
-            </Link>
-          ))}
-          {loading && <p className="loading-state">加载中...</p>}
-          {!loading && (activeTab === "risk" ? riskFeed : feed).length === 0 && (
-            <p className="empty-state">暂无相关回答记录</p>
-          )}
-        </div>
-      )}
+            )}
+            {!loading && currentList.length === 0 && (
+              <p className="empty-state">暂无相关回答记录</p>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }
 
 function FollowedUserDetail({ urlToken }: { urlToken: string }) {
+  const handleBack = useSafeBack("/following");
   const cached = followingStore.userDetailCache[urlToken];
   const [data, setData] = useState<any>(cached?.data || null);
+  const [page, setPage] = useState(cached?.page || 1);
+  const [total, setTotal] = useState(cached?.total ?? (cached?.data?.total || 0));
+  const [hasMore, setHasMore] = useState(Boolean(cached?.hasMore));
   const [onlyRisk, setOnlyRisk] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -499,33 +672,62 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   const seqRef = useRef(0);
   const urlTokenRef = useRef(urlToken);
   urlTokenRef.current = urlToken;
+  const dataRef = useRef<any>(data);
+  dataRef.current = data;
 
   useEffect(() => () => {
     // 卸载时作废在途请求，避免回包后继续 setState
     seqRef.current++;
   }, []);
 
-  const loadDetail = async (riskOnly = onlyRisk) => {
+  const loadDetail = async (riskOnly = onlyRisk, targetPage = 1) => {
     const seq = ++seqRef.current;
     const requestToken = urlToken;
     setLoading(true);
     setLoadError("");
     try {
       const res = await api<any>(
-        `/api/following/users/${encodeURIComponent(requestToken)}?page=1${riskOnly ? "&only_risk=1" : ""}`
+        `/api/following/users/${encodeURIComponent(requestToken)}?page=${targetPage}${riskOnly ? "&only_risk=1" : ""}`
       );
       if (seq !== seqRef.current || requestToken !== urlTokenRef.current) return;
       // 网络错误走 catch；只有接口明确返回没有 user 时才提示未找到
       if (!res?.user) {
         delete followingStore.userDetailCache[requestToken];
         setData(null);
+        setPage(1);
+        setTotal(0);
+        setHasMore(false);
         setLoadError("未找到该答主");
         return;
       }
-      setData(res);
+      const incoming: any[] = Array.isArray(res.data) ? res.data : [];
+      const prevItems: any[] = targetPage === 1 ? [] : (dataRef.current?.data || []);
+      const seen = new Set(prevItems.map((x: any) => x.pk));
+      const nextList =
+        targetPage === 1
+          ? incoming
+          : [
+              ...prevItems,
+              ...incoming.filter((x: any) => {
+                if (seen.has(x.pk)) return false;
+                seen.add(x.pk);
+                return true;
+              })
+            ];
+      const nextTotal = typeof res.total === "number" ? res.total : nextList.length;
+      const nextHasMore = nextList.length < nextTotal && incoming.length > 0;
+      const nextData = { ...res, data: nextList };
+      dataRef.current = nextData;
+      setData(nextData);
+      setPage(targetPage);
+      setTotal(nextTotal);
+      setHasMore(nextHasMore);
       if (!riskOnly) {
         followingStore.userDetailCache[requestToken] = {
-          data: res,
+          data: nextData,
+          page: targetPage,
+          total: nextTotal,
+          hasMore: nextHasMore,
           scrollPosition: followingStore.userDetailCache[requestToken]?.scrollPosition || 0
         };
       }
@@ -593,7 +795,7 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
 
   return (
     <div>
-      <button className="back-fab" onClick={() => window.history.back()}>
+      <button type="button" className="back-fab" onClick={handleBack}>
         ← <span>返回</span>
       </button>
 
@@ -642,7 +844,12 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
             <button
               type="button"
               className="btn-ghost"
-              onClick={() => setOnlyRisk(v => !v)}
+              onClick={() => {
+                setPage(1);
+                setHasMore(false);
+                setData((prev: any) => (prev ? { ...prev, data: [] } : null));
+                setOnlyRisk(v => !v);
+              }}
               style={{ fontSize: 12, padding: "5px 10px" }}
             >
               {onlyRisk ? "显示全部已备份回答" : "⚠️ 只看该答主高危易和谐回答"}
@@ -681,6 +888,19 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
             </div>
           </Link>
         ))}
+        {loading && <p className="loading-state">加载中...</p>}
+        {hasMore && (
+          <div style={{ textAlign: "center", padding: "12px 0" }}>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={loading}
+              onClick={() => loadDetail(onlyRisk, page + 1)}
+            >
+              {loading ? "加载中…" : `加载更多（已加载 ${(data.data || []).length} / 共 ${total} 条）`}
+            </button>
+          </div>
+        )}
         {!loading && (data.data || []).length === 0 && (
           <p className="empty-state">
             {onlyRisk ? "该答主暂无命中高危易和谐特征的已备份回答" : "暂未收录该答主的回答，下次自动同步时将按所选策略抓取"}

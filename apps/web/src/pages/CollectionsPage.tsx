@@ -1,7 +1,8 @@
 import { useEffect, useState, useRef, useCallback } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib/api.js";
-import { allCollectionsStore } from "../lib/store.js";
+import { formatDateZh, formatSourceType } from "../lib/format.js";
+import { allCollectionsStore, isStoreFresh } from "../lib/store.js";
 
 const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, '').substring(0, 150) + '...' : '';
 
@@ -9,15 +10,21 @@ export default function CollectionsPage() {
   const [activeTab, setActiveTab] = useState<"collections" | "items">(allCollectionsStore.activeTab);
   
   const [collections, setCollections] = useState<any[]>(allCollectionsStore.collections);
+  const [collectionsLoading, setCollectionsLoading] = useState(!allCollectionsStore.collectionsLoaded && allCollectionsStore.collections.length === 0);
   const [items, setItems] = useState<any[]>(allCollectionsStore.items);
+  const [itemsLoaded, setItemsLoaded] = useState(allCollectionsStore.itemsLoaded);
   const [itemsPage, setItemsPage] = useState(allCollectionsStore.itemsPage);
   const [hasMoreItems, setHasMoreItems] = useState(allCollectionsStore.hasMoreItems);
   const [sortBy, setSortBy] = useState<"time" | "vote">(allCollectionsStore.sortBy);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(
+    allCollectionsStore.activeTab === "items" && !allCollectionsStore.itemsLoaded && allCollectionsStore.items.length === 0
+  );
   const [error, setError] = useState("");
   const observer = useRef<IntersectionObserver | null>(null);
   // 切换排序会让在途的旧排序分页请求过期，回包后不得再写入列表
   const itemsSeqRef = useRef(0);
+  const inFlightRef = useRef<string | null>(null);
+  const failedItemsPageRef = useRef<number>(1);
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -53,26 +60,36 @@ export default function CollectionsPage() {
   }, [sortBy]);
 
   const loadCollections = () => {
+    setCollectionsLoading(true);
+    setError("");
     api<{ data: any[] }>("/api/collections")
       .then(res => {
         if (!aliveRef.current) return;
         setCollections(res.data);
         allCollectionsStore.collections = res.data;
+        allCollectionsStore.collectionsLoaded = true;
+        allCollectionsStore.collectionsFetchedAt = Date.now();
+        allCollectionsStore.fetchedAt = allCollectionsStore.collectionsFetchedAt;
       })
       .catch(e => {
         if (!aliveRef.current) return;
         setError(e?.message || "收藏夹列表加载失败");
+      })
+      .finally(() => {
+        if (aliveRef.current) setCollectionsLoading(false);
       });
   };
 
   useEffect(() => {
-    if (collections.length === 0) {
+    if (collections.length === 0 || !isStoreFresh(allCollectionsStore.collectionsFetchedAt)) {
       loadCollections();
     }
   }, []);
 
   const fetchItems = async (page: number, sort: "time" | "vote" = sortBy) => {
+    const reqKey = `items:${page}:${sort}`;
     const seq = ++itemsSeqRef.current;
+    inFlightRef.current = reqKey;
     setIsLoading(true);
     setError("");
     try {
@@ -90,16 +107,29 @@ export default function CollectionsPage() {
       const nextItems = page === 1 ? res.data : [...allCollectionsStore.items, ...res.data];
       allCollectionsStore.items = nextItems;
       allCollectionsStore.itemsPage = page;
+      allCollectionsStore.itemsLoaded = true;
+      if (page === 1) {
+        allCollectionsStore.itemsFetchedAt = Date.now();
+        allCollectionsStore.fetchedAt = allCollectionsStore.itemsFetchedAt;
+      }
+      failedItemsPageRef.current = 1;
 
       setItems(prev => {
         if (!aliveRef.current || seq !== itemsSeqRef.current) return prev;
         return page === 1 ? res.data : [...prev, ...res.data];
       });
+      setItemsLoaded(true);
       setItemsPage(page);
     } catch (e: any) {
-      if (aliveRef.current && seq === itemsSeqRef.current) setError(e?.message || "收藏条目加载失败");
+      if (aliveRef.current && seq === itemsSeqRef.current) {
+        failedItemsPageRef.current = page;
+        setError(e?.message || "收藏条目加载失败");
+      }
     } finally {
-      if (aliveRef.current && seq === itemsSeqRef.current) setIsLoading(false);
+      if (aliveRef.current && seq === itemsSeqRef.current) {
+        inFlightRef.current = null;
+        setIsLoading(false);
+      }
     }
   };
 
@@ -113,29 +143,48 @@ export default function CollectionsPage() {
     allCollectionsStore.itemsPage = 1;
     setHasMoreItems(true);
     allCollectionsStore.hasMoreItems = true;
+    allCollectionsStore.itemsFetchedAt = 0;
     allCollectionsStore.scrollPosition = 0;
     window.scrollTo(0, 0);
     fetchItems(1, nextSort);
   };
 
+  const handleRefresh = () => {
+    allCollectionsStore.fetchedAt = 0;
+    if (activeTab === "collections") {
+      allCollectionsStore.collectionsFetchedAt = 0;
+      loadCollections();
+    } else {
+      allCollectionsStore.itemsFetchedAt = 0;
+      fetchItems(1, sortBy);
+    }
+  };
+
   useEffect(() => {
-    if (activeTab === "items" && items.length === 0) {
-      fetchItems(1);
+    if (activeTab === "items" && (!allCollectionsStore.itemsLoaded || !isStoreFresh(allCollectionsStore.itemsFetchedAt))) {
+      fetchItems(1, sortBy);
     }
   }, [activeTab]);
 
   const lastElementRef = useCallback((node: HTMLElement | null) => {
+    if (!node) {
+      observer.current?.disconnect();
+      observer.current = null;
+      return;
+    }
     if (observer.current) observer.current.disconnect();
     // 上一次请求失败时不能再挂 observer：哨兵元素持续可见会形成
     // 失败 -> 重挂 -> 再失败的无限请求风暴
     if (isLoading || error) return;
     observer.current = new IntersectionObserver(entries => {
-      if (entries[0].isIntersecting && !isLoading && !error && hasMoreItems) {
-        fetchItems(itemsPage + 1);
+      if (entries[0]?.isIntersecting && !isLoading && !error && hasMoreItems) {
+        const nextPage = itemsPage + 1;
+        if (inFlightRef.current === `items:${nextPage}:${sortBy}`) return;
+        fetchItems(nextPage, sortBy);
       }
     });
-    if (node) observer.current.observe(node);
-  }, [isLoading, error, hasMoreItems, itemsPage]);
+    observer.current.observe(node);
+  }, [isLoading, error, hasMoreItems, itemsPage, sortBy]);
 
   const fmtNum = (n: any) => {
     const num = Number(n) || 0;
@@ -156,7 +205,7 @@ export default function CollectionsPage() {
               if (activeTab === "collections") {
                 loadCollections();
               } else {
-                fetchItems(items.length === 0 ? 1 : itemsPage + 1);
+                fetchItems(failedItemsPageRef.current, sortBy);
               }
             }}
           >
@@ -177,32 +226,45 @@ export default function CollectionsPage() {
         >
           按内容
         </button>
-        {activeTab === "items" && (
-          <div className="tab-right">
-            <button
-              className={`sort-chip ${sortBy === "time" ? "active" : ""}`}
-              onClick={() => handleSortChange("time")}
-              aria-pressed={sortBy === "time"}
-            >
-              最新
-            </button>
-            <button
-              className={`sort-chip ${sortBy === "vote" ? "active" : ""}`}
-              onClick={() => handleSortChange("vote")}
-              aria-pressed={sortBy === "vote"}
-            >
-              赞数最多
-            </button>
-          </div>
-        )}
+        <div className="tab-right">
+          {activeTab === "items" && (
+            <>
+              <button
+                type="button"
+                className={`sort-chip ${sortBy === "time" ? "active" : ""}`}
+                onClick={() => handleSortChange("time")}
+                aria-pressed={sortBy === "time"}
+              >
+                最新
+              </button>
+              <button
+                type="button"
+                className={`sort-chip ${sortBy === "vote" ? "active" : ""}`}
+                onClick={() => handleSortChange("vote")}
+                aria-pressed={sortBy === "vote"}
+              >
+                赞数最多
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={handleRefresh}
+            disabled={activeTab === "collections" ? collectionsLoading : isLoading}
+            style={{ padding: "4px 10px", fontSize: 12 }}
+          >
+            ↻ 刷新
+          </button>
+        </div>
       </div>
 
       <div className="cards">
         {activeTab === "collections" && collections.map(item => (
-          <Link className="card" key={item.id} to={`/collections/${item.id}`}>
+          <Link className="card" key={item.id} to={`/collections/${encodeURIComponent(item.id)}`}>
             <h3>{item.title}</h3>
             <p style={{ color: "var(--zhihu-meta)", fontSize: 14, margin: "4px 0 0" }}>
-              {item.updated_time ? `最后更新：${new Date(item.updated_time).toLocaleDateString()}` : `收录于：${new Date(item.last_seen_at).toLocaleDateString()}`}
+              {item.updated_time ? `最后更新：${formatDateZh(item.updated_time)}` : `收录于：${formatDateZh(item.last_seen_at)}`}
             </p>
           </Link>
         ))}
@@ -227,14 +289,12 @@ export default function CollectionsPage() {
                 <span className="stat">💬 <span className="stat-num">{fmtNum(item.comment_count)}</span> 条评论</span>
                 <span className="stat">⭐ <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>
                 {Number(item.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
-                <span className="stat">{item.source_type === "answer" ? "回答" : item.source_type === "article" ? "文章" : item.source_type}</span>
+                <span className="stat">{formatSourceType(item.source_type)}</span>
                 <span className="footer-right">
-                  {item.created_time
-                    ? (() => {
-                        const d = new Date(item.created_time);
-                        return Number.isNaN(d.getTime()) ? "收藏时间未知" : `收藏于 ${d.toLocaleDateString()}`;
-                      })()
-                    : "收藏时间未知"}
+                  {(() => {
+                    const formatted = formatDateZh(item.created_time);
+                    return formatted ? `收藏于 ${formatted}` : "收藏时间未知";
+                  })()}
                 </span>
               </div>
             </>
@@ -257,8 +317,9 @@ export default function CollectionsPage() {
         })}
 
         {activeTab === "items" && isLoading && <p className="loading-state">加载中...</p>}
-        {activeTab === "items" && !isLoading && items.length === 0 && <p className="empty-state">这里空空如也~</p>}
-        {activeTab === "collections" && collections.length === 0 && <p className="empty-state">还没有追踪任何收藏夹</p>}
+        {activeTab === "items" && !isLoading && !error && itemsLoaded && items.length === 0 && <p className="empty-state">这里空空如也~</p>}
+        {activeTab === "collections" && collectionsLoading && <p className="loading-state">加载中...</p>}
+        {activeTab === "collections" && !collectionsLoading && !error && collections.length === 0 && <p className="empty-state">还没有追踪任何收藏夹</p>}
       </div>
     </div>
   );

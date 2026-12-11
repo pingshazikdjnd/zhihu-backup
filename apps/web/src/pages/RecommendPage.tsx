@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { assessContentRisk } from "../lib/ai-assess.js";
-import { recommendStore } from "../lib/store.js";
+import { formatDateZh } from "../lib/format.js";
+import { isStoreFresh, recommendStore } from "../lib/store.js";
 
 const fmtNum = (n: any) => {
   const num = Number(n) || 0;
@@ -10,21 +11,16 @@ const fmtNum = (n: any) => {
   return String(num);
 };
 
-const fmtDate = (val: any) => {
-  if (!val) return "";
-  const d = new Date(val);
-  return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString();
-};
+const fmtDate = (val: any) => formatDateZh(val);
 
 const stripHtml = (html: string) =>
   html ? html.replace(/<[^>]+>/g, "").substring(0, 160) + "..." : "";
 
 export default function RecommendPage() {
-  const navigate = useNavigate();
   const [channel, setChannel] = useState<"mix" | "risk" | "authors" | "classic">(recommendStore.channel);
   const [items, setItems] = useState<any[]>(recommendStore.items);
   const [stats, setStats] = useState<any>(recommendStore.stats);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(recommendStore.items.length === 0);
   const [error, setError] = useState("");
   const [aiResults, setAiResults] = useState<Record<string, any>>(recommendStore.aiCache);
   const [aiLoadingPks, setAiLoadingPks] = useState<Record<string, boolean>>({});
@@ -60,6 +56,7 @@ export default function RecommendPage() {
       recommendStore.seed = newSeed;
       recommendStore.items = res.data || [];
       recommendStore.stats = res.stats || null;
+      recommendStore.fetchedAt = Date.now();
     } catch (e: any) {
       if (myReqId !== reqIdRef.current) return;
       setError(e?.message || "加载推荐流失败");
@@ -71,8 +68,8 @@ export default function RecommendPage() {
   };
 
   useEffect(() => {
-    if (items.length === 0) {
-      fetchRecommend(channel, recommendStore.seed);
+    if (items.length === 0 || !isStoreFresh(recommendStore.fetchedAt)) {
+      fetchRecommend(channel, items.length === 0 ? recommendStore.seed : Date.now());
     }
   }, []);
 
@@ -89,6 +86,21 @@ export default function RecommendPage() {
     await assessContentRisk({
       pk,
       aiResults,
+      aiLoadingSetRef,
+      setAiLoadingPks,
+      setAiResults,
+      errorPrefix: "AI 风险鉴定失败"
+    });
+  };
+
+  const handleReassessAi = async (e: React.MouseEvent, pk: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const aiResultsForRetry = { ...aiResults };
+    delete aiResultsForRetry[pk];
+    await assessContentRisk({
+      pk,
+      aiResults: aiResultsForRetry,
       aiLoadingSetRef,
       setAiLoadingPks,
       setAiResults,
@@ -189,81 +201,101 @@ export default function RecommendPage() {
       <div className="cards">
         {items.map(item => {
           const tags: string[] = Array.isArray(item.risk_tags) ? item.risk_tags : [];
+          const aiRes = aiResults[item.pk];
+          const isDegraded = Boolean(aiRes?.degraded);
           return (
-            <Link className="card" key={item.pk} to={`/contents/${encodeURIComponent(item.pk)}`}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-                <span
-                  className="detail-tag"
-                  style={{
-                    background: item.risk_level === "high" ? "rgba(220,38,38,0.1)" : "var(--zhihu-blue-bg)",
-                    color: item.risk_level === "high" ? "#dc2626" : "var(--zhihu-blue)",
-                    fontWeight: 600
-                  }}
-                >
-                  {item.recommend_reason}
-                </span>
+            <article className="card" key={item.pk}>
+              <Link className="card-main-link" to={`/contents/${encodeURIComponent(item.pk)}`}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+                  <span
+                    className="detail-tag"
+                    style={{
+                      background: item.risk_level === "high" ? "rgba(220,38,38,0.1)" : "var(--zhihu-blue-bg)",
+                      color: item.risk_level === "high" ? "#dc2626" : "var(--zhihu-blue)",
+                      fontWeight: 600
+                    }}
+                  >
+                    {item.recommend_reason}
+                  </span>
 
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  {item.risk_score >= 28 && (
-                    <span
-                      className="detail-tag"
-                      style={{
-                        background: item.risk_level === "high" ? "rgba(220,38,38,0.1)" : "rgba(217,119,6,0.12)",
-                        color: item.risk_level === "high" ? "#dc2626" : "#b45309",
-                        fontWeight: 600
-                      }}
-                    >
-                      和谐风险 {item.risk_score}分
-                    </span>
-                  )}
-                  {tags.slice(0, 2).map((t, idx) => (
-                    <span
-                      key={idx}
-                      className="detail-tag"
-                      style={{ background: "rgba(100,116,139,0.1)", color: "#475569" }}
-                    >
-                      {t}
-                    </span>
-                  ))}
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {item.risk_score >= 28 && (
+                      <span
+                        className="detail-tag"
+                        style={{
+                          background: item.risk_level === "high" ? "rgba(220,38,38,0.1)" : "rgba(217,119,6,0.12)",
+                          color: item.risk_level === "high" ? "#dc2626" : "#b45309",
+                          fontWeight: 600
+                        }}
+                      >
+                        和谐风险 {item.risk_score}分
+                      </span>
+                    )}
+                    {tags.slice(0, 2).map((t, idx) => (
+                      <span
+                        key={idx}
+                        className="detail-tag"
+                        style={{ background: "rgba(100,116,139,0.1)", color: "#475569" }}
+                      >
+                        {t}
+                      </span>
+                    ))}
+                  </div>
                 </div>
-              </div>
 
-              <h3 style={{ marginBottom: 8 }}>{item.question_title || item.title}</h3>
+                <h3 style={{ marginBottom: 8 }}>{item.question_title || item.title}</h3>
 
-              {item.author_name && (
-                <div className="card-author">
-                  {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
-                  <span className="author-name">{item.author_name}</span>
-                  {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
-                </div>
-              )}
+                {item.author_name && (
+                  <div className="card-author">
+                    {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
+                    <span className="author-name">{item.author_name}</span>
+                    {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
+                  </div>
+                )}
 
-              {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
+                {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
+              </Link>
 
-              {aiResults[item.pk] && (
+              {aiRes && (
                 <div
-                  onClick={e => { e.preventDefault(); e.stopPropagation(); }}
                   style={{
                     marginTop: 10,
                     padding: "10px 14px",
                     borderRadius: 8,
-                    background: "rgba(0,102,255,0.05)",
-                    border: "1px solid rgba(0,102,255,0.18)",
+                    background: isDegraded ? "rgba(234,88,12,0.06)" : "rgba(0,102,255,0.05)",
+                    border: isDegraded ? "1px solid rgba(234,88,12,0.35)" : "1px solid rgba(0,102,255,0.18)",
                     fontSize: 13,
                     lineHeight: 1.7,
                     whiteSpace: "pre-line"
                   }}
                 >
-                  <div style={{ fontWeight: 600, color: "var(--zhihu-blue)", marginBottom: 4 }}>
-                    🤖 Cloudflare Workers AI 风险与核心价值鉴定（模型：{aiResults[item.pk].model}）
+                  {isDegraded && aiRes.warning && (
+                    <div
+                      role="alert"
+                      style={{
+                        marginBottom: 8,
+                        padding: "6px 10px",
+                        borderRadius: 6,
+                        background: "rgba(220,38,38,0.1)",
+                        color: "#b91c1c",
+                        fontWeight: 600,
+                        fontSize: 12
+                      }}
+                    >
+                      ⚠️ {aiRes.warning}
+                    </div>
+                  )}
+                  <div style={{ fontWeight: 600, color: isDegraded ? "#c2410c" : "var(--zhihu-blue)", marginBottom: 4 }}>
+                    {isDegraded
+                      ? "⚠️ AI 引擎暂不可用（已降级为本地规则分析）"
+                      : `🤖 Cloudflare Workers AI 风险与核心价值鉴定（模型：${aiRes.model}）`}
                   </div>
-                  {aiResults[item.pk].analysis}
+                  {aiRes.analysis}
                 </div>
               )}
 
               {similarMap[item.pk] && (
                 <div
-                  onClick={e => { e.preventDefault(); e.stopPropagation(); }}
                   style={{
                     marginTop: 10,
                     padding: "10px 14px",
@@ -281,29 +313,16 @@ export default function RecommendPage() {
                       {similarMap[item.pk].map((s: any) => {
                         const targetTo = `/contents/${encodeURIComponent(s.pk)}`;
                         return (
-                          <div
+                          <Link
                             key={s.pk}
-                            role="link"
-                            tabIndex={0}
-                            onClick={e => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              navigate(targetTo);
-                            }}
-                            onKeyDown={e => {
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                navigate(targetTo);
-                              }
-                            }}
+                            to={targetTo}
                             style={{ color: "var(--zhihu-blue)", cursor: "pointer", display: "flex", justifyContent: "space-between", gap: 8 }}
                           >
                             <span>
                               [{s.relation_type}] {s.question_title || s.title} — {s.author_name || "匿名"}
                             </span>
                             <span style={{ color: "var(--zhihu-meta)", flexShrink: 0 }}>▲ {fmtNum(s.voteup_count)}</span>
-                          </div>
+                          </Link>
                         );
                       })}
                     </div>
@@ -313,7 +332,6 @@ export default function RecommendPage() {
 
               {similarError[item.pk] && (
                 <div
-                  onClick={e => { e.preventDefault(); e.stopPropagation(); }}
                   style={{
                     marginTop: 10,
                     padding: "10px 14px",
@@ -344,19 +362,25 @@ export default function RecommendPage() {
                 )}
                 <button
                   type="button"
-                  onClick={e => handleAiAssess(e, item.pk)}
+                  onClick={e => (isDegraded ? handleReassessAi(e, item.pk) : handleAiAssess(e, item.pk))}
                   disabled={Boolean(aiLoadingPks[item.pk])}
                   style={{
                     padding: "2px 10px",
                     borderRadius: 4,
-                    border: "1px solid var(--zhihu-blue)",
+                    border: isDegraded ? "1px solid #ea580c" : "1px solid var(--zhihu-blue)",
                     background: "#fff",
-                    color: "var(--zhihu-blue)",
+                    color: isDegraded ? "#c2410c" : "var(--zhihu-blue)",
                     fontSize: 12,
                     cursor: "pointer"
                   }}
                 >
-                  {aiLoadingPks[item.pk] ? "AI 鉴定中…" : aiResults[item.pk] ? "✅ 已鉴定" : "🛡️ AI 风险鉴定"}
+                  {aiLoadingPks[item.pk]
+                    ? "AI 鉴定中…"
+                    : isDegraded
+                    ? "🔄 重新鉴定"
+                    : aiRes
+                    ? "✅ 已鉴定"
+                    : "🛡️ AI 风险鉴定"}
                 </button>
                 <button
                   type="button"
@@ -378,10 +402,13 @@ export default function RecommendPage() {
                   {fmtDate(item.upvote_time || item.updated_time || item.last_seen_at)}
                 </span>
               </div>
-            </Link>
+            </article>
           );
         })}
         {loading && <p className="loading-state">正在智能召回推荐内容...</p>}
+        {!loading && !error && items.length === 0 && (
+          <p className="empty-state">当前频道暂无推荐内容</p>
+        )}
       </div>
     </div>
   );

@@ -9596,3 +9596,772 @@ test("[AUDIT-PROBE-B2-UNKNOWN] probeIncompleteLiveRoot 分支 B2 主 D1 探测�
     auth.resetRemoteSchemaCache();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 全链路修复回归：SSRF 统一拦截、verify-token、stats 本人回答、根评论精确 hasMore、D1 索引计划
+// ---------------------------------------------------------------------------
+
+function makeE2eR2() {
+  const store = new Map();
+  return {
+    store,
+    async get(key) {
+      if (!store.has(key)) return null;
+      const val = store.get(key);
+      return { text: async () => val, httpEtag: `"${key}"` };
+    },
+    async put(key, val) {
+      store.set(key, String(val));
+      return { httpEtag: `"${key}"` };
+    },
+    async delete(key) {
+      store.delete(key);
+    }
+  };
+}
+
+test("[E2E-FIX-1.1] 统一 SSRF 拦截：fallbackAiBaseUrl、[::1] 探测、resolveFallbackEndpoint 与 302 重定向阻断", async () => {
+  const authMod = workerModules.auth;
+  const recommendMod = await loadTs(
+    path.join(workerSrc, "services", "recommend.ts"),
+    new Map([["hono", honoMockUrl]])
+  );
+  const { d1 } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const env = { DB: d1, BUCKET: bucket, COOKIE_WRITE_TOKEN: "e2e-secret" };
+  const headers = { authorization: "Bearer e2e-secret" };
+
+  // 1) POST /api/auth/settings 拒绝元数据 / 非 http(s) / [::1]，即使来自本地 127.0.0.1 请求
+  for (const badUrl of [
+    "http://169.254.169.254/latest/meta-data/",
+    "file:///etc/passwd",
+    "http://[::1]:8788/v1",
+    "https://169.254.169.254/v1",
+    "https://10.0.0.1/v1"
+  ]) {
+    const res = await runWithDb(d1, () =>
+      authMod.authRoutes.__call("POST", "/settings", {
+        url: "http://127.0.0.1/api/auth/settings",
+        headers,
+        body: { fallbackAiBaseUrl: badUrl }
+      }, env)
+    );
+    assert.equal(res.status, 400, `POST /settings 传 fallbackAiBaseUrl=${badUrl} 必须返回 400`);
+    assert.ok(res.body?.error, `400 响应必须返回明确 error 文案 (${badUrl})`);
+  }
+
+  // 空串允许清空配置
+  const clearRes = await runWithDb(d1, () =>
+    authMod.authRoutes.__call("POST", "/settings", {
+      url: "http://127.0.0.1/api/auth/settings",
+      headers,
+      body: { fallbackAiBaseUrl: "" }
+    }, env)
+  );
+  assert.equal(clearRes.status, 200);
+  assert.equal(clearRes.body.syncConfig.fallbackAiBaseUrl, "");
+
+  // 2) POST /api/auth/external-targets/test 传 http://[::1]:8080 返回 400 且绝不发起 fetch
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+  globalThis.fetch = async (...args) => {
+    fetchCount++;
+    return originalFetch(...args);
+  };
+  try {
+    const testIpv6 = await runWithDb(d1, () =>
+      authMod.authRoutes.__call("POST", "/external-targets/test", {
+        url: "http://127.0.0.1/api/auth/external-targets/test",
+        headers,
+        body: { provider: "webhook", endpointUrl: "http://[::1]:8080" }
+      }, env)
+    );
+    assert.equal(testIpv6.status, 400, "本地请求探测 [::1] 也必须返回 400");
+    assert.equal(fetchCount, 0, "SSRF 被拦截时绝不能发起真实 fetch");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 3) resolveFallbackEndpoint：拒绝 https 元数据/内网/[::1]，拒绝生产态回环，放行本地回环与公网 https
+  assert.equal(recommendMod.resolveFallbackEndpoint("https://169.254.169.254/v1", false), "");
+  assert.equal(recommendMod.resolveFallbackEndpoint("https://169.254.169.254/v1", true), "");
+  assert.equal(recommendMod.resolveFallbackEndpoint("https://[::1]/v1", true), "");
+  assert.equal(recommendMod.resolveFallbackEndpoint("https://10.0.0.1/v1", true), "");
+  assert.equal(recommendMod.resolveFallbackEndpoint("http://127.0.0.1:8788/v1", false), "");
+  assert.equal(recommendMod.resolveFallbackEndpoint("http://127.0.0.1:8788/v1", true), "http://127.0.0.1:8788/v1");
+  assert.equal(recommendMod.resolveFallbackEndpoint("https://api.deepseek.com/v1", false), "https://api.deepseek.com/v1");
+
+  // 4) runFallbackOpenAiChat 携带 redirect: "manual" 且 302 视为失败 fallback-redirect-blocked
+  let capturedRedirect = null;
+  globalThis.fetch = async (_url, init = {}) => {
+    capturedRedirect = init.redirect;
+    return {
+      ok: false,
+      status: 302,
+      type: "default",
+      headers: new Headers({ location: "http://169.254.169.254/latest/meta-data/" }),
+      json: async () => ({}),
+      text: async () => ""
+    };
+  };
+  try {
+    const fbRes = await runWithDb(d1, () =>
+      recommendMod.runFallbackOpenAiChat(
+        { ...env, FALLBACK_AI_BASE_URL: "https://proxy.example.com/v1" },
+        [{ role: "user", content: "hi" }],
+        64
+      )
+    );
+    assert.equal(capturedRedirect, "manual", "替补 AI fetch 必须传 redirect: manual");
+    assert.equal(fbRes.ok, false);
+    assert.equal(fbRes.error, "fallback-redirect-blocked");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 5) assessContentWithWorkersAI：替补 AI 返回 429 时降级并透出 degraded/fallbackError/warning
+  const { d1: d1Ai, sqlite: sqliteAi } = createMemoryDb();
+  sqliteAi.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, question_title, source_url, author_name, content_html, content_md, excerpt, content_hash, voteup_count, comment_count, favorite_count, is_deleted, first_seen_at, last_seen_at)
+    VALUES ('answer:fb-429', 'answer', 'fb-429', 'T', 'Q', 'https://www.zhihu.com/question/1/answer/fb-429', 'Alice', '<p>hello</p>', 'hello', 'hello', 'hash-429', 10, 2, 3, 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+  `).run();
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 429,
+    type: "default",
+    headers: new Headers(),
+    json: async () => ({ error: "rate limited" }),
+    text: async () => "rate limited"
+  });
+  try {
+    const assessRes = await runWithDb(d1Ai, () =>
+      recommendMod.assessContentWithWorkersAI(
+        { DB: d1Ai, BUCKET: makeE2eR2(), FALLBACK_AI_BASE_URL: "https://proxy.example.com/v1" },
+        "answer:fb-429"
+      )
+    );
+    assert.equal(assessRes.ok, true);
+    assert.equal(assessRes.ai.degraded, true);
+    assert.equal(assessRes.ai.fallbackError, "fallback-http-429");
+    assert.match(assessRes.ai.warning, /429/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("[E2E-FIX-1.2] POST /api/auth/verify-token 校验密码 & GET /api/stats 返回 my_answers_count", async () => {
+  const authMod = workerModules.auth;
+  const { d1, sqlite } = createMemoryDb();
+  const env = { DB: d1, BUCKET: makeE2eR2(), COOKIE_WRITE_TOKEN: "right-secret" };
+
+  const wrongRes = await runWithDb(d1, () =>
+    authMod.authRoutes.__call("POST", "/verify-token", {
+      url: "http://127.0.0.1/api/auth/verify-token",
+      headers: { authorization: "Bearer wrong-secret" }
+    }, env)
+  );
+  assert.equal(wrongRes.status, 401);
+
+  const okRes = await runWithDb(d1, () =>
+    authMod.authRoutes.__call("POST", "/verify-token", {
+      url: "http://127.0.0.1/api/auth/verify-token",
+      headers: { authorization: "Bearer right-secret" }
+    }, env)
+  );
+  assert.equal(okRes.status, 200);
+  assert.deepEqual(okRes.body, { ok: true });
+  assert.equal(JSON.stringify(okRes.body).includes("right-secret"), false);
+
+  // /api/stats 未配置 ZHIHU_USERNAME 返回 my_answers_count: null；配置后仅统计 answer，不把 article/pin 算入回答数
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, author_url_token, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES
+      ('answer:my-1', 'answer', 'my-1', 'A1', 'https://zhihu.com/1', 'MeAuthor', 'me-token', '<p>1</p>', '1', '1', 'h1', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+      ('answer:my-2', 'answer', 'my-2', 'A2', 'https://zhihu.com/2', 'MeAuthor', 'me-token', '<p>2</p>', '2', '2', 'h2', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+      ('article:my-art-1', 'article', 'my-art-1', 'Art1', 'https://zhuanlan.zhihu.com/p/1', 'MeAuthor', 'me-token', '<p>art</p>', 'art', 'art', 'h-art', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+      ('pin:my-pin-1', 'pin', 'my-pin-1', 'Pin1', 'https://zhihu.com/pin/1', 'MeAuthor', 'me-token', '<p>pin</p>', 'pin', 'pin', 'h-pin', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+      ('answer:other', 'answer', 'other', 'A3', 'https://zhihu.com/3', 'Other', 'other-token', '<p>3</p>', '3', '3', 'h3', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+  `).run();
+
+  const statsNoOwner = await runWithDb(d1, () =>
+    statsRouteModule.statsRoutes.__call("GET", "/", { url: "http://127.0.0.1/api/stats?fresh=1" }, { DB: d1 })
+  );
+  assert.equal(statsNoOwner.status, 200);
+  assert.equal(statsNoOwner.body.my_answers_count, null);
+
+  const statsWithOwner = await runWithDb(d1, () =>
+    statsRouteModule.statsRoutes.__call(
+      "GET",
+      "/",
+      { url: "http://127.0.0.1/api/stats?fresh=1" },
+      { DB: d1, ZHIHU_USERNAME: "me-token" }
+    )
+  );
+  assert.equal(statsWithOwner.status, 200);
+  assert.equal(statsWithOwner.body.my_answers_count, 2);
+});
+
+test("[E2E-FIX-1.3] GET /:pk/root-comments 精确返回 hasMore（20 条=false，21 条第1页=true第2页=false，且绑定参数≤50）", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const pk = "answer:exact-20-roots";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'exact-20-roots', 'T', 'https://zhihu.com/1', 'A', '<p>x</p>', 'x', 'x', 'h-20', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+  `).run(pk);
+
+  const insertRoot = sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+    VALUES (?, ?, NULL, 'U', 'body', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 0)
+  `);
+  for (let i = 1; i <= 20; i++) {
+    insertRoot.run(`rc-${String(i).padStart(2, "0")}`, pk, 100 - i, `h-${i}`);
+  }
+
+  const res20 = await runWithDb(d1, () =>
+    contentsRouteModule.contentRoutes.__call(
+      "GET",
+      "/:pk/root-comments",
+      { params: { pk }, url: `http://127.0.0.1/api/contents/${encodeURIComponent(pk)}/root-comments?limit=20&offset=0` },
+      { DB: d1, BUCKET: bucket }
+    )
+  );
+  assert.equal(res20.status, 200);
+  assert.equal(res20.body.data.length, 20);
+  assert.equal(res20.body.hasMore, false, "恰好 20 条根评论时 hasMore 必须为 false");
+
+  // 插入第 21 条根评论
+  insertRoot.run("rc-21", pk, 1, "h-21");
+
+  const res21Page1 = await runWithDb(d1, () =>
+    contentsRouteModule.contentRoutes.__call(
+      "GET",
+      "/:pk/root-comments",
+      { params: { pk }, url: `http://127.0.0.1/api/contents/${encodeURIComponent(pk)}/root-comments?limit=20&offset=0` },
+      { DB: d1, BUCKET: bucket }
+    )
+  );
+  assert.equal(res21Page1.status, 200);
+  assert.equal(res21Page1.body.data.length, 20);
+  assert.equal(res21Page1.body.hasMore, true, "21 条根评论时第 1 页 hasMore 必须为 true");
+
+  const res21Page2 = await runWithDb(d1, () =>
+    contentsRouteModule.contentRoutes.__call(
+      "GET",
+      "/:pk/root-comments",
+      { params: { pk }, url: `http://127.0.0.1/api/contents/${encodeURIComponent(pk)}/root-comments?limit=20&offset=20` },
+      { DB: d1, BUCKET: bucket }
+    )
+  );
+  assert.equal(res21Page2.status, 200);
+  assert.equal(res21Page2.body.data.length, 1);
+  assert.equal(res21Page2.body.hasMore, false, "21 条根评论第 2 页仅剩 1 条，hasMore 必须为 false");
+
+  // 插入到 55 条（均带历史子评论触发 needsFallback），验证 limit=50 时单次 IN 绑定参数仍 ≤ 50
+  for (let i = 22; i <= 55; i++) {
+    sqlite.prepare(`
+      INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+      VALUES (?, ?, NULL, 'U', 'body', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 1)
+    `).run(`rc-${i}`, pk, 1, `h-${i}`);
+  }
+  // 让全部 55 条根评论均触发 needsFallback，验证第 51 条探测行不会泄漏进预览 IN (...) 查询
+  sqlite.prepare("UPDATE comments SET child_count = 1 WHERE content_pk = ?").run(pk);
+  let maxBindLen = 0;
+  const origPrepare = d1.prepare.bind(d1);
+  d1.prepare = sql => {
+    const stmt = origPrepare(sql);
+    const origBind = stmt.bind.bind(stmt);
+    stmt.bind = (...params) => {
+      if (params.length > maxBindLen) maxBindLen = params.length;
+      return origBind(...params);
+    };
+    return stmt;
+  };
+  const page50 = await runWithDb(d1, () =>
+    commentsModule.listRootCommentsPage(d1, pk, { limit: 50, offset: 0 }, bucket)
+  );
+  assert.equal(page50.data.length, 50);
+  assert.equal(page50.hasMore, true);
+  assert.equal(maxBindLen, 50, `全部 55 条均需兜底预览时，IN (...) 绑定参数数必须严格等于 50（不得泄漏第 51 条探测行），实际 ${maxBindLen}`);
+});
+
+test("[E2E-FIX-1.5] D1 0007_query_indexes 生效：问题详情走 idx_contents_question_id，根评论排序走 idx_comments_root_rank 无 TEMP B-TREE", () => {
+  const { sqlite } = createMemoryDb();
+
+  const planQuestion = sqlite
+    .prepare(`EXPLAIN QUERY PLAN SELECT * FROM contents WHERE question_id = ?`)
+    .all("q-123")
+    .map(r => r.detail)
+    .join(" | ");
+  assert.match(planQuestion, /idx_contents_question_id/, `问题查询应命中 idx_contents_question_id，实际: ${planQuestion}`);
+  assert.doesNotMatch(planQuestion, /\bSCAN contents\b/, `问题查询不得全表扫描 contents，实际: ${planQuestion}`);
+
+  const planRootComments = sqlite
+    .prepare(`
+      EXPLAIN QUERY PLAN
+      SELECT c.id FROM comments c
+      WHERE c.content_pk = ? AND c.parent_comment_id IS NULL
+      ORDER BY c.is_top DESC, c.likes DESC, c.id DESC
+      LIMIT 21 OFFSET 0
+    `)
+    .all("answer:1")
+    .map(r => r.detail)
+    .join(" | ");
+  assert.match(planRootComments, /idx_comments_root_rank/, `根评论排序查询应命中 idx_comments_root_rank，实际: ${planRootComments}`);
+  assert.doesNotMatch(planRootComments, /USE TEMP B-TREE FOR ORDER BY/i, `根评论排序查询不得出现 TEMP B-TREE，实际: ${planRootComments}`);
+});
+
+test("[PR-REVIEW-16] getSimilarContents 三阶段短路查询：同问题命中 idx_contents_question_id 且凑满 6 条直接短路", async () => {
+  const recommendMod = await loadTs(
+    path.join(workerSrc, "services", "recommend.ts"),
+    new Map([["hono", honoMockUrl]])
+  );
+  const { d1, sqlite } = createMemoryDb();
+  const insert = sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, author_name, author_url_token, content_html, content_md, excerpt, content_hash, voteup_count, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', ?, ?, ?, ?, ?, ?, ?, '<p>x</p>', 'x', 'x', ?, ?, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+  `);
+  insert.run("answer:sim-target", "sim-target", "目标回答", "q-hot-999", "深度系统架构设计", "https://zhihu.com/t", "TargetAuthor", "target-author", "h-t", 50);
+  for (let i = 1; i <= 7; i++) {
+    insert.run(`answer:sim-q-${i}`, `sim-q-${i}`, `同问回答${i}`, "q-hot-999", "深度系统架构设计", `https://zhihu.com/q${i}`, `Peer${i}`, `peer-${i}`, `h-q-${i}`, 100 + i * 10);
+  }
+  insert.run("answer:sim-author-extra", "sim-author-extra", "同答主其他回答", "q-other-1", "其他问题", "https://zhihu.com/a1", "TargetAuthor", "target-author", "h-a1", 999);
+
+  // 1) 同问题分支 EXPLAIN QUERY PLAN 命中 idx_contents_question_id
+  const planSameQuestion = sqlite
+    .prepare(`EXPLAIN QUERY PLAN SELECT c.pk FROM contents c WHERE c.question_id = ? AND c.pk != ? ORDER BY c.voteup_count DESC LIMIT 6`)
+    .all("q-hot-999", "answer:sim-target")
+    .map(r => r.detail)
+    .join(" | ");
+  assert.match(planSameQuestion, /idx_contents_question_id/, `getSimilarContents 同问题查询应命中 idx_contents_question_id，实际: ${planSameQuestion}`);
+  assert.doesNotMatch(planSameQuestion, /\bSCAN contents\b/, `getSimilarContents 同问题查询不得全表扫描，实际: ${planSameQuestion}`);
+
+  // 2) 凑满 6 条同问题回答时直接短路，不再执行同答主或 LIKE 查询
+  const executedSqls = [];
+  const origPrepare = d1.prepare.bind(d1);
+  d1.prepare = sql => {
+    executedSqls.push(String(sql).replace(/\s+/g, " ").trim());
+    return origPrepare(sql);
+  };
+  const simRes = await runWithDb(d1, () => recommendMod.getSimilarContents("answer:sim-target"));
+  assert.equal(simRes.data.length, 6);
+  assert.ok(simRes.data.every(item => item.relation_type === "同问题回答"), "前 6 条同问题回答应直接填满结果");
+  assert.equal(
+    executedSqls.some(sql => /\bLIKE\b/i.test(sql) || /author_url_token\s*=\s*\?/i.test(sql)),
+    false,
+    `同问题凑满 6 条时必须短路，不得执行同答主或 LIKE 查询，实际 SQL: ${JSON.stringify(executedSqls)}`
+  );
+});
+
+test("[PR-REVIEW-17] POST /api/auth/settings 存量回环地址不阻断无关设置保存，显式改新非法地址或高危元数据仍返回 400", async () => {
+  const authMod = workerModules.auth;
+  const { d1, sqlite } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const env = { DB: d1, BUCKET: bucket, COOKIE_WRITE_TOKEN: "prod-secret" };
+  const headers = { authorization: "Bearer prod-secret" };
+
+  // 预置历史配置：存量包含本地联调阶段保存的 http://127.0.0.1:8788/v1
+  const legacySave = await runWithDb(d1, () =>
+    authMod.authRoutes.__call("POST", "/settings", {
+      url: "http://127.0.0.1/api/auth/settings",
+      headers,
+      body: { fallbackAiBaseUrl: "http://127.0.0.1:8788/v1", imageQuality: "original" }
+    }, env)
+  );
+  assert.equal(legacySave.status, 200);
+  assert.equal(legacySave.body.syncConfig.fallbackAiBaseUrl, "http://127.0.0.1:8788/v1");
+
+  // 1) 生产态下修改其他设置：携带未改动的历史回环 URL 应放行（返回 200）
+  const prodFullCarry = await runWithDb(d1, () =>
+    authMod.authRoutes.__call("POST", "/settings", {
+      url: "https://backup.example.com/api/auth/settings",
+      headers,
+      body: { imageQuality: "high", fallbackAiBaseUrl: "http://127.0.0.1:8788/v1" }
+    }, env)
+  );
+  assert.equal(prodFullCarry.status, 200, "生产态携带未修改的历史回环 URL 保存无关设置应返回 200");
+  assert.equal(prodFullCarry.body.syncConfig.imageQuality, "high");
+
+  // 2) 生产态下按模块提交精简 patch（不带 fallbackAiBaseUrl）应返回 200
+  const prodPartial = await runWithDb(d1, () =>
+    authMod.authRoutes.__call("POST", "/settings", {
+      url: "https://backup.example.com/api/auth/settings",
+      headers,
+      body: { commentsUpvotes: "full" }
+    }, env)
+  );
+  assert.equal(prodPartial.status, 200);
+  assert.equal(prodPartial.body.syncConfig.commentsUpvotes, "full");
+
+  // 3) 生产态下显式修改为新的不安全 URL（新回环或公网 HTTP）仍返回 400
+  for (const newBad of ["http://127.0.0.1:9999/v1", "http://public-proxy.example.com/v1", "http://169.254.169.254/latest/meta-data/"]) {
+    const badRes = await runWithDb(d1, () =>
+      authMod.authRoutes.__call("POST", "/settings", {
+        url: "https://backup.example.com/api/auth/settings",
+        headers,
+        body: { fallbackAiBaseUrl: newBad }
+      }, env)
+    );
+    assert.equal(badRes.status, 400, `生产态显式修改 fallbackAiBaseUrl=${newBad} 必须返回 400`);
+  }
+
+  // 4) 即使存量里被脏写入云元数据地址，再次提交也必须硬拦截返回 400
+  sqlite.prepare(`UPDATE app_settings SET value = ? WHERE key = 'sync_config'`).run(
+    JSON.stringify({ fallbackAiBaseUrl: "http://169.254.169.254/latest/meta-data", updatedAt: new Date(Date.now() + 60_000).toISOString() })
+  );
+  const hardBlockRes = await runWithDb(d1, () =>
+    authMod.authRoutes.__call("POST", "/settings", {
+      url: "https://backup.example.com/api/auth/settings",
+      headers,
+      body: { fallbackAiBaseUrl: "http://169.254.169.254/latest/meta-data" }
+    }, env)
+  );
+  assert.equal(hardBlockRes.status, 400, "云元数据地址无论是否存量都必须硬拦截返回 400");
+});
+
+test("[PR-REVIEW-19] listRootCommentsPage 双可读 offload 目标跨库去重分页与精确 hasMore", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  const { d1, sqlite } = createMemoryDb();
+  const { sqlite: remoteA } = createMemoryDb();
+  const { sqlite: remoteB } = createMemoryDb();
+  const pk = "answer:dual-offload-roots";
+
+  const seedRemote = (dbInst, rows) => {
+    dbInst.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+      VALUES (?, 'answer', 'dual-offload-roots', 'T', 'https://zhihu.com/1', 'A', '<p>x</p>', 'x', 'x', 'h-dual', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+    `).run(pk);
+    const stmt = dbInst.prepare(`
+      INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+      VALUES (?, ?, NULL, 'U', ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 0)
+    `);
+    for (const r of rows) {
+      stmt.run(r.id, pk, r.body, r.likes, `h-${r.id}`);
+    }
+  };
+
+  // 目标 A 存 r1, r2；目标 B 存重复的 r2 以及 r3, r4（共 4 条去重根评论）
+  seedRemote(remoteA, [
+    { id: "rc-1", body: "one", likes: 100 },
+    { id: "rc-2", body: "two", likes: 90 }
+  ]);
+  seedRemote(remoteB, [
+    { id: "rc-2", body: "two-dup", likes: 90 },
+    { id: "rc-3", body: "three", likes: 80 },
+    { id: "rc-4", body: "four", likes: 70 }
+  ]);
+
+  const targets = [
+    makeTursoTarget("offload-a", "https://offload-a.example.com"),
+    makeTursoTarget("offload-b", "https://offload-b.example.com")
+  ];
+  const nowIso = new Date().toISOString();
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify(targets), nowIso);
+  const bucket = makeE2eR2();
+  await bucket.put(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify(targets));
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const targetUrl = String(url);
+    const remoteDb = targetUrl.startsWith("https://offload-a.example.com")
+      ? remoteA
+      : targetUrl.startsWith("https://offload-b.example.com")
+      ? remoteB
+      : null;
+    if (!remoteDb) throw new Error(`unexpected url: ${targetUrl}`);
+    const body = JSON.parse(String(init.body));
+    const results = [];
+    for (const req of body.requests) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const args = (req.stmt.args || []).map(arg => {
+        if (!arg || arg.type === "null") return null;
+        if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+        return String(arg.value);
+      });
+      const statement = remoteDb.prepare(req.stmt.sql);
+      const cols = statement.columns().map(col => ({ name: col.name }));
+      const rows = statement.all(...args).map(row => cols.map(col => tursoCell(row[col.name])));
+      results.push({
+        type: "ok",
+        response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } }
+      });
+    }
+    return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+  };
+
+  try {
+    const page1 = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 2, offset: 0 }, bucket)
+    );
+    assert.deepEqual(page1.data.map(r => r.id), ["rc-1", "rc-2"]);
+    assert.equal(page1.hasMore, true, "目标 A 仅 2 条但目标 B 还有去重后的 r3/r4，hasMore 必须为 true");
+
+    const page2 = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 2, offset: 2 }, bucket)
+    );
+    assert.deepEqual(page2.data.map(r => r.id), ["rc-3", "rc-4"]);
+    assert.equal(page2.hasMore, false, "第 2 页取完剩余 2 条（去重后共 4 条），hasMore 必须为 false");
+
+    const page3Size = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 3, offset: 0 }, bucket)
+    );
+    assert.deepEqual(page3Size.data.map(r => r.id), ["rc-1", "rc-2", "rc-3"]);
+    assert.equal(page3Size.hasMore, true, "跨库去重取前 3 条仍有第 4 条，hasMore 必须为 true");
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
+
+test("[PR-REVIEW-22] listRootCommentsPage 双可读 offload 目标跨库全局排序（is_top > likes > id）不因首个目标凑满而漏排", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  const { d1, sqlite } = createMemoryDb();
+  const { sqlite: remoteA } = createMemoryDb();
+  const { sqlite: remoteB } = createMemoryDb();
+  const pk = "answer:dual-offload-global-sort";
+
+  const seedRemote = (dbInst, rows) => {
+    dbInst.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+      VALUES (?, 'answer', 'dual-offload-global-sort', 'T', 'https://zhihu.com/2', 'A', '<p>x</p>', 'x', 'x', 'h-sort', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+    `).run(pk);
+    const stmt = dbInst.prepare(`
+      INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, is_top, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+      VALUES (?, ?, NULL, 'U', ?, ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 0)
+    `);
+    for (const r of rows) {
+      stmt.run(r.id, pk, r.body, r.likes, r.isTop ? 1 : 0, `h-${r.id}`);
+    }
+  };
+
+  // 目标 A 存低赞评论 [20, 10, 5]（足以凑满 limit+1=3），目标 B 存更高赞 500 与置顶 100
+  seedRemote(remoteA, [
+    { id: "a-20", body: "a20", likes: 20, isTop: 0 },
+    { id: "a-10", body: "a10", likes: 10, isTop: 0 },
+    { id: "a-5", body: "a5", likes: 5, isTop: 0 }
+  ]);
+  seedRemote(remoteB, [
+    { id: "b-500", body: "b500", likes: 500, isTop: 0 },
+    { id: "b-top-100", body: "btop", likes: 100, isTop: 1 }
+  ]);
+
+  const targets = [
+    makeTursoTarget("sort-a", "https://sort-a.example.com"),
+    makeTursoTarget("sort-b", "https://sort-b.example.com")
+  ];
+  const nowIso = new Date().toISOString();
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify(targets), nowIso);
+  const bucket = makeE2eR2();
+  await bucket.put(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify(targets));
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const targetUrl = String(url);
+    const remoteDb = targetUrl.startsWith("https://sort-a.example.com")
+      ? remoteA
+      : targetUrl.startsWith("https://sort-b.example.com")
+      ? remoteB
+      : null;
+    if (!remoteDb) throw new Error(`unexpected url: ${targetUrl}`);
+    const body = JSON.parse(String(init.body));
+    const results = [];
+    for (const req of body.requests) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const args = (req.stmt.args || []).map(arg => {
+        if (!arg || arg.type === "null") return null;
+        if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+        return String(arg.value);
+      });
+      const statement = remoteDb.prepare(req.stmt.sql);
+      const cols = statement.columns().map(col => ({ name: col.name }));
+      const rows = statement.all(...args).map(row => cols.map(col => tursoCell(row[col.name])));
+      results.push({
+        type: "ok",
+        response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } }
+      });
+    }
+    return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+  };
+
+  try {
+    const page1 = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 2, offset: 0 }, bucket)
+    );
+    assert.deepEqual(page1.data.map(r => r.id), ["b-top-100", "b-500"], "目标 B 的置顶与高赞热评必须排在第 1 页最前");
+    assert.equal(page1.hasMore, true);
+
+    const page2 = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 2, offset: 2 }, bucket)
+    );
+    assert.deepEqual(page2.data.map(r => r.id), ["a-20", "a-10"], "第 2 页衔接目标 A 的次高赞评论且无重复无遗漏");
+    assert.equal(page2.hasMore, true);
+
+    const page3 = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 2, offset: 4 }, bucket)
+    );
+    assert.deepEqual(page3.data.map(r => r.id), ["a-5"]);
+    assert.equal(page3.hasMore, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
+
+test("[PR-REVIEW-23] listRootCommentsPage 超大 offset 有界保护（超 1000 零远程请求，边界内 LIMIT ≤ 1001 且路由钳制 offset）", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  const { d1, sqlite } = createMemoryDb();
+  const { sqlite: remoteA } = createMemoryDb();
+  const { sqlite: remoteB } = createMemoryDb();
+  const pk = "answer:dual-offload-bounded-offset";
+
+  const targets = [
+    makeTursoTarget("bound-a", "https://bound-a.example.com"),
+    makeTursoTarget("bound-b", "https://bound-b.example.com")
+  ];
+  const nowIso = new Date().toISOString();
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify(targets), nowIso);
+  const bucket = makeE2eR2();
+  await bucket.put(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify(targets));
+
+  let remoteFetchCount = 0;
+  const recordedLimits = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    remoteFetchCount++;
+    const targetUrl = String(url);
+    const remoteDb = targetUrl.startsWith("https://bound-a.example.com")
+      ? remoteA
+      : targetUrl.startsWith("https://bound-b.example.com")
+      ? remoteB
+      : null;
+    if (!remoteDb) throw new Error(`unexpected url: ${targetUrl}`);
+    const body = JSON.parse(String(init.body));
+    const results = [];
+    for (const req of body.requests) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const args = (req.stmt.args || []).map(arg => {
+        if (!arg || arg.type === "null") return null;
+        if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+        return String(arg.value);
+      });
+      // buildRemoteRootCommentsSql 参数顺序：[contentPk, limit, offset]
+      if (typeof args[1] === "number") recordedLimits.push(args[1]);
+      const statement = remoteDb.prepare(req.stmt.sql);
+      const cols = statement.columns().map(col => ({ name: col.name }));
+      const rows = statement.all(...args).map(row => cols.map(col => tursoCell(row[col.name])));
+      results.push({
+        type: "ok",
+        response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } }
+      });
+    }
+    return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+  };
+
+  try {
+    // 1) 超大 offset=999999：短路返回空页与 hasMore=false，外部库请求次数必须为 0
+    const hugePage = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset: 999999 }, bucket)
+    );
+    assert.deepEqual(hugePage, { data: [], hasMore: false });
+    assert.equal(remoteFetchCount, 0, "offset 超过 MAX_MULTI_SOURCE_MERGE_ROWS 时不得向外部库发起任何请求");
+
+    // 2) 边界内 offset=990, limit=20：单次向外部库请求的 LIMIT 必须受控在 MAX_MULTI_SOURCE_MERGE_ROWS + 1 (1001) 以内
+    const edgePage = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset: 990 }, bucket)
+    );
+    assert.equal(edgePage.hasMore, false);
+    assert.ok(recordedLimits.length > 0);
+    for (const lim of recordedLimits) {
+      assert.ok(
+        lim <= commentsModule.MAX_MULTI_SOURCE_MERGE_ROWS + 1,
+        `外部库单次 LIMIT (${lim}) 超过上限 ${commentsModule.MAX_MULTI_SOURCE_MERGE_ROWS + 1}`
+      );
+    }
+
+    // 3) 路由层返回钳制后的 offset 语义（<= MAX_ROOT_COMMENT_OFFSET）
+    remoteFetchCount = 0;
+    const routeRes = await runWithDb(d1, () =>
+      contentsRouteModule.contentRoutes.__call("GET", "/:pk/root-comments", {
+        params: { pk },
+        url: `http://127.0.0.1/api/contents/${encodeURIComponent(pk)}/root-comments?limit=20&offset=999999`
+      }, { DB: d1, BUCKET: bucket })
+    );
+    assert.equal(routeRes.status, 200);
+    assert.equal(routeRes.body.offset, commentsModule.MAX_ROOT_COMMENT_OFFSET);
+    assert.deepEqual(routeRes.body.data, []);
+    assert.equal(routeRes.body.hasMore, false);
+    assert.equal(remoteFetchCount, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
+
+test("[PR-REVIEW-24] 越界 offset (> MAX_ROOT_COMMENT_OFFSET) 直接短路空页，且满页远端探测失败保守保留 hasMore=true", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  const { d1, sqlite } = createMemoryDb();
+  const pk = "answer:out-of-range-and-remote-fail";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'out-of-range-and-remote-fail', 'T', 'https://zhihu.com/3', 'A', '<p>x</p>', 'x', 'x', 'h-rf', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+  `).run(pk);
+  const ins = sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+    VALUES (?, ?, NULL, 'U', 'body', ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 0)
+  `);
+  for (let i = 1; i <= 20; i++) {
+    ins.run(`rf-${String(i).padStart(2, "0")}`, pk, 100 - i, `h-rf-${i}`);
+  }
+
+  // 1) 越界 offset = MAX_ROOT_COMMENT_OFFSET + 20：直接短路返回空页且 hasMore=false
+  const outOfRange = await runWithDb(d1, () =>
+    commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset: commentsModule.MAX_ROOT_COMMENT_OFFSET + 20 })
+  );
+  assert.deepEqual(outOfRange, { data: [], hasMore: false });
+
+  // 2) 主库恰好 20 条根评论 + 外部 offload 目标查询抛错：保守保留 hasMore=true
+  const targets = [makeTursoTarget("fail-offload", "https://fail-offload.example.com")];
+  const nowIso = new Date().toISOString();
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify(targets), nowIso);
+  const bucket = makeE2eR2();
+  await bucket.put(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify(targets));
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error("simulated remote outage");
+  };
+  try {
+    const res = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset: 0 }, bucket)
+    );
+    assert.equal(res.data.length, 20);
+    assert.equal(res.hasMore, true, "主库恰好满页且外部探测抛错时必须保守保留 hasMore=true");
+
+    // 3) 主库未满页（20 < limit=25）且外部探测抛错：同样保守保留 hasMore=true，避免隐藏外部库根评论
+    const underfilled = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 25, offset: 0 }, bucket)
+    );
+    assert.equal(underfilled.data.length, 20);
+    assert.equal(underfilled.hasMore, true, "主库未满页且外部探测抛错时也必须保守保留 hasMore=true");
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
