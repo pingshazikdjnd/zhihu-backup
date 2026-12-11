@@ -435,13 +435,15 @@ export default function ContentsPage() {
     // 上一次请求失败时不能再挂 observer：否则哨兵元素持续可见，
     // 失败 -> 重挂 -> 再失败，形成无限请求风暴；同时按搜索态/列表态隔离守卫
     const activeKw = keyword.trim();
-    const blocked = activeKw ? (searchLoading || Boolean(searchError)) : (listLoading || Boolean(error));
+    const blocked = inSearch
+      ? (!activeKw || searchLoading || Boolean(searchError))
+      : (listLoading || Boolean(error));
     if (blocked) return;
     if (observer.current) observer.current.disconnect();
     observer.current = new IntersectionObserver(entries => {
       if (!entries[0]?.isIntersecting || blocked) return;
-      if (activeKw) {
-        if (searchResults !== null && hasMoreSearch) {
+      if (inSearch) {
+        if (activeKw && searchResults !== null && hasMoreSearch) {
           fetchSearch(activeKw, searchPage + 1, sortBy);
         }
         return;
@@ -461,7 +463,7 @@ export default function ContentsPage() {
       }
     });
     if (node) observer.current.observe(node);
-  }, [listLoading, searchLoading, error, searchError, keyword, searchResults, hasMoreSearch, searchPage, hasMoreAnswers, hasMoreUpvotes, activeTab, answersPage, upvotesPage, sortBy, fetchSearch]);
+  }, [inSearch, listLoading, searchLoading, error, searchError, keyword, searchResults, hasMoreSearch, searchPage, hasMoreAnswers, hasMoreUpvotes, activeTab, answersPage, upvotesPage, sortBy, fetchSearch]);
 
   const currentItems = inSearch ? (searchResults ?? []) : (activeTab === "answers" ? answersData : upvotesData);
   const sortedItems = currentItems;

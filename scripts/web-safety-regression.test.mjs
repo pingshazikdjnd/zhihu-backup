@@ -273,14 +273,19 @@ test("ContentsPage：统一搜索态、防抖托管、排序清空与跨模式�
   assert.match(contentsSrc, /searchTimerRef\.current = setTimeout\(\(\) => \{\s*searchTimerRef\.current = null;\s*fetchSearch\(kw, 1, sortByRef\.current\);\s*\}, 300\);\s*return clearSearchTimer;/);
   assert.match(contentsSrc, /useEffect\(\(\) => \(\) => \{\s*clearSearchTimer\(\);\s*searchSeqRef\.current\+\+;\s*\}, \[clearSearchTimer\]\);/);
 
-  // 4) lastElementRef 按搜索态/列表态隔离 loading 与 error 守卫
+  // 4) lastElementRef 按搜索态/列表态隔离 loading 与 error 守卫，清空关键词过渡帧不穿透到普通列表翻页
   assert.match(contentsSrc, /const activeKw = keyword\.trim\(\);/);
   assert.match(
     contentsSrc,
-    /const blocked = activeKw \? \(searchLoading \|\| Boolean\(searchError\)\) : \(listLoading \|\| Boolean\(error\)\);/
+    /const blocked = inSearch\s*\?\s*\(!activeKw \|\| searchLoading \|\| Boolean\(searchError\)\)\s*:\s*\(listLoading \|\| Boolean\(error\)\);/
   );
   assert.match(contentsSrc, /if \(blocked\) return;/);
   assert.match(contentsSrc, /if \(!entries\[0\]\?\.isIntersecting \|\| blocked\) return;/);
+  assert.match(
+    contentsSrc,
+    /if \(inSearch\) \{\s*if \(activeKw && searchResults !== null && hasMoreSearch\) \{\s*fetchSearch\(activeKw, searchPage \+ 1, sortBy\);\s*\}\s*return;\s*\}/
+  );
+  assert.match(contentsSrc, /\}, \[inSearch, listLoading, searchLoading, error, searchError,/);
 
   // 5) handleSortChange 搜索分支同步清空 searchResults 与 searchTotal，第 1 页失败同步复位页码与总数
   assert.match(
