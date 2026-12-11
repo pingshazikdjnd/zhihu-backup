@@ -4,7 +4,8 @@ import {
   getChildComments,
   probeIncompleteLiveRoot,
   listComments,
-  listRootCommentsPage
+  listRootCommentsPage,
+  MAX_ROOT_COMMENT_OFFSET
 } from "../services/comments.js";
 import {
   listReadableCommentOffloadTargets,
@@ -131,7 +132,7 @@ contentRoutes.get("/:pk/root-comments", async c => {
     data,
     hasMore,
     limit: Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 100) : 20,
-    offset: Number.isFinite(offset) ? Math.max(offset, 0) : 0
+    offset: Number.isFinite(offset) ? Math.min(Math.max(Math.trunc(offset), 0), MAX_ROOT_COMMENT_OFFSET) : 0
   };
   // 爬虫只在 live_only 探测时需要知道「第 50 根之后是否还有待重试线程」。
   // 仅当未启用外部可读评论库时允许当前页已命中短路；存在外部分流库时必须直接走 probeIncompleteLiveRoot，

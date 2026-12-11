@@ -518,7 +518,8 @@ test("前端边界与安全增强：ErrorBoundary 路由复位、sanitize 防御
 
   assert.match(authSrc, /function safeGetStorage\(/);
   assert.match(authSrc, /function safeSetStorage\(/);
-  assert.match(authSrc, /\(!cfgInitRef\.current \|\| syncForm\) && !cfgDirtyRef\.current/);
+  assert.match(authSrc, /dirtySectionsRef = useRef<Set<CfgSection>>\(new Set\(\)\)/);
+  assert.match(authSrc, /if \(s\.syncConfig && \(!cfgInitRef\.current \|\| syncForm\)\)/);
   assert.match(authSrc, /resetTimerRef\.current/);
 
   assert.match(questionsSrc, /questionsStore\.list = nextRows;/);
@@ -887,6 +888,11 @@ test("全链路前端回归：收藏夹编码/排序闭包、内容搜索分页�
   assert.match(authSrc, /cfgMsg\?\.section === "ai"/);
   assert.doesNotMatch(authSrc, /共 562 篇|收藏的 1,099 篇/);
   assert.match(authSrc, /页面顶部【管理员操作密码验证】框/);
+  assert.match(authSrc, /const CFG_SECTION_FIELDS: Record<CfgSection/);
+  assert.match(authSrc, /function mergeCleanSections\(/);
+  assert.match(authSrc, /dirtySectionsRef\.current\.delete\(section\)/);
+  assert.match(authSrc, /setCfg\(prev => mergeCleanSections\(prev, res\.syncConfig, \[section\]\)\)/);
+  assert.doesNotMatch(authSrc, /setCfg\(res\.syncConfig\)/);
 
   // 8) Layout、CSS 导航与移动端、Dashboard 空状态、Store TTL
   assert.match(layoutSrc, /aria-expanded=\{syncInfoOpen\}/);

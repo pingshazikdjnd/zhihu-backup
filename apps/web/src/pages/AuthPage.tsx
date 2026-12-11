@@ -113,6 +113,35 @@ const DEFAULT_CFG: SyncConfig = {
   hasFallbackAiKey: false
 };
 
+const CFG_SECTION_FIELDS: Record<CfgSection, readonly (keyof SyncConfig)[]> = {
+  comments: ["commentsMyAnswers", "commentsCollections", "commentsUpvotes", "commentsFollowing", "followingSensitivity"],
+  image: ["imageQuality"],
+  ai: ["preferredAiModel", "fallbackAiBaseUrl", "fallbackAiModel", "hasFallbackAiKey"]
+};
+
+const ALL_CFG_SECTIONS: readonly CfgSection[] = ["comments", "image", "ai"];
+
+function mergeCleanSections(
+  prev: SyncConfig,
+  incoming: SyncConfig,
+  sectionsToApply: readonly CfgSection[]
+): SyncConfig {
+  const mergedIncoming: SyncConfig = { ...DEFAULT_CFG, ...incoming };
+  const next: SyncConfig = { ...prev };
+  for (const section of sectionsToApply) {
+    for (const field of CFG_SECTION_FIELDS[section]) {
+      (next as Record<string, unknown>)[field] = mergedIncoming[field];
+    }
+  }
+  if (incoming.updatedAt !== undefined) {
+    next.updatedAt = incoming.updatedAt;
+  }
+  if (incoming.hasFallbackAiKey !== undefined) {
+    next.hasFallbackAiKey = incoming.hasFallbackAiKey;
+  }
+  return next;
+}
+
 function fmtTime(iso: string | null | undefined) {
   if (!iso) return "—";
   const d = new Date(iso);
@@ -139,7 +168,7 @@ export default function AuthPage() {
   const [cfg, setCfg] = useState<SyncConfig>(DEFAULT_CFG);
   // 用 ref 而不是 state 做闸门：8 秒轮询的闭包永远读不到最新的 state
   const cfgInitRef = useRef(false);
-  const cfgDirtyRef = useRef(false);
+  const dirtySectionsRef = useRef<Set<CfgSection>>(new Set());
   const aliveRef = useRef(true);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [savingCfg, setSavingCfg] = useState(false);
@@ -201,19 +230,25 @@ export default function AuthPage() {
       .then(s => {
         setStatus(s);
         setNeedToken(!!s.writeTokenRequired);
-        // 只有首次初始化或用户主动保存且当前没有未保存修改时才回写表单；
-        // 若用户在首轮响应到达前已开始编辑（cfgDirtyRef=true），同样绝不覆盖用户输入
-        if (s.syncConfig && ((!cfgInitRef.current || syncForm) && !cfgDirtyRef.current)) {
-          setCfg({ ...DEFAULT_CFG, ...s.syncConfig });
+        // 首次初始化或显式同步表单时，仅回写当前未处于脏状态的分区；
+        // 若用户在首轮响应到达前已编辑某分区，绝不覆盖该分区的本地输入
+        if (s.syncConfig && (!cfgInitRef.current || syncForm)) {
+          const cleanSections = ALL_CFG_SECTIONS.filter(sec => !dirtySectionsRef.current.has(sec));
+          setCfg(prev => mergeCleanSections(prev, s.syncConfig!, cleanSections));
           cfgInitRef.current = true;
         }
       })
       .catch(() => setStatus(null));
   };
 
-  // 所有修改同步策略的入口都走这里，保证「有未保存修改」标记不遗漏
+  // 所有修改同步策略的入口都走这里，按修改字段自动标记对应分区为脏状态
   const updateCfg = (patch: Partial<SyncConfig>) => {
-    cfgDirtyRef.current = true;
+    const keys = Object.keys(patch) as (keyof SyncConfig)[];
+    for (const section of ALL_CFG_SECTIONS) {
+      if (keys.some(k => CFG_SECTION_FIELDS[section].includes(k))) {
+        dirtySectionsRef.current.add(section);
+      }
+    }
     setCfg(prev => ({ ...prev, ...patch }));
   };
 
@@ -323,12 +358,14 @@ export default function AuthPage() {
         body: JSON.stringify(payload)
       });
       if (token.trim()) safeSetStorage("cookie_write_token", token.trim());
-      if (res.syncConfig) setCfg(res.syncConfig);
+      dirtySectionsRef.current.delete(section);
+      if (res.syncConfig) {
+        setCfg(prev => mergeCleanSections(prev, res.syncConfig, [section]));
+      }
       if (section === "ai") {
         setFallbackKeyInput("");
         setClearFallbackKey(false);
       }
-      cfgDirtyRef.current = false;
       setCfgMsg({ section, type: "ok", text: "设置已保存生效！下次自动或手动同步将按新策略执行。" });
       load(false);
     } catch (e: any) {

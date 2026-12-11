@@ -10115,3 +10115,197 @@ test("[PR-REVIEW-19] listRootCommentsPage 双可读 offload 目标跨库去重�
     auth.invalidateExternalTargetsCache();
   }
 });
+
+test("[PR-REVIEW-22] listRootCommentsPage 双可读 offload 目标跨库全局排序（is_top > likes > id）不因首个目标凑满而漏排", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  const { d1, sqlite } = createMemoryDb();
+  const { sqlite: remoteA } = createMemoryDb();
+  const { sqlite: remoteB } = createMemoryDb();
+  const pk = "answer:dual-offload-global-sort";
+
+  const seedRemote = (dbInst, rows) => {
+    dbInst.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+      VALUES (?, 'answer', 'dual-offload-global-sort', 'T', 'https://zhihu.com/2', 'A', '<p>x</p>', 'x', 'x', 'h-sort', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+    `).run(pk);
+    const stmt = dbInst.prepare(`
+      INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, is_top, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+      VALUES (?, ?, NULL, 'U', ?, ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 0)
+    `);
+    for (const r of rows) {
+      stmt.run(r.id, pk, r.body, r.likes, r.isTop ? 1 : 0, `h-${r.id}`);
+    }
+  };
+
+  // 目标 A 存低赞评论 [20, 10, 5]（足以凑满 limit+1=3），目标 B 存更高赞 500 与置顶 100
+  seedRemote(remoteA, [
+    { id: "a-20", body: "a20", likes: 20, isTop: 0 },
+    { id: "a-10", body: "a10", likes: 10, isTop: 0 },
+    { id: "a-5", body: "a5", likes: 5, isTop: 0 }
+  ]);
+  seedRemote(remoteB, [
+    { id: "b-500", body: "b500", likes: 500, isTop: 0 },
+    { id: "b-top-100", body: "btop", likes: 100, isTop: 1 }
+  ]);
+
+  const targets = [
+    makeTursoTarget("sort-a", "https://sort-a.example.com"),
+    makeTursoTarget("sort-b", "https://sort-b.example.com")
+  ];
+  const nowIso = new Date().toISOString();
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify(targets), nowIso);
+  const bucket = makeE2eR2();
+  await bucket.put(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify(targets));
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const targetUrl = String(url);
+    const remoteDb = targetUrl.startsWith("https://sort-a.example.com")
+      ? remoteA
+      : targetUrl.startsWith("https://sort-b.example.com")
+      ? remoteB
+      : null;
+    if (!remoteDb) throw new Error(`unexpected url: ${targetUrl}`);
+    const body = JSON.parse(String(init.body));
+    const results = [];
+    for (const req of body.requests) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const args = (req.stmt.args || []).map(arg => {
+        if (!arg || arg.type === "null") return null;
+        if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+        return String(arg.value);
+      });
+      const statement = remoteDb.prepare(req.stmt.sql);
+      const cols = statement.columns().map(col => ({ name: col.name }));
+      const rows = statement.all(...args).map(row => cols.map(col => tursoCell(row[col.name])));
+      results.push({
+        type: "ok",
+        response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } }
+      });
+    }
+    return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+  };
+
+  try {
+    const page1 = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 2, offset: 0 }, bucket)
+    );
+    assert.deepEqual(page1.data.map(r => r.id), ["b-top-100", "b-500"], "目标 B 的置顶与高赞热评必须排在第 1 页最前");
+    assert.equal(page1.hasMore, true);
+
+    const page2 = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 2, offset: 2 }, bucket)
+    );
+    assert.deepEqual(page2.data.map(r => r.id), ["a-20", "a-10"], "第 2 页衔接目标 A 的次高赞评论且无重复无遗漏");
+    assert.equal(page2.hasMore, true);
+
+    const page3 = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 2, offset: 4 }, bucket)
+    );
+    assert.deepEqual(page3.data.map(r => r.id), ["a-5"]);
+    assert.equal(page3.hasMore, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
+
+test("[PR-REVIEW-23] listRootCommentsPage 超大 offset 有界保护（超 1000 零远程请求，边界内 LIMIT ≤ 1001 且路由钳制 offset）", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  const { d1, sqlite } = createMemoryDb();
+  const { sqlite: remoteA } = createMemoryDb();
+  const { sqlite: remoteB } = createMemoryDb();
+  const pk = "answer:dual-offload-bounded-offset";
+
+  const targets = [
+    makeTursoTarget("bound-a", "https://bound-a.example.com"),
+    makeTursoTarget("bound-b", "https://bound-b.example.com")
+  ];
+  const nowIso = new Date().toISOString();
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify(targets), nowIso);
+  const bucket = makeE2eR2();
+  await bucket.put(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify(targets));
+
+  let remoteFetchCount = 0;
+  const recordedLimits = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    remoteFetchCount++;
+    const targetUrl = String(url);
+    const remoteDb = targetUrl.startsWith("https://bound-a.example.com")
+      ? remoteA
+      : targetUrl.startsWith("https://bound-b.example.com")
+      ? remoteB
+      : null;
+    if (!remoteDb) throw new Error(`unexpected url: ${targetUrl}`);
+    const body = JSON.parse(String(init.body));
+    const results = [];
+    for (const req of body.requests) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const args = (req.stmt.args || []).map(arg => {
+        if (!arg || arg.type === "null") return null;
+        if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+        return String(arg.value);
+      });
+      // buildRemoteRootCommentsSql 参数顺序：[contentPk, limit, offset]
+      if (typeof args[1] === "number") recordedLimits.push(args[1]);
+      const statement = remoteDb.prepare(req.stmt.sql);
+      const cols = statement.columns().map(col => ({ name: col.name }));
+      const rows = statement.all(...args).map(row => cols.map(col => tursoCell(row[col.name])));
+      results.push({
+        type: "ok",
+        response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } }
+      });
+    }
+    return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+  };
+
+  try {
+    // 1) 超大 offset=999999：短路返回空页与 hasMore=false，外部库请求次数必须为 0
+    const hugePage = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset: 999999 }, bucket)
+    );
+    assert.deepEqual(hugePage, { data: [], hasMore: false });
+    assert.equal(remoteFetchCount, 0, "offset 超过 MAX_MULTI_SOURCE_MERGE_ROWS 时不得向外部库发起任何请求");
+
+    // 2) 边界内 offset=990, limit=20：单次向外部库请求的 LIMIT 必须受控在 MAX_MULTI_SOURCE_MERGE_ROWS + 1 (1001) 以内
+    const edgePage = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset: 990 }, bucket)
+    );
+    assert.equal(edgePage.hasMore, false);
+    assert.ok(recordedLimits.length > 0);
+    for (const lim of recordedLimits) {
+      assert.ok(
+        lim <= commentsModule.MAX_MULTI_SOURCE_MERGE_ROWS + 1,
+        `外部库单次 LIMIT (${lim}) 超过上限 ${commentsModule.MAX_MULTI_SOURCE_MERGE_ROWS + 1}`
+      );
+    }
+
+    // 3) 路由层返回钳制后的 offset 语义（<= MAX_ROOT_COMMENT_OFFSET）
+    remoteFetchCount = 0;
+    const routeRes = await runWithDb(d1, () =>
+      contentsRouteModule.contentRoutes.__call("GET", "/:pk/root-comments", {
+        params: { pk },
+        url: `http://127.0.0.1/api/contents/${encodeURIComponent(pk)}/root-comments?limit=20&offset=999999`
+      }, { DB: d1, BUCKET: bucket })
+    );
+    assert.equal(routeRes.status, 200);
+    assert.equal(routeRes.body.offset, commentsModule.MAX_ROOT_COMMENT_OFFSET);
+    assert.deepEqual(routeRes.body.data, []);
+    assert.equal(routeRes.body.hasMore, false);
+    assert.equal(remoteFetchCount, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
