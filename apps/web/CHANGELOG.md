@@ -1,5 +1,11 @@
 # web
 
+## 0.1.2
+
+### Patch Changes
+
+- fix: 修复全链路安全校验、前后端分页契约、设置页无障碍与响应式布局 (#7)
+
 ## 0.1.1
 
 No changes in this release.
