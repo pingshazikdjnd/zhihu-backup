@@ -1494,12 +1494,32 @@ export async function listRootCommentsPage(
         };
       }
     }
-    for (const target of offloadTargets) {
-      const remoteRows = await fetchOffloadRootComments(target, contentPk, limit + 1, offset, liveOnly);
+    if (offloadTargets.length === 1) {
+      const remoteRows = await fetchOffloadRootComments(offloadTargets[0], contentPk, limit + 1, offset, liveOnly);
       if (remoteRows.length > 0) {
         return {
           data: remoteRows.slice(0, limit),
           hasMore: remoteRows.length > limit
+        };
+      }
+    } else if (offloadTargets.length > 1) {
+      const probeTotal = offset + limit + 1;
+      const seen = new Set<string>();
+      const deduped: RootCommentRow[] = [];
+      for (const target of offloadTargets) {
+        const remoteRows = await fetchOffloadRootComments(target, contentPk, probeTotal, 0, liveOnly);
+        for (const row of remoteRows) {
+          if (!row.id || seen.has(row.id)) continue;
+          seen.add(row.id);
+          deduped.push(row);
+          if (deduped.length >= probeTotal) break;
+        }
+        if (deduped.length >= probeTotal) break;
+      }
+      if (deduped.length > 0) {
+        return {
+          data: deduped.slice(offset, offset + limit),
+          hasMore: deduped.length > offset + limit
         };
       }
     }

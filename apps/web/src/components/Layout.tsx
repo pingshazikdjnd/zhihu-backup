@@ -6,6 +6,7 @@ export default function Layout({ children }: { children: ReactNode }) {
   const [searchKw, setSearchKw] = useState("");
   const [syncInfoOpen, setSyncInfoOpen] = useState(false);
   const syncMenuRef = useRef<HTMLDivElement | null>(null);
+  const syncToggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const navRef = useRef<HTMLElement | null>(null);
   const navigate = useNavigate();
   const location = useLocation();
@@ -36,7 +37,13 @@ export default function Layout({ children }: { children: ReactNode }) {
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSyncInfoOpen(false);
+      if (e.key === "Escape") {
+        const shouldReturnFocus = Boolean(syncMenuRef.current?.contains(document.activeElement));
+        setSyncInfoOpen(false);
+        if (shouldReturnFocus) {
+          syncToggleBtnRef.current?.focus();
+        }
+      }
     };
     document.addEventListener("mousedown", handlePointerDown);
     document.addEventListener("keydown", handleKeyDown);
@@ -88,10 +95,10 @@ export default function Layout({ children }: { children: ReactNode }) {
           <div className="header-actions" ref={syncMenuRef}>
             <div className="sync-dropdown">
               <button
+                ref={syncToggleBtnRef}
                 type="button"
                 className="btn-secondary"
                 aria-expanded={syncInfoOpen}
-                aria-haspopup="true"
                 aria-controls="sync-info-panel"
                 onClick={() => setSyncInfoOpen(v => !v)}
               >
@@ -100,7 +107,7 @@ export default function Layout({ children }: { children: ReactNode }) {
               {syncInfoOpen && (
                 <div id="sync-info-panel" className="sync-dropdown-content open" role="region" aria-label="同步说明">
                   <p className="sync-info-text">
-                    当前内容由 Apify 定时任务自动同步，如需立即运行请前往 Apify 控制台。
+                    当前部署默认由本地同步脚本更新，Apify 云端任务需单独启用；已启用时可前往 Apify 控制台手动运行。
                   </p>
                   <Link
                     to="/settings"

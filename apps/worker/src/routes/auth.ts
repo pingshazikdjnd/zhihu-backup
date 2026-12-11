@@ -1,7 +1,12 @@
 import { Hono } from "hono";
 import { db } from "../db.js";
 import { withKeyLock } from "../services/lock.js";
-import { isPrivateOrLoopbackHost, validateOutboundUrl } from "../utils/ssrf.js";
+import {
+  isAlwaysBlockedHost,
+  isPrivateOrLoopbackHost,
+  normalizeHostForSsrf,
+  validateOutboundUrl
+} from "../utils/ssrf.js";
 import type { Bindings } from "../types.js";
 
 export { isPrivateOrLoopbackHost, validateOutboundUrl };
@@ -1596,12 +1601,40 @@ authRoutes.post("/settings", async c => {
   if (typeof body.fallbackAiBaseUrl === "string") {
     const trimmedBaseUrl = body.fallbackAiBaseUrl.trim();
     if (trimmedBaseUrl) {
+      let parsedUrl: URL | null = null;
+      try {
+        parsedUrl = new URL(trimmedBaseUrl);
+      } catch {
+        parsedUrl = null;
+      }
+      const host = parsedUrl ? normalizeHostForSsrf(parsedUrl.hostname) : "";
+      const isHardBlocked =
+        !parsedUrl ||
+        (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") ||
+        Boolean(parsedUrl.username || parsedUrl.password) ||
+        !host ||
+        isAlwaysBlockedHost(host);
+
       const urlError = validateOutboundUrl(trimmedBaseUrl, {
         allowLocalLoopback: isLocalDevRequest(c),
         allowHttpPublic: false
       });
       if (urlError) {
-        return c.json({ error: urlError }, 400);
+        if (isHardBlocked) {
+          return c.json({ error: urlError }, 400);
+        }
+        // 老配置里可能存有历史回环或 HTTP 地址；若本次请求未修改该字段（例如旧前端全量携带保存其他设置），
+        // 则放行无关设置保存（运行时 resolveFallbackEndpoint 仍按当前环境做 SSRF 拦截）
+        const currentCfg = await getSyncConfig(c.env.BUCKET);
+        const existingBaseUrl = String(currentCfg.fallbackAiBaseUrl || "").trim();
+        const normalizedIncoming = normalizeFallbackBaseUrl(trimmedBaseUrl, "");
+        const unchangedLegacy =
+          existingBaseUrl !== "" &&
+          (trimmedBaseUrl === existingBaseUrl ||
+            (normalizedIncoming !== "" && normalizedIncoming === existingBaseUrl));
+        if (!unchangedLegacy) {
+          return c.json({ error: urlError }, 400);
+        }
       }
     }
   }

@@ -12,15 +12,19 @@ export default function CollectionsPage() {
   const [collections, setCollections] = useState<any[]>(allCollectionsStore.collections);
   const [collectionsLoading, setCollectionsLoading] = useState(!allCollectionsStore.collectionsLoaded && allCollectionsStore.collections.length === 0);
   const [items, setItems] = useState<any[]>(allCollectionsStore.items);
+  const [itemsLoaded, setItemsLoaded] = useState(allCollectionsStore.itemsLoaded);
   const [itemsPage, setItemsPage] = useState(allCollectionsStore.itemsPage);
   const [hasMoreItems, setHasMoreItems] = useState(allCollectionsStore.hasMoreItems);
   const [sortBy, setSortBy] = useState<"time" | "vote">(allCollectionsStore.sortBy);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(
+    allCollectionsStore.activeTab === "items" && !allCollectionsStore.itemsLoaded && allCollectionsStore.items.length === 0
+  );
   const [error, setError] = useState("");
   const observer = useRef<IntersectionObserver | null>(null);
   // 切换排序会让在途的旧排序分页请求过期，回包后不得再写入列表
   const itemsSeqRef = useRef(0);
   const inFlightRef = useRef<string | null>(null);
+  const failedItemsPageRef = useRef<number>(1);
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -106,14 +110,19 @@ export default function CollectionsPage() {
       allCollectionsStore.itemsLoaded = true;
       allCollectionsStore.itemsFetchedAt = Date.now();
       allCollectionsStore.fetchedAt = allCollectionsStore.itemsFetchedAt;
+      failedItemsPageRef.current = 1;
 
       setItems(prev => {
         if (!aliveRef.current || seq !== itemsSeqRef.current) return prev;
         return page === 1 ? res.data : [...prev, ...res.data];
       });
+      setItemsLoaded(true);
       setItemsPage(page);
     } catch (e: any) {
-      if (aliveRef.current && seq === itemsSeqRef.current) setError(e?.message || "收藏条目加载失败");
+      if (aliveRef.current && seq === itemsSeqRef.current) {
+        failedItemsPageRef.current = page;
+        setError(e?.message || "收藏条目加载失败");
+      }
     } finally {
       if (aliveRef.current && seq === itemsSeqRef.current) {
         inFlightRef.current = null;
@@ -150,7 +159,7 @@ export default function CollectionsPage() {
   };
 
   useEffect(() => {
-    if (activeTab === "items" && (items.length === 0 || !isStoreFresh(allCollectionsStore.itemsFetchedAt))) {
+    if (activeTab === "items" && (!allCollectionsStore.itemsLoaded || !isStoreFresh(allCollectionsStore.itemsFetchedAt))) {
       fetchItems(1, sortBy);
     }
   }, [activeTab]);
@@ -194,7 +203,7 @@ export default function CollectionsPage() {
               if (activeTab === "collections") {
                 loadCollections();
               } else {
-                fetchItems(items.length === 0 ? 1 : itemsPage + 1);
+                fetchItems(failedItemsPageRef.current, sortBy);
               }
             }}
           >
@@ -306,7 +315,7 @@ export default function CollectionsPage() {
         })}
 
         {activeTab === "items" && isLoading && <p className="loading-state">加载中...</p>}
-        {activeTab === "items" && !isLoading && !error && items.length === 0 && <p className="empty-state">这里空空如也~</p>}
+        {activeTab === "items" && !isLoading && !error && itemsLoaded && items.length === 0 && <p className="empty-state">这里空空如也~</p>}
         {activeTab === "collections" && collectionsLoading && <p className="loading-state">加载中...</p>}
         {activeTab === "collections" && !collectionsLoading && !error && collections.length === 0 && <p className="empty-state">还没有追踪任何收藏夹</p>}
       </div>

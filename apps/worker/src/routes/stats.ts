@@ -41,7 +41,7 @@ statsRoutes.get("/", async c => {
   if (owner) {
     try {
       const myRow = await db.prepare(
-        `SELECT count(*) as c FROM contents WHERE (author_name = ? OR author_url_token = ?) AND is_deleted = 0`
+        `SELECT count(*) as c FROM contents WHERE (author_name = ? OR author_url_token = ?) AND source_type = 'answer' AND is_deleted = 0`
       ).get<{ c: number }>(owner, owner);
       myAnswersCount = myRow?.c ?? 0;
     } catch {

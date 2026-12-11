@@ -119,7 +119,10 @@ function FollowingHome() {
   );
 
   useEffect(() => () => {
-    if (userSearchTimerRef.current) clearTimeout(userSearchTimerRef.current);
+    if (userSearchTimerRef.current) {
+      clearTimeout(userSearchTimerRef.current);
+      userSearchTimerRef.current = null;
+    }
   }, []);
 
   useEffect(() => {
@@ -294,13 +297,11 @@ function FollowingHome() {
   const handleReassessAi = async (e: React.MouseEvent, pk: string) => {
     e.preventDefault();
     e.stopPropagation();
-    const nextAi = { ...aiResults };
-    delete nextAi[pk];
-    recommendStore.aiCache = nextAi;
-    setAiResults(nextAi);
+    const aiResultsForRetry = { ...aiResults };
+    delete aiResultsForRetry[pk];
     await assessContentRisk({
       pk,
-      aiResults: nextAi,
+      aiResults: aiResultsForRetry,
       aiLoadingSetRef,
       setAiLoadingPks,
       setAiResults,
@@ -363,6 +364,10 @@ function FollowingHome() {
                 value={modeFilter}
                 onChange={e => {
                   const v = e.target.value as "" | "full" | "backed";
+                  if (userSearchTimerRef.current) {
+                    clearTimeout(userSearchTimerRef.current);
+                    userSearchTimerRef.current = null;
+                  }
                   setModeFilter(v);
                   followingStore.userModeFilter = v;
                   loadUsers(userQ, v);
@@ -382,13 +387,15 @@ function FollowingHome() {
                   const val = e.target.value;
                   setUserQ(val);
                   followingStore.userQ = val;
-                  if (userSearchTimerRef.current) clearTimeout(userSearchTimerRef.current);
+                  if (userSearchTimerRef.current) {
+                    clearTimeout(userSearchTimerRef.current);
+                    userSearchTimerRef.current = null;
+                  }
                   if (val.trim() === "") {
-                    if (lastLoadedUsersKeyRef.current !== `\0${modeFilter}`) {
-                      loadUsers("", modeFilter);
-                    }
+                    loadUsers("", modeFilter);
                   } else {
                     userSearchTimerRef.current = setTimeout(() => {
+                      userSearchTimerRef.current = null;
                       loadUsers(val, modeFilter);
                     }, 300);
                   }

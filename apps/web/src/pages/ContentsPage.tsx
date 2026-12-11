@@ -37,6 +37,8 @@ export default function ContentsPage() {
   const activeTabRef = useRef<"answers" | "upvotes">(activeTab);
   // 记录在途的列表页 key（tab:page:sort），防止 IntersectionObserver 在 React 重渲染前重复发起同一页
   const inFlightRef = useRef<string | null>(null);
+  const failedAnswersPageRef = useRef(1);
+  const failedUpvotesPageRef = useRef(1);
 
   // 全文搜索（命中标题/问题标题/正文纯文本）
   const [keyword, setKeyword] = useState(urlQ);
@@ -137,15 +139,16 @@ export default function ContentsPage() {
 
   useEffect(() => {
     const kw = keyword.trim();
-    // 每次输入变化（含清空）都作废上一轮搜索，避免慢请求回包覆盖新关键字的结果
+    // 每次输入变化（含清空）都作废上一轮搜索并立即重置状态，避免防抖窗口内旧结果继续触发分页混拼数据
     searchSeqRef.current++;
     searchInFlightRef.current = null;
+    searchResultsRef.current = [];
+    setSearchResults(null);
+    setSearchPage(1);
+    setHasMoreSearch(false);
+    setSearchTotal(0);
     setSearchError("");
     if (!kw) {
-      searchResultsRef.current = [];
-      setSearchResults(null);
-      setSearchPage(1);
-      setHasMoreSearch(false);
       // 清空关键字会作废在途请求，它回包后不会再清搜索 loading，这里主动收尾
       setSearchLoading(false);
       return;
@@ -223,8 +226,10 @@ export default function ContentsPage() {
       });
 
       setAnswersPage(page);
+      failedAnswersPageRef.current = 1;
     } catch (e: any) {
       if (!isCurrentRequest(seq, answersReqRef, "answers")) return;
+      failedAnswersPageRef.current = page;
       setError(e?.message || "内容列表加载失败");
     } finally {
       if (isCurrentRequest(seq, answersReqRef, "answers")) {
@@ -263,8 +268,10 @@ export default function ContentsPage() {
       });
 
       setUpvotesPage(page);
+      failedUpvotesPageRef.current = 1;
     } catch (e: any) {
       if (!isCurrentRequest(seq, upvotesReqRef, "upvotes")) return;
+      failedUpvotesPageRef.current = page;
       setError(e?.message || "赞同列表加载失败");
     } finally {
       if (isCurrentRequest(seq, upvotesReqRef, "upvotes")) {
@@ -395,8 +402,8 @@ export default function ContentsPage() {
     observer.current = new IntersectionObserver(entries => {
       if (!entries[0]?.isIntersecting || listLoading || searchLoading || error || searchError) return;
       const kw = keyword.trim();
-      if (kw && searchResults !== null) {
-        if (hasMoreSearch) {
+      if (kw) {
+        if (searchResults !== null && hasMoreSearch) {
           fetchSearch(kw, searchPage + 1, sortBy);
         }
         return;
@@ -441,9 +448,9 @@ export default function ContentsPage() {
             onClick={() => {
               setError("");
               if (activeTab === "answers") {
-                fetchAnswers(answersData.length === 0 ? 1 : answersPage + 1);
+                fetchAnswers(failedAnswersPageRef.current, sortBy);
               } else {
-                fetchUpvotes(upvotesData.length === 0 ? 1 : upvotesPage + 1);
+                fetchUpvotes(failedUpvotesPageRef.current, sortBy);
               }
             }}
           >

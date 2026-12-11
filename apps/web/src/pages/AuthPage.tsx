@@ -140,6 +140,7 @@ export default function AuthPage() {
   // 用 ref 而不是 state 做闸门：8 秒轮询的闭包永远读不到最新的 state
   const cfgInitRef = useRef(false);
   const cfgDirtyRef = useRef(false);
+  const aliveRef = useRef(true);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [savingCfg, setSavingCfg] = useState(false);
   const [cfgMsg, setCfgMsg] = useState<{ section: CfgSection; type: "ok" | "err"; text: string } | null>(null);
@@ -216,17 +217,21 @@ export default function AuthPage() {
     setCfg(prev => ({ ...prev, ...patch }));
   };
 
-  useEffect(() => {
-    let alive = true;
-    load(true);
+  const loadStats = () => {
     api<SettingsStats>("/api/stats")
       .then(res => {
-        if (alive) setStats(res);
+        if (aliveRef.current) setStats(res);
       })
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    aliveRef.current = true;
+    load(true);
+    loadStats();
     const t = setInterval(() => load(false), 8000);
     return () => {
-      alive = false;
+      aliveRef.current = false;
       clearInterval(t);
       if (resetTimerRef.current) {
         clearTimeout(resetTimerRef.current);
@@ -260,6 +265,8 @@ export default function AuthPage() {
       if (res?.ok) {
         safeSetStorage("cookie_write_token", t);
         setTokenMsg({ type: "ok", text: "密码验证通过，已在本浏览器记住操作密码。" });
+        loadStats();
+        load(false);
       } else {
         setTokenMsg({ type: "err", text: "操作密码错误，请重新核对" });
       }
@@ -291,15 +298,36 @@ export default function AuthPage() {
         : fallbackKeyInput.trim()
         ? { fallbackAiApiKey: fallbackKeyInput.trim() }
         : {};
+      const payload =
+        section === "comments"
+          ? {
+              commentsMyAnswers: cfg.commentsMyAnswers,
+              commentsCollections: cfg.commentsCollections,
+              commentsUpvotes: cfg.commentsUpvotes,
+              commentsFollowing: cfg.commentsFollowing,
+              followingSensitivity: cfg.followingSensitivity
+            }
+          : section === "image"
+          ? {
+              imageQuality: cfg.imageQuality
+            }
+          : {
+              preferredAiModel: cfg.preferredAiModel,
+              fallbackAiBaseUrl: cfg.fallbackAiBaseUrl,
+              fallbackAiModel: cfg.fallbackAiModel,
+              ...keyPatch
+            };
       const res = await api<{ ok: boolean; syncConfig: SyncConfig }>("/api/auth/settings", {
         method: "POST",
         headers: buildHeaders(),
-        body: JSON.stringify({ ...cfg, ...keyPatch })
+        body: JSON.stringify(payload)
       });
       if (token.trim()) safeSetStorage("cookie_write_token", token.trim());
       if (res.syncConfig) setCfg(res.syncConfig);
-      setFallbackKeyInput("");
-      setClearFallbackKey(false);
+      if (section === "ai") {
+        setFallbackKeyInput("");
+        setClearFallbackKey(false);
+      }
       cfgDirtyRef.current = false;
       setCfgMsg({ section, type: "ok", text: "设置已保存生效！下次自动或手动同步将按新策略执行。" });
       load(false);

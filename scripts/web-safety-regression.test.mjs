@@ -865,9 +865,10 @@ test("全链路前端回归：收藏夹编码/排序闭包、内容搜索分页�
   // 4) 语义 DOM：RecommendPage 与 FollowingPage 卡片外层为 <article className="card">，无 <div role="link">
   assert.match(recommendSrc, /<article className="card" key=\{item\.pk\}>/);
   assert.match(recommendSrc, /<Link className="card-main-link"/);
-  assert.doesNotMatch(recommendSrc, /role="link"/);
+  assert.doesNotMatch(recommendSrc, /role=["']link["']/);
   assert.match(followingSrc, /<article className="card" key=\{item\.pk\}>/);
   assert.match(followingSrc, /<Link className="card-main-link"/);
+  assert.doesNotMatch(followingSrc, /role=["']link["']/);
 
   // 5) 替补 AI 失败与降级提示
   assert.match(aiAssessSrc, /AI 服务未返回有效鉴定结果/);
@@ -889,14 +890,15 @@ test("全链路前端回归：收藏夹编码/排序闭包、内容搜索分页�
 
   // 8) Layout、CSS 导航与移动端、Dashboard 空状态、Store TTL
   assert.match(layoutSrc, /aria-expanded=\{syncInfoOpen\}/);
-  assert.match(layoutSrc, /aria-haspopup="true"/);
+  assert.match(layoutSrc, /aria-controls="sync-info-panel"/);
+  assert.doesNotMatch(layoutSrc, /aria-haspopup="true"/);
   assert.match(layoutSrc, /scrollIntoView\(\{ inline: "nearest", block: "nearest" \}\)/);
   assert.doesNotMatch(cssSrc, /\.sync-dropdown:hover \.sync-dropdown-content/);
   assert.match(cssSrc, /\.zhihu-header-inner \{[\s\S]{0,120}max-width:\s*1160px/);
   assert.match(cssSrc, /\.zhihu-nav a \{[\s\S]{0,260}white-space:\s*nowrap/);
   assert.match(cssSrc, /\.timeline \.event-summary/);
   assert.match(dashboardSrc, /className="event-summary"/);
-  assert.match(dashboardSrc, /!loading && !error && changes\.length === 0/);
+  assert.match(dashboardSrc, /!changesLoading && !changesError && changes\.length === 0/);
   assert.match(storeSrc, /export const STORE_TTL_MS = 3 \* 60 \* 1000/);
   assert.match(storeSrc, /export function isStoreFresh\(/);
 });

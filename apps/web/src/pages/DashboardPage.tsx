@@ -5,29 +5,37 @@ import { formatDateTimeZh } from "../lib/format.js";
 export default function DashboardPage() {
   const [changes, setChanges] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [changesLoading, setChangesLoading] = useState(true);
+  const [changesError, setChangesError] = useState("");
+  const [statsError, setStatsError] = useState("");
 
   useEffect(() => {
     let alive = true;
-    Promise.all([
-      api<{ data: any[] }>("/api/changes?limit=20&exclude_comments=true").then(res => {
+    api<{ data: any[] }>("/api/changes?limit=20&exclude_comments=true")
+      .then(res => {
         if (alive) setChanges(res.data);
-      }),
-      api("/api/stats").then(res => {
+      })
+      .catch(e => {
+        if (alive) setChangesError(e?.message || "变更记录加载失败");
+      })
+      .finally(() => {
+        if (alive) setChangesLoading(false);
+      });
+    api("/api/stats")
+      .then(res => {
         if (alive) setStats(res);
       })
-    ]).catch(e => {
-      if (alive) setError(e?.message || "加载失败");
-    }).finally(() => {
-      if (alive) setLoading(false);
-    });
+      .catch(e => {
+        if (alive) setStatsError(e?.message || "统计数据加载失败");
+      });
     return () => { alive = false; };
   }, []);
 
+  const error = [changesError, statsError].filter(Boolean).join("；");
+
   return (
     <div>
-      {error && (
+      {(changesError || statsError) && (
         <div className="card" style={{ color: "#dc2626", fontSize: 14 }}>
           数据加载失败：{error}
           <div style={{ color: "var(--zhihu-meta)", fontSize: 12, marginTop: 6 }}>
@@ -62,17 +70,19 @@ export default function DashboardPage() {
 
       <div className="card">
         <h2 style={{ fontSize: 18, margin: "0 0 12px" }}>核心变更记录 <span style={{ fontSize: 13, color: "var(--zhihu-meta)", fontWeight: 400 }}>（不含评论）</span></h2>
-        <ul className="timeline">
-          {changes.map(item => (
-            <li key={item.id}>
-              <span className="event-pill">{item.event_type}</span>
-              <span className="event-summary">{item.summary}</span>
-              <span className="event-time">{formatDateTimeZh(item.created_at)}</span>
-            </li>
-          ))}
-          {loading && changes.length === 0 && <p className="loading-state">加载中...</p>}
-          {!loading && !error && changes.length === 0 && <p className="empty-state">暂无变更记录</p>}
-        </ul>
+        {changes.length > 0 && (
+          <ul className="timeline">
+            {changes.map(item => (
+              <li key={item.id}>
+                <span className="event-pill">{item.event_type}</span>
+                <span className="event-summary">{item.summary}</span>
+                <span className="event-time">{formatDateTimeZh(item.created_at)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {changesLoading && changes.length === 0 && <p className="loading-state">加载中...</p>}
+        {!changesLoading && !changesError && changes.length === 0 && <p className="empty-state">暂无变更记录</p>}
       </div>
     </div>
   );

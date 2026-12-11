@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { assessContentRisk } from "../lib/ai-assess.js";
 import { formatDateZh } from "../lib/format.js";
-import { recommendStore } from "../lib/store.js";
+import { isStoreFresh, recommendStore } from "../lib/store.js";
 
 const fmtNum = (n: any) => {
   const num = Number(n) || 0;
@@ -68,8 +68,8 @@ export default function RecommendPage() {
   };
 
   useEffect(() => {
-    if (items.length === 0) {
-      fetchRecommend(channel, recommendStore.seed);
+    if (items.length === 0 || !isStoreFresh(recommendStore.fetchedAt)) {
+      fetchRecommend(channel, items.length === 0 ? recommendStore.seed : Date.now());
     }
   }, []);
 
@@ -96,13 +96,11 @@ export default function RecommendPage() {
   const handleReassessAi = async (e: React.MouseEvent, pk: string) => {
     e.preventDefault();
     e.stopPropagation();
-    const nextAi = { ...aiResults };
-    delete nextAi[pk];
-    recommendStore.aiCache = nextAi;
-    setAiResults(nextAi);
+    const aiResultsForRetry = { ...aiResults };
+    delete aiResultsForRetry[pk];
     await assessContentRisk({
       pk,
-      aiResults: nextAi,
+      aiResults: aiResultsForRetry,
       aiLoadingSetRef,
       setAiLoadingPks,
       setAiResults,

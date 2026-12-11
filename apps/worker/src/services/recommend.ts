@@ -577,61 +577,98 @@ export async function getSimilarContents(pk: string) {
 
   if (!target) return { data: [] };
 
-  const titleText = String(target.question_title || target.title || "").trim();
-  // 提取 2~4 字中文核心词用于主题关联
-  const words = (titleText.match(/[\u4e00-\u9fa5]{2,4}/g) || [])
-    .filter(w => !["为什么", "如何看待", "怎么看", "有哪些", "是什么", "怎么", "是不是", "可以", "什么"].includes(w))
-    .slice(0, 3);
-
-  const likeClauses = words.map(() => `(c.title LIKE ? OR c.question_title LIKE ?)`).join(" OR ");
-  const likeArgs: string[] = [];
-  for (const w of words) {
-    likeArgs.push(`%${w}%`, `%${w}%`);
-  }
-
-  const ANON_NAMES = new Set(["匿名用户", "知乎用户", "匿名", ""]);
-  const validAuthorToken = String(target.author_url_token || "").trim();
-  const validAuthorName = !validAuthorToken && !ANON_NAMES.has(String(target.author_name || "").trim())
-    ? String(target.author_name).trim()
-    : "__none__";
-
-  const rows = await db.prepare(`
+  const MAX_SIMILAR = 6;
+  const SELECT_SIMILAR_COLS = `
     SELECT c.pk, c.source_type, c.source_id, c.title, c.question_id, c.question_title,
            c.source_url, c.author_name, c.author_url_token, c.author_avatar, c.author_headline,
            c.excerpt, c.voteup_count, MAX(c.comment_count, COALESCE(c.archived_comment_count, 0)) AS comment_count, c.comment_count AS live_comment_count, c.archived_comment_count, c.favorite_count,
            c.is_deleted, c.is_collapsed, c.is_labeled, c.label_info,
            c.updated_time, c.last_seen_at
     FROM contents c
-    WHERE c.pk != ?
-      AND (
-        (c.question_id IS NOT NULL AND c.question_id != '' AND c.question_id = ?)
-        OR (c.author_url_token IS NOT NULL AND c.author_url_token != '' AND c.author_url_token = ?)
-        OR ((c.author_url_token IS NULL OR c.author_url_token = '') AND c.author_name = ?)
-        ${likeClauses ? `OR (${likeClauses})` : ""}
-      )
-    ORDER BY
-      CASE WHEN c.question_id = ? THEN 0 WHEN c.author_url_token = ? OR c.author_name = ? THEN 1 ELSE 2 END ASC,
-      c.voteup_count DESC
-    LIMIT 6
-  `).all<any>(
-    pk,
-    target.question_id || "__none__",
-    validAuthorToken || "__none__",
-    validAuthorName,
-    ...likeArgs,
-    target.question_id || "__none__",
-    validAuthorToken || "__none__",
-    validAuthorName
-  );
+  `;
+
+  const seenPks = new Set<string>([pk]);
+  const collected: any[] = [];
+  const pushUnique = (rows: any[]) => {
+    for (const r of rows) {
+      if (!r?.pk || seenPks.has(r.pk)) continue;
+      seenPks.add(r.pk);
+      collected.push(r);
+      if (collected.length >= MAX_SIMILAR) break;
+    }
+  };
+
+  const targetQuestionId = String(target.question_id || "").trim();
+  const ANON_NAMES = new Set(["匿名用户", "知乎用户", "匿名", ""]);
+  const validAuthorToken = String(target.author_url_token || "").trim();
+  const rawAuthorName = String(target.author_name || "").trim();
+  const validAuthorName = !validAuthorToken && !ANON_NAMES.has(rawAuthorName) ? rawAuthorName : "";
+
+  // 阶段 1：同问题高赞回答（直接命中 idx_contents_question_id；凑满 6 条直接短路）
+  if (targetQuestionId) {
+    const sameQuestionRows = await db.prepare(`
+      ${SELECT_SIMILAR_COLS}
+      WHERE c.question_id = ? AND c.pk != ?
+      ORDER BY c.voteup_count DESC
+      LIMIT ?
+    `).all<any>(targetQuestionId, pk, MAX_SIMILAR);
+    pushUnique(sameQuestionRows);
+  }
+
+  // 阶段 2：同答主代表作（分别命中 idx_contents_author_token / idx_contents_author_name；满 6 条短路）
+  if (collected.length < MAX_SIMILAR && (validAuthorToken || validAuthorName)) {
+    const stage2Limit = MAX_SIMILAR + seenPks.size;
+    const sameAuthorRows = validAuthorToken
+      ? await db.prepare(`
+          ${SELECT_SIMILAR_COLS}
+          WHERE c.author_url_token = ? AND c.pk != ?
+          ORDER BY c.voteup_count DESC
+          LIMIT ?
+        `).all<any>(validAuthorToken, pk, stage2Limit)
+      : await db.prepare(`
+          ${SELECT_SIMILAR_COLS}
+          WHERE c.author_name = ? AND (c.author_url_token IS NULL OR c.author_url_token = '') AND c.pk != ?
+          ORDER BY c.voteup_count DESC
+          LIMIT ?
+        `).all<any>(validAuthorName, pk, stage2Limit);
+    pushUnique(sameAuthorRows);
+  }
+
+  // 阶段 3：标题核心词 LIKE 兜底（仅在前两阶段未满 6 条时触发）
+  if (collected.length < MAX_SIMILAR) {
+    const titleText = String(target.question_title || target.title || "").trim();
+    // 提取 2~4 字中文核心词用于主题关联
+    const words = (titleText.match(/[\u4e00-\u9fa5]{2,4}/g) || [])
+      .filter(w => !["为什么", "如何看待", "怎么看", "有哪些", "是什么", "怎么", "是不是", "可以", "什么"].includes(w))
+      .slice(0, 3);
+
+    if (words.length > 0) {
+      const likeClauses = words.map(() => `(c.title LIKE ? OR c.question_title LIKE ?)`).join(" OR ");
+      const likeArgs: string[] = [];
+      for (const w of words) {
+        likeArgs.push(`%${w}%`, `%${w}%`);
+      }
+      const stage3Limit = MAX_SIMILAR + seenPks.size;
+      const likeRows = await db.prepare(`
+        ${SELECT_SIMILAR_COLS}
+        WHERE c.pk != ?
+          AND (${likeClauses})
+        ORDER BY c.voteup_count DESC
+        LIMIT ?
+      `).all<any>(pk, ...likeArgs, stage3Limit);
+      pushUnique(likeRows);
+    }
+  }
 
   return {
-    data: rows.map(r => ({
+    data: collected.map(r => ({
       ...r,
       ...evaluateContentRisk(r),
       relation_type:
         r.question_id && r.question_id === target.question_id
           ? "同问题回答"
-          : r.author_name && r.author_name === target.author_name
+          : (validAuthorToken && r.author_url_token === validAuthorToken) ||
+            (r.author_name && r.author_name === target.author_name)
           ? `同答主 (${r.author_name})`
           : "相似主题"
     }))
