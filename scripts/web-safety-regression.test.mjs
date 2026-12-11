@@ -245,6 +245,54 @@ test("ContentsPage：IntersectionObserver 用 inFlight 防同页重复请求，�
   assert.match(contentsSrc, /if \(!node\) \{[\s\S]{0,120}observer\.current\?\.disconnect\(\)/);
 });
 
+test("ContentsPage：统一搜索态、防抖托管、排序清空与跨模式守卫隔离", () => {
+  // 1) 统一 inSearch 驱动 currentItems、loadingVisible、空态及普通列表错误横幅隔离
+  assert.match(contentsSrc, /const inSearch = keyword\.trim\(\) !== "" \|\| searchResults !== null;/);
+  assert.match(
+    contentsSrc,
+    /const currentItems = inSearch \? \(searchResults \?\? \[\]\) : \(activeTab === "answers" \? answersData : upvotesData\);/
+  );
+  assert.match(contentsSrc, /const loadingVisible = inSearch \? searchLoading : listLoading;/);
+  assert.match(contentsSrc, /\{!inSearch && error && \(/);
+  assert.match(
+    contentsSrc,
+    /\{inSearch[\s\S]{0,120}!loadingVisible && !searchError && searchResults !== null && searchResults\.length === 0[\s\S]{0,160}: !loadingVisible && !error && sortedItems\.length === 0/
+  );
+
+  // 2) 初始加载 useEffect([activeTab]) 跳过非空 keyword
+  assert.match(
+    contentsSrc,
+    /useEffect\(\(\) => \{\s*if \(keyword\.trim\(\)\) return;\s*if \(inFlightRef\.current\) return;[\s\S]{0,160}\}, \[activeTab\]\);/
+  );
+
+  // 3) searchTimerRef / clearSearchTimer 托管防抖清理
+  assert.match(contentsSrc, /const searchTimerRef = useRef<ReturnType<typeof setTimeout> \| null>\(null\);/);
+  assert.match(contentsSrc, /const clearSearchTimer = useCallback\(\(\) => \{[\s\S]{0,160}clearTimeout\(searchTimerRef\.current\)/);
+  assert.match(contentsSrc, /const fetchSearch = useCallback\(async[\s\S]{0,120}clearSearchTimer\(\);/);
+  assert.match(contentsSrc, /const handleTabChange =[\s\S]{0,120}if \(inSearch\) \{\s*clearSearchTimer\(\);/);
+  assert.match(contentsSrc, /searchTimerRef\.current = setTimeout\(\(\) => \{\s*searchTimerRef\.current = null;\s*fetchSearch\(kw, 1, sortByRef\.current\);\s*\}, 300\);\s*return clearSearchTimer;/);
+  assert.match(contentsSrc, /useEffect\(\(\) => \(\) => \{\s*clearSearchTimer\(\);\s*searchSeqRef\.current\+\+;\s*\}, \[clearSearchTimer\]\);/);
+
+  // 4) lastElementRef 按搜索态/列表态隔离 loading 与 error 守卫
+  assert.match(contentsSrc, /const activeKw = keyword\.trim\(\);/);
+  assert.match(
+    contentsSrc,
+    /const blocked = activeKw \? \(searchLoading \|\| Boolean\(searchError\)\) : \(listLoading \|\| Boolean\(error\)\);/
+  );
+  assert.match(contentsSrc, /if \(blocked\) return;/);
+  assert.match(contentsSrc, /if \(!entries\[0\]\?\.isIntersecting \|\| blocked\) return;/);
+
+  // 5) handleSortChange 搜索分支同步清空 searchResults 与 searchTotal，第 1 页失败同步复位页码与总数
+  assert.match(
+    contentsSrc,
+    /if \(kw\) \{[\s\S]{0,160}setSearchResults\(null\);[\s\S]{0,100}setSearchTotal\(0\);[\s\S]{0,60}fetchSearch\(kw, 1, nextSort\);/
+  );
+  assert.match(
+    contentsSrc,
+    /if \(page === 1\) \{[\s\S]{0,120}setSearchResults\(null\);[\s\S]{0,80}setSearchPage\(1\);[\s\S]{0,80}setSearchTotal\(0\);/
+  );
+});
+
 // ---------------------------------------------------------------------------
 // QuestionsPage：列表序号 / 卸载守卫
 // ---------------------------------------------------------------------------

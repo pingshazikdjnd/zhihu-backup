@@ -52,8 +52,17 @@ export default function ContentsPage() {
   const searchInFlightRef = useRef<string | null>(null);
   const searchResultsRef = useRef<any[]>([]);
   const failedSearchPageRef = useRef(1);
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sortByRef = useRef<"time" | "vote">(sortBy);
   sortByRef.current = sortBy;
+  const inSearch = keyword.trim() !== "" || searchResults !== null;
+
+  const clearSearchTimer = useCallback(() => {
+    if (searchTimerRef.current !== null) {
+      clearTimeout(searchTimerRef.current);
+      searchTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => () => {
     answersReqRef.current++;
@@ -61,8 +70,9 @@ export default function ContentsPage() {
   }, []);
 
   useEffect(() => () => {
+    clearSearchTimer();
     searchSeqRef.current++;
-  }, []);
+  }, [clearSearchTimer]);
 
   // 顶部搜索框提交 / 浏览器前进后退导致 ?q= 变化时，同步到页内 keyword 触发搜索。
   // 本页自己回写的 URL 直接跳过，避免与输入框状态互相覆盖
@@ -87,6 +97,7 @@ export default function ContentsPage() {
   }, [searchParams, setSearchParams]);
 
   const fetchSearch = useCallback(async (kw: string, page: number, sort: "time" | "vote" = sortByRef.current) => {
+    clearSearchTimer();
     const trimmed = kw.trim();
     if (!trimmed) return;
     const reqKey = `search:${trimmed}:${page}:${sort}`;
@@ -128,7 +139,9 @@ export default function ContentsPage() {
         if (page === 1) {
           searchResultsRef.current = [];
           setSearchResults(null);
+          setSearchPage(1);
           setHasMoreSearch(false);
+          setSearchTotal(0);
         }
       }
     } finally {
@@ -138,9 +151,10 @@ export default function ContentsPage() {
       }
       if (seq === searchSeqRef.current) setSearchLoading(false);
     }
-  }, []);
+  }, [clearSearchTimer]);
 
   useEffect(() => {
+    clearSearchTimer();
     const kw = keyword.trim();
     // 每次输入变化（含清空）都作废上一轮搜索并立即重置状态，避免防抖窗口内旧结果继续触发分页混拼数据
     searchSeqRef.current++;
@@ -165,11 +179,12 @@ export default function ContentsPage() {
       }
       return;
     }
-    const timer = setTimeout(() => {
+    searchTimerRef.current = setTimeout(() => {
+      searchTimerRef.current = null;
       fetchSearch(kw, 1, sortByRef.current);
     }, 300);
-    return () => clearTimeout(timer);
-  }, [keyword, fetchSearch]);
+    return clearSearchTimer;
+  }, [keyword, fetchSearch, clearSearchTimer]);
 
   // Scroll position save and restore
   useEffect(() => {
@@ -300,8 +315,8 @@ export default function ContentsPage() {
   // 切 tab 时作废旧 tab 在途请求，并复位列表 loading，避免旧请求的 finally 永远清不到新 tab；
   // 若当前处于搜索态，点击任一 Tab（包括当前已激活的 Tab）都立即清空搜索并回到正常 Tab 列表视图
   const handleTabChange = (nextTab: "answers" | "upvotes") => {
-    const inSearch = keyword.trim() !== "" || searchResults !== null;
     if (inSearch) {
+      clearSearchTimer();
       searchSeqRef.current++;
       searchInFlightRef.current = null;
       searchResultsRef.current = [];
@@ -361,8 +376,10 @@ export default function ContentsPage() {
     if (kw) {
       searchResultsRef.current = [];
       failedSearchPageRef.current = 1;
+      setSearchResults(null);
       setSearchPage(1);
       setHasMoreSearch(false);
+      setSearchTotal(0);
       fetchSearch(kw, 1, nextSort);
       return;
     }
@@ -391,6 +408,7 @@ export default function ContentsPage() {
 
   // Initial load（只在切 tab 时触发；搜索输入变化不会误触列表请求）
   useEffect(() => {
+    if (keyword.trim()) return;
     if (inFlightRef.current) return;
     if (activeTab === "answers" && answersData.length === 0) fetchAnswers(1);
     if (activeTab === "upvotes" && upvotesData.length === 0) fetchUpvotes(1);
@@ -415,15 +433,16 @@ export default function ContentsPage() {
       return;
     }
     // 上一次请求失败时不能再挂 observer：否则哨兵元素持续可见，
-    // 失败 -> 重挂 -> 再失败，形成无限请求风暴
-    if (listLoading || searchLoading || error || searchError) return;
+    // 失败 -> 重挂 -> 再失败，形成无限请求风暴；同时按搜索态/列表态隔离守卫
+    const activeKw = keyword.trim();
+    const blocked = activeKw ? (searchLoading || Boolean(searchError)) : (listLoading || Boolean(error));
+    if (blocked) return;
     if (observer.current) observer.current.disconnect();
     observer.current = new IntersectionObserver(entries => {
-      if (!entries[0]?.isIntersecting || listLoading || searchLoading || error || searchError) return;
-      const kw = keyword.trim();
-      if (kw) {
+      if (!entries[0]?.isIntersecting || blocked) return;
+      if (activeKw) {
         if (searchResults !== null && hasMoreSearch) {
-          fetchSearch(kw, searchPage + 1, sortBy);
+          fetchSearch(activeKw, searchPage + 1, sortBy);
         }
         return;
       }
@@ -444,9 +463,9 @@ export default function ContentsPage() {
     if (node) observer.current.observe(node);
   }, [listLoading, searchLoading, error, searchError, keyword, searchResults, hasMoreSearch, searchPage, hasMoreAnswers, hasMoreUpvotes, activeTab, answersPage, upvotesPage, sortBy, fetchSearch]);
 
-  const currentItems = searchResults !== null ? searchResults : (activeTab === "answers" ? answersData : upvotesData);
+  const currentItems = inSearch ? (searchResults ?? []) : (activeTab === "answers" ? answersData : upvotesData);
   const sortedItems = currentItems;
-  const loadingVisible = searchResults !== null ? searchLoading : listLoading;
+  const loadingVisible = inSearch ? searchLoading : listLoading;
 
   const parseDateStr = (val: any) => formatDateZh(val);
 
@@ -458,7 +477,7 @@ export default function ContentsPage() {
 
   return (
     <div>
-      {error && (
+      {!inSearch && error && (
         <div className="card" style={{ color: "#dc2626", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <span>{error}</span>
           <button
@@ -577,11 +596,13 @@ export default function ContentsPage() {
             </button>
           </div>
         )}
-        {!loadingVisible && sortedItems.length === 0 && !searchError && (
-          <p className="empty-state">
-            {searchResults !== null ? `没有找到匹配「${keyword}」的内容` : "这里空空如也~"}
-          </p>
-        )}
+        {inSearch
+          ? !loadingVisible && !searchError && searchResults !== null && searchResults.length === 0 && (
+              <p className="empty-state">没有找到匹配「{keyword}」的内容</p>
+            )
+          : !loadingVisible && !error && sortedItems.length === 0 && (
+              <p className="empty-state">这里空空如也~</p>
+            )}
       </div>
     </div>
   );
