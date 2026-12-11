@@ -1652,7 +1652,7 @@ export async function listRootCommentsPage(
     }
     if (
       windowEnd < MAX_MULTI_SOURCE_MERGE_ROWS &&
-      (sortedRemote.length > remainingSlots || (finalRows.length >= limit && anyRemoteFailed))
+      (sortedRemote.length > remainingSlots || anyRemoteFailed)
     ) {
       hasMore = true;
     }

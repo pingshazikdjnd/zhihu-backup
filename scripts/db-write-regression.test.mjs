@@ -10353,6 +10353,13 @@ test("[PR-REVIEW-24] 越界 offset (> MAX_ROOT_COMMENT_OFFSET) 直接短路空�
     );
     assert.equal(res.data.length, 20);
     assert.equal(res.hasMore, true, "主库恰好满页且外部探测抛错时必须保守保留 hasMore=true");
+
+    // 3) 主库未满页（20 < limit=25）且外部探测抛错：同样保守保留 hasMore=true，避免隐藏外部库根评论
+    const underfilled = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 25, offset: 0 }, bucket)
+    );
+    assert.equal(underfilled.data.length, 20);
+    assert.equal(underfilled.hasMore, true, "主库未满页且外部探测抛错时也必须保守保留 hasMore=true");
   } finally {
     globalThis.fetch = originalFetch;
     auth.invalidateExternalTargetsCache();

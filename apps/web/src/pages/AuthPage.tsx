@@ -254,6 +254,8 @@ export default function AuthPage() {
           setTokenMsg({ type: "ok", text: "密码验证通过，已在本浏览器记住操作密码。" });
           loadStats();
           load(false);
+        } else {
+          setTokenMsg({ type: "err", text: "验证期间密码输入已变更，请重新验证当前输入。" });
         }
       } else {
         setTokenMsg({ type: "err", text: "操作密码错误，请重新核对" });
