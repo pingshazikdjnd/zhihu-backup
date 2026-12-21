@@ -11788,6 +11788,66 @@ test("[AUDIT-R1-PR9-R2-1] SQL offload content_blob_versions 保留旧版本且�
       await auth.putOffloadedContentHtml(legacyTarget, "answer:legacy-only", "H_L2", "<p>upgraded v2</p>");
       assert.equal(await auth.readOffloadedContentHtml(legacyTarget, "answer:legacy-only", "H_L2"), "<p>upgraded v2</p>");
       assert.equal(versionedProbeCount, 2);
+
+      // 4) 并发竞态保护：旧探测在建表前发起、在建表后才返回 no such table，不得重新污染 negative cache
+      const raceDb = new Database(":memory:");
+      raceDb.exec(`CREATE TABLE content_blobs (pk TEXT PRIMARY KEY, content_hash TEXT NOT NULL, content_html TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+      raceDb.prepare(`INSERT INTO content_blobs (pk, content_hash, content_html, updated_at) VALUES (?, ?, ?, ?)`).run(
+        "answer:race", "H_RACE_OLD", "<p>race old</p>", NOW_ISO
+      );
+      const raceTarget = { ...target, id: "turso-race-only", endpointUrl: "https://race-only.turso.io" };
+      let probeStartedResolve;
+      const probeStarted = new Promise(resolve => { probeStartedResolve = resolve; });
+      let releaseStaleProbe;
+      const staleProbeGate = new Promise(resolve => { releaseStaleProbe = resolve; });
+      let interceptedFirstMissingProbe = false;
+      const racePrevFetch = globalThis.fetch;
+      globalThis.fetch = async (_u, init = {}) => {
+        const body = JSON.parse(String(init.body || "{}"));
+        const results = [];
+        for (const req of body.requests || []) {
+          if (req.type === "close") {
+            results.push({ type: "ok", response: { type: "close" } });
+            continue;
+          }
+          const sql = req.stmt.sql;
+          const args = (req.stmt.args || []).map(a => (a.type === "null" ? null : a.type === "integer" ? Number(a.value) : a.value));
+          if (!interceptedFirstMissingProbe && /content_blob_versions/i.test(sql) && /^\s*SELECT\b/i.test(sql)) {
+            interceptedFirstMissingProbe = true;
+            probeStartedResolve();
+            await staleProbeGate;
+            results.push({ type: "error", error: { message: "no such table: content_blob_versions" } });
+            continue;
+          }
+          try {
+            if (/^\s*SELECT\b/i.test(sql)) {
+              const rows = raceDb.prepare(sql).all(...args);
+              const cols = rows.length ? Object.keys(rows[0]).map(name => ({ name })) : [];
+              const encodedRows = rows.map(r => cols.map(c => (r[c.name] == null ? { type: "null" } : { type: "text", value: String(r[c.name]) })));
+              results.push({ type: "ok", response: { type: "execute", result: { cols, rows: encodedRows } } });
+            } else {
+              raceDb.prepare(sql).run(...args);
+              results.push({ type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } });
+            }
+          } catch (err) {
+            results.push({ type: "error", error: { message: err.message } });
+          }
+        }
+        return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+      };
+      try {
+        const staleReadPromise = auth.readOffloadedContentHtml(raceTarget, "answer:race", "H_RACE_OLD");
+        await probeStarted;
+        await auth.ensureRemoteCommentSchema(raceTarget);
+        await auth.putOffloadedContentHtml(raceTarget, "answer:race", "H_RACE_NEW", "<p>race v2</p>");
+        releaseStaleProbe();
+        assert.equal(await staleReadPromise, "<p>race old</p>");
+        assert.equal(await auth.hasOffloadedContentHtml(raceTarget, "answer:race", "H_RACE_NEW"), true);
+        assert.equal(await auth.readOffloadedContentHtml(raceTarget, "answer:race", "H_RACE_NEW"), "<p>race v2</p>");
+      } finally {
+        globalThis.fetch = racePrevFetch;
+        raceDb.close();
+      }
     } finally {
       globalThis.fetch = prevFetch;
       legacyOnlyDb.close();

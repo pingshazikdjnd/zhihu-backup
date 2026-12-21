@@ -813,6 +813,7 @@ const REMOTE_SCHEMA_STATEMENTS: string[] = [
 ];
 
 const missingVersionedContentTableTargets = new Set<string>();
+let remoteSchemaCacheGeneration = 0;
 
 function remoteSchemaCacheKey(target: ExternalStorageTarget): string {
   return `${target.id}|${target.provider}|${target.endpointUrl}|${target.databaseId ?? ""}`;
@@ -820,6 +821,12 @@ function remoteSchemaCacheKey(target: ExternalStorageTarget): string {
 
 function isNoSuchTableError(err: unknown): boolean {
   return /no such table/i.test(err instanceof Error ? err.message : String(err ?? ""));
+}
+
+function markVersionedContentTableMissing(schemaKey: string, capturedGeneration: number): void {
+  if (capturedGeneration === remoteSchemaCacheGeneration && !initializedSchemaTargets.has(schemaKey)) {
+    missingVersionedContentTableTargets.add(schemaKey);
+  }
 }
 
 /**
@@ -837,12 +844,14 @@ export async function ensureRemoteCommentSchema(target: ExternalStorageTarget): 
   );
   initializedSchemaTargets.add(key);
   missingVersionedContentTableTargets.delete(key);
+  remoteSchemaCacheGeneration += 1;
 }
 
 /** 测试/配置切换用：清空「已建表」缓存 */
 export function resetRemoteSchemaCache(): void {
   initializedSchemaTargets.clear();
   missingVersionedContentTableTargets.clear();
+  remoteSchemaCacheGeneration += 1;
 }
 
 // 主 D1 评论行数：overflow 水位判断用。每条 /ingest 都 COUNT(*) 太贵，缓存 5 分钟。
@@ -966,6 +975,7 @@ export async function hasOffloadedContentHtml(
   }
   const schemaKey = remoteSchemaCacheKey(target);
   if (!missingVersionedContentTableTargets.has(schemaKey)) {
+    const schemaGen = remoteSchemaCacheGeneration;
     try {
       const versioned = await executeRemoteSql(
         target,
@@ -975,7 +985,7 @@ export async function hasOffloadedContentHtml(
       if (versioned.rows.length > 0) return true;
     } catch (err) {
       if (isNoSuchTableError(err)) {
-        missingVersionedContentTableTargets.add(schemaKey);
+        markVersionedContentTableMissing(schemaKey, schemaGen);
       }
       // 新表尚未初始化时继续回退检查旧表
     }
@@ -1020,6 +1030,8 @@ export async function putOffloadedContentHtml(
     `INSERT OR REPLACE INTO content_blob_versions (pk, content_hash, content_html, updated_at) VALUES (?, ?, ?, ?)`,
     [pk, hash, html, new Date().toISOString()]
   );
+  missingVersionedContentTableTargets.delete(remoteSchemaCacheKey(target));
+  remoteSchemaCacheGeneration += 1;
 }
 
 /** 正文 HTML 从外部库读回；未命中返回 null（调用方继续回落 md/ 或空正文） */
@@ -1049,6 +1061,7 @@ export async function readOffloadedContentHtml(
   const schemaKey = remoteSchemaCacheKey(target);
   if (hash) {
     if (!missingVersionedContentTableTargets.has(schemaKey)) {
+      const schemaGen = remoteSchemaCacheGeneration;
       try {
         const versioned = await executeRemoteSql(
           target,
@@ -1059,7 +1072,7 @@ export async function readOffloadedContentHtml(
         if (typeof html === "string" && html) return html;
       } catch (err) {
         if (isNoSuchTableError(err)) {
-          missingVersionedContentTableTargets.add(schemaKey);
+          markVersionedContentTableMissing(schemaKey, schemaGen);
         }
         // 旧库无 content_blob_versions 时安全回退旧表
       }
@@ -1077,6 +1090,7 @@ export async function readOffloadedContentHtml(
     }
   }
   if (!missingVersionedContentTableTargets.has(schemaKey)) {
+    const schemaGen = remoteSchemaCacheGeneration;
     try {
       const versioned = await executeRemoteSql(
         target,
@@ -1087,7 +1101,7 @@ export async function readOffloadedContentHtml(
       if (typeof html === "string" && html) return html;
     } catch (err) {
       if (isNoSuchTableError(err)) {
-        missingVersionedContentTableTargets.add(schemaKey);
+        markVersionedContentTableMissing(schemaKey, schemaGen);
       }
       // 旧库无 content_blob_versions 时安全回退旧表
     }
