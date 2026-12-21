@@ -2289,15 +2289,9 @@ test("offload：getChildComments 优先外部库、empty complete 不复活旧�
     updatedAt: NOW_ISO
   };
 
-  // 主 R2 放一个启用 offload 前残留的旧快照；主 D1 也残留旧扁平子行
   const r2Store = new Map([
-    [auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([targetConfig])],
-    ["childcomments/r1.json", JSON.stringify({ children: [{ id: "stale_r2", content: "stale r2" }], complete: true })]
+    [auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([targetConfig])]
   ]);
-  sqlite.prepare(`
-    INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted)
-    VALUES ('stale_d1_child', ?, 'r1', 'Old', 'stale d1', 0, 'h', ?, ?, 0)
-  `).run(CONTENT_PK, NOW_ISO, NOW_ISO);
 
   const bucket = {
     async get(key) {
@@ -2366,7 +2360,12 @@ test("offload：getChildComments 优先外部库、empty complete 不复活旧�
       }, { DB: d1, BUCKET: bucket })
     );
 
-    // 人为在外部库残留一条旧扁平子行，然后提交完整空快照
+    // 外部库已建立 complete=1 归档后，主 R2 / 主 D1 / 外部库残留旧扁平子行均不得污染已收敛归档
+    r2Store.set("childcomments/r1.json", JSON.stringify({ children: [{ id: "stale_r2", content: "stale r2" }], complete: true }));
+    sqlite.prepare(`
+      INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted)
+      VALUES ('stale_d1_child', ?, 'r1', 'Old', 'stale d1', 0, 'h', ?, ?, 0)
+    `).run(CONTENT_PK, NOW_ISO, NOW_ISO);
     remoteSqlite.prepare(`
       INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted)
       VALUES ('stale_remote_child', ?, 'r1', 'Old', 'stale remote', 0, 'h', ?, ?, 0)
@@ -2786,12 +2785,12 @@ test("offload：listRootComments 混合分页跨页去重、getChildComments 不
       "不完整空 blob 不得屏蔽外部库既有扁平子评论"
     );
 
-    // 验证 listRootComments 混合分页（limit=2: page1=[A,B], page2=[Z,C], page3=[D]）不重复不跳过
+    // 验证 listRootComments 混合分页按全局热度排序（limit=2: page1=[A:100,B:50], page2=[C:30,Z:10], page3=[D:5]）不重复不跳过
     const p1 = await runWithDb(d1, () => commentsModule.listRootComments(d1, CONTENT_PK, { limit: 2, offset: 0 }, bucket));
     const p2 = await runWithDb(d1, () => commentsModule.listRootComments(d1, CONTENT_PK, { limit: 2, offset: 2 }, bucket));
     const p3 = await runWithDb(d1, () => commentsModule.listRootComments(d1, CONTENT_PK, { limit: 2, offset: 4 }, bucket));
     assert.deepEqual(p1.map(r => r.id), ["root_A", "root_B"]);
-    assert.deepEqual(p2.map(r => r.id), ["root_Z", "root_C"]);
+    assert.deepEqual(p2.map(r => r.id), ["root_C", "root_Z"]);
     assert.deepEqual(p3.map(r => r.id), ["root_D"]);
   } finally {
     globalThis.fetch = originalFetch;
@@ -4349,18 +4348,18 @@ test("[P1-5] D1 读取 write_token 异常时必须 fail-closed：recommend /ai-a
   assert.equal(res503.body.error, "Auth storage unavailable");
   assert.equal(aiCalls, 0);
 
-  // 2) 有 env 兜底密钥且 D1 抛错：必须返回 401，绝不放行
+  // 2) 有 COOKIE_WRITE_TOKEN 但 D1 抛错：必须 fail-closed 返回 503（不回退旧 env 口令），且绝不调 AI
   const envWithToken = {
     ...envNoSecret,
     COOKIE_WRITE_TOKEN: "fallback-token"
   };
-  const res401 = await runWithDb(brokenD1, () =>
+  const res503WithEnvToken = await runWithDb(brokenD1, () =>
     recommend.recommendRoutes.__call("POST", "/ai-assess", {
       headers: { origin: "https://zhihu-backup.pages.dev" },
       body: { pk: "answer:1" }
     }, envWithToken)
   );
-  assert.equal(res401.status, 401);
+  assert.equal(res503WithEnvToken.status, 503);
   assert.equal(aiCalls, 0);
 
   // 3) auth.ts getActiveWriteTokenInfo 在 D1 抛错且无 env 密钥时显式抛错；POST /write-token 与 denyWrite 返回 503
@@ -9612,10 +9611,17 @@ test("[AUDIT-PROBE-B2-UNKNOWN] probeIncompleteLiveRoot 分支 B2 主 D1 探测�
     failMainProbe = false;
     failInactive = true; // 闲置外库超时失败
 
+    const probeInactiveUnknown = await runWithDb(d1, () =>
+      commentsModule.probeIncompleteLiveRoot(d1, CONTENT_PK, bucket)
+    );
+    assert.equal(probeInactiveUnknown, "unknown", "闲置外部库探测失败时，probeIncompleteLiveRoot 分支 B2 必须对齐分支 A 返回 unknown");
+
+    failInactive = false; // 所有非活跃库均可达且外部活跃库已收敛
+
     const probeComplete = await runWithDb(d1, () =>
       commentsModule.probeIncompleteLiveRoot(d1, CONTENT_PK, bucket)
     );
-    assert.equal(probeComplete, "complete", "主 D1 探测成功且已收敛，仅闲置外库失败时必须返回 complete");
+    assert.equal(probeComplete, "complete", "主 D1 与闲置外库均探测成功且活跃外库已收敛时必须返回 complete");
 
     const resComplete = await runWithDb(d1, () =>
       contentsRouteModule.contentRoutes.__call(
@@ -9627,7 +9633,7 @@ test("[AUDIT-PROBE-B2-UNKNOWN] probeIncompleteLiveRoot 分支 B2 主 D1 探测�
     );
     assert.equal(resComplete.status, 200);
     assert.equal(resComplete.body.has_incomplete_roots, false,
-      "主 D1 成功且外部活跃库已收敛时，仅闲置外库失败不得破坏收敛，路由必须返回 has_incomplete_roots=false");
+      "全部非活跃库正常且外部活跃库已收敛时，路由必须返回 has_incomplete_roots=false");
   } finally {
     globalThis.fetch = originalFetch;
     auth.invalidateExternalTargetsCache();
@@ -13983,4 +13989,608 @@ test("[AUDIT-R2-PR11-7][Minor] /external-targets/test Turso 与 D1 200 响应体
     globalThis.fetch = origFetch;
     globalThis.setTimeout = origSetTimeout;
   }
+});
+
+// ---------- 第三轮架构与安全审计 8 项必补回归测试 ----------
+
+test("[AUDIT-R3-1][P0-1] 切外部 offload 迁移期提交部分回复根，合并主 D1/R2 历史并标记已删", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  auth.invalidateMainCommentCountCache();
+  auth.resetRemoteSchemaCache();
+
+  const { d1, sqlite } = createMemoryDb();
+  const { sqlite: remoteSqlite } = createMemoryDb();
+  const pk = "answer:audit-r3-migrate";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'audit-r3-migrate', 'T', 'https://zhihu.com/m1', 'A', '<p>x</p>', 'x', 'x', 'h-m1', 0, ?, ?)
+  `).run(pk, NOW_ISO, NOW_ISO);
+
+  const bucket = makeE2eR2();
+  // 1) 先在主库同步根 R1 及其 3 条子评论 C1, C2, C3
+  await runWithDb(d1, () =>
+    commentsModule.replaceCommentsByRoot({
+      contentPk: pk,
+      partial: false,
+      roots: [{
+        id: "r3-m1",
+        author: "RootUser",
+        authorAvatar: "",
+        content: "root",
+        img: "",
+        time: NOW_ISO,
+        location: "北京",
+        likes: 10,
+        isAuthor: false,
+        isTop: false,
+        isFeatured: false,
+        childCount: 3,
+        isChildrenComplete: true,
+        children: [
+          { id: "c1", parentId: "r3-m1", author: "U1", content: "one", likes: 1 },
+          { id: "c2", parentId: "r3-m1", author: "U2", content: "two", likes: 2 },
+          { id: "c3", parentId: "r3-m1", author: "U3", content: "three", likes: 3 }
+        ]
+      }]
+    }, { DB: d1, BUCKET: bucket })
+  );
+
+  // 2) 启用外部 offload，并提交 R1 仅含 [C1] 且 isChildrenComplete=true（原站已删 C2/C3）
+  const target = makeTursoTarget("audit-r3-offload", "https://audit-r3-offload.example.com");
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify([target]), NOW_ISO);
+  await bucket.put(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([target]));
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (!String(url).startsWith("https://audit-r3-offload.example.com")) {
+      throw new Error(`unexpected fetch: ${url}`);
+    }
+    const body = JSON.parse(String(init.body));
+    const results = [];
+    for (const req of body.requests) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const args = (req.stmt.args || []).map(arg => {
+        if (!arg || arg.type === "null") return null;
+        if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+        return String(arg.value);
+      });
+      const statement = remoteSqlite.prepare(req.stmt.sql);
+      if (statement.reader) {
+        const cols = statement.columns().map(col => ({ name: col.name }));
+        const rows = statement.all(...args).map(row => cols.map(col => tursoCell(row[col.name])));
+        results.push({ type: "ok", response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } } });
+      } else {
+        const info = statement.run(...args);
+        results.push({ type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes, last_insert_rowid: null } } });
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+  };
+
+  try {
+    await runWithDb(d1, () =>
+      commentsModule.replaceCommentsByRoot({
+        contentPk: pk,
+        partial: false,
+        roots: [{
+          id: "r3-m1",
+          author: "RootUser",
+          authorAvatar: "",
+          content: "root",
+          img: "",
+          time: NOW_ISO,
+          location: "北京",
+          likes: 10,
+          isAuthor: false,
+          isTop: false,
+          isFeatured: false,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [
+            { id: "c1", parentId: "r3-m1", author: "U1", content: "one-updated", likes: 2 }
+          ]
+        }]
+      }, { DB: d1, BUCKET: bucket })
+    );
+
+    const children = await runWithDb(d1, () => commentsModule.getChildComments(bucket, "r3-m1", d1));
+    assert.equal(children.length, 3, "必须完整迁移并保留全部 3 条历史子评论");
+    const byId = new Map(children.map(c => [c.id, c]));
+    assert.equal(byId.get("c1")?.isDeleted, undefined);
+    assert.equal(byId.get("c2")?.isDeleted, true);
+    assert.equal(byId.get("c3")?.isDeleted, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+    auth.resetRemoteSchemaCache();
+  }
+});
+
+test("[AUDIT-R3-2][P0-2] listRootCommentsPage 主 D1 1050 条 + 外部置顶与新根，全量翻页均可达不截断", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  auth.invalidateMainCommentCountCache();
+  const { d1, sqlite } = createMemoryDb();
+  const { sqlite: remoteSqlite } = createMemoryDb();
+  const pk = "answer:audit-r3-1050-overflow";
+
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'audit-r3-1050-overflow', 'T', 'https://zhihu.com/m2', 'A', '<p>x</p>', 'x', 'x', 'h-m2', 0, ?, ?)
+  `).run(pk, NOW_ISO, NOW_ISO);
+
+  const insMain = sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, is_top, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+    VALUES (?, ?, NULL, 'MainU', 'body', ?, 0, ?, ?, ?, 0, 0)
+  `);
+  sqlite.exec("BEGIN");
+  for (let i = 1; i <= 1050; i++) {
+    insMain.run(`m-${String(i).padStart(4, "0")}`, pk, 10 + i, `hm-${i}`, NOW_ISO, NOW_ISO);
+  }
+  sqlite.exec("COMMIT");
+
+  remoteSqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'audit-r3-1050-overflow', 'T', 'https://zhihu.com/m2', 'A', '<p>x</p>', 'x', 'x', 'h-m2', 0, ?, ?)
+  `).run(pk, NOW_ISO, NOW_ISO);
+  const insRemote = remoteSqlite.prepare(`
+    INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, is_top, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+    VALUES (?, ?, NULL, 'ExtU', 'ext', ?, ?, ?, ?, ?, 0, 0)
+  `);
+  insRemote.run("ext-top", pk, 1, 1, "htop", NOW_ISO, NOW_ISO);
+  for (let i = 1; i <= 5; i++) {
+    insRemote.run(`ext-new-${i}`, pk, i, 0, `hext-${i}`, NOW_ISO, NOW_ISO);
+  }
+
+  const target = {
+    ...makeTursoTarget("audit-r3-over", "https://audit-r3-over.example.com"),
+    storageRole: "overflow",
+    overflowThresholdRows: 100
+  };
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify([target]), NOW_ISO);
+  const bucket = makeE2eR2();
+  await bucket.put(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([target]));
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init = {}) => {
+    const body = JSON.parse(String(init.body));
+    const results = [];
+    for (const req of body.requests) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const args = (req.stmt.args || []).map(arg => {
+        if (!arg || arg.type === "null") return null;
+        if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+        return String(arg.value);
+      });
+      const statement = remoteSqlite.prepare(req.stmt.sql);
+      const cols = statement.columns().map(col => ({ name: col.name }));
+      const rows = statement.all(...args).map(row => cols.map(col => tursoCell(row[col.name])));
+      results.push({ type: "ok", response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } } });
+    }
+    return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+  };
+
+  try {
+    const seenIds = new Set();
+    let offset = 0;
+    let firstPageIds = [];
+    for (let guard = 0; guard < 100; guard++) {
+      const page = await runWithDb(d1, () =>
+        commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset }, bucket)
+      );
+      if (offset === 0) firstPageIds = page.data.map(r => r.id);
+      for (const r of page.data) seenIds.add(r.id);
+      if (!page.hasMore) break;
+      offset += 20;
+    }
+    assert.equal(firstPageIds[0], "ext-top", "首页首位必须是外部库置顶新根评论");
+    assert.ok(seenIds.has("ext-top"));
+    for (let i = 1; i <= 5; i++) {
+      assert.ok(seenIds.has(`ext-new-${i}`), `翻页至末尾必须能到达 ext-new-${i}`);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
+
+test("[AUDIT-R3-3][P1-1] 旧子评论查询走 parent_comment_id IN (?) 且 listComments 强制 LIMIT 上限", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const pk = "answer:audit-r3-scoped-children";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'audit-r3-scoped-children', 'T', 'https://zhihu.com/m3', 'A', '<p>x</p>', 'x', 'x', 'h-m3', 0, ?, ?)
+  `).run(pk, NOW_ISO, NOW_ISO);
+
+  const ins = sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+    VALUES (?, ?, ?, 'U', 'body', 1, 'h', ?, ?, 0, 10)
+  `);
+  sqlite.exec("BEGIN");
+  for (let r = 1; r <= 200; r++) {
+    const rid = `root-${r}`;
+    ins.run(rid, pk, null, NOW_ISO, NOW_ISO);
+    for (let c = 1; c <= 10; c++) {
+      ins.run(`${rid}-c-${c}`, pk, rid, NOW_ISO, NOW_ISO);
+    }
+  }
+  sqlite.exec("COMMIT");
+
+  const capturedChildSqls = [];
+  const originalPrepare = d1.prepare.bind(d1);
+  d1.prepare = (sql, ...rest) => {
+    if (/parent_comment_id\s+IN|parent_comment_id\s+IS\s+NOT\s+NULL/i.test(sql)) {
+      capturedChildSqls.push(sql.replace(/\s+/g, " ").trim());
+    }
+    return originalPrepare(sql, ...rest);
+  };
+
+  try {
+    await runWithDb(d1, () =>
+      commentsModule.replaceCommentsByRoot({
+        contentPk: pk,
+        partial: true,
+        roots: [{
+          id: "root-1",
+          author: "U",
+          authorAvatar: "",
+          content: "body",
+          img: "",
+          time: NOW_ISO,
+          location: "",
+          likes: 1,
+          isAuthor: false,
+          isTop: false,
+          isFeatured: false,
+          childCount: 1,
+          isChildrenComplete: false,
+          children: [{ id: "root-1-c-1", parentId: "root-1", author: "U", content: "body", likes: 1 }]
+        }]
+      }, { DB: d1, BUCKET: bucket })
+    );
+    assert.ok(capturedChildSqls.length >= 1);
+    assert.match(capturedChildSqls[0], /parent_comment_id IN \(\?\)/i);
+    assert.doesNotMatch(capturedChildSqls[0], /parent_comment_id IS NOT NULL/i);
+
+    const rowsDefault = await runWithDb(d1, () => commentsModule.listComments(pk));
+    assert.equal(rowsDefault.length, commentsModule.MAX_LIST_COMMENTS_LIMIT);
+
+    const routeRes = await runWithDb(d1, () =>
+      contentsRouteModule.contentRoutes.__call("GET", "/:pk/comments", {
+        params: { pk },
+        url: `http://127.0.0.1/api/contents/${encodeURIComponent(pk)}/comments?limit=9999`
+      }, { DB: d1 })
+    );
+    assert.equal(routeRes.status, 200);
+    assert.equal(routeRes.body.data.length, commentsModule.MAX_LIST_COMMENTS_LIMIT);
+  } finally {
+    d1.prepare = originalPrepare;
+  }
+});
+
+async function loadFreshRecommend(salt) {
+  const file = path.join(workerSrc, "services", "recommend.ts");
+  const source = `${readFileSync(file, "utf8")}\n// test-isolation=${salt}\n`;
+  const transpiled = ts.transpileModule(source, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+      esModuleInterop: true,
+      isolatedModules: true
+    },
+    fileName: file
+  }).outputText;
+  const overrides = new Map([["hono", honoMockUrl]]);
+  const specRe = /(\bfrom\s*)(["'])([^"'\n]+)\2/g;
+  const specs = new Set([...transpiled.matchAll(specRe)].map(match => match[3]));
+  const replacements = new Map();
+  for (const spec of specs) {
+    if (spec.startsWith(".")) {
+      const target = resolveRelativeTs(spec, file);
+      if (!target) throw new Error(`cannot resolve ${spec} from ${file}`);
+      replacements.set(spec, await moduleUrlFor(target, overrides, moduleUrlCache));
+    } else if (overrides.has(spec)) {
+      replacements.set(spec, overrides.get(spec));
+    } else if (spec === "zod") {
+      replacements.set(spec, resolveZod());
+    } else if (spec.startsWith("node:")) {
+      replacements.set(spec, spec);
+    } else {
+      throw new Error(`unexpected bare import "${spec}" in ${file}`);
+    }
+  }
+  const rewritten = transpiled.replace(
+    specRe,
+    (_match, prefix, quote, spec) => `${prefix}${quote}${replacements.get(spec)}${quote}`
+  );
+  return await import(toDataUrl(rewritten));
+}
+
+test("[AUDIT-R3-4][P1-2] ensureAiBudgetState 延后发布状态，并发 reserveAiBudget 不穿透已满额度", async () => {
+  const { d1 } = createMemoryDb();
+  const freshRecommend = await loadFreshRecommend("audit-r3-4");
+
+  const day = new Date().toISOString().slice(0, 10);
+  const delayedBucket = {
+    async get(key) {
+      if (key === `meta/ai-budget/${day}.json`) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        return { async text() { return JSON.stringify({ day, used: 6000, budget: 6000 }); } };
+      }
+      return null;
+    },
+    async put() {},
+    async delete() {}
+  };
+
+  const env = { DB: d1, BUCKET: delayedBucket };
+  const [res1, res2] = await runWithDb(d1, () =>
+    Promise.all([
+      freshRecommend.reserveAiBudget(env, 60),
+      freshRecommend.reserveAiBudget(env, 60)
+    ])
+  );
+  assert.equal(res1, false, "首个并发调用等待 R2 读取完毕后必须识别额度已满");
+  assert.equal(res2, false, "第二个并发调用不得因提前发布 used=0 而穿透额度");
+});
+
+test("[AUDIT-R3-5][P1-3] runFallbackOpenAiChat 在 200 后 res.json() 挂死时硬超时并取消 res.body", async () => {
+  const { d1 } = createMemoryDb();
+  const freshRecommend = await loadFreshRecommend("audit-r3-5");
+
+  let cancelled = false;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    type: "default",
+    headers: new Headers(),
+    body: {
+      async cancel() {
+        cancelled = true;
+      }
+    },
+    json: () => new Promise(() => {})
+  });
+
+  try {
+    const res = await runWithDb(d1, () =>
+      freshRecommend.runFallbackOpenAiChat(
+        { DB: d1, BUCKET: makeE2eR2(), FALLBACK_AI_BASE_URL: "https://proxy.example.com/v1" },
+        [{ role: "user", content: "hi" }],
+        64,
+        { timeoutMs: 40 }
+      )
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "fallback-network-error");
+    assert.equal(cancelled, true, "超时后必须显式 cancel() 挂死的响应流");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("[AUDIT-R3-6][P1-4] isCollapsed 变更时 evaluateFollowingWithAI 与 assessContentWithWorkersAI 均失效缓存重评", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const freshRecommend = await loadFreshRecommend("audit-r3-6");
+
+  let followAiCalls = 0;
+  let singleAiCalls = 0;
+  const mockEnv = {
+    DB: d1,
+    BUCKET: bucket,
+    AI: {
+      async run(_model, opts) {
+        const sys = String(opts?.messages?.[0]?.content || "");
+        if (sys.includes("JSON 数组")) {
+          followAiCalls++;
+          return { response: JSON.stringify([{ id: 1, worth: followAiCalls > 1, risk: 60, reason: "collapsed check" }]) };
+        }
+        singleAiCalls++;
+        return { response: `single-run-${singleAiCalls}` };
+      }
+    }
+  };
+
+  // 1) evaluateFollowingWithAI
+  const baseItem = {
+    sourceId: "ans-collapse-1",
+    sourceType: "answer",
+    title: "Same Title",
+    questionTitle: "Same Question",
+    excerpt: "Same Excerpt",
+    isCollapsed: false,
+    isLabeled: false
+  };
+  const r1 = await runWithDb(d1, () => freshRecommend.evaluateFollowingWithAI(mockEnv, [baseItem], "standard"));
+  assert.equal(r1.cachedCount, 0);
+  assert.equal(followAiCalls, 1);
+
+  const r2 = await runWithDb(d1, () => freshRecommend.evaluateFollowingWithAI(mockEnv, [baseItem], "standard"));
+  assert.equal(r2.cachedCount, 1);
+  assert.equal(followAiCalls, 1);
+
+  const r3 = await runWithDb(d1, () =>
+    freshRecommend.evaluateFollowingWithAI(mockEnv, [{ ...baseItem, isCollapsed: true }], "standard")
+  );
+  assert.equal(r3.cachedCount, 0, "isCollapsed 由 false 变为 true 时不得命中旧缓存");
+  assert.equal(followAiCalls, 2);
+
+  // 2) assessContentWithWorkersAI
+  const pk = "answer:collapse-cache-1";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, question_title, source_url, author_name, content_html, content_md, excerpt, content_hash, voteup_count, comment_count, favorite_count, is_deleted, is_collapsed, is_labeled, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'collapse-cache-1', 'Same Title', 'Same Question', 'https://zhihu.com/c1', 'AuthA', '<p>Same</p>', 'Same', 'Same Excerpt', 'same-hash', 50, 10, 5, 0, 0, 0, ?, ?)
+  `).run(pk, NOW_ISO, NOW_ISO);
+
+  const a1 = await runWithDb(d1, () => freshRecommend.assessContentWithWorkersAI(mockEnv, pk));
+  assert.equal(a1.cached, false);
+  assert.equal(singleAiCalls, 1);
+
+  const a2 = await runWithDb(d1, () => freshRecommend.assessContentWithWorkersAI(mockEnv, pk));
+  assert.equal(a2.cached, true);
+  assert.equal(singleAiCalls, 1);
+
+  sqlite.prepare(`UPDATE contents SET is_collapsed = 1 WHERE pk = ?`).run(pk);
+  const a3 = await runWithDb(d1, () => freshRecommend.assessContentWithWorkersAI(mockEnv, pk));
+  assert.equal(a3.cached, false, "contents.is_collapsed 变为 1 后必须重新触发 AI 评估");
+  assert.equal(singleAiCalls, 2);
+});
+
+test("[AUDIT-R3-7][P1-5] 根评论仅 isTop 变更同步更新 D1 is_top；多外库非活跃探测失败返回 unknown", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const pk = "answer:audit-r3-istop";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'audit-r3-istop', 'T', 'https://zhihu.com/m7', 'A', '<p>x</p>', 'x', 'x', 'h-m7', 0, ?, ?)
+  `).run(pk, NOW_ISO, NOW_ISO);
+
+  const rootPayload = isTop => ({
+    contentPk: pk,
+    partial: true,
+    roots: [{
+      id: "r7-1",
+      author: "Author7",
+      authorAvatar: "",
+      content: "same root body",
+      img: "",
+      time: NOW_ISO,
+      location: "上海",
+      likes: 10,
+      isAuthor: false,
+      isTop,
+      isFeatured: false,
+      childCount: 0,
+      isChildrenComplete: true,
+      children: []
+    }]
+  });
+
+  await runWithDb(d1, () => commentsModule.replaceCommentsByRoot(rootPayload(false), { DB: d1, BUCKET: bucket }));
+  assert.equal(sqlite.prepare(`SELECT is_top FROM comments WHERE id = 'r7-1'`).get()?.is_top, 0);
+
+  await runWithDb(d1, () => commentsModule.replaceCommentsByRoot(rootPayload(true), { DB: d1, BUCKET: bucket }));
+  assert.equal(sqlite.prepare(`SELECT is_top FROM comments WHERE id = 'r7-1'`).get()?.is_top, 1);
+
+  // 多外部库场景：活跃库 clean，闲置外部库抛错时返回 "unknown"
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  const { sqlite: remoteActive } = createMemoryDb();
+  const tActive = makeTursoTarget("b2-act", "https://b2-act.example.com");
+  const tInactive = {
+    ...makeTursoTarget("b2-inact", "https://b2-inact.example.com"),
+    storageRole: "overflow",
+    overflowThresholdRows: 999999
+  };
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify([tActive, tInactive]), NOW_ISO);
+  await bucket.put(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([tActive, tInactive]));
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).startsWith("https://b2-inact.example.com")) {
+      throw new Error("inactive probe timeout");
+    }
+    const body = JSON.parse(String(init.body));
+    const results = [];
+    for (const req of body.requests) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const args = (req.stmt.args || []).map(arg => {
+        if (!arg || arg.type === "null") return null;
+        if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+        return String(arg.value);
+      });
+      const statement = remoteActive.prepare(req.stmt.sql);
+      const cols = statement.columns().map(col => ({ name: col.name }));
+      const rows = statement.all(...args).map(row => cols.map(col => tursoCell(row[col.name])));
+      results.push({ type: "ok", response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } } });
+    }
+    return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+  };
+  try {
+    const res = await runWithDb(d1, () => commentsModule.probeIncompleteLiveRoot(d1, pk, bucket));
+    assert.equal(res, "unknown");
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
+
+test("[AUDIT-R3-8][P1-4] /api/recommend/ai-assess D1 报错固定 503 且空口令不凭 localhost Origin 放行", async () => {
+  const indexMod = await loadWorkerWithRealHono(path.join(workerSrc, "index.ts"));
+  const workerApp = indexMod.default;
+  const { d1 } = createMemoryDb();
+
+  let aiCalls = 0;
+  const brokenD1 = {
+    prepare() {
+      return {
+        bind: () => ({
+          first: async () => { throw new Error("D1 down"); },
+          get: async () => { throw new Error("D1 down"); },
+          all: async () => { throw new Error("D1 down"); },
+          run: async () => { throw new Error("D1 down"); }
+        }),
+        first: async () => { throw new Error("D1 down"); },
+        get: async () => { throw new Error("D1 down"); },
+        all: async () => { throw new Error("D1 down"); },
+        run: async () => { throw new Error("D1 down"); }
+      };
+    },
+    batch: async () => { throw new Error("D1 down"); }
+  };
+
+  // 1) D1 报错即使配了 COOKIE_WRITE_TOKEN 并带该 Bearer，也不得回退，必须返回 503
+  const d1ErrRes = await workerApp.fetch(
+    new Request("https://zhihu-backup.pages.dev/api/recommend/ai-assess", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://zhihu-backup.pages.dev",
+        authorization: "Bearer stale-env-token"
+      },
+      body: JSON.stringify({ pk: "answer:1" })
+    }),
+    {
+      DB: brokenD1,
+      COOKIE_WRITE_TOKEN: "stale-env-token",
+      ALLOWED_ORIGIN: "https://zhihu-backup.pages.dev",
+      AI: { async run() { aiCalls++; return { response: "bad" }; } }
+    }
+  );
+  assert.equal(d1ErrRes.status, 503);
+  assert.equal(aiCalls, 0);
+
+  // 2) 空口令环境且携带 Origin: http://localhost:5173 不得仅凭 Origin 放行，必须返回 401
+  const noTokenLocalOrigin = await workerApp.fetch(
+    new Request("http://127.0.0.1/api/recommend/ai-assess", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:5173"
+      },
+      body: JSON.stringify({ pk: "answer:1" })
+    }),
+    {
+      DB: d1,
+      AI: { async run() { aiCalls++; return { response: "bad" }; } }
+    }
+  );
+  assert.equal(noTokenLocalOrigin.status, 401);
+  assert.equal(aiCalls, 0);
 });

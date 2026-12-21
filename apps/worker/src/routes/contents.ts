@@ -5,6 +5,7 @@ import {
   probeIncompleteLiveRoot,
   listComments,
   listRootCommentsPage,
+  MAX_LIST_COMMENTS_LIMIT,
   MAX_ROOT_COMMENT_OFFSET
 } from "../services/comments.js";
 import {
@@ -124,7 +125,9 @@ contentRoutes.get("/:pk", async c => {
 
 contentRoutes.get("/:pk/comments", async c => {
   const pk = c.req.param("pk");
-  return c.json({ data: await listComments(pk) });
+  const limit = parseInt(c.req.query("limit") || String(MAX_LIST_COMMENTS_LIMIT), 10);
+  const offset = parseInt(c.req.query("offset") || "0", 10);
+  return c.json({ data: await listComments(pk, { limit, offset }) });
 });
 
 // 根评论分页（热度序）。子评论按需从 R2 读取，不再随根列表一次性返回。

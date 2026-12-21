@@ -6,24 +6,10 @@ import {
   getSimilarContents
 } from "../services/recommend.js";
 import type { FollowingEvalItem, FollowingSensitivity } from "../services/recommend.js";
-import { getActiveWriteToken, isLocalDevRequest, isOriginAllowed } from "./auth.js";
+import { authorizeWrite, getActiveWriteToken, isLocalDevRequest, isOriginAllowed } from "./auth.js";
 import type { Bindings } from "../types.js";
 
 export const recommendRoutes = new Hono<{ Bindings: Bindings }>();
-
-// /ai-assess 的凭据判断沿用项目现有口径：API_SECRET 或凭据页写入口令（不引入新密钥）。
-// 正常前端是同源 Pages 代理 POST，浏览器会带 Origin；无 Origin 的脚本必须自带 Bearer 才能用。
-async function hasApiCredential(c: any): Promise<boolean> {
-  const auth = c.req.header("authorization") || "";
-  if (!auth.startsWith("Bearer ")) return false;
-  if (c.env.API_SECRET && auth === `Bearer ${c.env.API_SECRET}`) return true;
-  try {
-    const writeToken = await getActiveWriteToken(c);
-    return Boolean(writeToken) && auth === `Bearer ${writeToken}`;
-  } catch {
-    return false;
-  }
-}
 
 // 进程内轻量速率限制（防止恶意脚本批量遍历 pk 耗尽每日 10,000 Neurons 免费额度）
 let rateWindowStart = 0;
@@ -52,45 +38,44 @@ recommendRoutes.get("/similar/:pk", async c => {
 // 调用 Cloudflare Workers AI 对单篇回答进行「和谐风险 + 核心价值」深度鉴定
 recommendRoutes.post("/ai-assess", async c => {
   const origin = c.req.header("origin");
-  // 1) 先验 Origin：带了 Origin 就必须命中白名单，非法才返回 403 Forbidden origin
+  // 1) 先验 Origin：带了 Origin 就必须命中白名单，非法返回 403 Forbidden origin
   if (origin && !isOriginAllowed(c, true)) {
     return c.json({ error: "Forbidden origin" }, 403);
   }
-  // 2) 再验写口令：已配置写口令（含 API_SECRET 兜底）时必须携带有效 Bearer；
-  //    D1 查询异常且环境变量也未配置任何口令时必须 fail-closed 返回 503，绝不退化为免密放行；
-  //    缺失或错误统一返回 401 { error: "Unauthorized", needToken: true }，与前端弹密逻辑对齐。
-  let activeToken = "";
-  try {
-    activeToken = await getActiveWriteToken(c);
-  } catch {
-    const fallbackToken = String(c.env.COOKIE_WRITE_TOKEN || c.env.API_SECRET || "").trim();
-    if (!fallbackToken) {
+  // 2) 统一复用 authorizeWrite（fail-closed：D1 异常返回 503，不回退 COOKIE_WRITE_TOKEN，空口令不按 Origin 放行）
+  if (!(await authorizeWrite(c)).ok) {
+    try {
+      await getActiveWriteToken(c);
+    } catch {
       return c.json({ error: "Auth storage unavailable" }, 503);
     }
-    activeToken = fallbackToken;
-  }
-  if (activeToken) {
-    if (!(await hasApiCredential(c))) {
-      return c.json({ error: "Unauthorized", needToken: true }, 401);
-    }
-  } else if (!origin) {
     return c.json({ error: "Unauthorized", needToken: true }, 401);
   }
-  const now = Date.now();
-  if (now - rateWindowStart > 60_000) {
-    rateWindowStart = now;
-    rateWindowCount = 0;
-  }
-  if (rateWindowCount >= 20) {
-    return c.json({ error: "AI 评估请求过于频繁，请稍后再试" }, 429);
-  }
-  rateWindowCount++;
-
   const body = await c.req.json().catch(() => null) as { pk?: unknown } | null;
   const pk = typeof body?.pk === "string" ? body.pk.trim() : "";
   if (!pk) return c.json({ error: "pk is required" }, 400);
-  const res = await assessContentWithWorkersAI(c.env, pk, { allowLocalLoopback: isLocalDevRequest(c) });
-  if (!res.ok) return c.json(res, 404);
+
+  const consumeRateLimit = () => {
+    const now = Date.now();
+    if (now - rateWindowStart > 60_000) {
+      rateWindowStart = now;
+      rateWindowCount = 0;
+    }
+    if (rateWindowCount >= 20) return false;
+    rateWindowCount++;
+    return true;
+  };
+
+  const res = await assessContentWithWorkersAI(c.env, pk, {
+    allowLocalLoopback: isLocalDevRequest(c),
+    consumeRateLimit
+  });
+  if (!res.ok) {
+    if ("rateLimited" in res && res.rateLimited) {
+      return c.json({ error: res.error }, 429);
+    }
+    return c.json(res, 404);
+  }
   return c.json(res);
 });
 
