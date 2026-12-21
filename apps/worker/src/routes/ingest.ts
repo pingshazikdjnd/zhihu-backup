@@ -27,6 +27,8 @@ import {
   getSyncConfig,
   getExternalTargetsRaw,
   hasOffloadedContentHtml,
+  isLocalDevRequest,
+  parseCloudflareD1DatabaseId,
   resolveActiveOffloadTarget,
   ensureRemoteCommentSchema,
   putOffloadedContentHtml,
@@ -36,6 +38,7 @@ import {
 import { acquireSyncLock, releaseSyncLock, renewSyncLockThrottled } from "./sync.js";
 import { requireSecret } from "../middleware/require-secret.js";
 import { db, dbContext } from "../db.js";
+import { resolveEdgeCacheOrigins } from "../utils/r2-cache.js";
 import { validateOutboundUrl } from "../utils/ssrf.js";
 import { isValidZhihuCursorUrl, normalizeFallbackZc0Cookie } from "../utils/zhihu.js";
 import type { Bindings } from "../types.js";
@@ -80,12 +83,13 @@ export async function forwardToExternalTargets(
     const now = new Date().toISOString();
     const payloadStr = typeof payload === "string" ? payload : JSON.stringify(payload);
 
+    const allowLocalLoopback = isLocalDevRequest(c);
     await Promise.allSettled(
       matched.map(async t => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 10000);
         const validateDest = (url: string, label: string): boolean => {
-          const err = validateOutboundUrl(url, { allowLocalLoopback: false });
+          const err = validateOutboundUrl(url, { allowLocalLoopback });
           if (err) {
             console.warn(`[mirror:${t.name}] blocked unsafe ${label} URL: ${err}`);
             return false;
@@ -145,39 +149,47 @@ export async function forwardToExternalTargets(
               });
             };
 
+            const parseTursoPipelineResult = async (resp: Response, expectedExecutes: number) => {
+              const rawText = await resp.text().catch(() => "");
+              let json: any = null;
+              try {
+                json = rawText ? JSON.parse(rawText) : null;
+              } catch {
+                json = null;
+              }
+              const results = Array.isArray(json?.results) ? json.results : null;
+              const stmtErr = results ? results.find((r: any) => r?.type === "error") : null;
+              const ok = Boolean(resp.ok && results && results.length >= expectedExecutes && !stmtErr);
+              const errText = stmtErr ? JSON.stringify(stmtErr.error ?? stmtErr) : rawText;
+              return { ok, errText, status: resp.status };
+            };
+
             const needDdl = !initializedMirrorTargets.has(schemaKey);
             let res = await sendTurso(needDdl);
-            if (!needDdl) {
-              const errText = res.ok ? JSON.stringify(await res.clone().json().catch(() => null)) : await res.clone().text().catch(() => "");
-              if (/no such table/i.test(errText)) {
-                initializedMirrorTargets.delete(schemaKey);
-                res = await sendTurso(true);
-              }
+            let parsed = await parseTursoPipelineResult(res, needDdl ? 2 : 1);
+            if (!parsed.ok && !needDdl && /no such table/i.test(parsed.errText)) {
+              initializedMirrorTargets.delete(schemaKey);
+              res = await sendTurso(true);
+              parsed = await parseTursoPipelineResult(res, 2);
             }
-            if (res.ok) {
+            if (parsed.ok) {
               initializedMirrorTargets.add(schemaKey);
             } else {
-              console.warn(`[mirror:${t.name}] turso HTTP ${res.status}`);
+              console.warn(`[mirror:${t.name}] turso failed HTTP ${parsed.status}: ${parsed.errText.slice(0, 160)}`);
             }
           } else if (t.provider === "cloudflare_d1") {
-            const databaseId = t.databaseId || "";
-            const parts = databaseId.includes("/") ? databaseId.split("/") : databaseId.split(":");
-            if (parts.length !== 2) {
-              console.warn(`[mirror:${t.name}] invalid cloudflare_d1 databaseId format`);
-              return;
-            }
-            const accId = parts[0]?.trim() || "";
-            const dbId = parts[1]?.trim() || "";
-            if (!/^[a-f0-9-]{8,64}$/i.test(accId) || !/^[a-f0-9-]{8,64}$/i.test(dbId)) {
+            const ids = parseCloudflareD1DatabaseId(t.databaseId);
+            if (!ids) {
               console.warn(`[mirror:${t.name}] rejected invalid cloudflare_d1 account/database id`);
               return;
             }
+            const { accId, dbId } = ids;
             const d1Base = (t.endpointUrl || "https://api.cloudflare.com")
               .replace(/\/+$/, "")
               .replace(/\/client\/v4$/i, "");
             const d1Url = `${d1Base}/client/v4/accounts/${encodeURIComponent(accId)}/d1/database/${encodeURIComponent(dbId)}/query`;
             if (!validateDest(d1Url, "cloudflare_d1")) return;
-            const schemaKey = `${t.id}|cloudflare_d1|${t.endpointUrl}|${databaseId}`;
+            const schemaKey = `${t.id}|cloudflare_d1|${t.endpointUrl}|${t.databaseId || ""}`;
             const d1Headers = {
               "Content-Type": "application/json",
               ...(t.authToken ? { Authorization: `Bearer ${t.authToken}` } : {})
@@ -209,6 +221,19 @@ export async function forwardToExternalTargets(
                 }),
                 signal: controller.signal
               });
+            const parseD1WriteResult = async (resp: Response) => {
+              const rawText = await resp.text().catch(() => "");
+              let json: any = null;
+              try {
+                json = rawText ? JSON.parse(rawText) : null;
+              } catch {
+                json = null;
+              }
+              const logicalErr = json?.success === false ? JSON.stringify(json?.errors || json) : "";
+              const ok = Boolean(resp.ok && json?.success !== false);
+              const errText = [rawText, logicalErr].filter(Boolean).join(" ");
+              return { ok, errText, status: resp.status };
+            };
 
             const hadSchema = initializedMirrorTargets.has(schemaKey);
             if (!hadSchema) {
@@ -216,15 +241,16 @@ export async function forwardToExternalTargets(
               if (!ddlOk) return;
             }
             let writeRes = await runD1Write();
-            if (hadSchema) {
-              const writeText = await writeRes.clone().text().catch(() => "");
-              if (/no such table/i.test(writeText)) {
-                initializedMirrorTargets.delete(schemaKey);
-                if (!(await runD1Ddl())) return;
-                writeRes = await runD1Write();
-              }
+            let parsedWrite = await parseD1WriteResult(writeRes);
+            if (hadSchema && !parsedWrite.ok && /no such table/i.test(parsedWrite.errText)) {
+              initializedMirrorTargets.delete(schemaKey);
+              if (!(await runD1Ddl())) return;
+              writeRes = await runD1Write();
+              parsedWrite = await parseD1WriteResult(writeRes);
             }
-            if (!writeRes.ok) console.warn(`[mirror:${t.name}] cloudflare_d1 write HTTP ${writeRes.status}`);
+            if (!parsedWrite.ok) {
+              console.warn(`[mirror:${t.name}] cloudflare_d1 write failed HTTP ${parsedWrite.status}: ${parsedWrite.errText.slice(0, 160)}`);
+            }
           } else if (t.provider === "s3_r2") {
             // S3 兼容对象存储：path-style PUT 归档到 <endpoint>/<bucket>/<scope>/<entityKey>.json
             const bucketName = (t.databaseId || "").trim().replace(/^\/+|\/+$/g, "");
@@ -495,7 +521,12 @@ ingestRoutes.post("/comments-by-root", async c => {
     return c.json({ error: "R2 bucket not bound; refusing to drop child comments" }, 503);
   }
 
-  const result = await replaceCommentsByRoot(parsed.data, { DB: c.env.DB, BUCKET: bucket });
+  const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+  const result = await replaceCommentsByRoot(parsed.data, {
+    DB: c.env.DB,
+    BUCKET: bucket,
+    cacheOrigins
+  });
   triggerExternalForward(c, "comments", "/comments-by-root", parsed.data, parsed.data.contentPk);
   return c.json(result);
 });

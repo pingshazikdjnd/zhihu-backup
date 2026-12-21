@@ -724,6 +724,7 @@ type CommentsRootWriteEnv = {
   BUCKET: R2Bucket;
   DB: D1Database;
   inactiveProbeTimeoutMs?: number;
+  cacheOrigins?: string[];
 };
 
 async function replaceCommentsByRootInner(
@@ -1083,7 +1084,7 @@ async function replaceCommentsByRootInner(
               httpMetadata: { contentType: "application/json; charset=utf-8" }
             });
             r2Puts++;
-            await purgeR2EdgeCache(key);
+            await purgeR2EdgeCache(key, { cacheOrigins: env.cacheOrigins });
             r2Ready = true;
           } catch (err) {
             console.warn(`[comments] R2 put failed for ${key}:`, err);
@@ -1297,7 +1298,7 @@ async function replaceCommentsByRootInner(
         }), { httpMetadata: { contentType: "application/json; charset=utf-8" } });
         r2Puts++;
         // 楼中楼一旦更新，CDN 边缘缓存必须立刻刷新，绝不读到旧数据
-        await purgeR2EdgeCache(key);
+        await purgeR2EdgeCache(key, { cacheOrigins: env.cacheOrigins });
         isComplete = targetIsComplete;
         storedThreadHash = nextThreadHash;
       } catch (err) {

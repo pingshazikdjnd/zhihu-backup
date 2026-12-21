@@ -1115,7 +1115,7 @@ test("图片任务：failed 冷却 6 小时后才重排，attempts 归零并刷�
     imageUrl: `https://picx.zhimg.com/${name}.jpg?sign=2`
   }));
   const queued = await runWithDb(d1, () => imageTasksModule.enqueueImageTasks(CONTENT_PK, tasks));
-  assert.equal(queued, 2, "2 条 failed 行产生重排语句，其余 done/pending/processing 不产生语句");
+  assert.equal(queued, 1, "仅 1 条过冷却期的 failed 行实际重排（冷却期内与 done/pending/processing 均不计入）");
 
   const getRow = objectKey =>
     sqlite.prepare(`SELECT status, attempts, image_url FROM image_tasks WHERE object_key = ?`).get(objectKey);
@@ -1155,10 +1155,10 @@ test("图片任务重排按数据库当前 status='failed' 做 CAS，过期预�
   // 模拟「SELECT 之后、UPDATE 之前」该行被其他消费者改成 done：预读结果仍声称 failed
   const staleD1 = {
     prepare(sql) {
-      if (/^SELECT object_key, status, attempts FROM image_tasks/i.test(sql.trim())) {
+      if (/^SELECT object_key, status, attempts, updated_at FROM image_tasks/i.test(sql.trim())) {
         const stale = {
           bind: () => stale,
-          all: async () => ({ results: [{ object_key: key, status: "failed", attempts: 3 }] })
+          all: async () => ({ results: [{ object_key: key, status: "failed", attempts: 3, updated_at: old }] })
         };
         return stale;
       }
@@ -1171,7 +1171,7 @@ test("图片任务重排按数据库当前 status='failed' 做 CAS，过期预�
     CONTENT_PK,
     [{ objectKey: key, imageUrl: "https://picx.zhimg.com/done.jpg?sign=new" }]
   ));
-  assert.equal(queued, 1);
+  assert.equal(queued, 0, "CAS 拦截后未实际重排任何行，返回值必须为 0");
 
   const row = sqlite.prepare(
     `SELECT status, attempts, image_url FROM image_tasks WHERE object_key = ?`
@@ -3436,7 +3436,7 @@ test("[P1-4] 评论全量清零：60 根主库单次批量 delete 且跳过高�
       storageRole: "offload",
       overflowThresholdRows: 1500000,
       endpointUrl: "https://api.cloudflare.com",
-      databaseId: "acc123/db456",
+      databaseId: "aabbcc11/ddeeff22",
       authToken: "cf-tok",
       createdAt: NOW_ISO,
       updatedAt: NOW_ISO
@@ -3455,7 +3455,7 @@ test("[P1-4] 评论全量清零：60 根主库单次批量 delete 且跳过高�
     globalThis.fetch = async (url, init = {}) => {
       assert.equal(
         String(url),
-        "https://api.cloudflare.com/client/v4/accounts/acc123/d1/database/db456/query"
+        "https://api.cloudflare.com/client/v4/accounts/aabbcc11/d1/database/ddeeff22/query"
       );
       const body = JSON.parse(String(init.body));
       const sql = body.sql;
@@ -4653,7 +4653,7 @@ test("[P1-2][P2-2] cloudflare_d1 20 根批控制子请求 << 50 且单句绑定�
     storageRole: "offload",
     overflowThresholdRows: 1500000,
     endpointUrl: "https://api.cloudflare.com",
-    databaseId: "acc1/db1",
+    databaseId: "11223344/55667788",
     authToken: "tok",
     createdAt: NOW_ISO,
     updatedAt: NOW_ISO
@@ -10829,6 +10829,9 @@ test("[AUDIT-R1-5][P1-3] kickImageDrain 不共享跨请求挂起 Promise，且�
 
   imageTasksModule.resetImageDrainState();
   const originalFetch = globalThis.fetch;
+  const originalNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  Date.now = () => fakeNow;
   let releaseFirstFetch;
   const firstFetchGate = new Promise(r => { releaseFirstFetch = r; });
   let fetchMode = "hang";
@@ -10850,10 +10853,29 @@ test("[AUDIT-R1-5][P1-3] kickImageDrain 不共享跨请求挂起 Promise，且�
   };
 
   try {
+    // 1) 状态落库 db.batch 抛错时 kickImageDrain 必须真正 reject，且之后可自愈
+    const failingBatchD1 = {
+      prepare: sql => d1.prepare(sql),
+      batch: async stmts => {
+        const firstSql = String(stmts?.[0]?.sql || "");
+        if (/SET status = '(done|pending|failed)'/i.test(firstSql)) {
+          throw new Error("batch status write failed");
+        }
+        return d1.batch(stmts);
+      }
+    };
+    fetchMode = "ok";
+    await assert.rejects(
+      () => runWithDb(failingBatchD1, () => imageTasksModule.kickImageDrain(bucket, 4)),
+      /batch status write failed/
+    );
+
+    // 2) 重置为 pending 后验证并发不共享挂起 Promise，且 60s 租约过期可接管、旧 drain 晚结算不误清新租约
+    sqlite.prepare(`UPDATE image_tasks SET status = 'pending', attempts = 0 WHERE content_pk = ?`).run(CONTENT_PK);
+    fetchMode = "hang";
     const p1 = runWithDb(d1, () => imageTasksModule.kickImageDrain(bucket, 4));
     await new Promise(r => setTimeout(r, 20));
 
-    // 请求 B 并发触发 kickImageDrain：必须立即 resolve 空结果，不能返回 p1 同一挂起 Promise
     const p2 = runWithDb(d1, () => imageTasksModule.kickImageDrain(bucket, 4));
     assert.notEqual(p1, p2);
     const r2 = await Promise.race([
@@ -10862,15 +10884,39 @@ test("[AUDIT-R1-5][P1-3] kickImageDrain 不共享跨请求挂起 Promise，且�
     ]);
     assert.deepEqual(r2, { claimed: 0, done: 0, failed: 0, retry: 0 });
 
-    // 让 p1 失败结束并恢复 fetch：下一次 kickImageDrain 必须自愈并成功把任务消费成 done
-    fetchMode = "ok";
+    // 推进时钟越过 60s 租约：旧 p1 仍挂起，新请求 B 可接管消费；旧 p1 随后落地不得清掉 B 的租约
+    fakeNow += 61_000;
+    sqlite.prepare(`UPDATE image_tasks SET status = 'pending', attempts = 0 WHERE content_pk = ?`).run(CONTENT_PK);
+    let releaseSecondFetch;
+    const secondGate = new Promise(r => { releaseSecondFetch = r; });
+    fetchMode = "gate2";
+    globalThis.fetch = async () => {
+      if (fetchMode === "gate2") {
+        await secondGate;
+        return new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: { "content-type": "image/jpeg", "content-length": "3" }
+        });
+      }
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { "content-type": "image/jpeg", "content-length": "3" }
+      });
+    };
+
+    const p3 = runWithDb(d1, () => imageTasksModule.kickImageDrain(bucket, 4));
+    await new Promise(r => setTimeout(r, 20));
+    // 让旧 p1 结束并进入 finally：不得清掉 p3 持有的租约
     releaseFirstFetch();
     await p1;
+    const p4WhileP3Active = await runWithDb(d1, () => imageTasksModule.kickImageDrain(bucket, 4));
+    assert.deepEqual(p4WhileP3Active, { claimed: 0, done: 0, failed: 0, retry: 0 }, "旧 drain 晚结算不得清掉当前活跃 drain 的租约");
 
-    sqlite.prepare(`UPDATE image_tasks SET status = 'pending' WHERE content_pk = ?`).run(CONTENT_PK);
-    const r3 = await runWithDb(d1, () => imageTasksModule.kickImageDrain(bucket, 4));
-    assert.equal(r3.done, 1, "上一次 drain 异常结束后下一次必须正常消费队列");
+    releaseSecondFetch();
+    const r3 = await p3;
+    assert.equal(r3.done, 1, "租约接管后的 drain 必须正常完成任务消费");
   } finally {
+    Date.now = originalNow;
     globalThis.fetch = originalFetch;
     imageTasksModule.resetImageDrainState();
   }
@@ -10961,7 +11007,15 @@ test("[AUDIT-R1-6][P1-4][P1-6] validateOutboundUrl 完整 IPv6 拦截与 forward
   const requests = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
-    requests.push({ url: String(url), body: init.body ? JSON.parse(String(init.body)) : null });
+    const body = init.body ? JSON.parse(String(init.body)) : null;
+    requests.push({ url: String(url), body });
+    if (String(url).includes("/v2/pipeline") && Array.isArray(body?.requests)) {
+      const execCount = body.requests.filter(r => r?.type === "execute").length;
+      return new Response(
+        JSON.stringify({ results: Array.from({ length: execCount }, () => ({ type: "ok" })) }),
+        { status: 200 }
+      );
+    }
     return new Response(JSON.stringify({ results: [] }), { status: 200 });
   };
   try {
@@ -11159,5 +11213,403 @@ test("[AUDIT-R1-9][P1-5] r2-cache 扣减 Age 头剩余 TTL（已过期不写入�
   } finally {
     if (originalCaches === undefined) delete globalThis.caches;
     else globalThis.caches = originalCaches;
+  }
+});
+
+test("[AUDIT-R1-PR9-1] renewSyncLock 禁止复活过期锁；renewSyncLockThrottled 节流期内 SELECT Fencing 拦截跨 isolate 抢占", async () => {
+  const indexMod = await loadWorkerWithRealHono(path.join(workerSrc, "index.ts"));
+  const syncMod = await loadWorkerWithRealHono(path.join(workerSrc, "routes", "sync.ts"));
+  const workerApp = indexMod.default;
+  const { sqlite, d1 } = createMemoryDb();
+  syncMod.resetSyncLockRenewalCache();
+
+  // 1) 已过期租约严禁被 renewSyncLock 复活
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES ('sync_lock', ?, ?)`)
+    .run(JSON.stringify({
+      ownerId: "owner-expired",
+      source: "manual",
+      acquiredAt: "2000-01-01T00:00:00.000Z",
+      expiresAt: "2000-01-01T00:15:00.000Z"
+    }), NOW_ISO);
+  assert.equal(await runWithDb(d1, () => syncMod.renewSyncLock("owner-expired")), false, "过期租约绝不能续租复活");
+
+  // 2) 抢锁后进入 30s 节流窗口：多次 renewSyncLockThrottled 只发 1 次 UPDATE；跨 isolate 抢占后 SELECT 立即拦截并返回 409
+  sqlite.prepare(`DELETE FROM app_settings WHERE key = 'sync_lock'`).run();
+  await runWithDb(d1, () => syncMod.acquireSyncLock("owner-live", "manual"));
+
+  let lockUpdates = 0;
+  let lockSelects = 0;
+  const spyD1 = {
+    prepare(sql) {
+      const s = sql.trim();
+      if (/^UPDATE app_settings[\s\S]*key = 'sync_lock'/i.test(s)) lockUpdates++;
+      if (/^SELECT value FROM app_settings WHERE key = 'sync_lock'/i.test(s)) lockSelects++;
+      return d1.prepare(sql);
+    },
+    batch: stmts => d1.batch(stmts)
+  };
+  assert.equal(await runWithDb(spyD1, () => syncMod.renewSyncLockThrottled("owner-live")), true);
+  assert.equal(await runWithDb(spyD1, () => syncMod.renewSyncLockThrottled("owner-live")), true);
+  assert.equal(await runWithDb(spyD1, () => syncMod.renewSyncLockThrottled("owner-live")), true);
+  assert.equal(lockUpdates, 1, "30s 节流窗口内只允许发 1 次 UPDATE");
+  assert.equal(lockSelects, 2, "窗口内后续两次校验必须各执行 1 次主键 SELECT Fencing");
+
+  // 模拟另一 isolate 接管了锁（不走本 isolate 的 cache）
+  sqlite.prepare(`UPDATE app_settings SET value = ? WHERE key = 'sync_lock'`).run(
+    JSON.stringify({
+      ownerId: "owner-new-isolate",
+      source: "cron",
+      acquiredAt: NOW_ISO,
+      expiresAt: new Date(Date.now() + 10 * 60_000).toISOString()
+    })
+  );
+  const fencedRes = await workerApp.fetch(
+    new Request("https://worker.example/ingest/sync-state", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer sec-fencing",
+        "x-sync-owner": "owner-live"
+      },
+      body: JSON.stringify({ key: "upvotes_cursor", value: null })
+    }),
+    { DB: d1, BUCKET: makeE2eR2(), API_SECRET: "sec-fencing" }
+  );
+  assert.equal(fencedRes.status, 409, "即使仍在 30s 节流缓存期内，跨 isolate 抢占后必须被 SELECT Fencing 拦截为 409");
+});
+
+test("[AUDIT-R1-PR9-2] runAndRecord 关联 syncRunId 失败回滚为 error 并释放锁，且不覆写已终态 sync_runs", async () => {
+  const syncMod = await loadWorkerWithRealHono(path.join(workerSrc, "routes", "sync.ts"));
+  const { sqlite, d1 } = createMemoryDb();
+  syncMod.resetSyncLockRenewalCache();
+
+  // 1) 关联 $.syncRunId 影响 0 行时回滚 sync_runs 为 error、释放锁且绝不触发 Apify
+  let fetchCalled = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    fetchCalled++;
+    return new Response(JSON.stringify({ data: { id: "should-not-run" } }), { status: 201 });
+  };
+  const zeroLinkD1 = {
+    prepare(sql) {
+      if (/json_set\(value,\s*'\$\.syncRunId'/i.test(sql)) {
+        const stmt = {
+          bind: () => stmt,
+          run: async () => ({ meta: { changes: 0 }, changes: 0 })
+        };
+        return stmt;
+      }
+      return d1.prepare(sql);
+    },
+    batch: stmts => d1.batch(stmts)
+  };
+  try {
+    const res = await runWithDb(zeroLinkD1, () =>
+      syncMod.runAndRecord({ APIFY_TOKEN: "t", APIFY_ACTOR_ID: "a" }, "manual", "all", false)
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "error");
+    assert.equal(fetchCalled, 0, "关联 syncRunId 失败后绝不能触发 Apify");
+    const row = sqlite.prepare(`SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1`).get();
+    assert.equal(row.status, "error");
+    assert.ok(row.finished_at);
+    assert.equal(sqlite.prepare(`SELECT value FROM app_settings WHERE key = 'sync_lock'`).get(), undefined, "失败必须释放锁");
+
+    // 2) Apify 返回期间若 sync_runs 已被提前闭环为 success，runAndRecord 的 AND status = 'running' 绝不倒退状态
+    globalThis.fetch = async () => {
+      sqlite.prepare(`UPDATE sync_runs SET status = 'success', message = 'closed early', finished_at = ? WHERE status = 'running'`).run(NOW_ISO);
+      return new Response(JSON.stringify({ data: { id: "apify-late-1" } }), { status: 201 });
+    };
+    const lateRes = await runWithDb(d1, () =>
+      syncMod.runAndRecord(
+        {
+          API_SECRET: "sec",
+          APIFY_TOKEN: "t",
+          APIFY_ACTOR_ID: "a",
+          WORKER_URL: "https://w.example",
+          ZHIHU_USERNAME: "u",
+          ZHIHU_COOKIE_STRING: "z_c0=x"
+        },
+        "manual",
+        "all",
+        false
+      )
+    );
+    assert.equal(lateRes.ok, true);
+    const closedRow = sqlite.prepare(`SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1`).get();
+    assert.equal(closedRow.status, "success", "已终态行不得被覆写回 running");
+    assert.equal(closedRow.message, "closed early");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("[AUDIT-R1-PR9-3] /ingest/comments-by-root 同时清理请求 origin 与 ALLOWED_ORIGIN 边缘缓存（含无 thread_hash 路径）", async () => {
+  const indexMod = await loadWorkerWithRealHono(path.join(workerSrc, "index.ts"));
+  const workerApp = indexMod.default;
+  const { sqlite, d1 } = createMemoryDb();
+  seedContent(sqlite);
+  // 预写一条带子评论的旧 R2 线程，触发全量清零归档分支（该分支会调用 purgeR2EdgeCache）
+  const r2Store = new Map([
+    [
+      "childcomments/r-edge-1.json",
+      JSON.stringify({
+        children: [{ id: "ch1", parent_id: "r-edge-1", author_name: "u", content: "old", likes: 1 }],
+        complete: true,
+        updatedAt: NOW_ISO
+      })
+    ]
+  ]);
+  const bucket = {
+    async head(k) { return r2Store.has(k) ? { size: 10 } : null; },
+    async get(k) { const v = r2Store.get(k); return v === undefined ? null : { async text() { return v; } }; },
+    async put(k, v) { r2Store.set(k, String(v)); },
+    async delete(k) { r2Store.delete(k); }
+  };
+
+  const deletedUrls = [];
+  const originalCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match() { return undefined; },
+      async put() {},
+      async delete(url) { deletedUrls.push(String(url)); return true; }
+    }
+  };
+  try {
+    const res = await workerApp.fetch(
+      new Request("https://api-worker.example/ingest/comments-by-root", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sec-edge" },
+        body: JSON.stringify({
+          contentPk: CONTENT_PK,
+          roots: [
+            {
+              id: "r-edge-1",
+              author: "A",
+              content: "root",
+              likes: 1,
+              childCount: 1,
+              children: [
+                { id: "ch2", parentId: "r-edge-1", author: "B", content: "new reply", likes: 2 }
+              ],
+              isChildrenComplete: true
+            }
+          ]
+        })
+      }),
+      {
+        DB: d1,
+        BUCKET: bucket,
+        API_SECRET: "sec-edge",
+        ALLOWED_ORIGIN: "https://pages-app.example, https://custom.example"
+      }
+    );
+    assert.equal(res.status, 200);
+    assert.ok(deletedUrls.includes("https://api-worker.example/v2/childcomments%2Fr-edge-1.json"));
+    assert.ok(deletedUrls.includes("https://pages-app.example/v2/childcomments%2Fr-edge-1.json"));
+    assert.ok(deletedUrls.includes("https://custom.example/v2/childcomments%2Fr-edge-1.json"));
+  } finally {
+    if (originalCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = originalCaches;
+  }
+});
+
+test("[AUDIT-R1-PR9-4] Turso 200 语句错与 D1 200 success=false 检出重试；保存非法 D1 databaseId 返回 400", async () => {
+  const indexMod = await loadWorkerWithRealHono(path.join(workerSrc, "index.ts"));
+  const workerApp = indexMod.default;
+  const sharedIndexUrl = await moduleUrlFor(sharedIndexPath);
+  const ingest = await loadTs(
+    path.join(workerSrc, "routes", "ingest.ts"),
+    new Map([["hono", honoMockUrl], ["shared", sharedIndexUrl]])
+  );
+  const auth = workerModules.auth;
+  const { d1 } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const env = { DB: d1, BUCKET: bucket, API_SECRET: "sec-d1" };
+
+  // 1) POST /api/auth/external-targets 拦截非法 cloudflare_d1 databaseId
+  const badSave = await workerApp.fetch(
+    new Request("https://worker.example/api/auth/external-targets", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer sec-d1" },
+      body: JSON.stringify({
+        name: "Bad D1 ID",
+        provider: "cloudflare_d1",
+        databaseId: "short/id",
+        authToken: "tok"
+      })
+    }),
+    env
+  );
+  assert.equal(badSave.status, 400);
+
+  // 2) Turso 200 no such table 重试 + D1 200 success=false no such table 重试 + Turso 持续报错不写缓存
+  auth.invalidateExternalTargetsCache();
+  ingest.resetMirrorSchemaCache();
+  const mirrorTargets = [
+    {
+      id: "t-turso-err",
+      name: "Turso Err",
+      provider: "turso",
+      enabled: true,
+      syncScopes: ["contents"],
+      storageRole: "mirror",
+      overflowThresholdRows: 1500000,
+      endpointUrl: "https://err.turso.io",
+      authToken: "tok",
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO
+    },
+    {
+      id: "t-d1-err",
+      name: "D1 Err",
+      provider: "cloudflare_d1",
+      enabled: true,
+      syncScopes: ["contents"],
+      storageRole: "mirror",
+      overflowThresholdRows: 1500000,
+      endpointUrl: "https://api.cloudflare.com",
+      databaseId: "11223344/55667788",
+      authToken: "tok",
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO
+    }
+  ];
+  const extBucket = {
+    async get(k) {
+      if (k === auth.R2_EXTERNAL_TARGETS_KEY) return { async text() { return JSON.stringify(mirrorTargets); } };
+      return null;
+    },
+    async put() {},
+    async delete() {}
+  };
+  let tursoCalls = 0;
+  let d1DdlCalls = 0;
+  let d1WriteCalls = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const body = JSON.parse(String(init.body));
+    if (u.includes("err.turso.io")) {
+      tursoCalls++;
+      // 首次即使带 DDL 仍返回语句错误 -> 不得写入 initializedMirrorTargets；二次仍会带 DDL 重试
+      return new Response(
+        JSON.stringify({
+          results: [
+            { type: "ok" },
+            { type: "error", error: { message: "SQLITE_ERROR: simulated constraint failure" } }
+          ]
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes("api.cloudflare.com")) {
+      if (/CREATE TABLE/i.test(body.sql)) {
+        d1DdlCalls++;
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      }
+      d1WriteCalls++;
+      if (d1WriteCalls === 2) {
+        // 第 2 轮已缓存 schema 后模拟远端清库返回 200 { success: false, errors: [{ message: "no such table" }] }
+        return new Response(
+          JSON.stringify({ success: false, errors: [{ message: "no such table: zhihu_backup_mirror" }] }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    return new Response("{}", { status: 200 });
+  };
+  try {
+    await runWithDb(d1, () =>
+      ingest.forwardToExternalTargets({ env: { BUCKET: extBucket } }, "contents", "/content", { pk: "answer:1" }, "answer:1")
+    );
+    await runWithDb(d1, () =>
+      ingest.forwardToExternalTargets({ env: { BUCKET: extBucket } }, "contents", "/content", { pk: "answer:2" }, "answer:2")
+    );
+    assert.equal(tursoCalls, 2);
+    assert.equal(d1DdlCalls, 2, "D1 200 success=false no such table 必须清缓存并重跑 DDL 一次");
+    assert.equal(d1WriteCalls, 3, "D1 遇 no such table 后应补发 DDL 并重试写一次");
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+    ingest.resetMirrorSchemaCache();
+  }
+});
+
+test("[AUDIT-R1-PR9-5] enqueueImageTasks 冷却期返回 0；claimImageTasks 公平回收僵尸任务且零 TEMP B-TREE", async () => {
+  const { sqlite, d1 } = createMemoryDb();
+  seedContent(sqlite);
+  const recent = new Date(Date.now() - 30 * 60_000).toISOString();
+  const stale = new Date(Date.now() - 20 * 60_000).toISOString();
+  const newerPending = new Date(Date.now() - 5 * 60_000).toISOString();
+
+  seedImageTask(sqlite, {
+    imageUrl: "https://picx.zhimg.com/cool.jpg?1",
+    objectKey: `images/${"1".repeat(64)}.jpg`,
+    status: "failed",
+    attempts: 3,
+    updatedAt: recent
+  });
+  const queued = await runWithDb(d1, () =>
+    imageTasksModule.enqueueImageTasks(CONTENT_PK, [
+      { objectKey: `images/${"1".repeat(64)}.jpg`, imageUrl: "https://picx.zhimg.com/cool.jpg?2" }
+    ])
+  );
+  assert.equal(queued, 0, "冷却期内 failed 行跳过更新且返回值必须为 0");
+
+  // 公平性：1 条更早超时的 processing 任务 + 2 条较新的 pending 任务，limit=2 必须先领走超时 processing 与第 1 条 pending
+  sqlite.prepare(`DELETE FROM image_tasks`).run();
+  const staleKey = `images/${"2".repeat(64)}.jpg`;
+  const p1Key = `images/${"3".repeat(64)}.jpg`;
+  const p2Key = `images/${"4".repeat(64)}.jpg`;
+  seedImageTask(sqlite, { imageUrl: "https://picx.zhimg.com/stale.jpg", objectKey: staleKey, status: "processing", attempts: 1, updatedAt: stale });
+  seedImageTask(sqlite, { imageUrl: "https://picx.zhimg.com/p1.jpg", objectKey: p1Key, status: "pending", attempts: 0, updatedAt: newerPending });
+  seedImageTask(sqlite, {
+    imageUrl: "https://picx.zhimg.com/p2.jpg",
+    objectKey: p2Key,
+    status: "pending",
+    attempts: 0,
+    updatedAt: new Date(Date.now() - 60_000).toISOString()
+  });
+
+  const bucket = { async head() { return null; }, async get() { return null; }, async put() {}, async delete() {} };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(new Uint8Array([1, 2, 3]), {
+      status: 200,
+      headers: { "content-type": "image/jpeg", "content-length": "3" }
+    });
+  try {
+    const batch = await runWithDb(d1, () => imageTasksModule.processImageBatch(bucket, 2));
+    assert.equal(batch.done, 2);
+    const getStatus = k => sqlite.prepare(`SELECT status FROM image_tasks WHERE object_key = ?`).get(k).status;
+    assert.equal(getStatus(staleKey), "done", "更早的超时 processing 任务不得被新 pending 长期饿死");
+    assert.equal(getStatus(p1Key), "done");
+    assert.equal(getStatus(p2Key), "pending");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("[AUDIT-R1-PR9-6] IngestCommentSchema.parentId 空白归一为 null；SSRF 拦截 RFC 6890 保留/文档网段", async () => {
+  const schemas = await loadTs(sharedIndexPath, new Map([["zod", resolveZod()]]));
+  const ssrf = await loadTs(path.join(workerSrc, "utils", "ssrf.ts"));
+
+  assert.equal(schemas.IngestCommentSchema.parse({ id: "c1", parentId: "   " }).parentId, null);
+  assert.equal(schemas.IngestCommentSchema.parse({ id: "c2", parentId: "" }).parentId, null);
+  assert.equal(schemas.IngestCommentSchema.parse({ id: "c3", parentId: " 456 " }).parentId, "456");
+  assert.equal(schemas.IngestCommentSchema.parse({ id: "c4" }).parentId, null);
+
+  for (const blocked of [
+    "https://192.0.0.1/",
+    "https://192.0.2.1/",
+    "https://192.88.99.1/",
+    "https://198.51.100.1/",
+    "https://203.0.113.1/",
+    "https://[2001:db8::1]/"
+  ]) {
+    assert.notEqual(ssrf.validateOutboundUrl(blocked, { allowLocalLoopback: false }), null, `必须拦截 ${blocked}`);
   }
 });

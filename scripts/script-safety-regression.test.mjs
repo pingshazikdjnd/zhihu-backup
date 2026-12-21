@@ -1336,11 +1336,22 @@ test("[P0-2][P1-8][P2-3][P2-4][P2-7] crawler/main.ts 与补抓脚本安全回归
   assert.match(crawlerSrc, /isCollapsed: typeof item\.is_collapsed === "boolean" \? item\.is_collapsed : undefined,/);
   assert.match(crawlerSrc, /isLabeled: typeof item\.is_labeled === "boolean" \? item\.is_labeled : undefined,/);
 
-  // P2-7：爬虫终态退出前调用 releaseSyncLockBeforeExit
-  assert.match(crawlerSrc, /async function releaseSyncLockBeforeExit\(\): Promise<void>/);
+  // P2-7：爬虫终态退出前调用 releaseSyncLockBeforeExit 并透传终态 status
+  assert.match(
+    crawlerSrc,
+    /async function releaseSyncLockBeforeExit\(\s*opts\?:\s*\{\s*status\?:\s*"success"\s*\|\s*"error";\s*message\?:\s*string\s*\}\s*\): Promise<void>/
+  );
   assert.ok(
-    (crawlerSrc.match(/await releaseSyncLockBeforeExit\(\);/g) || []).length >= 5,
+    (crawlerSrc.match(/await releaseSyncLockBeforeExit\(/g) || []).length >= 7,
     "所有终态退出路径前必须尝试释放云端锁"
+  );
+  assert.ok(
+    (crawlerSrc.match(/releaseSyncLockBeforeExit\(\{\s*status:\s*"error"/g) || []).length >= 6,
+    "全部 6 条异常/中止/熔断/零入库退出路径必须传入 status: 'error'"
+  );
+  assert.match(
+    crawlerSrc,
+    /await releaseSyncLockBeforeExit\(\{\s*status:\s*"success",\s*message:\s*finalStatusMessage\s*\}\);/
   );
 });
 
@@ -3461,4 +3472,41 @@ test("crawler getCookiesArray 自动过滤 BEC、__Host-/__Secure- 与控制字�
   assert.deepEqual(parseWith("", "fallback_zc0"), [
     { name: "z_c0", value: "fallback_zc0", domain: ".zhihu.com", path: "/" }
   ]);
+});
+
+test("[AUDIT-R1-PR9] releaseSyncLockBeforeExit 透传 status/message 且 worker deploy 不清理并行 dev 的 .wrangler/tmp", async () => {
+  const crawlerSrc = readScript("apps/apify-crawler/src/main.ts").replace(/\r\n/g, "\n");
+  const { createRequire } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const crawlerRequire = createRequire(path.join(ROOT, "apps", "apify-crawler", "package.json"));
+  const tsMod = await import(pathToFileURL(crawlerRequire.resolve("typescript")).href);
+  const ts = tsMod.default ?? tsMod;
+  const crawlerJs = ts.transpileModule(crawlerSrc, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+  }).outputText;
+  const releaseFnCode = "async " + extractFunction(crawlerJs, "releaseSyncLockBeforeExit");
+
+  const capturedPayloads = [];
+  const ctx = vm.createContext({
+    AbortSignal,
+    syncOwnerId: "owner-status-test",
+    apiUrl: "https://worker.example",
+    apiSecret: "sec",
+    syncLockSkippedOnAbort: false,
+    syncLockReleasePromise: null,
+    fetch: async (_url, init = {}) => {
+      capturedPayloads.push(JSON.parse(String(init.body)));
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
+  });
+  vm.runInContext(`${releaseFnCode}\nglobalThis.__rel = releaseSyncLockBeforeExit;`, ctx);
+  await ctx.__rel({ status: "error", message: `crawler_error: ${"x".repeat(600)}` });
+  assert.equal(capturedPayloads.length, 1);
+  assert.equal(capturedPayloads[0].ownerId, "owner-status-test");
+  assert.equal(capturedPayloads[0].status, "error");
+  assert.equal(capturedPayloads[0].message.length, 500);
+
+  const workerPkg = JSON.parse(readScript("apps/worker/package.json"));
+  assert.ok(workerPkg.scripts["clean:tmp"], "clean:tmp 辅助脚本应保留");
+  assert.ok(!String(workerPkg.scripts.deploy || "").includes("clean:tmp"), "deploy 不得调用 clean:tmp 误伤并行 dev");
 });

@@ -55,6 +55,38 @@ export type R2EdgeCacheOptions = {
   cacheOrigin?: string;
 };
 
+export function resolveEdgeCacheOrigins(reqUrl: string, allowedOrigin?: string): string[] {
+  const candidates = [
+    reqUrl,
+    ...(allowedOrigin || "").split(",").map(s => s.trim()).filter(Boolean)
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of candidates) {
+    try {
+      const parsed = new URL(raw);
+      const host = parsed.hostname.toLowerCase();
+      if (
+        parsed.protocol === "https:" &&
+        host !== "localhost" &&
+        host !== "127.0.0.1" &&
+        !host.endsWith(".internal") &&
+        !seen.has(parsed.origin)
+      ) {
+        seen.add(parsed.origin);
+        out.push(parsed.origin);
+      }
+    } catch {
+      /* ignore invalid URL */
+    }
+  }
+  return out;
+}
+
+export function resolveEdgeCacheOrigin(reqUrl: string, allowedOrigin?: string): string | undefined {
+  return resolveEdgeCacheOrigins(reqUrl, allowedOrigin)[0];
+}
+
 function resolveCacheOrigin(cacheOrigin?: string): string {
   if (!cacheOrigin) return EDGE_CACHE_ORIGIN;
   try {
@@ -251,15 +283,25 @@ export function evictR2MemoryCache(r2Key: string): void {
  */
 export async function purgeR2EdgeCache(
   r2Key: string,
-  opts: { skipEdge?: boolean; cacheOrigin?: string } = {}
+  opts: { skipEdge?: boolean; cacheOrigin?: string; cacheOrigins?: string[] } = {}
 ): Promise<void> {
   evictR2MemoryCache(r2Key);
   if (opts.skipEdge) return;
   const edge = getDefaultCache();
   if (!edge || typeof (edge as any).delete !== "function") return;
-  try {
-    await (edge as any).delete(edgeCacheUrl(r2Key, { cacheOrigin: opts.cacheOrigin }));
-  } catch {
-    // 缓存删除失败不应让写路径失败：最坏情况是缓存条目自然过期
+  const targetOrigins = new Set<string>();
+  if (opts.cacheOrigin) targetOrigins.add(resolveCacheOrigin(opts.cacheOrigin));
+  for (const origin of opts.cacheOrigins ?? []) {
+    targetOrigins.add(resolveCacheOrigin(origin));
+  }
+  if (targetOrigins.size === 0) {
+    targetOrigins.add(EDGE_CACHE_ORIGIN);
+  }
+  for (const origin of targetOrigins) {
+    try {
+      await (edge as any).delete(edgeCacheUrl(r2Key, { cacheOrigin: origin }));
+    } catch {
+      // 缓存删除失败不应让写路径失败：最坏情况是缓存条目自然过期
+    }
   }
 }

@@ -528,7 +528,7 @@ function parseTursoExecuteResult(first: any, index: number): RemoteSqlResult {
   return { rows, changes: Number(result.affected_row_count ?? 0) || 0 };
 }
 
-function parseCloudflareD1DatabaseId(databaseId: string | undefined): { accId: string; dbId: string } | null {
+export function parseCloudflareD1DatabaseId(databaseId: string | undefined): { accId: string; dbId: string } | null {
   const raw = (databaseId || "").trim();
   if (!raw) return null;
   const parts = raw.includes("/") ? raw.split("/") : raw.split(":");
@@ -536,7 +536,7 @@ function parseCloudflareD1DatabaseId(databaseId: string | undefined): { accId: s
   const accId = parts[0]?.trim();
   const dbId = parts[1]?.trim();
   if (!accId || !dbId) return null;
-  if (!/^[a-z0-9_-]{1,64}$/i.test(accId) || !/^[a-z0-9_-]{1,64}$/i.test(dbId)) return null;
+  if (!/^[a-f0-9-]{8,64}$/i.test(accId) || !/^[a-f0-9-]{8,64}$/i.test(dbId)) return null;
   return { accId, dbId };
 }
 
@@ -1731,6 +1731,9 @@ authRoutes.post("/external-targets", async c => {
   }
 
   const databaseId = typeof body.databaseId === "string" ? body.databaseId.trim() : undefined;
+  if (provider === "cloudflare_d1" && !parseCloudflareD1DatabaseId(databaseId)) {
+    return c.json({ error: "Cloudflare D1 数据库标识必须为合法的 AccountID/DatabaseID（十六进制或 UUID 格式）" }, 400);
+  }
   const rawAuthToken = typeof body.authToken === "string" ? body.authToken.trim() : undefined;
   const enabled = body.enabled !== false;
   const scopes = Array.isArray(body.syncScopes)

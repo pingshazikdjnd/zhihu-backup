@@ -88,12 +88,11 @@ export async function enqueueImageTasks(
   const now = new Date().toISOString();
   const retryBefore = new Date(Date.now() - FAILED_RETRY_COOLDOWN_MS).toISOString();
   const existing = await db.prepare(
-    `SELECT object_key, status, attempts FROM image_tasks WHERE content_pk = ?`
-  ).all<{ object_key: string; status: string; attempts: number }>(contentPk);
+    `SELECT object_key, status, attempts, updated_at FROM image_tasks WHERE content_pk = ?`
+  ).all<{ object_key: string; status: string; attempts: number; updated_at: string }>(contentPk);
   const known = new Map(existing.map(row => [row.object_key, row]));
 
   const stmts: unknown[] = [];
-  let inserted = 0;
   for (const task of tasks) {
     const row = known.get(task.objectKey);
     if (!row) {
@@ -102,12 +101,12 @@ export async function enqueueImageTasks(
           (content_pk, image_url, object_key, status, attempts, created_at, updated_at)
         VALUES (?, ?, ?, 'pending', 0, ?, ?)
       `).raw(contentPk, task.imageUrl, task.objectKey, now, now));
-      inserted += 1;
       continue;
     }
     // 冷却期已过的 failed 行：重置 attempts、换成本轮新签名 URL 后重新排队。
-    // WHERE 里的 status 条件是 CAS：预读之后该行被并发改成 done/processing 时不会误改。
+    // 冷却期内直接跳过不发无效 UPDATE；WHERE 仍保留 status='failed' AND updated_at < ? 作为并发 CAS。
     if (row.status === "failed") {
+      if (row.updated_at >= retryBefore) continue;
       stmts.push(db.prepare(`
         UPDATE image_tasks
         SET status = 'pending', attempts = 0, image_url = ?, updated_at = ?
@@ -117,37 +116,48 @@ export async function enqueueImageTasks(
     }
   }
 
-  if (stmts.length) await db.batch(stmts);
-  return stmts.length;
+  if (!stmts.length) return 0;
+  const batchResults = await db.batch(stmts);
+  if (!Array.isArray(batchResults)) return stmts.length;
+  let changed = 0;
+  for (const r of batchResults) {
+    if (Number((r as any)?.meta?.changes ?? (r as any)?.changes ?? 0) > 0) {
+      changed += 1;
+    }
+  }
+  return changed;
 }
 
 /**
- * 领取一批任务：拆成先查 pending、不足时再补查超时 processing 两条索引查询，
- * 命中 idx_image_tasks_status_updated，彻底消除 OR 导致的全队列 TEMP B-TREE 排序扫描。
+ * 领取一批任务：拆成两条各自命中 idx_image_tasks_status_updated 的索引查询
+ * （pending 与超时 processing 各自最多取 limit 条），再在内存按 (updated_at ASC, id ASC)
+ * 公平归并取前 limit 条，兼顾零 TEMP B-TREE 扫描与旧积压/僵尸任务不饥饿。
  */
 async function claimImageTasks(limit: number): Promise<ImageTaskRow[]> {
-  const pendingRows = await db.prepare(`
-    SELECT id, content_pk, image_url, object_key, status, attempts, updated_at
-    FROM image_tasks
-    WHERE status = 'pending'
-    ORDER BY updated_at ASC, id ASC
-    LIMIT ?
-  `).all<ImageTaskRow>(limit);
-
-  let candidates: ImageTaskRow[] = pendingRows;
-  if (candidates.length < limit) {
-    const staleBefore = new Date(Date.now() - PROCESSING_STALE_MS).toISOString();
-    const staleRows = await db.prepare(`
+  const staleBefore = new Date(Date.now() - PROCESSING_STALE_MS).toISOString();
+  const [pendingRows, staleRows] = await Promise.all([
+    db.prepare(`
+      SELECT id, content_pk, image_url, object_key, status, attempts, updated_at
+      FROM image_tasks
+      WHERE status = 'pending'
+      ORDER BY updated_at ASC, id ASC
+      LIMIT ?
+    `).all<ImageTaskRow>(limit),
+    db.prepare(`
       SELECT id, content_pk, image_url, object_key, status, attempts, updated_at
       FROM image_tasks
       WHERE status = 'processing' AND updated_at < ?
       ORDER BY updated_at ASC, id ASC
       LIMIT ?
-    `).all<ImageTaskRow>(staleBefore, limit - candidates.length);
-    if (staleRows.length) {
-      candidates = [...candidates, ...staleRows];
-    }
-  }
+    `).all<ImageTaskRow>(staleBefore, limit)
+  ]);
+
+  const candidates = [...pendingRows, ...staleRows]
+    .sort((a, b) => {
+      if (a.updated_at !== b.updated_at) return a.updated_at < b.updated_at ? -1 : 1;
+      return a.id - b.id;
+    })
+    .slice(0, limit);
   if (!candidates.length) return [];
 
   const now = new Date().toISOString();

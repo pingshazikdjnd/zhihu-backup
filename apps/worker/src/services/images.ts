@@ -51,7 +51,7 @@ export const IMAGE_FETCH_CONCURRENCY = 4;
 // 进程内（isolate 内）全局槽位：爬虫批量 POST 时会有多篇内容同时入库，
 // 若只按「每篇 IMAGE_FETCH_CONCURRENCY 并发」计算，N 个请求叠加仍会打爆 miniflare 的 V8 堆。
 // 这里让所有请求共享 IMAGE_FETCH_CONCURRENCY 个槽位，超出部分排队等待。
-const IMAGE_SLOT_LEASE_MS = 30_000;
+const IMAGE_SLOT_LEASE_MS = 45_000;
 const activeSlotLeases = new Map<number, number>();
 let nextSlotToken = 0;
 
@@ -110,6 +110,13 @@ function acquireImageSlot(signal?: AbortSignal): Promise<number | null> {
     }
     imageSlotWaiters.push(waiter);
   });
+}
+
+/** 阶段续租：仅当槽位仍有效未被回收时刷新租约，防止慢图在下载/写 R2 阶段被提前回收 */
+function renewImageSlot(token: number | null): void {
+  if (token === null) return;
+  if (!activeSlotLeases.has(token)) return;
+  activeSlotLeases.set(token, Date.now() + IMAGE_SLOT_LEASE_MS);
 }
 
 /** 归还槽位：仅凭有效 slotToken 释放（过期已被回收的 token 安全忽略，不误减他人槽位） */
@@ -433,7 +440,8 @@ async function fetchImage(
   urlExt: string | null,
   quality: ImageQuality,
   sourceUrl: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  slotToken: number | null = null
 ): Promise<{ ext: string } | null> {
   if (signal?.aborted) return null;
 
@@ -507,6 +515,7 @@ async function fetchImage(
 
     if (declaredLength > 0) {
       // 已知长度：直接把网络流交给 R2，图片字节不进入 JS 堆
+      renewImageSlot(slotToken);
       await bucket.put(key, body, putOptions);
       return { ext };
     }
@@ -517,6 +526,7 @@ async function fetchImage(
       warnImage(`download ${url} skipped: body empty or exceeds ${MAX_IMAGE_BYTES} bytes`);
       return null;
     }
+    renewImageSlot(slotToken);
     await bucket.put(key, buffered, putOptions);
     return { ext };
   } catch (err) {
@@ -537,7 +547,8 @@ async function localizeOne(
   sourceUrl: string,
   bucket: R2Bucket,
   quality: ImageQuality,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  slotToken: number | null = null
 ): Promise<string | null> {
   // 哈希吃归一化后的身份串而不是完整 URL：图床子域/签名/尺寸抖动不能换来新 key
   const hash = await sha256(imageIdentity(sourceUrl));
@@ -580,7 +591,8 @@ async function localizeOne(
   for (const candidate of candidates) {
     // 请求已取消就别再发起下一次尝试（变体失败后的原图回退也一并跳过）
     if (signal?.aborted) return null;
-    const stored = await fetchImage(candidate, bucket, hash, urlExt, quality, sourceUrl, signal);
+    renewImageSlot(slotToken);
+    const stored = await fetchImage(candidate, bucket, hash, urlExt, quality, sourceUrl, signal, slotToken);
     if (stored) return `${IMAGE_API_PREFIX}${hash}.${stored.ext}`;
     if (candidate !== sourceUrl) warnImage(`variant ${candidate} unavailable, fallback to original`);
   }
@@ -599,7 +611,7 @@ export async function localizeImage(
   const slotToken = await acquireImageSlot(signal);
   if (slotToken === null) return null;
   try {
-    return await localizeOne(sourceUrl, bucket, quality, signal);
+    return await localizeOne(sourceUrl, bucket, quality, signal, slotToken);
   } finally {
     releaseImageSlot(slotToken);
   }
@@ -699,7 +711,7 @@ async function downloadImages(
           // 排队期间请求被取消：槽位没拿到，放弃这张图
           if (slotToken === null) return;
           try {
-            const localPath = await localizeOne(target.url, bucket, quality, signal);
+            const localPath = await localizeOne(target.url, bucket, quality, signal, slotToken);
             if (localPath) mapping.set(target.src, localPath);
           } finally {
             // 无论成功/失败/超时都归还槽位，否则一次异常会让后续图片永久排队

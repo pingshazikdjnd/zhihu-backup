@@ -13,34 +13,10 @@ import {
   readOffloadedContentHtml,
   type ExternalStorageTarget
 } from "./auth.js";
-import { getR2TextWithEdgeCache } from "../utils/r2-cache.js";
+import { getR2TextWithEdgeCache, resolveEdgeCacheOrigin } from "../utils/r2-cache.js";
 import type { Bindings } from "../types.js";
 
 export const contentRoutes = new Hono<{ Bindings: Bindings }>();
-
-function resolveEdgeCacheOrigin(reqUrl: string, allowedOrigin?: string): string | undefined {
-  const candidates = [
-    reqUrl,
-    ...(allowedOrigin || "").split(",").map(s => s.trim()).filter(Boolean)
-  ];
-  for (const raw of candidates) {
-    try {
-      const parsed = new URL(raw);
-      const host = parsed.hostname.toLowerCase();
-      if (
-        parsed.protocol === "https:" &&
-        host !== "localhost" &&
-        host !== "127.0.0.1" &&
-        !host.endsWith(".internal")
-      ) {
-        return parsed.origin;
-      }
-    } catch {
-      /* ignore invalid URL */
-    }
-  }
-  return undefined;
-}
 
 /**
  * 主 R2 未命中时，从外部扩容库透明回读正文 HTML。

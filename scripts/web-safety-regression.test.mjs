@@ -1062,8 +1062,12 @@ test("[P2-2] _worker.js：非 HTML 静态资源补全安全头，/assets/* 200 �
   assert.equal(pngRes.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
   assert.equal(pngRes.headers.get("cache-control"), null);
 
-  // 3) /assets/* 404 不应加 immutable 长缓存
+  // 3) /assets/* 404 不应加 immutable 长缓存，但必须保留非 CSP 安全头
   const missRes = await worker.fetch(new Request("https://pages.example/assets/missing.js"), env);
   assert.equal(missRes.status, 404);
+  assert.equal(missRes.headers.get("content-security-policy"), null);
+  assert.equal(missRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(missRes.headers.get("x-frame-options"), "DENY");
+  assert.equal(missRes.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
   assert.equal(missRes.headers.get("cache-control"), null);
 });

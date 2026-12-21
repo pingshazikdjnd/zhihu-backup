@@ -115,10 +115,11 @@ export async function acquireSyncLock(
   }
 }
 
-/** 持有者续租：只有 ownerId 匹配时才刷新 expiresAt（爬虫每批 ingest 都会调用） */
+/** 持有者续租：只有 ownerId 匹配且租约未过期时才刷新 expiresAt（爬虫每批 ingest 都会调用） */
 export async function renewSyncLock(ownerId: string, leaseMs = SYNC_LOCK_LEASE_MS): Promise<boolean> {
   if (!ownerId) return false;
   const now = Date.now();
+  const nowIso = new Date(now).toISOString();
   try {
     const res: any = await db.prepare(`
       UPDATE app_settings
@@ -127,10 +128,12 @@ export async function renewSyncLock(ownerId: string, leaseMs = SYNC_LOCK_LEASE_M
       WHERE key = 'sync_lock'
         AND json_valid(value) = 1
         AND CASE WHEN json_valid(value) THEN json_extract(value, '$.ownerId') ELSE '' END = ?
+        AND CASE WHEN json_valid(value) THEN json_extract(value, '$.expiresAt') ELSE '' END >= ?
     `).run(
       new Date(now + leaseMs).toISOString(),
-      new Date(now).toISOString(),
-      ownerId
+      nowIso,
+      ownerId,
+      nowIso
     );
     return lockChanges(res) > 0;
   } catch (e) {
@@ -139,7 +142,7 @@ export async function renewSyncLock(ownerId: string, leaseMs = SYNC_LOCK_LEASE_M
   }
 }
 
-/** 带进程内短节流的 Fencing 续租校验：首次或节流窗口到期必须实查 D1，失效返回 false */
+/** 带进程内写节流的 Fencing 校验：窗口内做 1 次主键 SELECT 防跨 isolate 抢占，到期再 UPDATE 续租 */
 export async function renewSyncLockThrottled(
   ownerId: string,
   leaseMs = SYNC_LOCK_LEASE_MS
@@ -148,7 +151,30 @@ export async function renewSyncLockThrottled(
   const cache = getRenewalCache();
   const cachedUntil = cache.get(ownerId) ?? 0;
   const now = Date.now();
-  if (now < cachedUntil) return true;
+  if (now < cachedUntil) {
+    try {
+      const row = await db.prepare(
+        `SELECT value FROM app_settings WHERE key = 'sync_lock'`
+      ).get<{ value: string }>();
+      const holder = parseLockHolder(row?.value);
+      const nowIso = new Date(now).toISOString();
+      if (
+        holder &&
+        typeof holder === "object" &&
+        holder.ownerId === ownerId &&
+        typeof holder.expiresAt === "string" &&
+        holder.expiresAt >= nowIso
+      ) {
+        return true;
+      }
+      cache.delete(ownerId);
+      return false;
+    } catch (e) {
+      console.error("renewSyncLockThrottled fencing check failed:", e);
+      cache.delete(ownerId);
+      return false;
+    }
+  }
   const ok = await renewSyncLock(ownerId, leaseMs);
   if (ok) {
     cache.set(ownerId, Date.now() + SYNC_OWNER_RENEW_THROTTLE_MS);
@@ -242,18 +268,31 @@ export async function runAndRecord(
     `).run(jobType, "running", "Triggered Apify", now, null);
     runId = (insert as any)?.meta?.last_row_id ?? (insert as any)?.lastInsertRowid;
     if (runId !== undefined && runId !== null) {
-      await db.prepare(`
+      const linkRes = await db.prepare(`
         UPDATE app_settings
         SET value = CASE WHEN json_valid(value) THEN json_set(value, '$.syncRunId', ?) ELSE value END
         WHERE key = 'sync_lock'
           AND json_valid(value) = 1
           AND CASE WHEN json_valid(value) THEN json_extract(value, '$.ownerId') ELSE '' END = ?
-      `).run(Number(runId), lock.ownerId).catch(() => {});
+      `).run(Number(runId), lock.ownerId);
+      if (lockChanges(linkRes) <= 0) {
+        throw new Error("sync_lock owner changed before syncRunId could be linked");
+      }
     }
   } catch (e: any) {
-    console.error("failed to insert sync_runs:", e);
+    console.error("failed to insert/link sync_runs:", e);
+    const errMsg = `failed to record sync_runs: ${e?.message || String(e)}`;
+    if (runId !== undefined && runId !== null) {
+      try {
+        await db.prepare(`
+          UPDATE sync_runs SET status = 'error', message = ?, finished_at = ? WHERE id = ? AND status = 'running'
+        `).run(errMsg.slice(0, 500), new Date().toISOString(), runId);
+      } catch (updateErr) {
+        console.warn("failed to mark aborted sync_runs row as error:", updateErr);
+      }
+    }
     await releaseSyncLock(lock.ownerId);
-    return { ok: false, error: `failed to record sync_runs: ${e?.message || String(e)}`, reason: "error" };
+    return { ok: false, error: errMsg, reason: "error" };
   }
 
   // 触发请求本身可能抛网络异常；不兜住的话 sync_runs 会永远停在 running
@@ -267,9 +306,9 @@ export async function runAndRecord(
   try {
     if (runId !== undefined && runId !== null) {
       if (res.ok) {
-        // Apify 启动成功后保持 running，直到爬虫释放锁或状态回调闭环更新 finished_at
+        // Apify 启动成功后保持 running，直到爬虫释放锁或状态回调闭环更新 finished_at；限定 status='running' 防倒退
         await db.prepare(`
-          UPDATE sync_runs SET status = 'running', message = ? WHERE id = ?
+          UPDATE sync_runs SET status = 'running', message = ? WHERE id = ? AND status = 'running'
         `).run(`apify run ${res.runId ?? ""}`.trim(), runId);
       } else {
         await db.prepare(`

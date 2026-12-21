@@ -57,7 +57,7 @@ export const IngestContentSchema = z.object({
 
 export const IngestCommentSchema = z.object({
   id: z.string().trim().min(1),
-  parentId: z.string().nullable().optional().default(null),
+  parentId: z.string().trim().transform(v => (v === "" ? null : v)).nullable().optional().default(null),
   author: z.string().optional().default(""),
   authorAvatar: z.string().optional().default(""),
   beReplied: z.string().nullable().optional().default(null),
