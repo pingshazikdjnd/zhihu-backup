@@ -1,5 +1,13 @@
 # worker
 
+## 0.1.3
+
+### Patch Changes
+
+- fix(security,worker,web): resolve round 1 security, lock fencing, cache, and schema audit findings (#9)
+- Updated dependencies
+  - shared@0.1.3
+
 ## 0.1.2
 
 ### Patch Changes
