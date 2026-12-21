@@ -4234,3 +4234,429 @@ test("[AUDIT-R4-6] local-sync：spawn error 时清理 INPUT.json 与锁；win32 
   assert.equal(winCtx.__shouldRetain(), true, "win32 强杀爬虫子进程必须保留云端同步锁");
   assert.equal(cloudReleaseOnWinKill, 0, "win32 强杀爬虫子进程绝不得提前释放云端同步锁");
 });
+
+test("[AUDIT-R4C-1] run-comment-repair：startLocalWorker 不留未消费 stdout 管道，runCrawlerBatch 遇 spawn error 清理 INPUT.json，锁不删活锁且验活不跟重定向", async () => {
+  const repairCommentsSrc = readScript("scripts/run-comment-repair.mjs");
+  const { EventEmitter } = await import("node:events");
+
+  // 1) 静态：stdio 忽略 stdout、INPUT.json 0600 写出、acquireLock EEXIST 不盲删旧锁
+  assert.match(repairCommentsSrc, /stdio:\s*\[\s*"ignore",\s*"ignore",\s*"pipe"\s*\]/);
+  assert.match(repairCommentsSrc, /INPUT_JSON_PATH,[\s\S]{0,120}mode:\s*0o600/);
+  const lockBody = extractFunction(repairCommentsSrc, "acquireLock");
+  assert.ok(!/fs\.(rmSync|unlinkSync)\(\s*LOCK_PATH/.test(lockBody), "acquireLock EEXIST 后绝不得删除现有锁文件");
+
+  // 2) startLocalWorker 遇 spawn error 立即退出就绪轮询并调用 stopLocalWorker
+  const stoppedProcs = [];
+  const startWorkerSrc = extractFunction(repairCommentsSrc, "startLocalWorker");
+  const startCtx = vm.createContext({
+    WORKER_DIR: ".",
+    WRANGLER_BIN: "wrangler",
+    Date,
+    process: { execPath: "node", platform: "linux" },
+    spawn: () => {
+      const p = new EventEmitter();
+      p.pid = 7788;
+      p.stderr = new EventEmitter();
+      setTimeout(() => p.emit("error", Object.assign(new Error("spawn failed"), { code: "ENOENT" })), 10);
+      return p;
+    },
+    stopLocalWorker: p => stoppedProcs.push(p),
+    fetch: async () => { throw new Error("unreachable"); },
+    sleep: ms => new Promise(r => setTimeout(r, ms))
+  });
+  vm.runInContext(`async ${startWorkerSrc}\nglobalThis.__start = startLocalWorker;`, startCtx);
+  await assert.rejects(() => startCtx.__start(18789), /spawn failed/);
+  assert.equal(stoppedProcs.length, 1);
+
+  // 3) runCrawlerBatch 遇 spawn error 清理 INPUT.json 且返回 code=1 不抛未捕获异常
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-repair-4c-"));
+  const inputPath = path.join(tmpDir, "INPUT.json");
+  const lockPath = path.join(tmpDir, "repair.lock");
+  try {
+    const batchFnSrc = extractFunction(repairCommentsSrc, "runCrawlerBatch");
+    const batchCtx = vm.createContext({
+      fs,
+      ROOT: tmpDir,
+      KV_DEFAULT_DIR: tmpDir,
+      INPUT_JSON_PATH: inputPath,
+      CRAWLER_ENTRY: "missing-crawler.js",
+      STORAGE_DIR: tmpDir,
+      process: { execPath: "node", env: {}, stdout: { write() {} }, stderr: { write() {} } },
+      spawn: () => {
+        const c = new EventEmitter();
+        c.stdout = new EventEmitter();
+        c.stderr = new EventEmitter();
+        setTimeout(() => c.emit("error", Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" })), 10);
+        return c;
+      }
+    });
+    vm.runInContext(`${batchFnSrc}\nglobalThis.__runBatch = runCrawlerBatch;`, batchCtx);
+    const batchRes = await batchCtx.__runBatch(["answer:1"], {
+      baseUrl: "http://127.0.0.1:18789",
+      secret: "sec",
+      username: "u",
+      cookie: "z_c0=1"
+    });
+    assert.equal(batchRes.code, 1);
+    assert.match(batchRes.tail, /ENOENT/);
+    assert.equal(fs.existsSync(inputPath), false, "spawn error 时必须删除 INPUT.json");
+
+    // 4) acquireLock 在 EEXIST 时原样保留已有锁并拒绝进入
+    const existingLock = JSON.stringify({ pid: 2147483647, startedAt: "2000-01-01T00:00:00.000Z", token: "other" });
+    fs.writeFileSync(lockPath, existingLock, "utf8");
+    const lockCtx = vm.createContext({
+      fs,
+      path,
+      LOCK_PATH: lockPath,
+      Date,
+      Math,
+      JSON,
+      process: { pid: process.pid, kill: (pid, sig) => process.kill(pid, sig) }
+    });
+    vm.runInContext(
+      `let lockToken = ""; let lockAcquired = false;\n${lockBody}\nglobalThis.__acq = acquireLock;`,
+      lockCtx
+    );
+    assert.throws(() => lockCtx.__acq(), /手动删除/);
+    assert.equal(fs.readFileSync(lockPath, "utf8"), existingLock, "EEXIST 不得删改旧锁");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 5) verifyCookieValid 使用 redirect: "manual"，网络异常返回 valid: false, networkError: true
+  const verifySrc = extractFunction(repairCommentsSrc, "verifyCookieValid");
+  let fetchOpts = null;
+  let canceled = false;
+  const verifyCtx = vm.createContext({
+    AbortSignal,
+    fetch: async (_u, o) => {
+      fetchOpts = o;
+      if (o?.headers?.cookie === "neterr") throw new Error("ECONNRESET");
+      return { status: 302, body: { cancel: async () => { canceled = true; } } };
+    }
+  });
+  vm.runInContext(`async ${verifySrc}\nglobalThis.__verify = verifyCookieValid;`, verifyCtx);
+  const redirRes = await verifyCtx.__verify("z_c0=1");
+  assert.equal(fetchOpts.redirect, "manual");
+  assert.equal(canceled, true);
+  assert.equal(redirRes.valid, false);
+  assert.equal(redirRes.networkError, false);
+  const netErrRes = await verifyCtx.__verify("neterr");
+  assert.equal(netErrRes.valid, false);
+  assert.equal(netErrRes.networkError, true);
+});
+
+test("[AUDIT-R4C-2] download-images-direct：拒绝非 .svg 收到 image/svg+xml、安全 MIME 归一化与单 worker 失败安全停机", async () => {
+  const dlDirectSrc = readScript("scripts/download-images-direct.mjs");
+  const nodeCrypto = await import("node:crypto");
+  assert.match(dlDirectSrc, /flag:\s*"wx"/, "download-images-direct 必须启用单实例原子文件锁");
+
+  const constSnippets = [
+    extractConstSource(dlDirectSrc, "IMAGE_KEY_PREFIX"),
+    extractConstSource(dlDirectSrc, "MAX_IMAGE_BYTES"),
+    extractConstSource(dlDirectSrc, "CONTENT_TYPE_BY_EXT"),
+    extractConstSource(dlDirectSrc, "SAFE_INLINE_IMAGE_TYPES")
+  ].join("\n");
+  const fnSnippets = [
+    extractFunction(dlDirectSrc, "contentTypeForImageName"),
+    extractFunction(dlDirectSrc, "normalizeStoredImageContentType"),
+    "async " + extractFunction(dlDirectSrc, "readResponseWithLimit"),
+    "async " + extractFunction(dlDirectSrc, "fetchSingleCandidate"),
+    extractFunction(dlDirectSrc, "buildR2Row")
+  ].join("\n");
+
+  let canceledSvg = false;
+  const ctx = vm.createContext({
+    URL,
+    Set,
+    Buffer,
+    Number,
+    String,
+    Math,
+    Date,
+    JSON,
+    crypto: nodeCrypto,
+    AbortSignal,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "image/svg+xml; charset=utf-8" }),
+      body: {
+        cancel: async () => { canceledSvg = true; },
+        getReader: () => { throw new Error("should not read svg body for .jpg"); }
+      }
+    })
+  });
+  vm.runInContext(
+    `${constSnippets}\n${fnSnippets}\nglobalThis.__fetchOne = fetchSingleCandidate;\nglobalThis.__buildRow = buildR2Row;`,
+    ctx
+  );
+
+  // 1) .jpg URL 返回 image/svg+xml → 拒绝并 cancel body
+  const svgRes = await ctx.__fetchOne("https://pic1.zhimg.com/v2-abc.jpg?source=1", 5000, "jpg");
+  assert.equal(svgRes.ok, false);
+  assert.equal(canceledSvg, true, "拒绝 SVG 时必须 cancel 响应流");
+  assert.match(svgRes.reason, /image\/svg\+xml/);
+
+  // 2) buildR2Row 对非白名单 MIME 回退到扩展名安全 MIME
+  const rowSvgSpoof = ctx.__buildRow(
+    `images/${"a".repeat(64)}.jpg`,
+    "b1",
+    Buffer.from("jpeg-bytes"),
+    "image/svg+xml",
+    "original",
+    "https://pic1.zhimg.com/a.jpg"
+  );
+  assert.equal(JSON.parse(rowSvgSpoof.http_metadata).contentType, "image/jpeg");
+
+  // 3) 并发下载中单 worker 抛错：置位 stopRequested、等待在途 worker、先 flush 再 close DB，绝不向已关闭 DB 写入
+  const mainSrc = "async " + extractFunction(dlDirectSrc, "main");
+  const IMAGE_OBJECT_KEY_RE = extractConstSource(dlDirectSrc, "IMAGE_OBJECT_KEY_RE");
+  const MAX_IMAGE_TASK_ATTEMPTS = extractConstSource(dlDirectSrc, "MAX_IMAGE_TASK_ATTEMPTS");
+  const PROCESSING_STALE_MS = extractConstSource(dlDirectSrc, "PROCESSING_STALE_MS");
+  const events = [];
+  let dbClosed = false;
+  let wroteAfterClose = false;
+  let downloadCalls = 0;
+
+  const makeMockDb = (kind) => ({
+    pragma() {},
+    prepare(sql) {
+      return {
+        all() {
+          if (dbClosed) wroteAfterClose = true;
+          if (sql.includes("FROM image_tasks")) {
+            return Array.from({ length: 4 }, (_, i) => ({
+              id: i + 1,
+              image_url: `https://pic1.zhimg.com/v2-${i}.jpg`,
+              object_key: `images/${String(i).padStart(64, "0")}.jpg`,
+              status: "pending",
+              attempts: 0
+            }));
+          }
+          if (sql.includes("FROM _mf_objects")) return [];
+          return [];
+        },
+        run() {
+          if (dbClosed) wroteAfterClose = true;
+        }
+      };
+    },
+    transaction(fn) {
+      return (items) => {
+        if (dbClosed) wroteAfterClose = true;
+        events.push(`flush:${kind}:${items.length}`);
+        return fn(items);
+      };
+    },
+    close() {
+      dbClosed = true;
+      events.push(`close:${kind}`);
+    }
+  });
+
+  const poolCtx = vm.createContext({
+    opts: { help: false, dryRun: false, skipReconcile: true, reconcileOnly: false, retryFailed: false, limit: 0, concurrency: 2, timeoutMs: 5000 },
+    D1_STATE_DIR: "d1",
+    R2_DB_DIR: "r2",
+    IMAGE_KEY_PREFIX: "images/",
+    IMAGE_OBJECT_KEY_RE: /^images\/[a-f0-9]{64}\.[a-z0-9]{2,5}$/,
+    MAX_IMAGE_TASK_ATTEMPTS: 3,
+    PROCESSING_STALE_MS: 600000,
+    discoverSqlite: () => "mock.sqlite",
+    discoverR2BlobDir: () => "mock-blobs",
+    assertNoWorkerdRunning: () => {},
+    acquireInstanceLock: () => events.push("lock:acquire"),
+    releaseInstanceLock: () => events.push("lock:release"),
+    Database: function (_p) {
+      return _p.includes("r2") || events.some(e => e === "db:d1")
+        ? makeMockDb("r2")
+        : (events.push("db:d1"), makeMockDb("d1"));
+    },
+    readImageQuality: () => "original",
+    downloadGroupImage: async (group) => {
+      downloadCalls += 1;
+      const n = downloadCalls;
+      if (n === 2) await new Promise(r => setTimeout(r, 30));
+      return { ok: true, buffer: Buffer.from("img"), contentType: "image/jpeg", sourceUrl: group.urls[0] };
+    },
+    buildBlobId: () => "blob1",
+    writeBlobAtomic: (_dir, _id, _buf) => {
+      if (events.filter(e => e === "writeBlob").length === 0) {
+        events.push("writeBlob");
+        throw new Error("simulated ENOSPC");
+      }
+      events.push("writeBlob-after-error");
+    },
+    buildR2Row: (key) => ({ key, size: 3, etag: "e", http_metadata: '{"contentType":"image/jpeg"}' }),
+    log: () => {},
+    console: { log() {}, warn() {}, error() {} },
+    process: { platform: "linux", once() {}, off() {}, exitCode: 0 },
+    Date, Map, Set, Array, Math, Promise, JSON, Error, String, Number
+  });
+  vm.runInContext(`${IMAGE_OBJECT_KEY_RE}\n${MAX_IMAGE_TASK_ATTEMPTS}\n${PROCESSING_STALE_MS}\n${mainSrc}\nglobalThis.__main = main;`, poolCtx);
+  await assert.rejects(() => poolCtx.__main(), /simulated ENOSPC/);
+  assert.equal(wroteAfterClose, false, "worker 失败停机后绝不得向已关闭 SQLite 写入");
+  assert.ok(!events.includes("writeBlob-after-error"), "首错发生后，在途 worker 不得再写孤儿 blob");
+  assert.ok(events.includes("close:d1") && events.includes("close:r2"), "异常退出时 finally 必须关闭 d1/r2");
+  assert.ok(events.includes("lock:release"), "异常退出时 finally 必须释放单实例锁");
+});
+
+test("[AUDIT-R4C-3] repair-upvotes-and-gaps：拒绝非 zhihu.com 与重定向、200 非 JSON 重试、过滤 BEC 与检出缺失 blob", async () => {
+  const gapRepairSrc = readScript("scripts/repair-upvotes-and-gaps.mjs");
+  assert.ok(!gapRepairSrc.includes("yang-xu-heng-94"), "不得硬编码个人知乎账号");
+  assert.match(gapRepairSrc, /fs\.renameSync\(tmpPath,\s*PROGRESS_PATH\)/, "saveProgress 必须原子写入");
+
+  const pureFns = [
+    extractFunction(gapRepairSrc, "resolveZhihuApiUrl"),
+    extractFunction(gapRepairSrc, "sanitizeCookieHeader"),
+    "async " + extractFunction(gapRepairSrc, "zhihuFetchJson"),
+    extractFunction(gapRepairSrc, "scanCandidates")
+  ].join("\n");
+
+  const sentCookies = [];
+  let fetchMode = "ok";
+  let retryAttempt = 0;
+  let canceledBody = false;
+  const ctx = vm.createContext({
+    fs, path, URL, Set, RegExp, String, Number, Boolean, Error,
+    UA: "test-ua",
+    EMPTY_SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    opts: { includeWithPunct: false },
+    AbortSignal,
+    log: () => {},
+    sleep: async () => {},
+    fetch: async (url, init) => {
+      sentCookies.push({ url, cookie: init.headers.cookie, redirect: init.redirect });
+      if (fetchMode === "redirect") {
+        return { status: 302, ok: false, body: { cancel: async () => { canceledBody = true; } } };
+      }
+      if (fetchMode === "html200") {
+        retryAttempt += 1;
+        if (retryAttempt === 1) {
+          return {
+            status: 200,
+            ok: true,
+            body: { cancel: async () => {} },
+            json: async () => { throw new SyntaxError("Unexpected token <"); }
+          };
+        }
+        return { status: 200, ok: true, json: async () => ({ data: [{ id: 1 }] }) };
+      }
+      return { status: 200, ok: true, json: async () => ({ ok: true }) };
+    }
+  });
+  vm.runInContext(
+    `${pureFns}
+     globalThis.__resolveUrl = resolveZhihuApiUrl;
+     globalThis.__cleanCookie = sanitizeCookieHeader;
+     globalThis.__fetchJson = zhihuFetchJson;
+     globalThis.__scan = scanCandidates;`,
+    ctx
+  );
+
+  // 1) paging.next 与非 zhihu.com 校验 + 相对路径补全
+  assert.equal(ctx.__resolveUrl("/api/v3/moments/u/activities"), "https://www.zhihu.com/api/v3/moments/u/activities");
+  assert.equal(ctx.__resolveUrl("https://evil.example/steal"), "");
+  await assert.rejects(() => ctx.__fetchJson("https://evil.example/api", "z_c0=secret"), /拒绝非知乎/);
+  assert.equal(sentCookies.length, 0, "非知乎域名请求在发包前即被拦截");
+
+  // 2) 过滤 BEC Cookie
+  assert.equal(ctx.__cleanCookie("BEC=abc; z_c0=keep; _xsrf=1"), "z_c0=keep; _xsrf=1");
+
+  // 3) 拒绝 3xx 重定向并取消 body
+  fetchMode = "redirect";
+  await assert.rejects(() => ctx.__fetchJson("https://www.zhihu.com/api/v4/me", "BEC=bad; z_c0=1"), /拒绝重定向/);
+  assert.equal(canceledBody, true);
+  assert.equal(sentCookies[0].redirect, "manual");
+  assert.equal(sentCookies[0].cookie, "z_c0=1");
+
+  // 4) 200 非 JSON 走冷却重试并最终成功
+  fetchMode = "html200";
+  const htmlRetryRes = await ctx.__fetchJson("https://www.zhihu.com/api/v4/me", "z_c0=1");
+  assert.equal(retryAttempt, 2);
+  assert.equal(htmlRetryRes.json.data[0].id, 1);
+
+  // 5) scanCandidates 检出 _mf_objects 行存在但磁盘 blob 缺失的正文
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-gap-blob-"));
+  const d1 = new Database(":memory:");
+  const r2 = new Database(":memory:");
+  try {
+    d1.exec(`
+      CREATE TABLE contents (pk TEXT PRIMARY KEY, source_type TEXT, source_id TEXT, excerpt TEXT, content_hash TEXT, content_md TEXT, is_deleted INTEGER);
+      CREATE TABLE upvotes (content_pk TEXT, upvote_time TEXT);
+    `);
+    r2.exec(`CREATE TABLE _mf_objects (key TEXT PRIMARY KEY, blob_id TEXT);`);
+
+    d1.prepare("INSERT INTO contents VALUES (?, 'answer', '100', '', ?, 'body', 0)").run("answer:100", "hash-missing");
+    r2.prepare("INSERT INTO _mf_objects VALUES (?, ?)").run("html/answer:100/hash-missing", "non-existent-blob");
+
+    d1.prepare("INSERT INTO contents VALUES (?, 'answer', '101', '', ?, 'body', 0)").run("answer:101", "hash-ok");
+    fs.writeFileSync(path.join(tmpDir, "valid-blob"), "<p>ok</p>", "utf8");
+    r2.prepare("INSERT INTO _mf_objects VALUES (?, ?)").run("html/answer:101/hash-ok", "valid-blob");
+
+    const scan = ctx.__scan(d1, r2, tmpDir);
+    assert.deepEqual(Array.from(scan.missingHtml, x => x.pk), ["answer:100"]);
+  } finally {
+    d1.close();
+    r2.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("[AUDIT-R4C-4] repair-local-images：首批全永久失败(404)继续消费后续批次，全临时重试仍即停，sqlLiteral 剔除 NUL", async () => {
+  const { sqlLiteral } = loadPureFunctions(repairImagesSrc, ["sqlLiteral"]);
+  assert.equal(sqlLiteral("a\u0000b'c"), "'ab''c'");
+  assert.match(repairImagesSrc, /SQLITE_BUSY|database is locked/);
+  assert.match(repairImagesSrc, /process\.once\("SIGINT",\s*onSignal\)/);
+  assert.match(repairImagesSrc, /process\.once\("SIGTERM",\s*onSignal\)/);
+
+  const fnCode = [
+    extractFunction(repairImagesSrc, "normalizeBatchResult"),
+    "async " + extractFunction(repairImagesSrc, "consumeImageBatches")
+  ].join("\n");
+
+  // 1) 第 1 批全永久失败 (done=0, failed=6, retry=0)，第 2 批成功消费 6 条，第 3 批空队列结束
+  let batchNo = 0;
+  const ctxA = vm.createContext({
+    opts: { imageBatchSize: 6, imageMaxBatches: 0 },
+    IMAGE_BATCH_TIMEOUT_MS: 5000,
+    process: { env: { REPAIR_IMAGE_RETRY_BACKOFF_MS: "0" } },
+    setTimeout,
+    log() {},
+    localRequest: async () => {
+      batchNo += 1;
+      if (batchNo === 1) return { res: { ok: true }, json: { claimed: 6, done: 0, failed: 6, retry: 0 } };
+      if (batchNo === 2) return { res: { ok: true }, json: { claimed: 6, done: 6, failed: 0, retry: 0 } };
+      return { res: { ok: true }, json: { claimed: 0, done: 0, failed: 0, retry: 0 } };
+    }
+  });
+  vm.runInContext(`${fnCode}\nglobalThis.__consumeA = consumeImageBatches;`, ctxA);
+  await ctxA.__consumeA({ value: "sec" });
+  assert.equal(batchNo, 3, "单批全永久 404 后必须继续消费后续有效批次");
+
+  // 2) 全批临时重试 (done=0, retry=6, failed=0) 仍立即停止消费
+  let batchNoB = 0;
+  const ctxB = vm.createContext({
+    opts: { imageBatchSize: 6, imageMaxBatches: 0 },
+    IMAGE_BATCH_TIMEOUT_MS: 5000,
+    process: { env: { REPAIR_IMAGE_RETRY_BACKOFF_MS: "0" } },
+    setTimeout,
+    log() {},
+    localRequest: async () => {
+      batchNoB += 1;
+      return { res: { ok: true }, json: { claimed: 6, done: 0, failed: 0, retry: 6 } };
+    }
+  });
+  vm.runInContext(`${fnCode}\nglobalThis.__consumeB = consumeImageBatches;`, ctxB);
+  await ctxB.__consumeB({ value: "sec" });
+  assert.equal(batchNoB, 1, "全批临时重试时仍须立即停止消费避免打图床");
+});
+
+test("[AUDIT-R4C-5] smoke-test.sh：d1_exec 含 --yes 且注册 trap cleanup EXIT 恢复真实 Cookie", () => {
+  const smokeSrc = readScript("scripts/smoke-test.sh");
+  assert.match(smokeSrc, /wrangler d1 execute zhihu-backup --local --yes --command "\$1"/);
+  assert.match(smokeSrc, /cleanup\(\)\s*\{/);
+  assert.match(smokeSrc, /trap cleanup EXIT/);
+  assert.match(smokeSrc, /DROP TABLE IF EXISTS _smoke_app_settings_backup;/);
+});

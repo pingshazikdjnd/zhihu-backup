@@ -21,6 +21,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 PASS=0
 FAIL=0
+COOKIE_BACKED_UP=0
+CLEANED_UP=0
 
 # 本地 D1 操作统一走 wrangler：清理测试数据、备份/恢复真实 cookie 都依赖它
 has_wrangler() {
@@ -30,9 +32,51 @@ has_wrangler() {
 d1_exec() {
   (
     cd "$REPO_ROOT/apps/worker" || exit 1
-    pnpm exec wrangler d1 execute zhihu-backup --local --command "$1" >/dev/null 2>&1
+    pnpm exec wrangler d1 execute zhihu-backup --local --yes --command "$1" >/dev/null 2>&1
   )
 }
+
+cleanup() {
+  if [ "$CLEANED_UP" = "1" ]; then
+    return 0
+  fi
+  CLEANED_UP=1
+  if has_wrangler; then
+    if d1_exec "
+         DELETE FROM comments WHERE content_pk='$PK';
+         DELETE FROM content_versions WHERE content_pk='$PK';
+         DELETE FROM upvotes WHERE content_pk='$PK';
+         DELETE FROM comment_threads WHERE content_pk='$PK';
+         DELETE FROM contents WHERE pk='$PK';
+         DELETE FROM collection_items WHERE collection_id='$COLL_ID';
+         DELETE FROM collections WHERE id='$COLL_ID';
+         DELETE FROM change_events WHERE content_pk='$PK' OR entity_pk='$COLL_ID';
+         -- 只删本次冒烟写入的假值：绝不误删真实知乎 cookie 或他人持有的同步锁
+         DELETE FROM app_settings WHERE key = 'zhihu_cookie' AND value LIKE '%smoke-token%';
+         DELETE FROM app_settings WHERE key = 'sync_lock' AND value LIKE '%smoke-owner-%';
+    "; then
+      echo "（测试数据已清理）"
+    else
+      echo "（清理失败：如果这是你的本地开发库，请手动删除 $PK 相关数据）"
+    fi
+
+    # 第 9 节若覆盖过真实 cookie，用测试前备份恢复原行并删掉临时表
+    if [ "$COOKIE_BACKED_UP" = "1" ]; then
+      if d1_exec "
+           INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+             SELECT key, value, updated_at FROM _smoke_app_settings_backup WHERE key = 'zhihu_cookie';
+           DROP TABLE IF EXISTS _smoke_app_settings_backup;
+      "; then
+        echo "（已恢复测试前的真实知乎 cookie 备份）"
+      else
+        echo "（恢复真实知乎 cookie 备份失败：请手动检查 app_settings 的 zhihu_cookie）"
+      fi
+    fi
+  fi
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
 ok()   { echo "  PASS  $1"; PASS=$((PASS + 1)); }
 bad()  { echo "  FAIL  $1"; [ -n "$2" ] && echo "        $2"; FAIL=$((FAIL + 1)); }
@@ -184,7 +228,6 @@ expect_contains "统计接口可用" "$R" '"total_contents"'
 echo "== 9. cookie 表单 =="
 # 本地开发库可能已经登录了真实知乎账号：先备份 app_settings 里的真实 cookie，
 # 结束时只删除本次写入的 smoke 假值并恢复备份，绝不误删真实登录态。
-COOKIE_BACKED_UP=0
 STATUS_BEFORE=$(curl -s "$BASE_URL/api/auth/zhihu-status" 2>/dev/null || echo "")
 HAS_DB_COOKIE=0
 case "$STATUS_BEFORE" in
@@ -284,38 +327,6 @@ expect_contains "清理测试锁" "$R" '"released":true'
 echo ""
 echo "==== PASS=$PASS  FAIL=$FAIL ===="
 
-# 清理测试数据（失败不影响结果）
-if has_wrangler; then
-  if d1_exec "
-       DELETE FROM comments WHERE content_pk='$PK';
-       DELETE FROM content_versions WHERE content_pk='$PK';
-       DELETE FROM upvotes WHERE content_pk='$PK';
-       DELETE FROM comment_threads WHERE content_pk='$PK';
-       DELETE FROM contents WHERE pk='$PK';
-       DELETE FROM collection_items WHERE collection_id='$COLL_ID';
-       DELETE FROM collections WHERE id='$COLL_ID';
-       DELETE FROM change_events WHERE content_pk='$PK' OR entity_pk='$COLL_ID';
-       -- 只删本次冒烟写入的假值：绝不误删真实知乎 cookie 或他人持有的同步锁
-       DELETE FROM app_settings WHERE key = 'zhihu_cookie' AND value LIKE '%smoke-token%';
-       DELETE FROM app_settings WHERE key = 'sync_lock' AND value LIKE '%smoke-owner-%';
-  "; then
-    echo "（测试数据已清理）"
-  else
-    echo "（清理失败：如果这是你的本地开发库，请手动删除 $PK 相关数据）"
-  fi
-
-  # 第 9 节若覆盖过真实 cookie，用测试前备份恢复原行
-  if [ "$COOKIE_BACKED_UP" = "1" ]; then
-    if d1_exec "
-         INSERT OR REPLACE INTO app_settings (key, value, updated_at)
-           SELECT key, value, updated_at FROM _smoke_app_settings_backup WHERE key = 'zhihu_cookie';
-         DROP TABLE IF EXISTS _smoke_app_settings_backup;
-    "; then
-      echo "（已恢复测试前的真实知乎 cookie 备份）"
-    else
-      echo "（恢复真实知乎 cookie 备份失败：请手动检查 app_settings 的 zhihu_cookie）"
-    fi
-  fi
-fi
+cleanup
 
 [ "$FAIL" -eq 0 ] || exit 1

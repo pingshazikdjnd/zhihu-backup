@@ -756,7 +756,7 @@ function printScanSummary(totals) {
 // 写库：幂等 INSERT OR IGNORE（wrangler 本地 SQL，绝不触碰远端）
 // ---------------------------------------------------------------------------
 function sqlLiteral(value) {
-  return `'${String(value).replace(/'/g, "''")}'`;
+  return `'${String(value ?? "").replace(/\u0000/g, "").replace(/'/g, "''")}'`;
 }
 
 async function insertImageTasks(tasks, tempDir) {
@@ -765,6 +765,7 @@ async function insertImageTasks(tasks, tempDir) {
   if (!bin) throw new Error("找不到 wrangler：请先在仓库根目录执行 pnpm install");
 
   const now = new Date().toISOString();
+  const maxBusyRetries = 3;
   let submitted = 0;
   for (let i = 0; i < tasks.length; i += IMAGE_TASK_INSERT_CHUNK) {
     const chunk = tasks.slice(i, i + IMAGE_TASK_INSERT_CHUNK);
@@ -782,12 +783,21 @@ async function insertImageTasks(tasks, tempDir) {
     try {
       fs.writeFileSync(sqlPath, sql, { encoding: "utf8", mode: 0o600 });
       // silent：SQL 文件里有带签名的图片外链，wrangler 输出不回显到控制台
-      const result = await runChild(
-        process.execPath,
-        [bin, "d1", "execute", DB_NAME, "--local", "--yes", `--file=${sqlPath}`],
-        { cwd: WORKER_DIR, silent: true }
-      );
-      if (result.code !== 0) {
+      for (let attempt = 0; ; attempt++) {
+        const result = await runChild(
+          process.execPath,
+          [bin, "d1", "execute", DB_NAME, "--local", "--yes", `--file=${sqlPath}`],
+          { cwd: WORKER_DIR, silent: true }
+        );
+        if (result.code === 0) break;
+        const errText = `${result.stderr || ""}\n${result.stdout || ""}`;
+        const isBusy = /SQLITE_BUSY|database is locked/i.test(errText);
+        if (isBusy && attempt < maxBusyRetries) {
+          const waitMs = 500 * (attempt + 1);
+          log(`[enqueue] 检测到 SQLITE_BUSY，等待 ${waitMs}ms 后重试 (${attempt + 1}/${maxBusyRetries})...`);
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+          continue;
+        }
         const detail = String(result.stderr || "").replace(/\s+/g, " ").slice(0, 300);
         throw new Error(
           `本地 D1 写入 image_tasks 失败（退出码 ${result.code}）${detail ? `: ${detail}` : ""}`
@@ -815,6 +825,7 @@ async function consumeImageBatches(secret) {
   let done = 0;
   let failed = 0;
   let retry = 0;
+  let consecutiveZeroDone = 0;
 
   for (;;) {
     if (opts.imageMaxBatches > 0 && batches >= opts.imageMaxBatches) {
@@ -847,16 +858,26 @@ async function consumeImageBatches(secret) {
     );
 
     // 终止条件（缺一不可地避免死循环）：
-    // 1) 队列已空；2) 本批一张都没成功（失败/重试）→ 立即停，避免连续打图床；
+    // 1) 队列已空；2) 全批均为临时重试（done=0 且 retry>0 且 failed=0）或连续 3 批无成功下载；
     // 3) 达到 --image-max-batches 上限（循环开头判断）。
-    // 不按 one.claimed < opts.imageBatchSize 早停，避免服务端钳制上限或并发领取短批时误退出。
+    // 单批全部永久 404（failed=claimed, retry=0）时继续消费后续队列，不因一批死链阻断其余有效任务。
     if (one.claimed === 0) {
       log("[consume] 队列已空，停止消费");
       break;
     }
     if (one.done === 0) {
-      log("[consume] 本批无成功下载（全部失败/重试），停止消费，避免连续打图床");
-      break;
+      consecutiveZeroDone += 1;
+      if (one.retry > 0 && one.failed === 0) {
+        log("[consume] 本批全部为临时重试（无成功下载），停止消费，避免连续打图床");
+        break;
+      }
+      if (consecutiveZeroDone >= 3) {
+        log("[consume] 连续 3 批无成功下载，停止消费，避免连续打图床");
+        break;
+      }
+      log(`[consume] 本批无成功下载（永久失败 ${one.failed}/${one.claimed}，连续第 ${consecutiveZeroDone} 批），继续消费后续批次`);
+    } else {
+      consecutiveZeroDone = 0;
     }
     if (one.retry > 0 && (opts.imageMaxBatches === 0 || batches < opts.imageMaxBatches)) {
       const rawBackoff = typeof process !== "undefined" ? process.env?.REPAIR_IMAGE_RETRY_BACKOFF_MS : undefined;
@@ -946,6 +967,25 @@ async function main() {
   );
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "zhihu-image-repair-"));
+  let cleanedTempDir = false;
+  const cleanupTempDir = () => {
+    if (cleanedTempDir) return;
+    cleanedTempDir = true;
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  };
+  const onSignal = (sig) => {
+    log(`[signal] 收到 ${sig}，正在清理临时 SQL 目录并退出...`);
+    cleanupTempDir();
+    process.exit(sig === "SIGTERM" ? 143 : sig === "SIGHUP" ? 129 : 130);
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  if (process.platform !== "win32") process.once("SIGHUP", onSignal);
+
   let r2 = null;
   try {
     r2 = openLocalR2();
@@ -982,12 +1022,11 @@ async function main() {
     await consumeImageBatches(secret);
     reportRemaining();
   } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    if (process.platform !== "win32") process.off("SIGHUP", onSignal);
     if (r2) r2.close();
-    try {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    } catch {
-      /* ignore */
-    }
+    cleanupTempDir();
   }
 }
 

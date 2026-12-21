@@ -263,18 +263,24 @@ async function pickWorkerPort(startPort) {
 async function startLocalWorker(port, onSpawn) {
   const proc = spawn(process.execPath, [WRANGLER_BIN, "dev", "--local", "--port", String(port)], {
     cwd: WORKER_DIR,
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["ignore", "ignore", "pipe"],
     detached: process.platform !== "win32"
   });
   if (typeof onSpawn === "function") onSpawn(proc);
   let dead = false;
   let exitCode = null;
   let errTail = "";
+  const onProcError = (err) => {
+    dead = true;
+    errTail = (errTail + `\nspawn error: ${err?.message || err}`).slice(-3000);
+  };
+  if (typeof proc.once === "function") proc.once("error", onProcError);
+  else proc.on?.("error", onProcError);
   proc.on("exit", (code) => {
     dead = true;
     exitCode = code;
   });
-  proc.stderr.on("data", (d) => {
+  proc.stderr?.on("data", (d) => {
     errTail = (errTail + d.toString()).slice(-3000);
   });
 
@@ -387,6 +393,7 @@ function isCaptchaBlockText(text) {
 async function verifyCookieValid(cookie) {
   try {
     const res = await fetch("https://www.zhihu.com/api/v4/me", {
+      redirect: "manual",
       headers: {
         cookie,
         "user-agent":
@@ -395,9 +402,10 @@ async function verifyCookieValid(cookie) {
       },
       signal: AbortSignal.timeout(10_000)
     });
-    return { status: res.status, valid: res.status === 200 };
+    await res.body?.cancel().catch(() => {});
+    return { status: res.status, valid: res.status === 200, networkError: false };
   } catch {
-    return { status: 0, valid: true };
+    return { status: 0, valid: false, networkError: true };
   }
 }
 
@@ -412,22 +420,41 @@ function runCrawlerBatch(batchPks, { baseUrl, secret, username, cookie, onItemDo
     cookieString: cookie,
     repairTargets: batchPks
   };
-  fs.writeFileSync(INPUT_JSON_PATH, JSON.stringify(payload, null, 2), "utf8");
+  fs.writeFileSync(INPUT_JSON_PATH, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
 
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [CRAWLER_ENTRY], {
-      cwd: ROOT,
-      env: {
-        ...process.env,
-        API_URL: baseUrl,
-        WORKER_URL: baseUrl,
-        API_SECRET: secret,
-        UNLIMITED_LOCAL_WRITES: "1",
-        APIFY_LOCAL_STORAGE_DIR: STORAGE_DIR,
-        CRAWLEE_STORAGE_DIR: STORAGE_DIR
-      },
-      stdio: ["pipe", "pipe", "pipe"]
-    });
+    const cleanupInput = () => {
+      try {
+        fs.rmSync(INPUT_JSON_PATH, { force: true });
+      } catch {}
+    };
+    let child;
+    try {
+      child = spawn(process.execPath, [CRAWLER_ENTRY], {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          API_URL: baseUrl,
+          WORKER_URL: baseUrl,
+          API_SECRET: secret,
+          UNLIMITED_LOCAL_WRITES: "1",
+          APIFY_LOCAL_STORAGE_DIR: STORAGE_DIR,
+          CRAWLEE_STORAGE_DIR: STORAGE_DIR
+        },
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+    } catch (err) {
+      cleanupInput();
+      resolve({
+        code: 1,
+        tail: `[spawn-error] ${err?.message || err}`,
+        completedOrder: [],
+        closedOrder: [],
+        warnedPks: new Set(),
+        haltedByRisk: false
+      });
+      return;
+    }
     if (typeof onSpawn === "function") onSpawn(child);
 
     let allText = "";
@@ -438,6 +465,7 @@ function runCrawlerBatch(batchPks, { baseUrl, secret, username, cookie, onItemDo
     let haltedByRisk = false;
     let stdoutBuf = "";
     let stderrBuf = "";
+    let settled = false;
 
     const handleLine = (line) => {
       if (!haltedByRisk && isRiskText(line)) {
@@ -482,45 +510,57 @@ function runCrawlerBatch(batchPks, { baseUrl, secret, username, cookie, onItemDo
       for (const line of lines) handleLine(line);
     };
 
-    child.stdout.on("data", (d) => processLines(d.toString(), process.stdout, false));
-    child.stderr.on("data", (d) => processLines(d.toString(), process.stderr, true));
-    child.on("close", (code) => {
+    const finishBatch = (code, spawnErr = "") => {
+      if (settled) return;
+      settled = true;
       if (stdoutBuf) handleLine(stdoutBuf);
       if (stderrBuf) handleLine(stderrBuf);
-      try {
-        fs.rmSync(INPUT_JSON_PATH, { force: true });
-      } catch {}
+      cleanupInput();
+      const tail = spawnErr
+        ? `${allText}${allText ? "\n" : ""}[spawn-error] ${spawnErr}`.slice(-256 * 1024)
+        : allText;
       resolve({
         code: code ?? 1,
-        tail: allText,
+        tail,
         completedOrder,
         closedOrder,
         warnedPks,
         haltedByRisk: haltedByRisk || code === 2
       });
+    };
+
+    child.stdout?.on("data", (d) => processLines(d.toString(), process.stdout, false));
+    child.stderr?.on("data", (d) => processLines(d.toString(), process.stderr, true));
+    if (typeof child.once === "function") {
+      child.once("error", (err) => finishBatch(1, err?.message || String(err)));
+    } else {
+      child.on?.("error", (err) => finishBatch(1, err?.message || String(err)));
+    }
+    child.on("close", (code) => {
+      finishBatch(code ?? 1);
     });
   });
 }
 
 let lockToken = "";
+let lockAcquired = false;
 
 function acquireLock() {
   fs.mkdirSync(path.dirname(LOCK_PATH), { recursive: true });
   lockToken = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  const writeAtomic = () => {
+  try {
     fs.writeFileSync(
       LOCK_PATH,
       JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token: lockToken }),
       { encoding: "utf8", flag: "wx" }
     );
-  };
-  try {
-    writeAtomic();
+    lockAcquired = true;
   } catch (err) {
     if (err?.code !== "EEXIST") throw err;
+    let prev = null;
     let alive = false;
     try {
-      const prev = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
+      prev = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
       if (prev?.pid && prev.pid !== process.pid) {
         try {
           process.kill(prev.pid, 0);
@@ -528,20 +568,27 @@ function acquireLock() {
         } catch (killErr) {
           if (killErr?.code !== "ESRCH") alive = true;
         }
-        if (alive) {
-          throw new Error(`已有评论补采进程正在运行 (PID=${prev.pid})`);
-        }
+      } else if (prev?.pid === process.pid) {
+        alive = true;
       }
-    } catch (readErr) {
-      if (readErr?.message?.includes("正在运行")) throw readErr;
+    } catch {
+      prev = null;
     }
-    // 确认前进程已死后删旧锁再用 wx 原子重建，防止多进程并发穿透
-    fs.rmSync(LOCK_PATH, { force: true });
-    writeAtomic();
+    if (prev && alive) {
+      throw new Error(`已有评论补采进程正在运行 (PID=${prev.pid}, 启动于 ${prev.startedAt ?? "未知"})`);
+    }
+    const detail = prev
+      ? `PID=${prev.pid ?? "未知"}, 启动于 ${prev.startedAt ?? "未知"}（进程已不存活）`
+      : "锁文件内容损坏或不可读";
+    throw new Error(
+      `检测到已有评论补采锁文件 (${detail})，为防并发删活锁竞态不自动删除；请确认无进程运行后手动删除: ${LOCK_PATH}`
+    );
   }
 }
 
 function releaseLock() {
+  if (!lockAcquired) return;
+  lockAcquired = false;
   try {
     const data = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
     if (!data || data.pid !== process.pid || !lockToken || data.token !== lockToken) return;
@@ -747,7 +794,11 @@ async function main() {
           saveProgress(progress);
           throw new Error("知乎 /api/v4/me 返回 401，Cookie 已失效，停止补采（已保存最新断点）");
         }
-        log(`[auth-check] 出现认证告警但 /api/v4/me 返回 HTTP ${chk.status}，Cookie 仍有效，按风控冷却处理`);
+        if (chk.networkError) {
+          log("[auth-check] 出现认证告警但 /api/v4/me 探测网络异常，暂不判定 Cookie 有效，按风控冷却处理");
+        } else {
+          log(`[auth-check] 出现认证告警但 /api/v4/me 返回 HTTP ${chk.status}，Cookie 仍有效，按风控冷却处理`);
+        }
       }
 
       const riskHit = result.haltedByRisk || result.code !== 0;
