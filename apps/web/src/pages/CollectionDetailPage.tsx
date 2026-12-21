@@ -61,6 +61,8 @@ function CollectionDetail({ id }: { id: string }) {
   const [loadError, setLoadError] = useState("");
   const [loadMoreError, setLoadMoreError] = useState("");
   const [loadingMore, setLoadingMore] = useState(false);
+  const [pendingSort, setPendingSort] = useState<"time" | "vote" | null>(null);
+  const [sortError, setSortError] = useState<{ sort: "time" | "vote"; message: string } | null>(null);
   const [retryKey, setRetryKey] = useState(0);
   const [visibleCount, setVisibleCount] = useState(cached.visibleCount);
   const [sortBy, setSortBy] = useState<"time" | "vote">(cached.sortBy ?? "time");
@@ -68,6 +70,8 @@ function CollectionDetail({ id }: { id: string }) {
   const aliveRef = useRef(true);
   const reqSeqRef = useRef(0);
   const loadingMoreRef = useRef(false);
+  const pendingSortRef = useRef<"time" | "vote" | null>(null);
+  pendingSortRef.current = pendingSort;
   const visibleCountRef = useRef(visibleCount);
   visibleCountRef.current = visibleCount;
   const sortByRef = useRef<"time" | "vote">(sortBy);
@@ -114,7 +118,7 @@ function CollectionDetail({ id }: { id: string }) {
 
   const loadMore = useCallback(() => {
     const current = detailRef.current;
-    if (!id || !current || !current.hasMore || loadingMoreRef.current) return;
+    if (!id || !current || !current.hasMore || loadingMoreRef.current || pendingSortRef.current) return;
     const nextPage = (Number(current.page) || 1) + 1;
     const pageLimit = Number(current.limit) || PAGE_LIMIT;
     const activeSort = sortByRef.current;
@@ -173,15 +177,18 @@ function CollectionDetail({ id }: { id: string }) {
   }, [id]);
 
   const handleSortChange = (nextSort: "time" | "vote") => {
-    if (nextSort === sortBy) return;
-    setSortBy(nextSort);
-    sortByRef.current = nextSort;
-    setVisibleCount(50);
-    setLoadMoreError("");
-    if (collectionsStore[id]) {
-      collectionsStore[id].visibleCount = 50;
-      collectionsStore[id].sortBy = nextSort;
+    if (nextSort === sortBy) {
+      if (pendingSortRef.current !== null) {
+        reqSeqRef.current++;
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+        pendingSortRef.current = null;
+        setPendingSort(null);
+        setSortError(null);
+      }
+      return;
     }
+    if (nextSort === pendingSortRef.current) return;
 
     const current = detailRef.current;
     const hasUnloadedPages = Boolean(
@@ -189,26 +196,58 @@ function CollectionDetail({ id }: { id: string }) {
       (typeof current?.total === "number" && rawItems.length < current.total) ||
       Number(current?.page || 1) > 1
     );
-    if (!id || !current?.collection || !hasUnloadedPages) return;
 
+    if (!hasUnloadedPages) {
+      setSortBy(nextSort);
+      sortByRef.current = nextSort;
+      setVisibleCount(50);
+      visibleCountRef.current = 50;
+      setLoadMoreError("");
+      setSortError(null);
+      pendingSortRef.current = null;
+      setPendingSort(null);
+      if (collectionsStore[id]) {
+        collectionsStore[id].visibleCount = 50;
+        collectionsStore[id].sortBy = nextSort;
+      }
+      return;
+    }
+
+    if (!id || !current?.collection) return;
+
+    // 存在未加载页时，请求成功前绝不提前修改 sortBy / sortByRef / visibleCount 或缓存，
+    // 防止失败或离开页面后残留错配排序状态，且避免 loadMore 按新排序拉取第 2 页丢弃首页
     const seq = ++reqSeqRef.current;
-    loadingMoreRef.current = true;
-    setLoadingMore(true);
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
+    pendingSortRef.current = nextSort;
+    setPendingSort(nextSort);
+    setSortError(null);
     api<CollectionDetailResponse>(
       `/api/collections/${encodeURIComponent(id)}?page=1&limit=${PAGE_LIMIT}&sort=${nextSort}`
     ).then(data => {
       if (!aliveRef.current || reqSeqRef.current !== seq) return;
-      if (!data?.collection) return;
+      if (!data?.collection) {
+        setSortError({ sort: nextSort, message: "切换排序加载失败：收藏夹不可用" });
+        return;
+      }
       setDetail(data);
+      setSortBy(nextSort);
+      sortByRef.current = nextSort;
       setVisibleCount(50);
+      visibleCountRef.current = 50;
+      setLoadMoreError("");
+      setSortError(null);
+      pendingSortRef.current = null;
+      setPendingSort(null);
       collectionsStore[id] = { data, scrollPosition: 0, visibleCount: 50, sortBy: nextSort };
     }).catch((e: any) => {
       if (!aliveRef.current || reqSeqRef.current !== seq) return;
-      setLoadMoreError(e?.message || "切换排序加载失败");
+      setSortError({ sort: nextSort, message: e?.message || "切换排序加载失败" });
     }).finally(() => {
       if (reqSeqRef.current === seq) {
-        loadingMoreRef.current = false;
-        setLoadingMore(false);
+        pendingSortRef.current = null;
+        setPendingSort(null);
       }
     });
   };
@@ -221,6 +260,9 @@ function CollectionDetail({ id }: { id: string }) {
       setDetail(entry.data);
       setLoadError("");
       setLoadMoreError("");
+      setSortError(null);
+      pendingSortRef.current = null;
+      setPendingSort(null);
       setLoadingMore(false);
       loadingMoreRef.current = false;
       return;
@@ -231,6 +273,9 @@ function CollectionDetail({ id }: { id: string }) {
     setDetail(null);
     setLoadError("");
     setLoadMoreError("");
+    setSortError(null);
+    pendingSortRef.current = null;
+    setPendingSort(null);
     setLoadingMore(false);
     loadingMoreRef.current = false;
     api<CollectionDetailResponse>(
@@ -315,17 +360,31 @@ function CollectionDetail({ id }: { id: string }) {
             className={`sort-chip ${sortBy === "time" ? "active" : ""}`}
             onClick={() => handleSortChange("time")}
             aria-pressed={sortBy === "time"}
+            disabled={pendingSort === "time"}
           >
-            最新
+            {pendingSort === "time" ? "最新（切换中...）" : "最新"}
           </button>
           <button
             className={`sort-chip ${sortBy === "vote" ? "active" : ""}`}
             onClick={() => handleSortChange("vote")}
             aria-pressed={sortBy === "vote"}
+            disabled={pendingSort === "vote"}
           >
-            赞数最多
+            {pendingSort === "vote" ? "赞数最多（切换中...）" : "赞数最多"}
           </button>
         </div>
+        {sortError && (
+          <div style={{ marginTop: 8, color: "var(--zhihu-red)", fontSize: 13, display: "flex", alignItems: "center", gap: 10 }}>
+            <span>{sortError.message}</span>
+            <button
+              type="button"
+              onClick={() => handleSortChange(sortError.sort)}
+              style={{ padding: "3px 10px", border: "none", borderRadius: 4, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer", fontSize: 12 }}
+            >
+              重试切换排序
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="cards">

@@ -440,13 +440,19 @@ export async function saveExternalTargetsRaw(
     }
   }
   if (r2Conflict && d1Err === null && bucket) {
-    // D1 CAS 已提交成功的窄窗口内发生 R2 ETag 失配：绝不抛冲突触发外层重试（防重复新建），
-    // 改为读取当前 R2 对账——仅当远端时间戳 <= writeMs 时按最新 ETag 条件回写追平 D1。
+    // D1 CAS 已提交成功的窄窗口内发生 R2 ETag 失配：
+    // 由于所有写入口（新建/编辑已固定 targetId、删除按 id、探测按 targetId）均幂等，
+    // 仅当确认远端 R2 时间戳 <= writeMs 时尝试按最新 ETag 条件回写追平 D1；
+    // 若远端 R2 更新（latestR2Ms > writeMs）、无有效 ETag、retryPut 仍返回 null 或无法读取确认版本，
+    // 一律抛 ExternalTargetsConflictError 交由 runWithExternalTargetsCas 在最新快照上重放（耗尽则 409）。
     let reconciled = false;
+    let confirmedR2NotNewer = false;
+    let reconcileConflict = false;
     let reconcileErr: unknown = null;
     try {
       const latestObj = await bucket.get(R2_EXTERNAL_TARGETS_KEY);
       if (!latestObj) {
+        confirmedR2NotNewer = true;
         const retryPut = await bucket.put(R2_EXTERNAL_TARGETS_KEY, payload, {
           httpMetadata: { contentType: "application/json; charset=utf-8" },
           customMetadata: { updatedAt: now },
@@ -456,6 +462,8 @@ export async function saveExternalTargetsRaw(
           r2Ok = true;
           reconciled = true;
           nextR2Etag = typeof retryPut?.etag === "string" && retryPut.etag ? retryPut.etag : undefined;
+        } else {
+          reconcileConflict = true;
         }
       } else {
         const latestEtag = readR2ObjectEtag(latestObj);
@@ -471,6 +479,7 @@ export async function saveExternalTargetsRaw(
           latestObj.customMetadata?.updatedAt ?? latestObj.uploaded
         );
         if (latestR2Ms <= writeMs && latestEtag) {
+          confirmedR2NotNewer = true;
           const retryPut = await bucket.put(R2_EXTERNAL_TARGETS_KEY, payload, {
             httpMetadata: { contentType: "application/json; charset=utf-8" },
             customMetadata: { updatedAt: now },
@@ -480,7 +489,11 @@ export async function saveExternalTargetsRaw(
             r2Ok = true;
             reconciled = true;
             nextR2Etag = typeof retryPut?.etag === "string" && retryPut.etag ? retryPut.etag : undefined;
+          } else {
+            reconcileConflict = true;
           }
+        } else {
+          reconcileConflict = true;
         }
       }
     } catch (err) {
@@ -488,11 +501,14 @@ export async function saveExternalTargetsRaw(
     }
     if (!reconciled) {
       invalidateMainCommentCountCache();
-      console.warn(
-        "[external-targets] R2 CAS mismatch after D1 commit; skipped overwrite:",
-        reconcileErr ?? "remote R2 version is newer or changed concurrently"
-      );
       cachedExternalTargets = null;
+      if (reconcileConflict || !confirmedR2NotNewer) {
+        throw new ExternalTargetsConflictError();
+      }
+      console.warn(
+        "[external-targets] R2 reconcile write failed after D1 commit (D1 is newer):",
+        reconcileErr
+      );
       return;
     }
     r2Conflict = false;
@@ -2431,7 +2447,12 @@ authRoutes.post("/external-targets/test", async c => {
         signal: controller.signal
       });
       if (res.ok) {
-        const json = await res.json().catch(() => null) as any;
+        let json: any = null;
+        try {
+          json = await readRemoteResponseBody(res, controller.signal, () => res.json());
+        } catch (err) {
+          if (controller.signal.aborted) throw err;
+        }
         await cancelResponseBodyQuietly(res);
         const sqlErr = Array.isArray(json?.results) ? json.results.find((r: any) => r?.type === "error") : null;
         if (sqlErr) {
@@ -2442,7 +2463,12 @@ authRoutes.post("/external-targets/test", async c => {
           testMsg = `Turso HTTP 探测成功 (${res.status} OK)`;
         }
       } else {
-        const text = await res.text().catch(() => "");
+        let text = "";
+        try {
+          text = await readRemoteResponseBody(res, controller.signal, () => res.text());
+        } catch (err) {
+          if (controller.signal.aborted) throw err;
+        }
         await cancelResponseBodyQuietly(res);
         testOk = false;
         testMsg = `Turso 响应异常: ${res.status} ${text.slice(0, 100)}`;
@@ -2464,7 +2490,12 @@ authRoutes.post("/external-targets/test", async c => {
         signal: controller.signal
       });
       if (res.ok) {
-        const json = await res.json().catch(() => null) as any;
+        let json: any = null;
+        try {
+          json = await readRemoteResponseBody(res, controller.signal, () => res.json());
+        } catch (err) {
+          if (controller.signal.aborted) throw err;
+        }
         await cancelResponseBodyQuietly(res);
         if (json?.success !== false) {
           testOk = true;
@@ -2474,7 +2505,12 @@ authRoutes.post("/external-targets/test", async c => {
           testMsg = `Cloudflare D1 错误: ${JSON.stringify(json?.errors || json).slice(0, 120)}`;
         }
       } else {
-        const text = await res.text().catch(() => "");
+        let text = "";
+        try {
+          text = await readRemoteResponseBody(res, controller.signal, () => res.text());
+        } catch (err) {
+          if (controller.signal.aborted) throw err;
+        }
         await cancelResponseBodyQuietly(res);
         testOk = false;
         testMsg = `Cloudflare API 响应异常: ${res.status} ${text.slice(0, 100)}`;
@@ -2494,7 +2530,12 @@ authRoutes.post("/external-targets/test", async c => {
         testOk = true;
         testMsg = `Supabase REST API 探测成功 (${res.status} OK)`;
       } else {
-        const text = await res.text().catch(() => "");
+        let text = "";
+        try {
+          text = await readRemoteResponseBody(res, controller.signal, () => res.text());
+        } catch (err) {
+          if (controller.signal.aborted) throw err;
+        }
         await cancelResponseBodyQuietly(res);
         testOk = false;
         testMsg = `Supabase 响应异常: ${res.status} ${text.slice(0, 100)}`;
@@ -2509,7 +2550,10 @@ authRoutes.post("/external-targets/test", async c => {
         redirect: "manual",
         headers: reqHeaders,
         signal: controller.signal
-      }).catch(() => null);
+      }).catch(err => {
+        if (controller.signal.aborted) throw err;
+        return null;
+      });
 
       if (!res) {
         // 重试 HEAD
@@ -2518,7 +2562,10 @@ authRoutes.post("/external-targets/test", async c => {
           redirect: "manual",
           headers: reqHeaders,
           signal: controller.signal
-        }).catch(() => null);
+        }).catch(err => {
+          if (controller.signal.aborted) throw err;
+          return null;
+        });
       }
 
       if (res && res.ok) {
@@ -2541,7 +2588,9 @@ authRoutes.post("/external-targets/test", async c => {
     }
   } catch (err: any) {
     testOk = false;
-    testMsg = err?.name === "AbortError" ? "连接超时（>8秒）" : `连接失败: ${String(err?.message || err).slice(0, 100)}`;
+    testMsg = (controller.signal.aborted || err?.name === "AbortError")
+      ? "连接超时（>8秒）"
+      : `连接失败: ${String(err?.message || err).slice(0, 100)}`;
   } finally {
     clearTimeout(timer);
   }

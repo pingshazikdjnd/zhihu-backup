@@ -457,9 +457,10 @@ ingestRoutes.post("/content", async c => {
     }
   }
 
-  // 弱数据源（contentHtml 与 contentMd 均为空）的纯元数据更新不得转发局部 payload 覆盖外部镜像里的完整正文
+  // 弱数据源（contentHtml 与 contentMd 均为空）不得转发局部 payload 覆盖外部镜像里的完整正文
+  // （含软删恢复、折叠/标签变更等触发 result.changed=true 的弱载荷路径）
   const hasFullBody = Boolean(storedHtml || mdToStore);
-  if (result.created || result.changed || (result.metadataUpdated && hasFullBody)) {
+  if (result.created || (hasFullBody && (result.changed || result.metadataUpdated))) {
     triggerExternalForward(c, "contents", "/content", parsed.data, pk);
   }
 

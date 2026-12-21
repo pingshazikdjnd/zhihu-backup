@@ -71,7 +71,10 @@ app.use("/api/*", async (c, next) => {
     } catch {
       return c.json({ error: "Auth storage unavailable" }, 503);
     }
-    return c.json({ error: "Read authentication required", needToken: true }, 401);
+    return c.json({
+      error: "私有读模式下禁止匿名初始化密码，请先配置环境变量 API_SECRET 或 COOKIE_WRITE_TOKEN 后再修改密码",
+      needToken: true
+    }, 401);
   }
   // 正文图片是公开静态资源（对象名自带内容哈希、不可变），<img> 标签无法携带
   // Authorization 头，必须匿名可读，否则开启私有读模式后详情页图片全挂。

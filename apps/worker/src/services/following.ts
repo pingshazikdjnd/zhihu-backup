@@ -31,7 +31,7 @@ const followedAuthorStatsCache = new WeakMap<
   object,
   {
     at: number;
-    scopedToD1: boolean;
+    activeUsersKey: string;
     byToken: Map<string, AuthorAggStat>;
     byName: Map<string, AuthorAggStat>;
   }
@@ -46,7 +46,6 @@ export function invalidateFollowedUsersStatsCache(): void {
 
 const R2_FOLLOWED_KEY = "meta/followed_users.json";
 const FOLLOWED_MAX_CAS_RETRIES = 2;
-const FEED_CHUNK_PARAMS = 40;
 const RISK_FEED_CANDIDATE_LIMIT = 1500;
 const USER_RISK_CANDIDATE_LIMIT = 2000;
 
@@ -78,14 +77,30 @@ const FOLLOWED_CONTENT_SELECT_SQL = `
          CASE WHEN fav.content_pk IS NOT NULL THEN 1 ELSE 0 END AS in_favorites
 `;
 
-const FOLLOWED_EXISTS_SQL = `EXISTS (
-  SELECT 1 FROM followed_users f
-  WHERE f.is_unfollowed = 0
-    AND (
-      f.url_token = c.author_url_token
-      OR ((c.author_url_token IS NULL OR c.author_url_token = '') AND f.name = c.author_name)
-    )
+// 基于 R2+D1 合并后的活跃关注答主集合，通过 SQLite json_each(?)（仅 2 个绑定参数）精确过滤 contents，
+// 既避免 correlated EXISTS 对 followed_users 的全扫与改名滞留漏数据，又绕开 D1 100 绑定参数上限。
+const ACTIVE_AUTHOR_FILTER_SQL = `(
+  c.author_url_token IN (SELECT value FROM json_each(?))
+  OR ((c.author_url_token IS NULL OR c.author_url_token = '') AND c.author_name IN (SELECT value FROM json_each(?)))
 )`;
+
+function buildActiveAuthorFilter(activeUsers: FollowedUserRecord[]): {
+  sql: string;
+  bindArgs: [string, string];
+  cacheKey: string;
+} {
+  const activeTokens = Array.from(new Set(activeUsers.map(u => u.url_token).filter(Boolean))).sort();
+  const activeNames = Array.from(new Set(activeUsers.map(u => u.name).filter(Boolean))).sort();
+  const cacheKey = activeUsers
+    .map(u => `${u.url_token}\u0000${u.name}`)
+    .sort()
+    .join("\u0001");
+  return {
+    sql: ACTIVE_AUTHOR_FILTER_SQL,
+    bindArgs: [JSON.stringify(activeTokens), JSON.stringify(activeNames)],
+    cacheKey
+  };
+}
 
 /** 「有变化」只看这些业务字段：时间戳/断点类字段每次都会被重写，不能拿来判断是否要写库 */
 const SIGNIFICANT_FIELDS = [
@@ -464,28 +479,18 @@ export async function listFollowedUsers(
 
   if (users.length > 0) {
     const dbStore = dbContext.getStore();
-    let d1ActiveTokens: Set<string> | null = null;
-    try {
-      const d1Rows = await db.prepare(`SELECT url_token FROM followed_users WHERE is_unfollowed = 0`).all<{ url_token: string }>();
-      d1ActiveTokens = new Set(d1Rows.map(r => r.url_token).filter(Boolean));
-    } catch {
-      d1ActiveTokens = null;
-    }
-    const scopedToD1 = Boolean(d1ActiveTokens && users.every(u => d1ActiveTokens!.has(u.url_token)));
+    const authorFilter = buildActiveAuthorFilter(users);
 
     const cached = dbStore && typeof dbStore === "object" ? followedAuthorStatsCache.get(dbStore) : undefined;
     if (
       cached &&
-      cached.scopedToD1 === scopedToD1 &&
+      cached.activeUsersKey === authorFilter.cacheKey &&
       Date.now() - cached.at < FOLLOWED_STATS_CACHE_TTL_MS
     ) {
       authorStatsByToken = cached.byToken;
       authorStatsByName = cached.byName;
     } else {
       try {
-        const whereClause = scopedToD1
-          ? `WHERE c.author_name IS NOT NULL AND c.author_name != '' AND ${FOLLOWED_EXISTS_SQL}`
-          : `WHERE c.author_name IS NOT NULL AND c.author_name != ''`;
         const statRows = await db.prepare(`
           SELECT
             c.author_url_token,
@@ -497,9 +502,9 @@ export async function listFollowedUsers(
           FROM contents c
           LEFT JOIN upvotes u ON u.content_pk = c.pk
           ${FAV_JOIN_SQL}
-          ${whereClause}
+          WHERE c.author_name IS NOT NULL AND c.author_name != '' AND ${authorFilter.sql}
           GROUP BY c.author_url_token, c.author_name
-        `).all<any>();
+        `).all<any>(...authorFilter.bindArgs);
 
         for (const r of statRows) {
           const token = String(r.author_url_token || "").trim();
@@ -531,7 +536,7 @@ export async function listFollowedUsers(
         if (dbStore && typeof dbStore === "object") {
           followedAuthorStatsCache.set(dbStore, {
             at: Date.now(),
-            scopedToD1,
+            activeUsersKey: authorFilter.cacheKey,
             byToken: authorStatsByToken,
             byName: authorStatsByName
           });
@@ -715,100 +720,14 @@ export async function listFollowingFeed(
   const qClause = hasQ ? `AND (c.title LIKE ? ESCAPE '\\' OR c.excerpt LIKE ? ESCAPE '\\' OR c.author_name LIKE ? ESCAPE '\\')` : "";
   const bindArgs = hasQ ? [escapedQ, escapedQ, escapedQ] : [];
 
-  const d1ActiveTokens = new Set<string>();
-  try {
-    const d1Rows = await db.prepare(`SELECT url_token FROM followed_users WHERE is_unfollowed = 0`).all<{ url_token: string }>();
-    for (const r of d1Rows) {
-      if (r?.url_token) d1ActiveTokens.add(r.url_token);
-    }
-  } catch {
-    // followed_users 表未就绪时由下方参数化分块查询兜底
-  }
-
-  const activeTokenSet = new Set(activeUsers.map(u => u.url_token));
-  const r2OnlyUsers = activeUsers.filter(u => !d1ActiveTokens.has(u.url_token));
-  const staleD1Tokens = Array.from(d1ActiveTokens).filter(t => !activeTokenSet.has(t));
-
-  // 主路径：无仅存于 R2 的答主且 D1 滞留未同步取关人数在单批排除阈值内，直接 EXISTS + 真实 SQL 分页
-  if (r2OnlyUsers.length === 0 && staleD1Tokens.length <= FEED_CHUNK_PARAMS) {
-    const existsSql = staleD1Tokens.length === 0
-      ? FOLLOWED_EXISTS_SQL
-      : `EXISTS (
-          SELECT 1 FROM followed_users f
-          WHERE f.is_unfollowed = 0
-            AND f.url_token NOT IN (${staleD1Tokens.map(() => "?").join(",")})
-            AND (
-              f.url_token = c.author_url_token
-              OR ((c.author_url_token IS NULL OR c.author_url_token = '') AND f.name = c.author_name)
-            )
-        )`;
-    const fastBindArgs = staleD1Tokens.length === 0 ? bindArgs : [...staleD1Tokens, ...bindArgs];
-
-    if (!params?.onlyRisk) {
-      const totalRow = await db.prepare(`
-        SELECT count(*) AS c
-        FROM contents c
-        WHERE ${existsSql}
-        ${qClause}
-      `).get<{ c: number }>(...fastBindArgs);
-      const total = Number(totalRow?.c ?? 0);
-
-      const rows = await db.prepare(`
-        ${FOLLOWED_CONTENT_SELECT_SQL}
-        FROM contents c
-        LEFT JOIN upvotes u ON u.content_pk = c.pk
-        ${FAV_JOIN_SQL}
-        WHERE ${existsSql}
-        ${qClause}
-        ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC, c.pk DESC
-        LIMIT ? OFFSET ?
-      `).all<any>(...fastBindArgs, limit, offset);
-
-      return {
-        total,
-        data: rows.map(r => ({ ...r, ...evaluateContentRisk(r) }))
-      };
-    }
-
-    // onlyRisk 需要内存评估风险分并重排，在受控候选集窗口内扫描
-    const rows = await db.prepare(`
-      ${FOLLOWED_CONTENT_SELECT_SQL}
-      FROM contents c
-      LEFT JOIN upvotes u ON u.content_pk = c.pk
-      ${FAV_JOIN_SQL}
-      WHERE ${existsSql}
-      ${qClause}
-      ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC, c.pk DESC
-      LIMIT ${RISK_FEED_CANDIDATE_LIMIT}
-    `).all<any>(...fastBindArgs);
-
-    const enriched = rows
-      .map(r => ({ ...r, ...evaluateContentRisk(r) }))
-      .filter(r => r.risk_level === "high" || r.risk_level === "medium");
-    enriched.sort((a, b) => b.risk_score - a.risk_score || b.value_score - a.value_score);
-
-    return {
-      total: enriched.length,
-      data: enriched.slice(offset, offset + limit)
-    };
-  }
-
-  // 降级路径：存在仅存于 R2 的关注答主、D1 表未就绪或滞留已取关用户过多。
-  // 用 SQLite 内置 json_each(?) 仅占用 2 个绑定参数精确限定合并后的 activeUsers，
-  // 既绕开 D1 100 参数上限、自动排除 staleD1Tokens，又让普通 feed 走真实 SQL 分页而非 1500 截断。
-  const activeTokens = Array.from(new Set(activeUsers.map(u => u.url_token).filter(Boolean)));
-  const activeNames = Array.from(new Set(activeUsers.map(u => u.name).filter(Boolean)));
-  const activeAuthorFilterSql = `(
-    c.author_url_token IN (SELECT value FROM json_each(?))
-    OR ((c.author_url_token IS NULL OR c.author_url_token = '') AND c.author_name IN (SELECT value FROM json_each(?)))
-  )`;
-  const activeBindArgs = [JSON.stringify(activeTokens), JSON.stringify(activeNames), ...bindArgs];
+  const authorFilter = buildActiveAuthorFilter(activeUsers);
+  const activeBindArgs = [...authorFilter.bindArgs, ...bindArgs];
 
   if (!params?.onlyRisk) {
     const totalRow = await db.prepare(`
       SELECT count(*) AS c
       FROM contents c
-      WHERE ${activeAuthorFilterSql}
+      WHERE ${authorFilter.sql}
       ${qClause}
     `).get<{ c: number }>(...activeBindArgs);
     const total = Number(totalRow?.c ?? 0);
@@ -818,7 +737,7 @@ export async function listFollowingFeed(
       FROM contents c
       LEFT JOIN upvotes u ON u.content_pk = c.pk
       ${FAV_JOIN_SQL}
-      WHERE ${activeAuthorFilterSql}
+      WHERE ${authorFilter.sql}
       ${qClause}
       ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC, c.pk DESC
       LIMIT ? OFFSET ?
@@ -830,12 +749,13 @@ export async function listFollowingFeed(
     };
   }
 
+  // onlyRisk 需要内存评估风险分并重排，在受控候选集窗口内扫描
   const rows = await db.prepare(`
     ${FOLLOWED_CONTENT_SELECT_SQL}
     FROM contents c
     LEFT JOIN upvotes u ON u.content_pk = c.pk
     ${FAV_JOIN_SQL}
-    WHERE ${activeAuthorFilterSql}
+    WHERE ${authorFilter.sql}
     ${qClause}
     ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC, c.pk DESC
     LIMIT ${RISK_FEED_CANDIDATE_LIMIT}
