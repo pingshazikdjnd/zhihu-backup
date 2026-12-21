@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
 function writeJsonPreservingEol(filePath, mutate) {
   const raw = readFileSync(filePath, "utf8");
@@ -30,12 +30,17 @@ writeJsonPreservingEol("package.json", (pkg) => {
   pkg.version = version;
 });
 
-writeJsonPreservingEol("apps/apify-crawler/package-lock.json", (lock) => {
-  lock.version = version;
-  if (lock.packages && lock.packages[""]) {
-    lock.packages[""].version = version;
-  }
-});
+const apifyLockPath = "apps/apify-crawler/package-lock.json";
+if (existsSync(apifyLockPath)) {
+  writeJsonPreservingEol(apifyLockPath, (lock) => {
+    lock.version = version;
+    if (lock.packages && lock.packages[""]) {
+      lock.packages[""].version = version;
+    }
+  });
+} else {
+  console.warn(`Warning: ${apifyLockPath} not found, skipping lockfile version sync.`);
+}
 
 writeJsonPreservingEol("apps/apify-crawler/.actor/actor.json", (actor) => {
   const curMatch = String(actor.version ?? "").match(/^(\d+)\.(\d+)$/);

@@ -611,11 +611,13 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
     assert.match(src, /await assessContentRisk\(/, `${label} handleAiAssess 必须调用共享 assessContentRisk`);
   }
   assert.doesNotMatch(aiAssessSrc, /safeGetWriteToken/, "ai-assess.ts 首次请求不得自行读取 localStorage 口令");
+  assert.doesNotMatch(aiAssessSrc, /\bwindow\.prompt\b/, "ai-assess.ts 不得再使用明文 window.prompt");
+  assert.doesNotMatch(followingSrc, /\bwindow\.prompt\b/, "FollowingPage 不得再使用明文 window.prompt");
   assert.match(aiAssessSrc, /export function safeSetWriteToken\(/, "ai-assess.ts 必须导出 safeSetWriteToken");
   const aiLsCalls = aiAssessSrc.match(/\blocalStorage\.(getItem|setItem)/g) || [];
   assert.equal(aiLsCalls.length, 1, "ai-assess.ts 只允许在 safeSetWriteToken 中调用 localStorage.setItem");
   assert.match(aiAssessSrc, /if \(tokenStr && tokenStr\.trim\(\)\) headers\.authorization = `Bearer \$\{tokenStr\.trim\(\)\}`/);
-  assert.match(aiAssessSrc, /window\.prompt\("AI 风险鉴定需验证操作密码/);
+  assert.match(aiAssessSrc, /await requestWriteToken\("AI 风险鉴定需验证操作密码/);
   assert.match(aiAssessSrc, /if \(aiResults\[pk\] \|\| aiLoadingSetRef\.current\.has\(pk\)\) return;/, "assessContentRisk 必须拦截正在加载中的双击");
   assert.match(aiAssessSrc, /const trimmed = input\?\.trim\(\) \|\| "";\s*if \(!trimmed\)/, "ai-assess.ts prompt 必须拦截纯空格输入");
   assert.match(aiAssessSrc, /await callAssess\(\);/, "assessContentRisk 首次请求必须无参调用 callAssess()");
@@ -659,9 +661,9 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
     Response,
     window: {
       location: { origin: "https://pages.example" },
-      localStorage: lsMock,
-      prompt: () => promptQueue.shift() ?? null
+      localStorage: lsMock
     },
+    requestWriteToken: async () => promptQueue.shift() ?? null,
     localStorage: lsMock,
     fetch: async (url, init) => {
       const headersObj = Object.fromEntries(new Headers(init?.headers).entries());
@@ -739,7 +741,7 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
   };
   const recCtx = vm.createContext({
     api: (p, opts) => apiHandler(p, opts),
-    window: { prompt: () => promptQueue.shift() ?? null },
+    requestWriteToken: async () => promptQueue.shift() ?? null,
     localStorage: lsMock,
     alert: msg => { alertMsgs.push(String(msg)); },
     recommendStore: { aiCache: {} }
@@ -1275,4 +1277,406 @@ test("评论分页游标贯穿：真实执行分页状态机与 URL 构造（loa
     /if \(reqPk !== resolvedPkRef\.current \|\| reqSeq !== loadMoreSeqRef\.current\) return;/,
     "竞态保护必须保留"
   );
+});
+
+test("[AUDIT-R5] CI/CD 发版阻断修复与 Node 22 / --yes 对齐", async () => {
+  const syncVerSrc = read(".github/scripts/sync-version.mjs");
+  const publishShSrc = read(".github/scripts/publish-release.sh");
+  const deployYmlSrc = read(".github/workflows/deploy.yml");
+  const ciYmlSrc = read(".github/workflows/ci.yml");
+  const workerPkgJson = JSON.parse(read("apps/worker/package.json"));
+
+  // 1) publish-release.sh 通过 release ID 删除 draft，不再对 draft 调 gh release delete
+  assert.match(publishShSrc, /"draft:" \+ \(\(\$matches \| map\(select\(\.draft == true\)\) \| \.\[0\]\.id\) \| tostring\)/);
+  assert.match(publishShSrc, /gh api -X DELETE "repos\/\{owner\}\/\{repo\}\/releases\/\$\{draft_id\}"/);
+  assert.doesNotMatch(publishShSrc, /gh release delete/);
+
+  // 2) worker package.json 与 ci.yml 补齐 --yes，CI 统一 Node 22
+  assert.match(workerPkgJson.scripts.deploy, /wrangler d1 migrations apply zhihu-backup --remote --yes/);
+  assert.match(ciYmlSrc, /wrangler d1 migrations apply zhihu-backup --local --yes/);
+  assert.doesNotMatch(ciYmlSrc, /node-version:\s*["']?20["']?/);
+  const node22Matches = ciYmlSrc.match(/node-version:\s*["']?22["']?/g) || [];
+  assert.equal(node22Matches.length, 2, "ci.yml 两个 job 都必须使用 Node 22");
+
+  // 3) deploy.yml 扩展 setup-node 条件至 APIFY_DEPLOY 并修复 workflow_dispatch ref 冲突
+  assert.match(deployYmlSrc, /if:\s*steps\.cf-check\.outputs\.enabled == 'true' \|\| vars\.APIFY_DEPLOY == 'true'[\s\S]{0,80}actions\/setup-node@v4/);
+  assert.match(deployYmlSrc, /if:\s*startsWith\(github\.ref, 'refs\/tags\/v'\) \|\| github\.event_name == 'workflow_dispatch'/);
+  assert.match(deployYmlSrc, /inputs:\s*\n\s*tag:/);
+
+  // 4) sync-version.mjs 对缺少 apps/apify-crawler/package-lock.json 场景安全降级不崩溃
+  assert.match(syncVerSrc, /existsSync\(apifyLockPath\)/);
+  const osMod = await import("node:os");
+  const cpMod = await import("node:child_process");
+  const tmpDir = fs.mkdtempSync(path.join(osMod.tmpdir(), "sync-ver-test-"));
+  try {
+    fs.mkdirSync(path.join(tmpDir, "apps", "worker"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, "apps", "apify-crawler", ".actor"), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify({ name: "root", version: "0.0.1" }, null, 2));
+    fs.writeFileSync(path.join(tmpDir, "apps", "worker", "package.json"), JSON.stringify({ name: "worker", version: "1.2.3" }, null, 2));
+    fs.writeFileSync(path.join(tmpDir, "apps", "apify-crawler", ".actor", "actor.json"), JSON.stringify({ name: "a", version: "1.0" }, null, 2));
+    const scriptCopy = path.join(tmpDir, "sync-version.mjs");
+    fs.writeFileSync(scriptCopy, syncVerSrc, "utf8");
+    const run = cpMod.spawnSync(process.execPath, [scriptCopy], { cwd: tmpDir, encoding: "utf8" });
+    assert.equal(run.status, 0, `缺少 package-lock.json 时 sync-version 应正常退出: ${run.stderr}`);
+    assert.match(run.stderr, /skipping lockfile version sync/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(tmpDir, "package.json"), "utf8")).version, "1.2.3");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("[AUDIT-R5] 前端契约、CommentTree 防环与双控、AuthPage 轮询竞态、store 有界与 sanitize 收紧", async () => {
+  const { createRequire } = await import("node:module");
+  const webRequire = createRequire(path.join(ROOT, "apps", "web", "package.json"));
+  const tsMod = await import(pathToFileURL(webRequire.resolve("typescript")).href);
+  const ts = tsMod.default ?? tsMod;
+  const transpile = src =>
+    ts.transpileModule(src, {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        jsx: ts.JsxEmit.ReactJSX
+      }
+    }).outputText;
+
+  // 1) CollectionDetailPage 不再裸调 detail.items.filter / detail.items.length，支持翻页与 id 去重
+  assert.doesNotMatch(collectionSrc, /\bdetail\.items\.(filter|some|length|map)\b/, "CollectionDetailPage 必须统一使用防御后的 rawItems");
+  assert.match(collectionSrc, /\/api\/collections\/\$\{encodeURIComponent\(id\)\}\?page=\$\{nextPage\}&limit=\$\{pageLimit\}&sort=\$\{activeSort\}/);
+  assert.match(collectionSrc, /detail\?\.activeCount/);
+
+  // 2) CommentTree：LegacyCommentTreeView 环路 A↔B 与深链条不栈溢出 + RootCommentItemView 双击防并发
+  const commentTreeSrc = read("apps/web/src/components/CommentTree.tsx");
+  assert.match(commentTreeSrc, /MAX_LEGACY_COMMENT_DEPTH\s*=\s*20/);
+  assert.match(commentTreeSrc, /if \(visited\.has\(item\.id\)\) continue;/);
+  const commentTreeJs = transpile(commentTreeSrc);
+  const flatStart = commentTreeJs.indexOf("const map = new Map");
+  const flatEnd = commentTreeJs.indexOf("return result;", flatStart);
+  assert.ok(flatStart >= 0 && flatEnd > flatStart);
+  const flatFnBody = commentTreeJs.slice(flatStart, flatEnd + "return result;".length);
+  const runFlatten = vm.runInNewContext(`(function(comments) { ${flatFnBody} })`);
+  const cyclic = runFlatten([
+    { id: "A", parent_comment_id: "B" },
+    { id: "B", parent_comment_id: "A" },
+    { id: "R", parent_comment_id: null },
+    { id: "S", parent_comment_id: "S" }
+  ]);
+  assert.equal(cyclic.length, 4);
+  assert.deepEqual(Array.from(cyclic, x => x.item.id).sort(), ["A", "B", "R", "S"]);
+  const deepChain = Array.from({ length: 25 }, (_, i) => ({
+    id: `d${i}`,
+    parent_comment_id: i === 0 ? null : `d${i - 1}`
+  }));
+  const flattenedDeep = runFlatten(deepChain);
+  assert.equal(flattenedDeep.length, 25);
+  assert.ok(flattenedDeep.every(x => x.depth <= 20));
+
+  // Double click + empty [] children guard on RootCommentItemView
+  const rootStart = commentTreeJs.indexOf("function RootCommentItemView");
+  const rootRet = commentTreeJs.indexOf("\n    return (", rootStart);
+  const rootBodyMarker = commentTreeJs.indexOf(") {", rootStart);
+  assert.ok(rootStart >= 0 && rootBodyMarker > rootStart && rootRet > rootBodyMarker);
+  const rootLogic = commentTreeJs.slice(rootBodyMarker + 3, rootRet);
+  let childFetchCalls = 0;
+  let resolveChildren;
+  const hookStates = [];
+  const hookRefs = [];
+  let stateIdx = 0;
+  let refIdx = 0;
+  const resetHookCursor = () => { stateIdx = 0; refIdx = 0; };
+  const hookApi = {
+    useState: init => {
+      const idx = stateIdx++;
+      if (!(idx in hookStates)) hookStates[idx] = init;
+      return [hookStates[idx], v => { hookStates[idx] = typeof v === "function" ? v(hookStates[idx]) : v; }];
+    },
+    useRef: init => {
+      const idx = refIdx++;
+      if (!(idx in hookRefs)) hookRefs[idx] = { current: init };
+      return hookRefs[idx];
+    },
+    useEffect: () => {}
+  };
+  const rootCtx = vm.createContext({
+    ...hookApi,
+    INITIAL_CHILD_COUNT: 5,
+    fetchChildComments: async () => {
+      childFetchCalls++;
+      return new Promise(r => { resolveChildren = r; });
+    }
+  });
+  vm.runInContext(
+    `function runRoot(comment, contentPk) { ${rootLogic} return { toggleExpand }; }\nglobalThis.__runRoot = runRoot;`,
+    rootCtx
+  );
+  resetHookCursor();
+  const view1 = rootCtx.__runRoot({ id: "c1", child_count: 2 }, "answer:1");
+  view1.toggleExpand();
+  view1.toggleExpand(); // 并发双击触发第二次不应再发请求
+  assert.equal(childFetchCalls, 1, "双击展开楼中楼只能触发 1 次请求");
+  resolveChildren({ data: [] });
+  await Promise.resolve();
+  await Promise.resolve();
+  resetHookCursor();
+  const view2 = rootCtx.__runRoot({ id: "c1", child_count: 2 }, "answer:1");
+  assert.equal(hookStates[0], true);
+  view2.toggleExpand(); // 收起
+  resetHookCursor();
+  const view3 = rootCtx.__runRoot({ id: "c1", child_count: 2 }, "answer:1");
+  assert.equal(hookStates[0], false);
+  view3.toggleExpand(); // 对已知空 [] 的楼中楼再次展开，不得重发请求
+  assert.equal(childFetchCalls, 1, "已加载为空数组 [] 后收起再展开不得重复请求");
+
+  // 3) store.ts：50 条有界淘汰 + appendUniqueByKey 主键去重 + clearAllStores
+  const storeSrc = read("apps/web/src/lib/store.ts");
+  const storeJs = transpile(storeSrc).replace(/\bexport\s+/g, "");
+  const storeSandbox = { Date, Set, Object, Array, Proxy, String };
+  const storeCtx = vm.createContext(storeSandbox);
+  vm.runInContext(
+    `${storeJs}\nglobalThis.__store = { MAX_STORE_CACHE_ENTRIES, appendUniqueByKey, collectionsStore, questionsStore, followingStore, recommendStore, clearAllStores, contentsStore, allCollectionsStore };`,
+    storeCtx
+  );
+  const st = storeSandbox.__store;
+  for (let i = 0; i < 55; i++) {
+    st.collectionsStore[`c${i}`] = { data: i, scrollPosition: 0, visibleCount: 50 };
+    st.questionsStore.detailCache[`q${i}`] = { data: i, scrollPosition: 0 };
+    st.followingStore.userDetailCache[`u${i}`] = { data: i, page: 1, total: 1, hasMore: false, scrollPosition: 0 };
+  }
+  assert.equal(Object.keys(st.collectionsStore).length, 50);
+  assert.equal("c0" in st.collectionsStore, false);
+  assert.equal("c54" in st.collectionsStore, true);
+  assert.equal(Object.keys(st.questionsStore.detailCache).length, 50);
+  assert.equal(Object.keys(st.followingStore.userDetailCache).length, 50);
+
+  let bigObj = {};
+  for (let i = 0; i < 55; i++) bigObj[`p${i}`] = { model: "m" };
+  st.recommendStore.aiCache = bigObj;
+  st.recommendStore.similarCache = bigObj;
+  assert.equal(Object.keys(st.recommendStore.aiCache).length, 50);
+  assert.equal(Object.keys(st.recommendStore.similarCache).length, 50);
+  assert.equal("p0" in st.recommendStore.aiCache, false);
+  assert.equal("p54" in st.recommendStore.aiCache, true);
+
+  const dedupedPages = st.appendUniqueByKey(
+    [{ pk: "a1" }, { pk: "a2" }],
+    [{ pk: "a2" }, { pk: "a3" }],
+    x => x.pk
+  );
+  assert.deepEqual(Array.from(dedupedPages, x => x.pk), ["a1", "a2", "a3"]);
+
+  st.contentsStore.answersData = [{ pk: "a1" }];
+  st.clearAllStores();
+  assert.equal(st.contentsStore.answersData.length, 0);
+  assert.equal(Object.keys(st.collectionsStore).length, 0);
+  assert.equal(Object.keys(st.questionsStore.detailCache).length, 0);
+  assert.equal(Object.keys(st.followingStore.userDetailCache).length, 0);
+  assert.equal(Object.keys(st.recommendStore.aiCache).length, 0);
+  assert.equal(Object.keys(st.recommendStore.similarCache).length, 0);
+
+  // 4) AuthPage 慢轮询回包不覆写外部目标、document.hidden 跳过轮询、轮询失败保留 status、clearSavedToken 清空缓存
+  const authSrc = read("apps/web/src/pages/AuthPage.tsx");
+  assert.match(authSrc, /targetsReqSeqRef = useRef\(0\)/);
+  assert.match(authSrc, /statusReqSeqRef = useRef\(0\)/);
+  assert.match(authSrc, /if \(typeof document !== "undefined" && document\.hidden\) return;/);
+  assert.doesNotMatch(authSrc, /\.catch\(\(\) => setStatus\(null\)\)/);
+  assert.match(authSrc, /clearAllStores\(\);/);
+  assert.match(authSrc, /await api\("\/api\/auth\/write-token",\s*\{\s*method:\s*"POST",\s*headers:\s*buildHeaders\(curPwd\)/);
+
+  const authJs = transpile(authSrc);
+  const authHelpersStart = authJs.indexOf("function safeGetStorage");
+  const authStart = authJs.indexOf("export default function AuthPage()");
+  const authRet = authJs.indexOf("const ok = !!status?.hasCookie", authStart);
+  const authBodyStart = authJs.indexOf("{", authStart);
+  const authHelpers = authJs.slice(authHelpersStart, authStart);
+  const authLogic = authJs.slice(authBodyStart + 1, authRet);
+  const aStates = [];
+  const aRefs = [];
+  const effectCleanups = [];
+  const intervals = [];
+  let clearedStores = 0;
+  let hiddenFlag = false;
+  let resolveSlowPoll;
+  let rejectStatusPoll = false;
+  let apiMode = "normal";
+  let curHookState = 0;
+  let curHookRef = 0;
+  let effectsRan = false;
+  const authSandbox = {
+    Set,
+    Math,
+    Number,
+    String,
+    Object,
+    Array,
+    JSON,
+    DEFAULT_CFG: {},
+    ALL_CFG_SECTIONS: ["comments", "image", "ai"],
+    DEFAULT_OVERFLOW_THRESHOLD_ROWS: 1500000,
+    getDirtySectionsFromPatch: () => [],
+    mergeCleanSections: prev => prev,
+    clearAllStores: () => { clearedStores++; },
+    document: { get hidden() { return hiddenFlag; } },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    alert: () => {},
+    window: { confirm: () => true },
+    setTimeout,
+    clearTimeout,
+    setInterval: fn => {
+      intervals.push(fn);
+      return intervals.length;
+    },
+    clearInterval: () => {},
+    useState: init => {
+      const idx = curHookState++;
+      if (!(idx in aStates)) aStates[idx] = typeof init === "function" ? init() : init;
+      return [aStates[idx], v => { aStates[idx] = typeof v === "function" ? v(aStates[idx]) : v; }];
+    },
+    useRef: init => {
+      const idx = curHookRef++;
+      if (!(idx in aRefs)) aRefs[idx] = { current: init };
+      return aRefs[idx];
+    },
+    useEffect: fn => {
+      if (effectsRan) return;
+      effectsRan = true;
+      const cleanup = fn();
+      if (cleanup) effectCleanups.push(cleanup);
+    },
+    api: async url => {
+      if (url === "/api/auth/external-targets" && apiMode === "slow-poll") {
+        return new Promise(r => { resolveSlowPoll = r; });
+      }
+      if (url === "/api/auth/external-targets" && apiMode === "save-target") {
+        return { ok: true, targets: [{ id: "t-new", name: "NewTarget" }] };
+      }
+      if (url === "/api/auth/zhihu-status" && rejectStatusPoll) {
+        throw new Error("poll failed");
+      }
+      if (url === "/api/auth/zhihu-status") {
+        return { hasCookie: true, hasZC0: true, writeTokenRequired: false, cookieCount: 5, updatedAt: null, ageHours: 1 };
+      }
+      if (url === "/api/auth/external-targets") {
+        return { targets: [{ id: "t-old", name: "OldTarget" }] };
+      }
+      return { ok: true };
+    }
+  };
+  const authCtx = vm.createContext(authSandbox);
+  vm.runInContext(
+    `${authHelpers}\nfunction runAuth() { ${authLogic} return { load, loadTargets, saveTarget, clearSavedToken, setTargetName, setTargetEndpoint, setNeedToken, getState: () => ({ status, targets }) }; }\nglobalThis.__runAuth = runAuth;`,
+    authCtx
+  );
+  const renderAuth = () => {
+    curHookState = 0;
+    curHookRef = 0;
+    return authCtx.__runAuth();
+  };
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+  renderAuth();
+  await flushMicrotasks();
+  assert.equal(renderAuth().getState().status.cookieCount, 5);
+
+  // document.hidden === true 时跳过轮询
+  hiddenFlag = true;
+  rejectStatusPoll = true;
+  intervals[0]();
+  await flushMicrotasks();
+  assert.equal(renderAuth().getState().status.cookieCount, 5);
+
+  // document.hidden === false 且轮询报错时保留既有 status（不清空成 null）
+  hiddenFlag = false;
+  intervals[0]();
+  await flushMicrotasks();
+  assert.equal(renderAuth().getState().status.cookieCount, 5, "轮询报错不得清空已有 status");
+
+  // 慢轮询回包不得覆写较新的外部目标保存结果
+  apiMode = "slow-poll";
+  rejectStatusPoll = false;
+  const authForEdit = renderAuth();
+  const slowTargetsPromise = authForEdit.loadTargets();
+  authForEdit.setTargetName("Name");
+  authForEdit.setTargetEndpoint("https://db.example.com");
+  authForEdit.setNeedToken(false);
+  const authForSave = renderAuth();
+  apiMode = "save-target";
+  await authForSave.saveTarget();
+  resolveSlowPoll({ targets: [{ id: "t-stale", name: "StaleTarget" }] });
+  await slowTargetsPromise;
+  await flushMicrotasks();
+  assert.equal(renderAuth().getState().targets[0].id, "t-new", "慢轮询回包不得覆盖保存后的新目标");
+
+  renderAuth().clearSavedToken();
+  assert.equal(clearedStores, 1, "clearSavedToken 必须清空内存 store");
+
+  // 5) sanitizeHtml：剥离未知 class 与 data:image/svg+xml，保留 https:// 与 /api/images/
+  const sanitizeSrc = read("apps/web/src/lib/sanitize.ts");
+  assert.doesNotMatch(sanitizeSrc, /"class"/, "ALLOWED_ATTR 不得放行任意 class");
+  const sanitizeJs = transpile(sanitizeSrc).replace(/^\s*import\s+[^;]+;\s*$/gm, "").replace(/\bexport\s+/g, "");
+  let capturedConfig = null;
+  let registeredHook = null;
+  let capturedSanitizeInput = "";
+  const sanitizeSandbox = {
+    DOMPurify: {
+      addHook: (name, fn) => {
+        if (name === "afterSanitizeAttributes") registeredHook = fn;
+      },
+      sanitize: (str, cfg) => {
+        capturedSanitizeInput = str;
+        capturedConfig = cfg;
+        return str;
+      }
+    }
+  };
+  const sanitizeCtx = vm.createContext(sanitizeSandbox);
+  vm.runInContext(`${sanitizeJs}\nglobalThis.__sanitizeHtml = sanitizeHtml;`, sanitizeCtx);
+  assert.equal(capturedConfig, null);
+  sanitizeCtx.__sanitizeHtml("<p>\u202Ehello</p>");
+  assert.equal(capturedSanitizeInput, "<p>hello</p>");
+  assert.equal(capturedConfig.ALLOWED_ATTR.includes("class"), false, "ALLOWED_ATTR 必须移除 class");
+  assert.ok(typeof registeredHook === "function");
+
+  const makeMockEl = (tagName, attrs) => {
+    const map = new Map(Object.entries(attrs));
+    return {
+      tagName,
+      getAttribute: k => map.get(k) ?? null,
+      setAttribute: (k, v) => map.set(k, v),
+      removeAttribute: k => map.delete(k)
+    };
+  };
+  const svgImg = makeMockEl("IMG", { src: "data:image/svg+xml;base64,PHN2Zz4=" });
+  registeredHook(svgImg);
+  assert.equal(svgImg.getAttribute("src"), null, "data:image/svg+xml 图片 src 必须被移除");
+
+  const jsImg = makeMockEl("IMG", { src: "javascript:alert(1)" });
+  registeredHook(jsImg);
+  assert.equal(jsImg.getAttribute("src"), null, "非常规协议图片 src 必须被移除");
+
+  const httpsImg = makeMockEl("IMG", { src: "https://pic1.zhimg.com/abc.jpg" });
+  registeredHook(httpsImg);
+  assert.equal(httpsImg.getAttribute("src"), "https://pic1.zhimg.com/abc.jpg");
+  assert.equal(httpsImg.getAttribute("referrerpolicy"), "no-referrer");
+
+  const localImg = makeMockEl("IMG", { src: "/api/images/abc.png" });
+  registeredHook(localImg);
+  assert.equal(localImg.getAttribute("src"), "/api/images/abc.png");
+
+  // 6) 页面翻页去重 + 定时器清理 + Dashboard 401 私有读引导 + 掩码弹窗组件
+  const collectionsPageSrc = read("apps/web/src/pages/CollectionsPage.tsx");
+  const contentDetailSrc = read("apps/web/src/pages/ContentDetailPage.tsx");
+  const dashboardSrc = read("apps/web/src/pages/DashboardPage.tsx");
+  const pwdModalSrc = read("apps/web/src/components/PasswordPromptModal.tsx");
+  assert.match(contentsSrc, /appendUniqueByKey\(contentsStore\.answersData/);
+  assert.match(contentsSrc, /appendUniqueByKey\(contentsStore\.upvotesData/);
+  assert.match(contentsSrc, /fetchAnswersRef\.current\(1, sortByRef\.current\)/);
+  assert.match(collectionsPageSrc, /appendUniqueByKey\(allCollectionsStore\.items/);
+  assert.match(questionsSrc, /appendUniqueByKey\(questionsStore\.list/);
+  assert.match(contentDetailSrc, /if \(!id\.startsWith\("comment-"\)\) return;/);
+  assert.match(contentDetailSrc, /clearTimeout\(timer\)/);
+  assert.match(contentsSrc, /clearTimeout\(scrollTimer\)/);
+  assert.match(collectionsPageSrc, /clearTimeout\(scrollTimer\)/);
+  assert.match(dashboardSrc, /isReadAuthError/);
+  assert.match(dashboardSrc, /to="\/settings"/);
+  assert.match(pwdModalSrc, /type="password"/);
 });

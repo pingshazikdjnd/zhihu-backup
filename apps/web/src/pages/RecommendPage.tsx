@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib/api.js";
+import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { assessContentRisk } from "../lib/ai-assess.js";
 import { formatDateZh } from "../lib/format.js";
 import { isStoreFresh, recommendStore } from "../lib/store.js";
@@ -149,7 +150,12 @@ export default function RecommendPage() {
 
   return (
     <div>
-      {error && <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14 }}>{error}</div>}
+      {error && (
+        <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14 }}>
+          {error}
+          <ReadAuthNotice error={error} />
+        </div>
+      )}
 
       <div className="card" style={{ marginBottom: 10, padding: "14px 18px" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>

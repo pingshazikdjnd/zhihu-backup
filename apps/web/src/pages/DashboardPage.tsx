@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api } from "../lib/api.js";
+import { Link } from "react-router-dom";
+import { api, isReadAuthError } from "../lib/api.js";
 import { formatDateTimeZh } from "../lib/format.js";
 
 export default function DashboardPage() {
@@ -32,15 +33,26 @@ export default function DashboardPage() {
   }, []);
 
   const error = [changesError, statsError].filter(Boolean).join("；");
+  const needReadAuth = isReadAuthError(changesError) || isReadAuthError(statsError);
 
   return (
     <div>
       {(changesError || statsError) && (
         <div className="card" style={{ color: "#dc2626", fontSize: 14 }}>
           数据加载失败：{error}
-          <div style={{ color: "var(--zhihu-meta)", fontSize: 12, marginTop: 6 }}>
-            常见原因是 Worker 未部署、D1 未初始化，或 CORS 里没放行当前域名。
-          </div>
+          {needReadAuth ? (
+            <div style={{ color: "var(--zhihu-meta)", fontSize: 12, marginTop: 6 }}>
+              当前站点已开启私有读保护，请前往{" "}
+              <Link to="/settings" style={{ color: "var(--zhihu-blue)", fontWeight: 600 }}>
+                设置页
+              </Link>{" "}
+              输入操作密码并点击「记住密码」后返回查看。
+            </div>
+          ) : (
+            <div style={{ color: "var(--zhihu-meta)", fontSize: 12, marginTop: 6 }}>
+              常见原因是 Worker 未部署、D1 未初始化，或 CORS 里没放行当前域名。
+            </div>
+          )}
         </div>
       )}
       {stats && (

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api.js";
+import { clearAllStores } from "../lib/store.js";
 import {
   ALL_CFG_SECTIONS,
   DEFAULT_CFG,
@@ -115,6 +116,8 @@ export default function AuthPage() {
   const cfgInitRef = useRef(false);
   const dirtySectionsRef = useRef<Set<CfgSection>>(new Set());
   const aliveRef = useRef(true);
+  const targetsReqSeqRef = useRef(0);
+  const statusReqSeqRef = useRef(0);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [savingCfg, setSavingCfg] = useState(false);
   const [cfgMsg, setCfgMsg] = useState<{ section: CfgSection; type: "ok" | "err"; text: string } | null>(null);
@@ -162,19 +165,27 @@ export default function AuthPage() {
   const [testingTargetId, setTestingTargetId] = useState<string | null>(null);
 
   const loadTargets = () => {
+    const seq = ++targetsReqSeqRef.current;
     setLoadingTargets(true);
     api<{ targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets")
       .then(res => {
+        if (!aliveRef.current || seq !== targetsReqSeqRef.current) return;
         setTargets(res.targets || []);
       })
       .catch(() => {})
-      .finally(() => setLoadingTargets(false));
+      .finally(() => {
+        if (aliveRef.current && seq === targetsReqSeqRef.current) {
+          setLoadingTargets(false);
+        }
+      });
   };
 
   const load = (syncForm = false) => {
     loadTargets();
+    const seq = ++statusReqSeqRef.current;
     api<ZhihuStatus>("/api/auth/zhihu-status")
       .then(s => {
+        if (!aliveRef.current || seq !== statusReqSeqRef.current) return;
         setStatus(s);
         setNeedToken(!!s.writeTokenRequired);
         // 首次初始化或显式同步表单时，仅回写当前未处于脏状态的分区；
@@ -185,7 +196,7 @@ export default function AuthPage() {
           cfgInitRef.current = true;
         }
       })
-      .catch(() => setStatus(null));
+      .catch(() => {});
   };
 
   // 所有修改同步策略的入口都走这里，按修改字段自动标记对应分区为脏状态
@@ -208,7 +219,10 @@ export default function AuthPage() {
     aliveRef.current = true;
     load(true);
     loadStats();
-    const t = setInterval(() => load(false), 8000);
+    const t = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      load(false);
+    }, 8000);
     return () => {
       aliveRef.current = false;
       clearInterval(t);
@@ -271,6 +285,7 @@ export default function AuthPage() {
     tokenRef.current = "";
     safeRemoveStorage("cookie_write_token");
     safeRemoveStorage("zhihu_write_token");
+    clearAllStores();
     setToken("");
     setTokenMsg({ type: "ok", text: "已清除本浏览器保存的操作密码。" });
   };
@@ -403,7 +418,7 @@ export default function AuthPage() {
     try {
       await api("/api/auth/write-token", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: buildHeaders(curPwd),
         body: JSON.stringify({
           currentToken: curPwd,
           newToken: nextPwd
@@ -531,6 +546,7 @@ export default function AuthPage() {
         })
       });
       persistTokenIfUnchanged(reqToken);
+      targetsReqSeqRef.current++;
       setTargets(res.targets || []);
       setTargetActionMsg({ type: "ok", text: "外部存储源保存成功！" });
       clearResetTimer();
@@ -637,6 +653,7 @@ export default function AuthPage() {
         })
       });
       persistTokenIfUnchanged(reqToken);
+      targetsReqSeqRef.current++;
       setTargets(res.targets || []);
       load(false);
     } catch (e: any) {
@@ -658,6 +675,7 @@ export default function AuthPage() {
         body: JSON.stringify({ id: t.id })
       });
       persistTokenIfUnchanged(reqToken);
+      targetsReqSeqRef.current++;
       setTargets(res.targets || []);
       if (editingTargetId === t.id) resetTargetForm();
       load(false);

@@ -17,7 +17,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
 
       - name: Install
@@ -54,7 +54,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
 
       - name: Install
@@ -65,7 +65,7 @@ jobs:
 
       - name: Apply local D1 migrations
         working-directory: apps/worker
-        run: pnpm exec wrangler d1 migrations apply zhihu-backup --local
+        run: pnpm exec wrangler d1 migrations apply zhihu-backup --local --yes
 
       - name: Start worker and smoke test
         run: |

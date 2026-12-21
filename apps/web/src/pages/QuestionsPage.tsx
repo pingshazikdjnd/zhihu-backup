@@ -3,7 +3,8 @@ import { Link, useParams } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { formatDateZh } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
-import { isStoreFresh, questionsStore } from "../lib/store.js";
+import { appendUniqueByKey, isStoreFresh, questionsStore } from "../lib/store.js";
+import ReadAuthNotice from "../components/ReadAuthNotice.js";
 
 type QuestionRow = {
   question_id: string;
@@ -85,12 +86,12 @@ function QuestionList() {
       if (committedQ) qs.set("q", committedQ);
       const res = await api<{ data: QuestionRow[]; total?: number }>(`/api/questions?${qs.toString()}`);
       if (!aliveRef.current || seq !== reqIdRef.current) return;
-      const nextRows = p === 1 ? res.data : [...questionsStore.list, ...res.data];
+      const nextRows = p === 1 ? res.data : appendUniqueByKey(questionsStore.list, res.data, x => x.question_id);
       questionsStore.list = nextRows;
 
       setRows(prev => {
         if (!aliveRef.current || seq !== reqIdRef.current) return prev;
-        return p === 1 ? res.data : [...prev, ...res.data];
+        return p === 1 ? res.data : appendUniqueByKey(prev, res.data, x => x.question_id);
       });
       setPage(p);
       setActiveQ(committedQ);
@@ -139,7 +140,12 @@ function QuestionList() {
 
   return (
     <div>
-      {error && <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14 }}>{error}</div>}
+      {error && (
+        <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14 }}>
+          {error}
+          <ReadAuthNotice error={error} />
+        </div>
+      )}
 
       <div className="card" style={{ marginBottom: 10, padding: "14px 18px" }}>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
@@ -229,8 +235,12 @@ function QuestionDetail({ questionId }: { questionId: string }) {
 
   useEffect(() => {
     const entry = questionsStore.detailCache[questionId];
+    let scrollTimer: ReturnType<typeof setTimeout> | null = null;
     if (entry?.scrollPosition) {
-      setTimeout(() => window.scrollTo(0, entry.scrollPosition), 0);
+      scrollTimer = setTimeout(() => {
+        scrollTimer = null;
+        window.scrollTo(0, entry.scrollPosition);
+      }, 0);
     } else {
       window.scrollTo(0, 0);
     }
@@ -240,7 +250,10 @@ function QuestionDetail({ questionId }: { questionId: string }) {
       }
     };
     window.addEventListener("scroll", handleScroll, { passive: true });
-    return () => window.removeEventListener("scroll", handleScroll);
+    return () => {
+      if (scrollTimer !== null) clearTimeout(scrollTimer);
+      window.removeEventListener("scroll", handleScroll);
+    };
   }, [questionId]);
 
   useEffect(() => {

@@ -1,5 +1,6 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { api } from "./api.js";
+import { requestWriteToken } from "./password-prompt.js";
 import { recommendStore } from "./store.js";
 
 export function safeSetWriteToken(token: string) {
@@ -53,7 +54,7 @@ export async function assessContentRisk({
       const msg = String(err?.message || "");
       const needAuth = msg.startsWith("401") || (msg.startsWith("403") && !/Forbidden origin/i.test(msg));
       if (!needAuth) throw err;
-      const input = window.prompt("AI 风险鉴定需验证操作密码（验证后本浏览器自动记住）：", "");
+      const input = await requestWriteToken("AI 风险鉴定需验证操作密码（验证后本浏览器自动记住）：");
       const trimmed = input?.trim() || "";
       if (!trimmed) return;
       res = await callAssess(trimmed);

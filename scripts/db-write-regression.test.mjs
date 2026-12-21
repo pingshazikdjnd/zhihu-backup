@@ -16550,3 +16550,58 @@ test("[AUDIT-R3-8][P1-4] /api/recommend/ai-assess D1 报错固定 503 且空口�
   assert.equal(noTokenLocalOrigin.status, 401);
   assert.equal(aiCalls, 0);
 });
+
+test("[AUDIT-R5][P1-1] 1200 条大收藏夹 getCollectionDetail 分页、总数统计与 sort=vote", async () => {
+  const collectionsModule = workerModules.collections;
+  const { d1, sqlite } = createMemoryDb();
+
+  const NOW_ISO = "2026-12-21T08:00:00.000Z";
+  sqlite.prepare(`
+    INSERT INTO collections (id, title, owner_token, first_seen_at, last_seen_at, updated_time)
+    VALUES ('col_1200', 'Big Col', 'me', ?, ?, ?)
+  `).run(NOW_ISO, NOW_ISO, NOW_ISO);
+
+  const insertContent = sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, voteup_count, comment_count, archived_comment_count, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', ?, ?, ?, 'Author', '<p>hi</p>', 'hi', 'hi', ?, ?, 0, 0, 0, ?, ?)
+  `);
+  const insertItem = sqlite.prepare(`
+    INSERT INTO collection_items (collection_id, content_pk, source_type, source_id, title, author_name, source_url, first_seen_at, last_seen_at, is_removed, removed_at)
+    VALUES ('col_1200', ?, 'answer', ?, ?, 'Author', ?, ?, ?, ?, NULL)
+  `);
+
+  sqlite.exec("BEGIN");
+  for (let i = 1; i <= 1200; i++) {
+    const pk = `answer:${i}`;
+    const ts = new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString();
+    insertContent.run(pk, String(i), `Title ${i}`, `https://example.com/${i}`, `hash_${i}`, i * 10, ts, ts);
+    insertItem.run(pk, String(i), `Title ${i}`, `https://example.com/${i}`, ts, ts, i === 1200 ? 1 : 0);
+  }
+  sqlite.exec("COMMIT");
+
+  const page1 = await runWithDb(d1, () => collectionsModule.getCollectionDetail("col_1200", { page: 1 }));
+  assert.equal(page1.total, 1200);
+  assert.equal(page1.activeCount, 1199);
+  assert.equal(page1.removedCount, 1);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.page, 1);
+  assert.equal(page1.limit, 1000);
+  assert.equal(page1.items.length, 1000);
+
+  const page2 = await runWithDb(d1, () => collectionsModule.getCollectionDetail("col_1200", { page: 2 }));
+  assert.equal(page2.total, 1200);
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.page, 2);
+  assert.equal(page2.items.length, 200);
+
+  const page1Ids = new Set(page1.items.map(x => x.id));
+  for (const item of page2.items) {
+    assert.equal(page1Ids.has(item.id), false, "第 2 页不应与第 1 页重叠");
+  }
+
+  const voteSorted = await runWithDb(d1, () =>
+    collectionsModule.getCollectionDetail("col_1200", { page: 1, limit: 5, sort: "vote" })
+  );
+  assert.equal(voteSorted.hasMore, true);
+  assert.equal(voteSorted.items[0].source_id, "1199", "未移除条目按赞数降序排在最前，已移除条目沉底");
+});

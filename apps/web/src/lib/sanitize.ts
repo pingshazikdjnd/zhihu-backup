@@ -12,7 +12,7 @@ const CONFIG = {
     "table", "thead", "tbody", "tr", "th", "td", "hr",
     "figure", "figcaption", "span", "div", "sub", "sup"
   ],
-  ALLOWED_ATTR: ["href", "src", "alt", "title", "class", "colspan", "rowspan", "target", "rel", "referrerpolicy"],
+  ALLOWED_ATTR: ["href", "src", "alt", "title", "colspan", "rowspan", "target", "rel", "referrerpolicy"],
   // 显式禁掉，双保险
   FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "style", "srcset"],
   ALLOW_DATA_ATTR: false,
@@ -27,6 +27,11 @@ let hookInstalled = false;
 if (!hookInstalled) {
   DOMPurify.addHook("afterSanitizeAttributes", (node: Element) => {
     if (node.tagName === "IMG") {
+      const src = (node.getAttribute("src") || "").trim();
+      const isSafeImgSrc = /^https?:\/\//i.test(src) || src.startsWith("/api/images/");
+      if (!isSafeImgSrc) {
+        node.removeAttribute("src");
+      }
       node.setAttribute("referrerpolicy", "no-referrer");
     }
     if (node.tagName === "A") {

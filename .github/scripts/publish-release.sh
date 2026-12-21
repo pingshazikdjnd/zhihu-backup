@@ -20,15 +20,20 @@ lookup_state() {
     echo "::error::Failed to query GitHub releases for $tag" >&2
     return 1
   fi
-  if ! raw=$(printf '%s\n' "$api_json" | jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag) | .draft'); then
+  if ! raw=$(printf '%s\n' "$api_json" | jq -s -r --arg tag "$tag" '
+    ([.[] | .[] | select(.tag_name == $tag)]) as $matches |
+    if ($matches | any(.draft == false)) then
+      "published"
+    elif ($matches | any(.draft == true)) then
+      "draft:" + (($matches | map(select(.draft == true)) | .[0].id) | tostring)
+    else
+      "none"
+    end
+  '); then
     echo "::error::Failed to parse GitHub releases for $tag" >&2
     return 1
   fi
-  case "$raw" in
-    *false*) echo "published" ;;
-    *true*) echo "draft" ;;
-    *) echo "none" ;;
-  esac
+  printf '%s\n' "$raw"
 }
 
 for attempt in 1 2; do
@@ -38,9 +43,10 @@ for attempt in 1 2; do
       echo "Release $tag is already published; skipping."
       exit 0
       ;;
-    draft)
-      echo "Removing leftover draft release for $tag."
-      gh release delete "$tag" --yes
+    draft:*)
+      draft_id=${state#draft:}
+      echo "Removing leftover draft release for $tag (id: $draft_id)."
+      gh api -X DELETE "repos/{owner}/{repo}/releases/${draft_id}"
       ;;
   esac
 

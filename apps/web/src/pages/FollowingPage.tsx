@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../lib/api.js";
+import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { assessContentRisk, safeSetWriteToken } from "../lib/ai-assess.js";
+import { requestWriteToken } from "../lib/password-prompt.js";
 import { formatDateZh } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
 import { followingStore, isStoreFresh, recommendStore } from "../lib/store.js";
@@ -74,7 +76,7 @@ async function postUserModeWithAuth(urlToken: string, syncMode: "default" | "ful
     return await doCall();
   } catch (e: any) {
     if (String(e?.message || "").startsWith("401")) {
-      const input = window.prompt("切换全量/精选备份模式需验证操作密码（验证后本浏览器自动记住）：", "");
+      const input = await requestWriteToken("切换全量/精选备份模式需验证操作密码（验证后本浏览器自动记住）：");
       const trimmed = input?.trim() || "";
       if (!trimmed) throw new Error("已取消密码验证");
       const res = await doCall(trimmed);
@@ -319,7 +321,12 @@ function FollowingHome() {
 
   return (
     <div>
-      {error && <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14 }}>{error}</div>}
+      {error && (
+        <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14 }}>
+          {error}
+          <ReadAuthNotice error={error} />
+        </div>
+      )}
 
       <div className="card" style={{ marginBottom: 10, padding: "14px 18px" }}>
         <h1 style={{ fontSize: 18, margin: 0 }}>我关注的人</h1>
@@ -778,6 +785,7 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
     return (
       <div className="loading-state">
         <p style={{ marginBottom: 12 }}>{loadError || "未找到该答主"}</p>
+        <ReadAuthNotice error={loadError} />
         <button
           onClick={() => loadDetail(onlyRisk)}
           style={{ padding: "8px 20px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}
