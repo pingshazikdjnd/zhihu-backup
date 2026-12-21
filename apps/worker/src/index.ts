@@ -12,7 +12,7 @@ import { questionRoutes } from "./routes/questions.js";
 import { followingRoutes } from "./routes/following.js";
 import { recommendRoutes } from "./routes/recommend.js";
 import { dbContext } from "./db.js";
-import { getActiveWriteToken } from "./routes/auth.js";
+import { getActiveWriteToken, isLocalDevRequest, localDevContext } from "./routes/auth.js";
 import { runAndRecord } from "./routes/sync.js";
 import { IMAGE_KEY_PREFIX, IMAGE_OBJECT_NAME_RE, SAFE_INLINE_IMAGE_TYPES, contentTypeForImageName, isZhihuImageUrl } from "./services/images.js";
 import { findImageFallbackUrl, processImageBatch, IMAGE_TASK_BATCH_DEFAULT_LIMIT } from "./services/image-tasks.js";
@@ -51,9 +51,9 @@ app.onError((err, c) => {
   return c.json({ error: "internal error" }, 500);
 });
 
-// Inject the D1 database instance into the AsyncLocalStorage context
+// Inject the D1 database instance and local-dev request flag into AsyncLocalStorage contexts
 app.use("*", async (c, next) => {
-  return dbContext.run(c.env.DB, next);
+  return dbContext.run(c.env.DB, () => localDevContext.run(isLocalDevRequest(c), next));
 });
 
 // 可选读接口门禁：READ_AUTH_REQUIRED="true" 时 /api/* 也要求 Bearer。

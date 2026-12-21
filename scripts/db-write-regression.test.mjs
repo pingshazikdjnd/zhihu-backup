@@ -12087,6 +12087,123 @@ test("[AUDIT-R1-PR9-R2-2] 公网纯 HTTP 外部目标在保存、测试、转发
     );
     assert.equal(missMainRes.status, 200);
     assert.equal(outboundCalls, 0, "存量公网 HTTP 分流目标在写入与回源阶段均不得发出带 Bearer 的出站请求");
+
+    // 5) 本地开发请求（127.0.0.1）通过 localDevContext 自动放行本机回环 Turso 评论分流（建表/写/读），
+    //    而公网请求（worker.example）继续拦截该回环目标
+    //    通过 workerApp 的 POST /api/auth/external-targets 保存以同步刷新 workerApp 模块内的目标缓存
+    const localMockDb = new Database(":memory:");
+    let localTursoHits = 0;
+    const saveLocalRes = await workerApp.fetch(
+      new Request("http://127.0.0.1:8787/api/auth/external-targets", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sec-http" },
+        body: JSON.stringify({
+          name: "Local Dev Turso",
+          provider: "turso",
+          endpointUrl: "http://127.0.0.1:18080",
+          authToken: "local-dev-tok",
+          enabled: true,
+          syncScopes: ["comments"],
+          storageRole: "offload"
+        })
+      }),
+      env
+    );
+    assert.equal(saveLocalRes.status, 200, "本地开发应允许保存 127.0.0.1 外部目标");
+    globalThis.fetch = async (url, init = {}) => {
+      if (String(url).startsWith("http://127.0.0.1:18080/")) {
+        localTursoHits += 1;
+        const body = JSON.parse(String(init.body || "{}"));
+        const results = [];
+        for (const req of body.requests || []) {
+          if (req.type === "close") {
+            results.push({ type: "ok", response: { type: "close" } });
+            continue;
+          }
+          const sql = req.stmt.sql;
+          const args = (req.stmt.args || []).map(a => (a.type === "null" ? null : a.type === "integer" ? Number(a.value) : a.value));
+          try {
+            if (/^\s*SELECT\b/i.test(sql)) {
+              const rows = localMockDb.prepare(sql).all(...args);
+              const cols = rows.length ? Object.keys(rows[0]).map(name => ({ name })) : [];
+              const encodedRows = rows.map(r => cols.map(c => (r[c.name] == null ? { type: "null" } : { type: "text", value: String(r[c.name]) })));
+              results.push({ type: "ok", response: { type: "execute", result: { cols, rows: encodedRows } } });
+            } else {
+              localMockDb.prepare(sql).run(...args);
+              results.push({ type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } });
+            }
+          } catch (err) {
+            results.push({ type: "error", error: { message: err.message } });
+          }
+        }
+        return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      outboundCalls += 1;
+      return new Response("ok", { status: 200 });
+    };
+    try {
+      // 生产域名请求：必须拦截 127.0.0.1 评论分流目标
+      const prodReadRes = await workerApp.fetch(
+        new Request("https://worker.example/api/contents/answer:http-fallback-1/root-comments?limit=10"),
+        env
+      );
+      assert.equal(prodReadRes.status, 200);
+      assert.equal(localTursoHits, 0, "生产请求不得放行 127.0.0.1 评论分流目标");
+
+      // 本地开发请求：应放行 127.0.0.1 评论分流建表、写入与回读（含根评论与楼中楼）
+      const localWriteRes = await workerApp.fetch(
+        new Request("http://127.0.0.1:8787/ingest/comments-by-root", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer sec-http" },
+          body: JSON.stringify({
+            contentPk: "answer:http-fallback-1",
+            roots: [
+              {
+                id: "local-root-1",
+                author: "local-tester",
+                content: "local offload root",
+                likes: 5,
+                childCount: 1,
+                isChildrenComplete: true,
+                children: [
+                  {
+                    id: "local-child-1",
+                    parentId: "local-root-1",
+                    author: "local-reply",
+                    content: "local offload child",
+                    likes: 2
+                  }
+                ]
+              }
+            ]
+          })
+        }),
+        env
+      );
+      assert.equal(localWriteRes.status, 200);
+      assert.ok(localTursoHits > 0, "本地开发请求写入评论应命中 127.0.0.1 分流库");
+
+      const localRootsRes = await workerApp.fetch(
+        new Request("http://127.0.0.1:8787/api/contents/answer:http-fallback-1/root-comments?limit=10"),
+        env
+      );
+      assert.equal(localRootsRes.status, 200);
+      const localRootsJson = await localRootsRes.json();
+      assert.equal(localRootsJson.data?.length, 1);
+      assert.equal(localRootsJson.data?.[0]?.id, "local-root-1");
+
+      const localChildrenRes = await workerApp.fetch(
+        new Request("http://127.0.0.1:8787/api/contents/answer:http-fallback-1/comments/local-root-1/children"),
+        env
+      );
+      assert.equal(localChildrenRes.status, 200);
+      const localChildrenJson = await localChildrenRes.json();
+      assert.equal(localChildrenJson.data?.length, 1);
+      assert.equal(localChildrenJson.data?.[0]?.id, "local-child-1");
+    } finally {
+      localMockDb.close();
+      auth.resetRemoteSchemaCache();
+    }
   } finally {
     globalThis.fetch = originalFetch;
     auth.invalidateExternalTargetsCache();

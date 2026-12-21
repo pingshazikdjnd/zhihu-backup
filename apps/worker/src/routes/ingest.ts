@@ -28,6 +28,7 @@ import {
   getExternalTargetsRaw,
   hasOffloadedContentHtml,
   isLocalDevRequest,
+  localDevContext,
   parseCloudflareD1DatabaseId,
   resolveActiveOffloadTarget,
   ensureRemoteCommentSchema,
@@ -528,11 +529,13 @@ ingestRoutes.post("/comments-by-root", async c => {
   }
 
   const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
-  const result = await replaceCommentsByRoot(parsed.data, {
-    DB: c.env.DB,
-    BUCKET: bucket,
-    cacheOrigins
-  });
+  const result = await localDevContext.run(isLocalDevRequest(c), () =>
+    replaceCommentsByRoot(parsed.data, {
+      DB: c.env.DB,
+      BUCKET: bucket,
+      cacheOrigins
+    })
+  );
   triggerExternalForward(c, "comments", "/comments-by-root", parsed.data, parsed.data.contentPk);
   return c.json(result);
 });

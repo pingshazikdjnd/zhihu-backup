@@ -11,6 +11,7 @@ import {
   isLocalDevRequest,
   listReadableCommentOffloadTargets,
   listReadableContentOffloadTargets,
+  localDevContext,
   readOffloadedContentHtml,
   type ExternalStorageTarget,
   type ExternalTargetUrlPolicy
@@ -129,56 +130,60 @@ contentRoutes.get("/:pk/comments", async c => {
 // 根评论分页（热度序）。子评论按需从 R2 读取，不再随根列表一次性返回。
 // 传 BUCKET 让 service 能在主 D1 为空时透明回源外部扩容库。
 contentRoutes.get("/:pk/root-comments", async c => {
-  const pk = c.req.param("pk");
-  const limit = parseInt(c.req.query("limit") || "20", 10);
-  const offset = parseInt(c.req.query("offset") || "0", 10);
-  const liveOnlyParam = (c.req.query("live_only") || "").trim().toLowerCase();
-  const liveOnly = liveOnlyParam === "1" || liveOnlyParam === "true";
-  const { data, hasMore } = await listRootCommentsPage(c.env.DB, pk, { limit, offset, liveOnly }, c.env.BUCKET);
-  const body: Record<string, unknown> = {
-    data,
-    hasMore,
-    limit: Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 100) : 20,
-    offset: Number.isFinite(offset) ? Math.min(Math.max(Math.trunc(offset), 0), MAX_ROOT_COMMENT_OFFSET) : 0
-  };
-  // 爬虫只在 live_only 探测时需要知道「第 50 根之后是否还有待重试线程」。
-  // 仅当未启用外部可读评论库时允许当前页已命中短路；存在外部分流库时必须直接走 probeIncompleteLiveRoot，
-  // 避免主库残留的旧未完成分页行遮蔽外部实际写入库的已收敛状态。
-  // 主库探测失败时返回 unknown，由客户端回退逐行统计，绝不伪装成 false 吞掉本页重试信号。
-  if (liveOnly) {
-    const pageHasIncomplete = data.some(
-      row =>
-        Number(row.needs_thread_retry ?? 0) === 1 ||
-        (Number(row.child_count ?? 0) > 0 && Number(row.is_complete ?? 0) === 0)
-    );
-    const offloadTargets = c.env.BUCKET
-      ? await listReadableCommentOffloadTargets(c.env.BUCKET).catch(() => [])
-      : [];
-    if (offloadTargets.length === 0 && pageHasIncomplete) {
-      body.has_incomplete_roots = true;
-    } else {
-      const probeResult = await probeIncompleteLiveRoot(c.env.DB, pk, c.env.BUCKET);
-      if (probeResult === "incomplete") {
+  return localDevContext.run(isLocalDevRequest(c), async () => {
+    const pk = c.req.param("pk");
+    const limit = parseInt(c.req.query("limit") || "20", 10);
+    const offset = parseInt(c.req.query("offset") || "0", 10);
+    const liveOnlyParam = (c.req.query("live_only") || "").trim().toLowerCase();
+    const liveOnly = liveOnlyParam === "1" || liveOnlyParam === "true";
+    const { data, hasMore } = await listRootCommentsPage(c.env.DB, pk, { limit, offset, liveOnly }, c.env.BUCKET);
+    const body: Record<string, unknown> = {
+      data,
+      hasMore,
+      limit: Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 100) : 20,
+      offset: Number.isFinite(offset) ? Math.min(Math.max(Math.trunc(offset), 0), MAX_ROOT_COMMENT_OFFSET) : 0
+    };
+    // 爬虫只在 live_only 探测时需要知道「第 50 根之后是否还有待重试线程」。
+    // 仅当未启用外部可读评论库时允许当前页已命中短路；存在外部分流库时必须直接走 probeIncompleteLiveRoot，
+    // 避免主库残留的旧未完成分页行遮蔽外部实际写入库的已收敛状态。
+    // 主库探测失败时返回 unknown，由客户端回退逐行统计，绝不伪装成 false 吞掉本页重试信号。
+    if (liveOnly) {
+      const pageHasIncomplete = data.some(
+        row =>
+          Number(row.needs_thread_retry ?? 0) === 1 ||
+          (Number(row.child_count ?? 0) > 0 && Number(row.is_complete ?? 0) === 0)
+      );
+      const offloadTargets = c.env.BUCKET
+        ? await listReadableCommentOffloadTargets(c.env.BUCKET).catch(() => [])
+        : [];
+      if (offloadTargets.length === 0 && pageHasIncomplete) {
         body.has_incomplete_roots = true;
-      } else if (probeResult === "complete") {
-        body.has_incomplete_roots = offloadTargets.length > 0 ? false : pageHasIncomplete;
-      } else if (pageHasIncomplete) {
-        body.has_incomplete_roots = true;
+      } else {
+        const probeResult = await probeIncompleteLiveRoot(c.env.DB, pk, c.env.BUCKET);
+        if (probeResult === "incomplete") {
+          body.has_incomplete_roots = true;
+        } else if (probeResult === "complete") {
+          body.has_incomplete_roots = offloadTargets.length > 0 ? false : pageHasIncomplete;
+        } else if (pageHasIncomplete) {
+          body.has_incomplete_roots = true;
+        }
       }
     }
-  }
-  return c.json(body);
+    return c.json(body);
+  });
 });
 
 // 点「展开 N 条回复」时读取某个根评论下的子评论。
 // 读取顺序：主 R2 → 外部扩容库（楼中楼 JSON / 子评论行）→ 主 D1 历史数据。
 contentRoutes.get("/:pk/comments/:rootId/children", async c => {
-  const rootId = c.req.param("rootId");
-  const cacheOrigin = resolveEdgeCacheOrigin(c.req.url, c.env.ALLOWED_ORIGIN);
-  // 楼中楼的更新由 /ingest/comments-by-root 写 R2 后立即 purge 边缘缓存；
-  // 这里 30s 的短缓存只吸收「展开/收起」抖动与并发重复点击。
-  c.header("Cache-Control", "public, max-age=30, stale-while-revalidate=300");
-  return c.json({ data: await getChildComments(c.env.BUCKET, rootId, c.env.DB, { cacheOrigin }) });
+  return localDevContext.run(isLocalDevRequest(c), async () => {
+    const rootId = c.req.param("rootId");
+    const cacheOrigin = resolveEdgeCacheOrigin(c.req.url, c.env.ALLOWED_ORIGIN);
+    // 楼中楼的更新由 /ingest/comments-by-root 写 R2 后立即 purge 边缘缓存；
+    // 这里 30s 的短缓存只吸收「展开/收起」抖动与并发重复点击。
+    c.header("Cache-Control", "public, max-age=30, stale-while-revalidate=300");
+    return c.json({ data: await getChildComments(c.env.BUCKET, rootId, c.env.DB, { cacheOrigin }) });
+  });
 });
 
 // 注意：原来的 /:pk/sync-live 与 /:pk/sync-comments-live 已删除。

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Hono } from "hono";
 import { db } from "../db.js";
 import { withKeyLock } from "../services/lock.js";
@@ -547,9 +548,21 @@ export type ExternalTargetUrlPolicy = {
 };
 
 /**
+ * 请求级本地开发标记上下文（与 dbContext 同构）。
+ * 由 Worker 入口按 isLocalDevRequest(c) 注入，缺省为 false（fail-closed）；
+ * 显式传入 policy.allowLocalLoopback 时优先使用显式值。
+ */
+export const localDevContext = new AsyncLocalStorage<boolean>();
+
+export function resolveEffectiveAllowLocalLoopback(policy?: ExternalTargetUrlPolicy): boolean {
+  if (typeof policy?.allowLocalLoopback === "boolean") return policy.allowLocalLoopback;
+  return Boolean(localDevContext.getStore());
+}
+
+/**
  * 运行时校验外部存储目标地址（与保存/测试/镜像转发保持同一 SSRF + HTTPS 策略）：
  * - 公网地址必须使用 https://（禁止明文发送 Bearer 凭据）；
- * - 内网/回环地址默认拦截，仅本地开发请求显式传 allowLocalLoopback: true 时放行 127.0.0.1 / localhost。
+ * - 内网/回环地址默认拦截，仅本地开发请求显式传 allowLocalLoopback: true（或命中 localDevContext）时放行 127.0.0.1 / localhost。
  */
 export function validateExternalTargetEndpoint(
   target: ExternalStorageTarget,
@@ -561,7 +574,7 @@ export function validateExternalTargetEndpoint(
       : target?.endpointUrl || "";
   if (!rawUrl) return "外部库连接地址为空";
   return validateOutboundUrl(rawUrl, {
-    allowLocalLoopback: Boolean(policy?.allowLocalLoopback),
+    allowLocalLoopback: resolveEffectiveAllowLocalLoopback(policy),
     allowHttpPublic: false
   });
 }
@@ -728,7 +741,7 @@ export async function executeRemoteSqlBatch(
   if (!statements.length) return [];
   const endpointErr = validateExternalTargetEndpoint(target, opts);
   if (endpointErr) throw new Error(`外部库连接地址不安全，已拦截：${endpointErr}`);
-  const allowLocalLoopback = Boolean(opts.allowLocalLoopback);
+  const allowLocalLoopback = resolveEffectiveAllowLocalLoopback(opts);
 
   // 外部已取消：立刻中止，绝不再发起网络请求
   if (opts.signal?.aborted) throw remoteAbortError(opts.signal.reason);
@@ -1031,7 +1044,7 @@ export async function hasOffloadedContentHtml(
     const objectUrl = `${base}/html/${encodeURIComponent(pk)}/${encodeURIComponent(hash || "latest")}`;
     if (
       validateOutboundUrl(objectUrl, {
-        allowLocalLoopback: Boolean(policy?.allowLocalLoopback),
+        allowLocalLoopback: resolveEffectiveAllowLocalLoopback(policy),
         allowHttpPublic: false
       })
     ) {
@@ -1111,7 +1124,7 @@ export async function putOffloadedContentHtml(
     if (!base) throw new Error("S3 兼容存储需要填写 Bucket 名称");
     const objectUrl = `${base}/html/${encodeURIComponent(pk)}/${encodeURIComponent(hash || "latest")}`;
     const urlErr = validateOutboundUrl(objectUrl, {
-      allowLocalLoopback: Boolean(policy?.allowLocalLoopback),
+      allowLocalLoopback: resolveEffectiveAllowLocalLoopback(policy),
       allowHttpPublic: false
     });
     if (urlErr) throw new Error(`S3 存储地址不安全，已拦截：${urlErr}`);
@@ -1154,7 +1167,7 @@ export async function readOffloadedContentHtml(
     for (const objectUrl of candidates) {
       if (
         validateOutboundUrl(objectUrl, {
-          allowLocalLoopback: Boolean(policy?.allowLocalLoopback),
+          allowLocalLoopback: resolveEffectiveAllowLocalLoopback(policy),
           allowHttpPublic: false
         })
       ) {
