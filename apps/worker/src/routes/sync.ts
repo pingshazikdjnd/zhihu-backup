@@ -97,7 +97,10 @@ export async function acquireSyncLock(
           FROM app_settings
           WHERE key = 'sync_lock'
             AND json_valid(value) = 1
-            AND CASE WHEN json_valid(value) THEN json_extract(value, '$.expiresAt') ELSE '' END < ?
+            AND (
+              CASE WHEN json_valid(value) THEN json_extract(value, '$.expiresAt') ELSE NULL END IS NULL
+              OR CASE WHEN json_valid(value) THEN json_extract(value, '$.expiresAt') ELSE '' END < ?
+            )
             AND CASE WHEN json_valid(value) THEN json_extract(value, '$.syncRunId') ELSE NULL END IS NOT NULL
           LIMIT 1
         )

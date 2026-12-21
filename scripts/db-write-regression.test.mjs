@@ -11739,6 +11739,59 @@ test("[AUDIT-R1-PR9-R2-1] SQL offload content_blob_versions 保留旧版本且�
     assert.equal(await auth.hasOffloadedContentHtml(target, "answer:legacy", "H_OLD"), true);
     assert.equal(await auth.readOffloadedContentHtml(target, "answer:legacy", "H_OLD"), "<p>legacy html</p>");
     assert.equal(await auth.readOffloadedContentHtml(target, "answer:legacy"), "<p>legacy html</p>");
+
+    // 3) 仅含旧表 content_blobs 的目标在首次探测 no such table 后应记忆，避免后续读写反复探测失败
+    const legacyOnlyDb = new Database(":memory:");
+    legacyOnlyDb.exec(`CREATE TABLE content_blobs (pk TEXT PRIMARY KEY, content_hash TEXT NOT NULL, content_html TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+    legacyOnlyDb.prepare(`INSERT INTO content_blobs (pk, content_hash, content_html, updated_at) VALUES (?, ?, ?, ?)`).run(
+      "answer:legacy-only", "H_L1", "<p>legacy only</p>", NOW_ISO
+    );
+    const legacyTarget = { ...target, id: "turso-legacy-only", endpointUrl: "https://legacy-only.turso.io" };
+    let versionedProbeCount = 0;
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const body = JSON.parse(String(init.body || "{}"));
+      const results = [];
+      for (const req of body.requests || []) {
+        if (req.type === "close") {
+          results.push({ type: "ok", response: { type: "close" } });
+          continue;
+        }
+        const sql = req.stmt.sql;
+        if (/content_blob_versions/i.test(sql) && /^\s*SELECT\b/i.test(sql)) versionedProbeCount += 1;
+        const args = (req.stmt.args || []).map(a => (a.type === "null" ? null : a.type === "integer" ? Number(a.value) : a.value));
+        try {
+          if (/^\s*SELECT\b/i.test(sql)) {
+            const rows = legacyOnlyDb.prepare(sql).all(...args);
+            const cols = rows.length ? Object.keys(rows[0]).map(name => ({ name })) : [];
+            const encodedRows = rows.map(r => cols.map(c => (r[c.name] == null ? { type: "null" } : { type: "text", value: String(r[c.name]) })));
+            results.push({ type: "ok", response: { type: "execute", result: { cols, rows: encodedRows } } });
+          } else {
+            legacyOnlyDb.prepare(sql).run(...args);
+            results.push({ type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } });
+          }
+        } catch (err) {
+          results.push({ type: "error", error: { message: err.message } });
+        }
+      }
+      return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    try {
+      assert.equal(await auth.readOffloadedContentHtml(legacyTarget, "answer:legacy-only", "H_L1"), "<p>legacy only</p>");
+      assert.equal(versionedProbeCount, 1);
+      // 再次读与 has 探测均应跳过失败的 content_blob_versions 查询
+      assert.equal(await auth.hasOffloadedContentHtml(legacyTarget, "answer:legacy-only", "H_L1"), true);
+      assert.equal(await auth.readOffloadedContentHtml(legacyTarget, "answer:legacy-only"), "<p>legacy only</p>");
+      assert.equal(versionedProbeCount, 1, "已记忆缺失 content_blob_versions 的旧目标不得重复发失败探测");
+      // 建表后缓存失效，重新使用 content_blob_versions
+      await auth.ensureRemoteCommentSchema(legacyTarget);
+      await auth.putOffloadedContentHtml(legacyTarget, "answer:legacy-only", "H_L2", "<p>upgraded v2</p>");
+      assert.equal(await auth.readOffloadedContentHtml(legacyTarget, "answer:legacy-only", "H_L2"), "<p>upgraded v2</p>");
+      assert.equal(versionedProbeCount, 2);
+    } finally {
+      globalThis.fetch = prevFetch;
+      legacyOnlyDb.close();
+    }
   } finally {
     globalThis.fetch = originalFetch;
     remoteDb.close();
@@ -12009,11 +12062,22 @@ test("[AUDIT-R1-PR9-R2-4] counterChanges/profileChanges 返回 metadataUpdated=t
     assert.equal(r3.metadataUpdated, true);
     assert.equal(forwardCalls, 2);
 
-    // 4) 仅 counterChanges -> changed=false, metadataUpdated=true, 触发镜像
+    // 4) 仅 counterChanges（含完整正文）-> changed=false, metadataUpdated=true, 触发镜像
     const r4 = await postContent({ author: { name: "Alice", headline: "Bio 2" }, voteupCount: 99 });
     assert.equal(r4.changed, false);
     assert.equal(r4.metadataUpdated, true);
     assert.equal(forwardCalls, 3);
+
+    // 5) 弱数据源（contentHtml/contentMd 均为空）的纯元数据更新不得转发空正文覆写镜像
+    const r5 = await postContent({
+      author: { name: "Alice", headline: "Bio 2" },
+      contentHtml: "",
+      contentMd: "",
+      voteupCount: 120
+    });
+    assert.equal(r5.changed, false);
+    assert.equal(r5.metadataUpdated, true);
+    assert.equal(forwardCalls, 3, "空正文弱数据源纯元数据更新不得覆写外部镜像完整正文");
   } finally {
     globalThis.fetch = originalFetch;
     auth.invalidateExternalTargetsCache();
@@ -12081,6 +12145,23 @@ test("[AUDIT-R1-PR9-R2-5] releaseSyncLock 原子 batch 失败保留锁且重试�
   assert.equal(expiredRun2.status, "error");
   assert.match(expiredRun2.message, /lease expired/);
   assert.ok(expiredRun2.finished_at);
+
+  // 3) 合法 JSON 锁缺失 expiresAt 时，acquireSyncLock 接管同样原子关闭其关联的 running sync_runs
+  const run3Id = Number(
+    sqlite.prepare(
+      `INSERT INTO sync_runs (job_type, status, message, started_at, finished_at) VALUES ('manual', 'running', 'missing exp', ?, NULL)`
+    ).run(NOW_ISO).lastInsertRowid
+  );
+  sqlite.prepare(`INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('sync_lock', ?, ?)`).run(
+    JSON.stringify({ ownerId: "owner-null-exp", source: "manual", syncRunId: run3Id }),
+    NOW_ISO
+  );
+  const acquiredNullExp = await runWithDb(d1, () => syncMod.acquireSyncLock("owner-takeover-null", "manual"));
+  assert.equal(acquiredNullExp.ok, true);
+  const expiredRun3 = sqlite.prepare(`SELECT status, message, finished_at FROM sync_runs WHERE id = ?`).get(run3Id);
+  assert.equal(expiredRun3.status, "error");
+  assert.match(expiredRun3.message, /lease expired/);
+  assert.ok(expiredRun3.finished_at);
 });
 
 test("[AUDIT-R1-PR9-R2-6] 并发 R2 内容与 thread_hash 不匹配时不写入 immutable 版本缓存", async () => {

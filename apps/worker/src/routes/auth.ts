@@ -812,13 +812,23 @@ const REMOTE_SCHEMA_STATEMENTS: string[] = [
   )`
 ];
 
+const missingVersionedContentTableTargets = new Set<string>();
+
+function remoteSchemaCacheKey(target: ExternalStorageTarget): string {
+  return `${target.id}|${target.provider}|${target.endpointUrl}|${target.databaseId ?? ""}`;
+}
+
+function isNoSuchTableError(err: unknown): boolean {
+  return /no such table/i.test(err instanceof Error ? err.message : String(err ?? ""));
+}
+
 /**
  * 远程库建表（幂等）。每个 target 在一个 isolate 生命周期内只跑一次。
  * 建表失败会抛出且不记入缓存：下一批数据会自动重试，绝不会在没表时静默丢数据。
  */
 export async function ensureRemoteCommentSchema(target: ExternalStorageTarget): Promise<void> {
   if (target.provider !== "turso" && target.provider !== "cloudflare_d1") return;
-  const key = `${target.id}|${target.provider}|${target.endpointUrl}|${target.databaseId ?? ""}`;
+  const key = remoteSchemaCacheKey(target);
   if (initializedSchemaTargets.has(key)) return;
   // Turso 一次 pipeline 完成全部建表（1 个子请求）；D1 REST 内部会按条串行
   await executeRemoteSqlBatch(
@@ -826,11 +836,13 @@ export async function ensureRemoteCommentSchema(target: ExternalStorageTarget): 
     REMOTE_SCHEMA_STATEMENTS.map(sql => ({ sql }))
   );
   initializedSchemaTargets.add(key);
+  missingVersionedContentTableTargets.delete(key);
 }
 
 /** 测试/配置切换用：清空「已建表」缓存 */
 export function resetRemoteSchemaCache(): void {
   initializedSchemaTargets.clear();
+  missingVersionedContentTableTargets.clear();
 }
 
 // 主 D1 评论行数：overflow 水位判断用。每条 /ingest 都 COUNT(*) 太贵，缓存 5 分钟。
@@ -952,15 +964,21 @@ export async function hasOffloadedContentHtml(
     }).catch(() => null);
     return Boolean(res?.ok);
   }
-  try {
-    const versioned = await executeRemoteSql(
-      target,
-      `SELECT 1 AS hit FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`,
-      [pk, hash]
-    );
-    if (versioned.rows.length > 0) return true;
-  } catch {
-    // 新表尚未初始化时继续回退检查旧表
+  const schemaKey = remoteSchemaCacheKey(target);
+  if (!missingVersionedContentTableTargets.has(schemaKey)) {
+    try {
+      const versioned = await executeRemoteSql(
+        target,
+        `SELECT 1 AS hit FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`,
+        [pk, hash]
+      );
+      if (versioned.rows.length > 0) return true;
+    } catch (err) {
+      if (isNoSuchTableError(err)) {
+        missingVersionedContentTableTargets.add(schemaKey);
+      }
+      // 新表尚未初始化时继续回退检查旧表
+    }
   }
   try {
     const legacy = await executeRemoteSql(
@@ -1028,17 +1046,23 @@ export async function readOffloadedContentHtml(
     }
     return null;
   }
+  const schemaKey = remoteSchemaCacheKey(target);
   if (hash) {
-    try {
-      const versioned = await executeRemoteSql(
-        target,
-        `SELECT content_html FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`,
-        [pk, hash]
-      );
-      const html = versioned.rows[0]?.content_html;
-      if (typeof html === "string" && html) return html;
-    } catch {
-      // 旧库无 content_blob_versions 时安全回退旧表
+    if (!missingVersionedContentTableTargets.has(schemaKey)) {
+      try {
+        const versioned = await executeRemoteSql(
+          target,
+          `SELECT content_html FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`,
+          [pk, hash]
+        );
+        const html = versioned.rows[0]?.content_html;
+        if (typeof html === "string" && html) return html;
+      } catch (err) {
+        if (isNoSuchTableError(err)) {
+          missingVersionedContentTableTargets.add(schemaKey);
+        }
+        // 旧库无 content_blob_versions 时安全回退旧表
+      }
     }
     try {
       const legacy = await executeRemoteSql(
@@ -1052,16 +1076,21 @@ export async function readOffloadedContentHtml(
       return null;
     }
   }
-  try {
-    const versioned = await executeRemoteSql(
-      target,
-      `SELECT content_html FROM content_blob_versions WHERE pk = ? ORDER BY updated_at DESC LIMIT 1`,
-      [pk]
-    );
-    const html = versioned.rows[0]?.content_html;
-    if (typeof html === "string" && html) return html;
-  } catch {
-    // 旧库无 content_blob_versions 时安全回退旧表
+  if (!missingVersionedContentTableTargets.has(schemaKey)) {
+    try {
+      const versioned = await executeRemoteSql(
+        target,
+        `SELECT content_html FROM content_blob_versions WHERE pk = ? ORDER BY updated_at DESC LIMIT 1`,
+        [pk]
+      );
+      const html = versioned.rows[0]?.content_html;
+      if (typeof html === "string" && html) return html;
+    } catch (err) {
+      if (isNoSuchTableError(err)) {
+        missingVersionedContentTableTargets.add(schemaKey);
+      }
+      // 旧库无 content_blob_versions 时安全回退旧表
+    }
   }
   try {
     const legacy = await executeRemoteSql(
