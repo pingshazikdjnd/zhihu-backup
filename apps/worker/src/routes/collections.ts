@@ -16,8 +16,10 @@ collectionRoutes.get("/items", async c => {
 collectionRoutes.get("/:id", async c => {
   const pageRaw = c.req.query("page");
   const limitRaw = c.req.query("limit");
+  const sort = c.req.query("sort");
   return c.json(await getCollectionDetail(c.req.param("id"), {
     page: pageRaw ? parseInt(pageRaw, 10) : undefined,
-    limit: limitRaw ? parseInt(limitRaw, 10) : undefined
+    limit: limitRaw ? parseInt(limitRaw, 10) : undefined,
+    sort
   }));
 });

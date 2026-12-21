@@ -725,17 +725,32 @@ export async function listFollowingFeed(
     // followed_users 表未就绪时由下方参数化分块查询兜底
   }
 
+  const activeTokenSet = new Set(activeUsers.map(u => u.url_token));
   const r2OnlyUsers = activeUsers.filter(u => !d1ActiveTokens.has(u.url_token));
+  const staleD1Tokens = Array.from(d1ActiveTokens).filter(t => !activeTokenSet.has(t));
 
-  // 主路径：所有关注答主均在 D1 followed_users 表中，直接 JOIN/EXISTS + 真实 SQL 分页
-  if (r2OnlyUsers.length === 0) {
+  // 主路径：无仅存于 R2 的答主且 D1 滞留未同步取关人数在单批排除阈值内，直接 EXISTS + 真实 SQL 分页
+  if (r2OnlyUsers.length === 0 && staleD1Tokens.length <= FEED_CHUNK_PARAMS) {
+    const existsSql = staleD1Tokens.length === 0
+      ? FOLLOWED_EXISTS_SQL
+      : `EXISTS (
+          SELECT 1 FROM followed_users f
+          WHERE f.is_unfollowed = 0
+            AND f.url_token NOT IN (${staleD1Tokens.map(() => "?").join(",")})
+            AND (
+              f.url_token = c.author_url_token
+              OR ((c.author_url_token IS NULL OR c.author_url_token = '') AND f.name = c.author_name)
+            )
+        )`;
+    const fastBindArgs = staleD1Tokens.length === 0 ? bindArgs : [...staleD1Tokens, ...bindArgs];
+
     if (!params?.onlyRisk) {
       const totalRow = await db.prepare(`
         SELECT count(*) AS c
         FROM contents c
-        WHERE ${FOLLOWED_EXISTS_SQL}
+        WHERE ${existsSql}
         ${qClause}
-      `).get<{ c: number }>(...bindArgs);
+      `).get<{ c: number }>(...fastBindArgs);
       const total = Number(totalRow?.c ?? 0);
 
       const rows = await db.prepare(`
@@ -743,11 +758,11 @@ export async function listFollowingFeed(
         FROM contents c
         LEFT JOIN upvotes u ON u.content_pk = c.pk
         ${FAV_JOIN_SQL}
-        WHERE ${FOLLOWED_EXISTS_SQL}
+        WHERE ${existsSql}
         ${qClause}
-        ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC
+        ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC, c.pk DESC
         LIMIT ? OFFSET ?
-      `).all<any>(...bindArgs, limit, offset);
+      `).all<any>(...fastBindArgs, limit, offset);
 
       return {
         total,
@@ -761,11 +776,11 @@ export async function listFollowingFeed(
       FROM contents c
       LEFT JOIN upvotes u ON u.content_pk = c.pk
       ${FAV_JOIN_SQL}
-      WHERE ${FOLLOWED_EXISTS_SQL}
+      WHERE ${existsSql}
       ${qClause}
-      ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC
+      ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC, c.pk DESC
       LIMIT ${RISK_FEED_CANDIDATE_LIMIT}
-    `).all<any>(...bindArgs);
+    `).all<any>(...fastBindArgs);
 
     const enriched = rows
       .map(r => ({ ...r, ...evaluateContentRisk(r) }))
@@ -778,76 +793,58 @@ export async function listFollowingFeed(
     };
   }
 
-  // 降级路径：存在仅存于 R2 的关注答主或 D1 表未就绪，按 <=40 参数分块绑定查询并合并去重
-  const byPk = new Map<string, any>();
-  const collectRows = (rows: any[]) => {
-    for (const r of rows) {
-      if (r?.pk && !byPk.has(r.pk)) byPk.set(r.pk, r);
-    }
-  };
+  // 降级路径：存在仅存于 R2 的关注答主、D1 表未就绪或滞留已取关用户过多。
+  // 用 SQLite 内置 json_each(?) 仅占用 2 个绑定参数精确限定合并后的 activeUsers，
+  // 既绕开 D1 100 参数上限、自动排除 staleD1Tokens，又让普通 feed 走真实 SQL 分页而非 1500 截断。
+  const activeTokens = Array.from(new Set(activeUsers.map(u => u.url_token).filter(Boolean)));
+  const activeNames = Array.from(new Set(activeUsers.map(u => u.name).filter(Boolean)));
+  const activeAuthorFilterSql = `(
+    c.author_url_token IN (SELECT value FROM json_each(?))
+    OR ((c.author_url_token IS NULL OR c.author_url_token = '') AND c.author_name IN (SELECT value FROM json_each(?)))
+  )`;
+  const activeBindArgs = [JSON.stringify(activeTokens), JSON.stringify(activeNames), ...bindArgs];
 
-  if (d1ActiveTokens.size > 0) {
-    const d1Rows = await db.prepare(`
-      ${FOLLOWED_CONTENT_SELECT_SQL}
+  if (!params?.onlyRisk) {
+    const totalRow = await db.prepare(`
+      SELECT count(*) AS c
       FROM contents c
-      LEFT JOIN upvotes u ON u.content_pk = c.pk
-      ${FAV_JOIN_SQL}
-      WHERE ${FOLLOWED_EXISTS_SQL}
+      WHERE ${activeAuthorFilterSql}
       ${qClause}
-      ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC
-      LIMIT ${RISK_FEED_CANDIDATE_LIMIT}
-    `).all<any>(...bindArgs);
-    collectRows(d1Rows);
-  }
+    `).get<{ c: number }>(...activeBindArgs);
+    const total = Number(totalRow?.c ?? 0);
 
-  const r2Tokens = Array.from(new Set(r2OnlyUsers.map(u => u.url_token).filter(Boolean)));
-  for (let i = 0; i < r2Tokens.length; i += FEED_CHUNK_PARAMS) {
-    const chunk = r2Tokens.slice(i, i + FEED_CHUNK_PARAMS);
-    const placeholders = chunk.map(() => "?").join(",");
     const rows = await db.prepare(`
       ${FOLLOWED_CONTENT_SELECT_SQL}
       FROM contents c
       LEFT JOIN upvotes u ON u.content_pk = c.pk
       ${FAV_JOIN_SQL}
-      WHERE c.author_url_token IN (${placeholders})
+      WHERE ${activeAuthorFilterSql}
       ${qClause}
-      ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC
-      LIMIT ${RISK_FEED_CANDIDATE_LIMIT}
-    `).all<any>(...chunk, ...bindArgs);
-    collectRows(rows);
+      ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC, c.pk DESC
+      LIMIT ? OFFSET ?
+    `).all<any>(...activeBindArgs, limit, offset);
+
+    return {
+      total,
+      data: rows.map(r => ({ ...r, ...evaluateContentRisk(r) }))
+    };
   }
 
-  const r2Names = Array.from(new Set(r2OnlyUsers.map(u => u.name).filter(Boolean)));
-  for (let i = 0; i < r2Names.length; i += FEED_CHUNK_PARAMS) {
-    const chunk = r2Names.slice(i, i + FEED_CHUNK_PARAMS);
-    const placeholders = chunk.map(() => "?").join(",");
-    const rows = await db.prepare(`
-      ${FOLLOWED_CONTENT_SELECT_SQL}
-      FROM contents c
-      LEFT JOIN upvotes u ON u.content_pk = c.pk
-      ${FAV_JOIN_SQL}
-      WHERE (c.author_url_token IS NULL OR c.author_url_token = '')
-        AND c.author_name IN (${placeholders})
-      ${qClause}
-      ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC
-      LIMIT ${RISK_FEED_CANDIDATE_LIMIT}
-    `).all<any>(...chunk, ...bindArgs);
-    collectRows(rows);
-  }
+  const rows = await db.prepare(`
+    ${FOLLOWED_CONTENT_SELECT_SQL}
+    FROM contents c
+    LEFT JOIN upvotes u ON u.content_pk = c.pk
+    ${FAV_JOIN_SQL}
+    WHERE ${activeAuthorFilterSql}
+    ${qClause}
+    ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC, c.pk DESC
+    LIMIT ${RISK_FEED_CANDIDATE_LIMIT}
+  `).all<any>(...activeBindArgs);
 
-  const mergedRows = Array.from(byPk.values());
-  const timeKey = (r: any) => String(r.updated_time || r.created_time || r.last_seen_at || "");
-  mergedRows.sort((a, b) => (timeKey(b) > timeKey(a) ? 1 : timeKey(b) < timeKey(a) ? -1 : 0));
-
-  let enriched = mergedRows.map(r => ({
-    ...r,
-    ...evaluateContentRisk(r)
-  }));
-
-  if (params?.onlyRisk) {
-    enriched = enriched.filter(r => r.risk_level === "high" || r.risk_level === "medium");
-    enriched.sort((a, b) => b.risk_score - a.risk_score || b.value_score - a.value_score);
-  }
+  const enriched = rows
+    .map(r => ({ ...r, ...evaluateContentRisk(r) }))
+    .filter(r => r.risk_level === "high" || r.risk_level === "medium");
+  enriched.sort((a, b) => b.risk_score - a.risk_score || b.value_score - a.value_score);
 
   return {
     total: enriched.length,

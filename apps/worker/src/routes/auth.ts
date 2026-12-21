@@ -338,6 +338,29 @@ export async function saveExternalTargetsRaw(
   lastExternalTargetsWriteMs = writeMs;
   const now = new Date(writeMs).toISOString();
   const hasExpected = Boolean(opts && "expectedUpdatedAt" in opts);
+  const hasExpectedR2Etag = Boolean(bucket && hasExpected && opts?.expectedR2Etag !== undefined);
+
+  // 写 D1 前预检 R2 ETag：避免 D1 已提交而 R2 并发冲突导致的重复创建或双写分叉
+  if (hasExpectedR2Etag && typeof bucket.head === "function") {
+    let headObj: any;
+    let headChecked = false;
+    try {
+      headObj = await bucket.head(R2_EXTERNAL_TARGETS_KEY);
+      headChecked = true;
+    } catch {
+      // R2 head 异常不阻断 D1 主写，交由后续 R2 写入/降级逻辑处理
+    }
+    if (headChecked) {
+      const currentR2Etag = headObj ? readR2ObjectEtag(headObj) : null;
+      const etagMismatch = opts!.expectedR2Etag === null
+        ? headObj !== null
+        : (currentR2Etag !== undefined && currentR2Etag !== opts!.expectedR2Etag);
+      if (etagMismatch) {
+        cachedExternalTargets = null;
+        throw new ExternalTargetsConflictError();
+      }
+    }
+  }
 
   let d1Err: unknown = null;
   let d1Conflict = false;
@@ -386,7 +409,6 @@ export async function saveExternalTargetsRaw(
     // 无论 D1 是否成功，只要读取拿到了预期 R2 ETag 就启用 onlyIf CAS，
     // 防止 D1 故障恢复瞬间盲写覆盖另一 isolate 降级写入 R2 的并发变更；
     // D1 失败降级写 R2 且无有效 ETag 时拒绝盲写。
-    const hasExpectedR2Etag = hasExpected && opts?.expectedR2Etag !== undefined;
     if (d1Err !== null && hasExpected && opts?.expectedR2Etag === undefined) {
       cachedExternalTargets = null;
       throw d1Err instanceof Error ? d1Err : new Error("保存外部存储目标失败");
@@ -417,8 +439,66 @@ export async function saveExternalTargetsRaw(
       }
     }
   }
+  if (r2Conflict && d1Err === null && bucket) {
+    // D1 CAS 已提交成功的窄窗口内发生 R2 ETag 失配：绝不抛冲突触发外层重试（防重复新建），
+    // 改为读取当前 R2 对账——仅当远端时间戳 <= writeMs 时按最新 ETag 条件回写追平 D1。
+    let reconciled = false;
+    let reconcileErr: unknown = null;
+    try {
+      const latestObj = await bucket.get(R2_EXTERNAL_TARGETS_KEY);
+      if (!latestObj) {
+        const retryPut = await bucket.put(R2_EXTERNAL_TARGETS_KEY, payload, {
+          httpMetadata: { contentType: "application/json; charset=utf-8" },
+          customMetadata: { updatedAt: now },
+          onlyIf: { etagDoesNotMatch: "*" }
+        });
+        if (retryPut !== null) {
+          r2Ok = true;
+          reconciled = true;
+          nextR2Etag = typeof retryPut?.etag === "string" && retryPut.etag ? retryPut.etag : undefined;
+        }
+      } else {
+        const latestEtag = readR2ObjectEtag(latestObj);
+        let latestTargets: any[] = [];
+        try {
+          const parsed = JSON.parse(await latestObj.text());
+          if (Array.isArray(parsed)) latestTargets = parsed;
+        } catch {
+          // 解析异常时回退到对象 metadata 时间戳
+        }
+        const latestR2Ms = resolveTargetsUpdatedMs(
+          latestTargets,
+          latestObj.customMetadata?.updatedAt ?? latestObj.uploaded
+        );
+        if (latestR2Ms <= writeMs && latestEtag) {
+          const retryPut = await bucket.put(R2_EXTERNAL_TARGETS_KEY, payload, {
+            httpMetadata: { contentType: "application/json; charset=utf-8" },
+            customMetadata: { updatedAt: now },
+            onlyIf: { etagMatches: latestEtag }
+          });
+          if (retryPut !== null) {
+            r2Ok = true;
+            reconciled = true;
+            nextR2Etag = typeof retryPut?.etag === "string" && retryPut.etag ? retryPut.etag : undefined;
+          }
+        }
+      }
+    } catch (err) {
+      reconcileErr = err;
+    }
+    if (!reconciled) {
+      invalidateMainCommentCountCache();
+      console.warn(
+        "[external-targets] R2 CAS mismatch after D1 commit; skipped overwrite:",
+        reconcileErr ?? "remote R2 version is newer or changed concurrently"
+      );
+      cachedExternalTargets = null;
+      return;
+    }
+    r2Conflict = false;
+  }
   if (r2Conflict) {
-    // 绝不能被下面的 catch/错误分支吞掉：交给 runWithExternalTargetsCas 自动重读重试或最终 409
+    // D1 失败降级写 R2 冲突：绝不能被下面的 catch/错误分支吞掉，交给 runWithExternalTargetsCas 重读重试或最终 409
     cachedExternalTargets = null;
     throw new ExternalTargetsConflictError();
   }
@@ -1791,6 +1871,13 @@ authRoutes.post("/write-token", async c => {
   const apiSecretEnv = String(c.env.API_SECRET || "").trim();
 
   if (!activeToken) {
+    // 纵深防线：私有读模式下禁止匿名初始化，必须先通过环境变量配置引导密钥后再改密
+    if (c.env.READ_AUTH_REQUIRED === "true") {
+      return c.json(
+        { error: "私有读模式下禁止匿名初始化密码，请先配置环境变量 API_SECRET 或 COOKIE_WRITE_TOKEN 后再修改密码" },
+        403
+      );
+    }
     // 纯本地 / 空环境首次初始化：三者都没配，此时不存在任何可校验的旧口令，
     // 只信任白名单网页（浏览器必带 Origin）直接设置初始操作密码，
     // 防止外部无头脚本抢设管理员密码。
@@ -2113,11 +2200,16 @@ authRoutes.post("/external-targets", async c => {
     : (["contents", "comments"] as ExternalSyncScope[]);
   const syncScopes: ExternalSyncScope[] = scopes.length ? scopes : ["contents", "comments"];
 
+  const requestedId = typeof body.id === "string" ? body.id.trim() : "";
+  const generatedId = requestedId
+    ? ""
+    : "ext-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6);
+
   try {
     return await runWithExternalTargetsCas(c.env.BUCKET, async (currentTargets, expectedUpdatedAt, expectedR2Etag, expectedR2UpdatedMs) => {
       const now = new Date().toISOString();
 
-      let targetId = typeof body.id === "string" ? body.id.trim() : "";
+      const targetId = requestedId || generatedId;
       const existingIdx = targetId ? currentTargets.findIndex(t => t.id === targetId) : -1;
       const existingTarget = existingIdx >= 0 ? currentTargets[existingIdx] : undefined;
 
@@ -2164,16 +2256,15 @@ authRoutes.post("/external-targets", async c => {
         };
         currentTargets[existingIdx] = savedTarget;
       } else {
-        // 带 id 却找不到目标：并发删除后前端仍拿旧 id 提交编辑，绝不能静默新建一条复活的配置
-        if (targetId) {
+        // 带 requestedId 却找不到目标：并发删除后前端仍拿旧 id 提交编辑，绝不能静默新建一条复活的配置
+        if (requestedId) {
           return c.json({ error: "目标外部存储源不存在或已被删除，请刷新后重试", conflict: true }, 409);
         }
         if (currentTargets.length >= 10) {
           return c.json({ error: "外部存储目标已达到上限（最多 10 个）" }, 400);
         }
-        targetId = "ext-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6);
         savedTarget = {
-          id: targetId,
+          id: generatedId,
           name,
           provider,
           enabled,

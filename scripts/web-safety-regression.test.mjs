@@ -372,6 +372,10 @@ test("CollectionDetailPage：id 变化按 key 重建，请求带 alive 且只写
   assert.doesNotMatch(collectionSrc, /\[id, detail, retryKey\]/, "effect 不能再依赖 detail，否则 B 无法加载");
   assert.match(collectionSrc, /collectionsStore\[id\] = \{ data, scrollPosition: 0, visibleCount: 50 \}/);
   assert.match(collectionSrc, /setDetail\(null\)/, "切换收藏夹时必须先清掉旧 detail");
+  assert.match(collectionSrc, /detail\?\.activeCount/, "优先展示后端聚合 activeCount");
+  assert.match(collectionSrc, /detail\?\.removedCount/, "优先展示后端聚合 removedCount");
+  assert.match(collectionSrc, /page=\$\{nextPage\}&limit=\$\{pageLimit\}&sort=\$\{activeSort\}/, "支持大收藏夹分页加载下一页");
+  assert.match(collectionSrc, /hasUnloadedPages/, "存在未加载页时切换排序需重拉服务端第 1 页");
 });
 
 // ---------------------------------------------------------------------------

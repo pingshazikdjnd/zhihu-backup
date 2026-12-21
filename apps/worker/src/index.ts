@@ -63,8 +63,16 @@ app.use("/api/*", async (c, next) => {
 
   const path = new URL(c.req.url).pathname;
   if (path === "/api/health" || path === "/api/auth/zhihu-status") return next();
-  // 私有读模式下允许访问 POST /api/auth/write-token 进行首次初始化或校验 currentToken 改密
-  if (path === "/api/auth/write-token" && c.req.method === "POST") return next();
+  // 私有读模式下仅当已存在生效口令时才放行 POST /api/auth/write-token 用于校验 currentToken 改密；
+  // 无任何口令时绝不放行，防止非浏览器客户端伪造 Origin 抢注初始密码
+  if (path === "/api/auth/write-token" && c.req.method === "POST") {
+    try {
+      if (Boolean(await getActiveWriteToken(c))) return next();
+    } catch {
+      return c.json({ error: "Auth storage unavailable" }, 503);
+    }
+    return c.json({ error: "Read authentication required", needToken: true }, 401);
+  }
   // 正文图片是公开静态资源（对象名自带内容哈希、不可变），<img> 标签无法携带
   // Authorization 头，必须匿名可读，否则开启私有读模式后详情页图片全挂。
   if (path.startsWith("/api/images/")) return next();

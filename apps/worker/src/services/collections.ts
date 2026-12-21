@@ -297,7 +297,7 @@ export async function listAllCollectionItems(params?: { page?: number; sort?: st
 
 export async function getCollectionDetail(
   collectionId: string,
-  params?: { page?: number; limit?: number }
+  params?: { page?: number; limit?: number; sort?: string }
 ) {
   const parsedPage = Number(params?.page ?? 1);
   const page = Number.isFinite(parsedPage) ? Math.min(Math.max(Math.trunc(parsedPage), 1), 10000) : 1;
@@ -306,12 +306,29 @@ export async function getCollectionDetail(
     ? Math.min(Math.max(Math.trunc(parsedLimit), 1), 1000)
     : 1000;
   const offset = (page - 1) * limit;
+  // 只接受固定枚举，附加 ci.id DESC 作为稳定分页 tie-breaker，防止同时间戳跨页重复或漏行
+  const orderBy = params?.sort === "vote"
+    ? "ci.is_removed ASC, COALESCE(c.voteup_count, 0) DESC, ci.last_seen_at DESC, ci.id DESC"
+    : "ci.is_removed ASC, ci.last_seen_at DESC, ci.id DESC";
 
   const collection = await db.prepare(`
     SELECT *
     FROM collections
     WHERE id = ?
   `).get(collectionId);
+
+  const countsRow = await db.prepare(`
+    SELECT
+      COUNT(*) AS total,
+      SUM(CASE WHEN is_removed = 0 THEN 1 ELSE 0 END) AS active_count,
+      SUM(CASE WHEN is_removed != 0 THEN 1 ELSE 0 END) AS removed_count
+    FROM collection_items
+    WHERE collection_id = ?
+  `).get<{ total: number; active_count: number | null; removed_count: number | null }>(collectionId);
+
+  const total = Number(countsRow?.total ?? 0);
+  const activeCount = Number(countsRow?.active_count ?? 0);
+  const removedCount = Number(countsRow?.removed_count ?? 0);
 
   const items = await db.prepare(`
     SELECT ci.*, 
@@ -326,7 +343,7 @@ export async function getCollectionDetail(
     FROM collection_items ci
     LEFT JOIN contents c ON ci.content_pk = c.pk
     WHERE ci.collection_id = ?
-    ORDER BY ci.is_removed ASC, ci.last_seen_at DESC
+    ORDER BY ${orderBy}
     LIMIT ${limit} OFFSET ${offset}
   `).all(collectionId);
 
@@ -338,5 +355,17 @@ export async function getCollectionDetail(
     LIMIT 20
   `).all(collectionId);
 
-  return { collection, items, snapshots };
+  const hasMore = offset + items.length < total;
+
+  return {
+    collection,
+    items,
+    snapshots,
+    total,
+    activeCount,
+    removedCount,
+    page,
+    limit,
+    hasMore
+  };
 }

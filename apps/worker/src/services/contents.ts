@@ -19,7 +19,9 @@ export function normalizeHtmlForHash(html: string): string {
     .replace(/https?:\/\/pic[0-9a-z-]*\.zhimg\.com/gi, "https://zhimg.com")
     // 仅对 <img src> 归一化尺寸后缀与查询签名（兼容单/双引号，正则对齐 images.ts 的 _\d+w(?=\.[^./]+$)）；
     // 正文纯文本里的 _720w 不得被剥掉，否则不同正文可能归一成同一串
-    .replace(/(<img\b[^>]*?\ssrc=)(["'])([^"']*)\2/gi, (_m, prefix, quote, url) => {
+    .replace(/(<img\b[^>]*?\ssrc=)(?:"([^"]*)"|'([^']*)')/gi, (_m, prefix, doubleUrl, singleUrl) => {
+      const quote = doubleUrl !== undefined ? '"' : "'";
+      const url = doubleUrl ?? singleUrl ?? "";
       const cleanUrl = String(url).replace(/\?.*$/, "").replace(/_\d+w(?=\.[^./]+$)/i, "");
       return `${prefix}${quote}${cleanUrl}${quote}`;
     });

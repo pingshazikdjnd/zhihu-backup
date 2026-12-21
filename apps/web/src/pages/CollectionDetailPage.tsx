@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { formatDateTimeZh, formatSourceType } from "../lib/format.js";
@@ -32,6 +32,20 @@ type CollectionItem = {
   source_type?: string | null;
 };
 
+type CollectionDetailResponse = {
+  collection: any;
+  items: CollectionItem[];
+  snapshots: any[];
+  total?: number;
+  activeCount?: number;
+  removedCount?: number;
+  page?: number;
+  limit?: number;
+  hasMore?: boolean;
+};
+
+const PAGE_LIMIT = 1000;
+
 export default function CollectionDetailPage() {
   const { id = "" } = useParams();
   // 用 key 让 id 变化时整页状态重建：A 收藏夹的 detail 不会短暂出现在 B 的 URL 下，
@@ -42,12 +56,32 @@ export default function CollectionDetailPage() {
 function CollectionDetail({ id }: { id: string }) {
   const handleBack = useSafeBack("/collections");
   const cached = collectionsStore[id] || { data: null, scrollPosition: 0, visibleCount: 50 };
-  
-  const [detail, setDetail] = useState<any>(cached.data);
+
+  const [detail, setDetail] = useState<CollectionDetailResponse | null>(cached.data);
   const [loadError, setLoadError] = useState("");
+  const [loadMoreError, setLoadMoreError] = useState("");
+  const [loadingMore, setLoadingMore] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
   const [visibleCount, setVisibleCount] = useState(cached.visibleCount);
-  const [sortBy, setSortBy] = useState<"time" | "vote">("time");
+  const [sortBy, setSortBy] = useState<"time" | "vote">(cached.sortBy ?? "time");
+
+  const aliveRef = useRef(true);
+  const reqSeqRef = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const visibleCountRef = useRef(visibleCount);
+  visibleCountRef.current = visibleCount;
+  const sortByRef = useRef<"time" | "vote">(sortBy);
+  sortByRef.current = sortBy;
+  const detailRef = useRef<CollectionDetailResponse | null>(detail);
+  detailRef.current = detail;
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      reqSeqRef.current++;
+    };
+  }, []);
 
   const timeValue = (item: CollectionItem): number => {
     const raw = item.last_seen_at || item.first_seen_at || "";
@@ -55,8 +89,8 @@ function CollectionDetail({ id }: { id: string }) {
     return Number.isNaN(t) ? 0 : t;
   };
 
-  // 详情接口按 is_removed ASC, last_seen_at DESC 返回；排序只在前端同一份数据上做，
-  // 已移除条目始终沉底，组内再按时间或赞数降序
+  // 详情接口按 is_removed ASC, [voteup_count DESC,] last_seen_at DESC, id DESC 返回；
+  // 已加载子集维持同等稳定排序，已移除条目始终沉底
   const rawItems: CollectionItem[] = Array.isArray(detail?.items) ? detail.items : [];
   const sortedItems = [...rawItems].sort((a: CollectionItem, b: CollectionItem) => {
     const removedDiff = (a.is_removed ? 1 : 0) - (b.is_removed ? 1 : 0);
@@ -65,14 +99,118 @@ function CollectionDetail({ id }: { id: string }) {
       const voteDiff = (Number(b.voteup_count) || 0) - (Number(a.voteup_count) || 0);
       if (voteDiff !== 0) return voteDiff;
     }
-    return timeValue(b) - timeValue(a);
+    const timeDiff = timeValue(b) - timeValue(a);
+    if (timeDiff !== 0) return timeDiff;
+    return (Number(b.id) || 0) - (Number(a.id) || 0);
   });
+
+  const hasMorePages = Boolean(detail?.hasMore);
+  const activeCount = typeof detail?.activeCount === "number"
+    ? detail.activeCount
+    : rawItems.filter((i: CollectionItem) => !i.is_removed).length;
+  const removedCount = typeof detail?.removedCount === "number"
+    ? detail.removedCount
+    : rawItems.filter((i: CollectionItem) => i.is_removed).length;
+
+  const loadMore = useCallback(() => {
+    const current = detailRef.current;
+    if (!id || !current || !current.hasMore || loadingMoreRef.current) return;
+    const nextPage = (Number(current.page) || 1) + 1;
+    const pageLimit = Number(current.limit) || PAGE_LIMIT;
+    const activeSort = sortByRef.current;
+    const seq = reqSeqRef.current;
+
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    setLoadMoreError("");
+
+    api<CollectionDetailResponse>(
+      `/api/collections/${encodeURIComponent(id)}?page=${nextPage}&limit=${pageLimit}&sort=${activeSort}`
+    ).then(data => {
+      if (!aliveRef.current || reqSeqRef.current !== seq) return;
+      const latest = detailRef.current || current;
+      const prevItems: CollectionItem[] = Array.isArray(latest?.items) ? latest.items : [];
+      const seen = new Set(prevItems.map(item => item.id));
+      const incoming: CollectionItem[] = Array.isArray(data?.items) ? data.items : [];
+      const mergedItems = [...prevItems];
+      for (const item of incoming) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          mergedItems.push(item);
+        }
+      }
+      const nextDetail: CollectionDetailResponse = {
+        ...latest,
+        ...data,
+        collection: data?.collection ?? latest.collection,
+        snapshots: Array.isArray(data?.snapshots) ? data.snapshots : latest.snapshots,
+        items: mergedItems,
+        page: data?.page ?? nextPage,
+        limit: data?.limit ?? pageLimit,
+        hasMore: Boolean(data?.hasMore)
+      };
+      setDetail(nextDetail);
+      setVisibleCount(v => {
+        const next = Math.min(Math.max(v, prevItems.length) + 20, mergedItems.length);
+        const existingStore = collectionsStore[id];
+        collectionsStore[id] = {
+          data: nextDetail,
+          scrollPosition: existingStore?.scrollPosition ?? window.scrollY,
+          visibleCount: next,
+          sortBy: activeSort
+        };
+        return next;
+      });
+    }).catch((e: any) => {
+      if (!aliveRef.current || reqSeqRef.current !== seq) return;
+      setLoadMoreError(e?.message || "加载更多条目失败");
+    }).finally(() => {
+      if (reqSeqRef.current === seq) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    });
+  }, [id]);
 
   const handleSortChange = (nextSort: "time" | "vote") => {
     if (nextSort === sortBy) return;
     setSortBy(nextSort);
+    sortByRef.current = nextSort;
     setVisibleCount(50);
-    if (collectionsStore[id]) collectionsStore[id].visibleCount = 50;
+    setLoadMoreError("");
+    if (collectionsStore[id]) {
+      collectionsStore[id].visibleCount = 50;
+      collectionsStore[id].sortBy = nextSort;
+    }
+
+    const current = detailRef.current;
+    const hasUnloadedPages = Boolean(
+      current?.hasMore ||
+      (typeof current?.total === "number" && rawItems.length < current.total) ||
+      Number(current?.page || 1) > 1
+    );
+    if (!id || !current?.collection || !hasUnloadedPages) return;
+
+    const seq = ++reqSeqRef.current;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    api<CollectionDetailResponse>(
+      `/api/collections/${encodeURIComponent(id)}?page=1&limit=${PAGE_LIMIT}&sort=${nextSort}`
+    ).then(data => {
+      if (!aliveRef.current || reqSeqRef.current !== seq) return;
+      if (!data?.collection) return;
+      setDetail(data);
+      setVisibleCount(50);
+      collectionsStore[id] = { data, scrollPosition: 0, visibleCount: 50, sortBy: nextSort };
+    }).catch((e: any) => {
+      if (!aliveRef.current || reqSeqRef.current !== seq) return;
+      setLoadMoreError(e?.message || "切换排序加载失败");
+    }).finally(() => {
+      if (reqSeqRef.current === seq) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    });
   };
 
   useEffect(() => {
@@ -82,13 +220,24 @@ function CollectionDetail({ id }: { id: string }) {
     if (entry?.data) {
       setDetail(entry.data);
       setLoadError("");
+      setLoadMoreError("");
+      setLoadingMore(false);
+      loadingMoreRef.current = false;
       return;
     }
     let alive = true;
+    const seq = ++reqSeqRef.current;
+    const activeSort = sortByRef.current;
     setDetail(null);
     setLoadError("");
-    api<{ collection: any; items: any[]; snapshots: any[] }>(`/api/collections/${encodeURIComponent(id)}`).then(data => {
+    setLoadMoreError("");
+    setLoadingMore(false);
+    loadingMoreRef.current = false;
+    api<CollectionDetailResponse>(
+      `/api/collections/${encodeURIComponent(id)}?page=1&limit=${PAGE_LIMIT}&sort=${activeSort}`
+    ).then(data => {
       if (!alive) return;
+      if (reqSeqRef.current !== seq) return;
       // Worker 对未知 id 返回 { collection: null, ...}：与网络错误区分开
       if (!data?.collection) {
         setLoadError("收藏夹不存在或已被删除");
@@ -99,11 +248,13 @@ function CollectionDetail({ id }: { id: string }) {
       setVisibleCount(50);
       // 只写闭包里的这个 id，旧请求回包不能写进当前 URL 对应的收藏夹
       collectionsStore[id] = { data, scrollPosition: 0, visibleCount: 50 };
+      collectionsStore[id].sortBy = activeSort;
     }).catch((e: any) => {
       if (!alive) return;
+      if (reqSeqRef.current !== seq) return;
       setLoadError(e?.message || "收藏夹加载失败");
     });
-    return () => { alive = false; };
+    return () => { alive = false; reqSeqRef.current++; };
   }, [id, retryKey]);
 
   useEffect(() => {
@@ -115,16 +266,19 @@ function CollectionDetail({ id }: { id: string }) {
         collectionsStore[id].scrollPosition = window.scrollY;
       }
       if (window.innerHeight + document.documentElement.scrollTop >= document.documentElement.offsetHeight - 800) {
-        setVisibleCount(v => {
-          const next = Math.min(v + 20, detail?.items?.length || 0);
-          if (collectionsStore[id]) collectionsStore[id].visibleCount = next;
-          return next;
-        });
+        const loadedCount = detailRef.current?.items?.length || 0;
+        const next = Math.min(visibleCountRef.current + 20, loadedCount);
+        visibleCountRef.current = next;
+        setVisibleCount(next);
+        if (collectionsStore[id]) collectionsStore[id].visibleCount = next;
+        if (next >= loadedCount && detailRef.current?.hasMore && !loadingMoreRef.current && !loadMoreError) {
+          loadMore();
+        }
       }
     };
     window.addEventListener('scroll', handleScroll, { passive: true });
     return () => window.removeEventListener('scroll', handleScroll);
-  }, [id, detail?.items?.length]);
+  }, [id, rawItems.length, hasMorePages, loadMore, loadMoreError]);
 
   if (!detail?.collection) {
     if (loadError) {
@@ -152,8 +306,8 @@ function CollectionDetail({ id }: { id: string }) {
       <div className="card" style={{ marginBottom: 10 }}>
         <h1 className="question-title" style={{ marginBottom: 4 }}>{detail.collection.title}</h1>
         <p style={{ color: "var(--zhihu-meta)", fontSize: 14, margin: 0 }}>
-          共 {detail.items.filter((i: any) => !i.is_removed).length} 个条目在收藏夹中
-          {detail.items.some((i: any) => i.is_removed) && ` · ${detail.items.filter((i: any) => i.is_removed).length} 条已被移除`}
+          共 {activeCount} 个条目在收藏夹中
+          {removedCount > 0 && ` · ${removedCount} 条已被移除`}
         </p>
         <div className="detail-sort-bar">
           <span className="detail-sort-label">排序</span>
@@ -202,8 +356,34 @@ function CollectionDetail({ id }: { id: string }) {
           </Link>
         ))}
       </div>
-      {visibleCount < detail.items.length && (
+      {visibleCount < rawItems.length && (
         <div className="loading-state">向下滑动加载更多...</div>
+      )}
+      {visibleCount >= rawItems.length && hasMorePages && (
+        <div className="loading-state">
+          {loadingMore ? (
+            "正在加载更多条目..."
+          ) : loadMoreError ? (
+            <>
+              <p style={{ marginBottom: 8 }}>{loadMoreError}</p>
+              <button
+                type="button"
+                onClick={loadMore}
+                style={{ padding: "6px 16px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}
+              >
+                重试加载更多
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={loadMore}
+              style={{ padding: "6px 16px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}
+            >
+              加载更多（已加载 {rawItems.length} / {detail.total ?? rawItems.length}）
+            </button>
+          )}
+        </div>
       )}
 
       {detail.snapshots && detail.snapshots.length > 0 && (
