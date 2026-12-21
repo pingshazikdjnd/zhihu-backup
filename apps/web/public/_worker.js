@@ -6,16 +6,20 @@ function isHtmlResponse(res) {
   return contentType.toLowerCase().includes("text/html");
 }
 
-// 只包装 HTML：直接把原始 body（可能是 ReadableStream）传给新 Response，
-// 绝不对二进制图片/字体做文本转换；API JSON 保持原样，不强制 CSP。
-function withHtmlSecurityHeaders(res) {
-  if (!isHtmlResponse(res)) return res;
+// 为所有 ASSETS 响应附加安全头（仅 HTML 设置 CSP），并确保 /assets/* 具备长缓存；
+// 直接把原始 body（可能是 ReadableStream）传给新 Response，绝不对二进制做文本转换。
+function withAssetSecurityHeaders(res, pathname) {
   const headers = new Headers(res.headers);
-  headers.set("content-security-policy", HTML_CSP);
+  if (isHtmlResponse(res)) {
+    headers.set("content-security-policy", HTML_CSP);
+  }
   headers.set("x-content-type-options", "nosniff");
   headers.set("referrer-policy", "strict-origin-when-cross-origin");
   // frame-ancestors 之外的旧浏览器兜底
   headers.set("x-frame-options", "DENY");
+  if (pathname.startsWith("/assets/") && res.ok) {
+    headers.set("cache-control", "public, max-age=31536000, immutable");
+  }
   return new Response(res.body, {
     status: res.status,
     statusText: res.statusText,
@@ -71,8 +75,8 @@ export default {
       !url.pathname.startsWith("/ingest/") &&
       (request.headers.get("accept") || "").includes("text/html")
     ) {
-      return withHtmlSecurityHeaders(await env.ASSETS.fetch(new URL("/index.html", request.url), request));
+      return withAssetSecurityHeaders(await env.ASSETS.fetch(new URL("/index.html", request.url), request), "/index.html");
     }
-    return withHtmlSecurityHeaders(res);
+    return withAssetSecurityHeaders(res, url.pathname);
   }
 };

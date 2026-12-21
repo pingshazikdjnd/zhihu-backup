@@ -51,37 +51,58 @@ export const IMAGE_FETCH_CONCURRENCY = 4;
 // 进程内（isolate 内）全局槽位：爬虫批量 POST 时会有多篇内容同时入库，
 // 若只按「每篇 IMAGE_FETCH_CONCURRENCY 并发」计算，N 个请求叠加仍会打爆 miniflare 的 V8 堆。
 // 这里让所有请求共享 IMAGE_FETCH_CONCURRENCY 个槽位，超出部分排队等待。
-let activeImageSlots = 0;
+const IMAGE_SLOT_LEASE_MS = 45_000;
+const activeSlotLeases = new Map<number, number>();
+let nextSlotToken = 0;
 
 /** 排队中的槽位等待者：grant 在槽位移交时调用，abort 时整项从队列移除 */
 interface ImageSlotWaiter {
-  grant: () => void;
+  grant: (token: number) => void;
   signal?: AbortSignal;
   onAbort?: () => void;
 }
 
 const imageSlotWaiters: ImageSlotWaiter[] = [];
 
-/**
- * 占用一个全局图片槽位；拿到槽位时 resolve(true)。
- * 传入 signal 时，等待期间被取消会把自己从队列里摘掉并 resolve(false)，
- * 避免 resolver 和它背后的图片闭包永久挂在队列里。
- */
-function acquireImageSlot(signal?: AbortSignal): Promise<boolean> {
-  if (signal?.aborted) return Promise.resolve(false);
-  if (activeImageSlots < IMAGE_FETCH_CONCURRENCY) {
-    activeImageSlots += 1;
-    return Promise.resolve(true);
+function reclaimExpiredSlots(now = Date.now()): void {
+  for (const [token, expiresAt] of activeSlotLeases) {
+    if (expiresAt <= now) {
+      activeSlotLeases.delete(token);
+    }
   }
-  return new Promise<boolean>(resolve => {
-    const waiter: ImageSlotWaiter = { grant: () => resolve(true) };
+  while (activeSlotLeases.size < IMAGE_FETCH_CONCURRENCY && imageSlotWaiters.length > 0) {
+    const next = imageSlotWaiters.shift()!;
+    if (next.signal && next.onAbort) {
+      next.signal.removeEventListener("abort", next.onAbort);
+    }
+    const token = ++nextSlotToken;
+    activeSlotLeases.set(token, now + IMAGE_SLOT_LEASE_MS);
+    next.grant(token);
+  }
+}
+
+/**
+ * 占用一个图片槽位；拿到槽位时 resolve(slotToken)，被取消时 resolve(null)。
+ * 槽位自带租约超时回收保护，防止请求被运行时强杀未进 finally 时跨请求永久死锁。
+ */
+function acquireImageSlot(signal?: AbortSignal): Promise<number | null> {
+  if (signal?.aborted) return Promise.resolve(null);
+  const now = Date.now();
+  reclaimExpiredSlots(now);
+  if (activeSlotLeases.size < IMAGE_FETCH_CONCURRENCY) {
+    const token = ++nextSlotToken;
+    activeSlotLeases.set(token, now + IMAGE_SLOT_LEASE_MS);
+    return Promise.resolve(token);
+  }
+  return new Promise<number | null>(resolve => {
+    const waiter: ImageSlotWaiter = { grant: token => resolve(token) };
     if (signal) {
       const onAbort = () => {
         const index = imageSlotWaiters.indexOf(waiter);
         // 已经不在队列里说明槽位刚好移交，不能再按取消处理
         if (index < 0) return;
         imageSlotWaiters.splice(index, 1);
-        resolve(false);
+        resolve(null);
       };
       waiter.signal = signal;
       waiter.onAbort = onAbort;
@@ -91,17 +112,19 @@ function acquireImageSlot(signal?: AbortSignal): Promise<boolean> {
   });
 }
 
-/** 归还槽位：有等待者时直接移交（activeImageSlots 不变），否则计数减一 */
-function releaseImageSlot(): void {
-  const next = imageSlotWaiters.shift();
-  if (next) {
-    if (next.signal && next.onAbort) {
-      next.signal.removeEventListener("abort", next.onAbort);
-    }
-    next.grant();
-    return;
-  }
-  activeImageSlots -= 1;
+/** 阶段续租：仅当槽位仍有效未被回收时刷新租约，防止慢图在下载/写 R2 阶段被提前回收 */
+function renewImageSlot(token: number | null): void {
+  if (token === null) return;
+  if (!activeSlotLeases.has(token)) return;
+  activeSlotLeases.set(token, Date.now() + IMAGE_SLOT_LEASE_MS);
+}
+
+/** 归还槽位：仅凭有效 slotToken 释放（过期已被回收的 token 安全忽略，不误减他人槽位） */
+function releaseImageSlot(token: number | null): void {
+  if (token === null) return;
+  const deleted = activeSlotLeases.delete(token);
+  if (!deleted) return;
+  reclaimExpiredSlots();
 }
 
 // 图片质量设置在 isolate 内缓存 60 秒：每篇正文入库都读一次 R2/D1 是无意义的读放大。
@@ -132,6 +155,17 @@ export async function getImageQualitySetting(bucket: R2Bucket): Promise<ImageQua
 
 /** 对象名（不含 images/ 前缀）：64 位 sha256 hex + 扩展名。读取路由据此挡住目录穿越 */
 export const IMAGE_OBJECT_NAME_RE = /^[a-f0-9]{64}\.[a-z0-9]{2,5}$/;
+
+export const SAFE_INLINE_IMAGE_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+  "image/bmp",
+  "image/heic",
+  "image/heif"
+]);
 
 const ALLOWED_EXTENSIONS = new Set([
   "jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "svg", "heic", "heif"
@@ -170,6 +204,13 @@ function warnImage(message: string, err?: unknown): void {
     return;
   }
   console.warn(`[images] ${message}`, err instanceof Error ? err.message : err);
+}
+
+function normalizeStoredImageContentType(contentType: string, ext: string): string {
+  const base = contentType.split(";")[0].trim().toLowerCase();
+  const mapped = base === "image/jpg" || base === "image/pjpeg" ? "image/jpeg" : base;
+  if (SAFE_INLINE_IMAGE_TYPES.has(mapped)) return mapped;
+  return CONTENT_TYPE_BY_EXT[ext] ?? "application/octet-stream";
 }
 
 /** 读取路由用：R2 的 httpMetadata 缺失时按扩展名兜底 Content-Type */
@@ -337,8 +378,10 @@ async function cancelResponseBody(res: Response): Promise<void> {
   }
 }
 
-/** 解析 content-length；缺失或非法时返回 0，表示长度未知 */
+/** 解析 content-length；存在非 identity 压缩编码、缺失或非法时返回 0，走流式解压限额读取 */
 function declaredContentLength(res: Response): number {
+  const encoding = (res.headers.get("content-encoding") || "").trim().toLowerCase();
+  if (encoding && encoding !== "identity") return 0;
   const raw = res.headers.get("content-length");
   if (!raw) return 0;
   const parsed = Number(raw);
@@ -397,7 +440,8 @@ async function fetchImage(
   urlExt: string | null,
   quality: ImageQuality,
   sourceUrl: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  slotToken: number | null = null
 ): Promise<{ ext: string } | null> {
   if (signal?.aborted) return null;
 
@@ -434,6 +478,11 @@ async function fetchImage(
       await cancelResponseBody(res);
       return null;
     }
+    if (contentType === "image/svg+xml" && urlExt && urlExt !== "svg") {
+      warnImage(`download ${url} rejected image/svg+xml for .${urlExt}`);
+      await cancelResponseBody(res);
+      return null;
+    }
 
     const declaredLength = declaredContentLength(res);
     if (declaredLength > MAX_IMAGE_BYTES) {
@@ -457,14 +506,16 @@ async function fetchImage(
       return { ext };
     }
 
+    const storedContentType = normalizeStoredImageContentType(contentType, ext);
     const putOptions = {
-      httpMetadata: { contentType: contentType || "application/octet-stream" },
+      httpMetadata: { contentType: storedContentType },
       // 留个来源线索方便排查；R2 customMetadata 值过长会写入失败，截断到 900 字符
       customMetadata: { kind: "image", quality, sourceUrl: sourceUrl.slice(0, 900) }
     };
 
     if (declaredLength > 0) {
       // 已知长度：直接把网络流交给 R2，图片字节不进入 JS 堆
+      renewImageSlot(slotToken);
       await bucket.put(key, body, putOptions);
       return { ext };
     }
@@ -475,6 +526,7 @@ async function fetchImage(
       warnImage(`download ${url} skipped: body empty or exceeds ${MAX_IMAGE_BYTES} bytes`);
       return null;
     }
+    renewImageSlot(slotToken);
     await bucket.put(key, buffered, putOptions);
     return { ext };
   } catch (err) {
@@ -495,7 +547,8 @@ async function localizeOne(
   sourceUrl: string,
   bucket: R2Bucket,
   quality: ImageQuality,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  slotToken: number | null = null
 ): Promise<string | null> {
   // 哈希吃归一化后的身份串而不是完整 URL：图床子域/签名/尺寸抖动不能换来新 key
   const hash = await sha256(imageIdentity(sourceUrl));
@@ -517,7 +570,9 @@ async function localizeOne(
           const obj = await bucket.get(legacyKey);
           if (obj) {
             await bucket.put(expectedKey, obj.body, {
-              httpMetadata: { contentType: obj.httpMetadata?.contentType || "image/jpeg" },
+              httpMetadata: {
+                contentType: normalizeStoredImageContentType(obj.httpMetadata?.contentType || "", urlExt)
+              },
               customMetadata: obj.customMetadata || {}
             });
             return `${IMAGE_API_PREFIX}${hash}.${urlExt}`;
@@ -536,7 +591,8 @@ async function localizeOne(
   for (const candidate of candidates) {
     // 请求已取消就别再发起下一次尝试（变体失败后的原图回退也一并跳过）
     if (signal?.aborted) return null;
-    const stored = await fetchImage(candidate, bucket, hash, urlExt, quality, sourceUrl, signal);
+    renewImageSlot(slotToken);
+    const stored = await fetchImage(candidate, bucket, hash, urlExt, quality, sourceUrl, signal, slotToken);
     if (stored) return `${IMAGE_API_PREFIX}${hash}.${stored.ext}`;
     if (candidate !== sourceUrl) warnImage(`variant ${candidate} unavailable, fallback to original`);
   }
@@ -552,12 +608,12 @@ export async function localizeImage(
 ): Promise<string | null> {
   if (!isZhihuImageUrl(sourceUrl)) return null;
   const quality = qualityOverride ?? (await getImageQualitySetting(bucket));
-  const acquired = await acquireImageSlot(signal);
-  if (!acquired) return null;
+  const slotToken = await acquireImageSlot(signal);
+  if (slotToken === null) return null;
   try {
-    return await localizeOne(sourceUrl, bucket, quality, signal);
+    return await localizeOne(sourceUrl, bucket, quality, signal, slotToken);
   } finally {
-    releaseImageSlot();
+    releaseImageSlot(slotToken);
   }
 }
 
@@ -651,15 +707,15 @@ async function downloadImages(
       chunk.map(async target => {
         if (signal?.aborted) return;
         try {
-          const acquired = await acquireImageSlot(signal);
+          const slotToken = await acquireImageSlot(signal);
           // 排队期间请求被取消：槽位没拿到，放弃这张图
-          if (!acquired) return;
+          if (slotToken === null) return;
           try {
-            const localPath = await localizeOne(target.url, bucket, quality, signal);
+            const localPath = await localizeOne(target.url, bucket, quality, signal, slotToken);
             if (localPath) mapping.set(target.src, localPath);
           } finally {
             // 无论成功/失败/超时都归还槽位，否则一次异常会让后续图片永久排队
-            releaseImageSlot();
+            releaseImageSlot(slotToken);
           }
         } catch (err) {
           // 单图失败（HEAD/PUT 异常等）只保留原外链

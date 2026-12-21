@@ -469,15 +469,36 @@ function parsePreviewJson(raw: string | null | undefined): PreviewReply[] {
 async function readStoredChildThread(
   bucket: R2Bucket,
   rootId: string,
-  options: { bypassCache?: boolean } = {}
+  options: { bypassCache?: boolean; threadHash?: string; cacheOrigin?: string } = {}
 ): Promise<StoredChildThread> {
   const key = childCommentsKey(rootId);
   try {
     // 写路径必须跳过进程内/边缘缓存直读 R2（强一致），避免跨 isolate 旧缓存覆盖新写入；
-    // 读路径走短 TTL 边缘缓存，命中时 0 次 R2 Class B 且写入/清空会立即 purge。
+    // 读路径若拿到 comment_threads.thread_hash 则使用版本化不可变缓存键，解决跨机房失效问题。
+    const expectedThreadHash = options.threadHash;
     const text = options.bypassCache
       ? await bucket.get(key).then(obj => (obj ? obj.text() : null))
-      : await getR2TextWithEdgeCache(bucket, key, { ttlSeconds: CHILD_THREAD_CACHE_TTL_SECONDS });
+      : expectedThreadHash
+      ? await getR2TextWithEdgeCache(bucket, key, {
+          cacheVersion: expectedThreadHash,
+          immutable: true,
+          cacheOrigin: options.cacheOrigin,
+          validateForCache: async rawText => {
+            const parsed = JSON.parse(rawText) as { children?: unknown; complete?: unknown } | null;
+            if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.children)) {
+              return false;
+            }
+            const children = parsed.children.filter(
+              (c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string"
+            );
+            const actualHash = await sha256(JSON.stringify({ children, complete: parsed.complete === true }));
+            return actualHash === expectedThreadHash;
+          }
+        })
+      : await getR2TextWithEdgeCache(bucket, key, {
+          ttlSeconds: CHILD_THREAD_CACHE_TTL_SECONDS,
+          cacheOrigin: options.cacheOrigin
+        });
     if (text === null) return { status: "missing" };
     const parsed = JSON.parse(text) as { children?: unknown; complete?: unknown } | null;
     if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.children)) {
@@ -715,6 +736,7 @@ type CommentsRootWriteEnv = {
   BUCKET: R2Bucket;
   DB: D1Database;
   inactiveProbeTimeoutMs?: number;
+  cacheOrigins?: string[];
 };
 
 async function replaceCommentsByRootInner(
@@ -1074,7 +1096,7 @@ async function replaceCommentsByRootInner(
               httpMetadata: { contentType: "application/json; charset=utf-8" }
             });
             r2Puts++;
-            await purgeR2EdgeCache(key);
+            await purgeR2EdgeCache(key, { cacheOrigins: env.cacheOrigins });
             r2Ready = true;
           } catch (err) {
             console.warn(`[comments] R2 put failed for ${key}:`, err);
@@ -1288,7 +1310,7 @@ async function replaceCommentsByRootInner(
         }), { httpMetadata: { contentType: "application/json; charset=utf-8" } });
         r2Puts++;
         // 楼中楼一旦更新，CDN 边缘缓存必须立刻刷新，绝不读到旧数据
-        await purgeR2EdgeCache(key);
+        await purgeR2EdgeCache(key, { cacheOrigins: env.cacheOrigins });
         isComplete = targetIsComplete;
         storedThreadHash = nextThreadHash;
       } catch (err) {
@@ -3120,7 +3142,8 @@ export async function hasIncompleteLiveRoot(
 export async function getChildComments(
   bucket: R2Bucket | undefined,
   rootId: string,
-  database?: D1Database
+  database?: D1Database,
+  opts?: { cacheOrigin?: string }
 ): Promise<ChildCommentRecord[]> {
   if (bucket) {
     const offloadTargets = await listReadableCommentOffloadTargets(bucket).catch(() => []);
@@ -3135,7 +3158,22 @@ export async function getChildComments(
       if (rowChildren.length > 0) return rowChildren;
     }
 
-    const stored = await readStoredChildThread(bucket, rootId);
+    let threadHash = "";
+    if (database) {
+      try {
+        const row = await database.prepare(
+          `SELECT thread_hash FROM comment_threads WHERE root_id = ?`
+        ).bind(rootId).first<{ thread_hash?: string | null }>();
+        threadHash = typeof row?.thread_hash === "string" ? row.thread_hash.trim() : "";
+      } catch {
+        threadHash = "";
+      }
+    }
+
+    const stored = await readStoredChildThread(bucket, rootId, {
+      threadHash: threadHash || undefined,
+      cacheOrigin: opts?.cacheOrigin
+    });
     if (stored.status === "ok" && (stored.complete || stored.children.length > 0)) {
       // 历史 R2 对象可能只有 img 没有 img_url：两个字段都补齐，前端读任一都能取到图
       return stored.children.map(child => ({

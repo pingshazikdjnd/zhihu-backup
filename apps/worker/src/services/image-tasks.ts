@@ -79,21 +79,23 @@ function warnTasks(message: string, err?: unknown): void {
  * 重排队用条件 UPDATE 按数据库当前 status='failed' 做 CAS，防止读取后状态被
  * 其他消费者改掉时误复活；done/pending/processing 行完全不动。
  */
-export async function enqueueImageTasks(
+export async function enqueueImageTasksDetailed(
   contentPk: string,
   tasks: PreparedImageTask[]
-): Promise<number> {
-  if (!tasks.length) return 0;
+): Promise<{ enqueued: number; hasPending: boolean }> {
+  if (!tasks.length) return { enqueued: 0, hasPending: false };
 
-  const now = new Date().toISOString();
-  const retryBefore = new Date(Date.now() - FAILED_RETRY_COOLDOWN_MS).toISOString();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const retryBefore = new Date(nowMs - FAILED_RETRY_COOLDOWN_MS).toISOString();
+  const staleBefore = new Date(nowMs - PROCESSING_STALE_MS).toISOString();
   const existing = await db.prepare(
-    `SELECT object_key, status, attempts FROM image_tasks WHERE content_pk = ?`
-  ).all<{ object_key: string; status: string; attempts: number }>(contentPk);
+    `SELECT object_key, status, attempts, updated_at FROM image_tasks WHERE content_pk = ?`
+  ).all<{ object_key: string; status: string; attempts: number; updated_at: string }>(contentPk);
   const known = new Map(existing.map(row => [row.object_key, row]));
 
   const stmts: unknown[] = [];
-  let inserted = 0;
+  let hasPending = false;
   for (const task of tasks) {
     const row = known.get(task.objectKey);
     if (!row) {
@@ -102,12 +104,16 @@ export async function enqueueImageTasks(
           (content_pk, image_url, object_key, status, attempts, created_at, updated_at)
         VALUES (?, ?, ?, 'pending', 0, ?, ?)
       `).raw(contentPk, task.imageUrl, task.objectKey, now, now));
-      inserted += 1;
+      continue;
+    }
+    if (row.status === "pending" || (row.status === "processing" && row.updated_at < staleBefore)) {
+      hasPending = true;
       continue;
     }
     // 冷却期已过的 failed 行：重置 attempts、换成本轮新签名 URL 后重新排队。
-    // WHERE 里的 status 条件是 CAS：预读之后该行被并发改成 done/processing 时不会误改。
+    // 冷却期内直接跳过不发无效 UPDATE；WHERE 仍保留 status='failed' AND updated_at < ? 作为并发 CAS。
     if (row.status === "failed") {
+      if (row.updated_at >= retryBefore) continue;
       stmts.push(db.prepare(`
         UPDATE image_tasks
         SET status = 'pending', attempts = 0, image_url = ?, updated_at = ?
@@ -117,26 +123,55 @@ export async function enqueueImageTasks(
     }
   }
 
-  if (stmts.length) await db.batch(stmts);
-  return inserted;
+  if (!stmts.length) return { enqueued: 0, hasPending };
+  const batchResults = await db.batch(stmts);
+  if (!Array.isArray(batchResults)) return { enqueued: stmts.length, hasPending };
+  let changed = 0;
+  for (const r of batchResults) {
+    if (Number((r as any)?.meta?.changes ?? (r as any)?.changes ?? 0) > 0) {
+      changed += 1;
+    }
+  }
+  return { enqueued: changed, hasPending };
+}
+
+export async function enqueueImageTasks(
+  contentPk: string,
+  tasks: PreparedImageTask[]
+): Promise<number> {
+  return (await enqueueImageTasksDetailed(contentPk, tasks)).enqueued;
 }
 
 /**
- * 领取一批任务：pending 或「processing 超时未更新」的都算可领。
- * 所有候选的条件 UPDATE 放进同一个 db.batch 提交（不再逐条 await）：
- * 100 条候选只产生 1 次 D1 往返，避免撞 Workers 子请求上限。
- * 条件 UPDATE 仍是乐观锁：并发两个消费者抢同一条时只有一个 changes=1，
- * 这里按 batch 返回数组里各自的 meta.changes 只取真正抢到的行。
+ * 领取一批任务：拆成两条各自命中 idx_image_tasks_status_updated 的索引查询
+ * （pending 与超时 processing 各自最多取 limit 条），再在内存按 (updated_at ASC, id ASC)
+ * 公平归并取前 limit 条，兼顾零 TEMP B-TREE 扫描与旧积压/僵尸任务不饥饿。
  */
 async function claimImageTasks(limit: number): Promise<ImageTaskRow[]> {
   const staleBefore = new Date(Date.now() - PROCESSING_STALE_MS).toISOString();
-  const candidates = await db.prepare(`
-    SELECT id, content_pk, image_url, object_key, status, attempts, updated_at
-    FROM image_tasks
-    WHERE status = 'pending' OR (status = 'processing' AND updated_at < ?)
-    ORDER BY updated_at ASC, id ASC  -- 失败重试刷新 updated_at 自动退到同期新任务之后，旧重试/陈旧 processing 随 updated_at 老化不饿死
-    LIMIT ?
-  `).all<ImageTaskRow>(staleBefore, limit);
+  const [pendingRows, staleRows] = await Promise.all([
+    db.prepare(`
+      SELECT id, content_pk, image_url, object_key, status, attempts, updated_at
+      FROM image_tasks
+      WHERE status = 'pending'
+      ORDER BY updated_at ASC, id ASC
+      LIMIT ?
+    `).all<ImageTaskRow>(limit),
+    db.prepare(`
+      SELECT id, content_pk, image_url, object_key, status, attempts, updated_at
+      FROM image_tasks
+      WHERE status = 'processing' AND updated_at < ?
+      ORDER BY updated_at ASC, id ASC
+      LIMIT ?
+    `).all<ImageTaskRow>(staleBefore, limit)
+  ]);
+
+  const candidates = [...pendingRows, ...staleRows]
+    .sort((a, b) => {
+      if (a.updated_at !== b.updated_at) return a.updated_at < b.updated_at ? -1 : 1;
+      return a.id - b.id;
+    })
+    .slice(0, limit);
   if (!candidates.length) return [];
 
   const now = new Date().toISOString();
@@ -197,8 +232,10 @@ export async function processImageBatch(
     const chunk = rows.slice(i, i + IMAGE_FETCH_CONCURRENCY);
     const chunkOps: Array<{ stmt: unknown; kind: "done" | "failed" | "retry" }> = [];
     await Promise.all(chunk.map(async row => {
+      const controller = new AbortController();
+      const timeoutTimer = setTimeout(() => controller.abort(), 25_000);
       try {
-        const localPath = await localizeImage(row.image_url, bucket, quality);
+        const localPath = await localizeImage(row.image_url, bucket, quality, controller.signal);
         const now = new Date().toISOString();
         if (localPath) {
           chunkOps.push({ stmt: markTaskDone(row.id, now, row.updated_at), kind: "done" });
@@ -220,6 +257,8 @@ export async function processImageBatch(
         } else {
           chunkOps.push({ stmt: markTaskRetry(row.id, now, row.updated_at), kind: "retry" });
         }
+      } finally {
+        clearTimeout(timeoutTimer);
       }
     }));
 
@@ -271,18 +310,31 @@ export async function drainImageTasks(
   return total;
 }
 
-// isolate 内单飞：爬虫连续 POST 多篇正文时只跑一个后台 drain，
-// 避免每个响应都拉起一批任务、把槽位等待队列堆满。
-let activeDrain: Promise<ImageBatchResult> | null = null;
+// isolate 内单飞：爬虫连续 POST 多篇正文时只跑一个后台 drain；
+// 严禁把请求 A 的 I/O Promise 返回给请求 B 的 waitUntil，改为带租约上限的时间戳标记，
+// 既避免跨请求共享挂起 Promise，又在旧请求被强杀未进 finally 时 60s 后自动自愈。
+const IMAGE_DRAIN_LEASE_MS = 60_000;
+let drainBusyUntil = 0;
+let activeDrainToken = 0;
 
-/** 单飞版 drain：已有 drain 在跑时直接复用它的 promise */
+export function resetImageDrainState(): void {
+  drainBusyUntil = 0;
+  activeDrainToken += 1;
+}
+
+/** 单飞版 drain：已有 drain 在跑时直接返回已解决空结果，绝不复用旧请求的 Promise */
 export function kickImageDrain(bucket: R2Bucket, limitPerBatch: number): Promise<ImageBatchResult> {
-  if (activeDrain) return activeDrain;
-  const run = drainImageTasks(bucket, limitPerBatch).finally(() => {
-    if (activeDrain === run) activeDrain = null;
+  const now = Date.now();
+  if (now < drainBusyUntil) {
+    return Promise.resolve({ claimed: 0, done: 0, failed: 0, retry: 0 });
+  }
+  const token = ++activeDrainToken;
+  drainBusyUntil = now + IMAGE_DRAIN_LEASE_MS;
+  return drainImageTasks(bucket, limitPerBatch).finally(() => {
+    if (activeDrainToken === token) {
+      drainBusyUntil = 0;
+    }
   });
-  activeDrain = run;
-  return run;
 }
 
 /**

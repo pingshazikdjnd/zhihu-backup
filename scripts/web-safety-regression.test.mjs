@@ -1021,3 +1021,53 @@ test("AuthPage 分区脏状态追踪与局部合并纯函数真实行为回归 (
   assert.equal(afterPollSync.fallbackAiModel, "server-model");
   assert.equal(afterPollSync.hasFallbackAiKey, true);
 });
+
+test("[P2-2] _worker.js：非 HTML 静态资源补全安全头，/assets/* 200 响应附加 immutable 缓存头", async () => {
+  const { env } = makeEnv(
+    async request => {
+      const p = new URL(request.url).pathname;
+      if (p === "/assets/index-123.js") {
+        return new Response("console.log(1);", {
+          status: 200,
+          headers: { "content-type": "application/javascript; charset=utf-8" }
+        });
+      }
+      if (p === "/assets/missing.js") {
+        return new Response("not found", {
+          status: 404,
+          headers: { "content-type": "text/plain" }
+        });
+      }
+      return new Response(Uint8Array.from([1, 2, 3]), {
+        status: 200,
+        headers: { "content-type": "image/png" }
+      });
+    },
+    async () => new Response("{}")
+  );
+
+  // 1) /assets/* 正常 200 响应：安全头 + immutable 长缓存，无 CSP
+  const jsRes = await worker.fetch(new Request("https://pages.example/assets/index-123.js"), env);
+  assert.equal(jsRes.headers.get("content-security-policy"), null);
+  assert.equal(jsRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(jsRes.headers.get("x-frame-options"), "DENY");
+  assert.equal(jsRes.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+  assert.equal(jsRes.headers.get("cache-control"), "public, max-age=31536000, immutable");
+
+  // 2) 非 /assets/* 二进制资源：安全头全齐，但不强加 immutable
+  const pngRes = await worker.fetch(new Request("https://pages.example/favicon.png"), env);
+  assert.equal(pngRes.headers.get("content-security-policy"), null);
+  assert.equal(pngRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(pngRes.headers.get("x-frame-options"), "DENY");
+  assert.equal(pngRes.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+  assert.equal(pngRes.headers.get("cache-control"), null);
+
+  // 3) /assets/* 404 不应加 immutable 长缓存，但必须保留非 CSP 安全头
+  const missRes = await worker.fetch(new Request("https://pages.example/assets/missing.js"), env);
+  assert.equal(missRes.status, 404);
+  assert.equal(missRes.headers.get("content-security-policy"), null);
+  assert.equal(missRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(missRes.headers.get("x-frame-options"), "DENY");
+  assert.equal(missRes.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+  assert.equal(missRes.headers.get("cache-control"), null);
+});

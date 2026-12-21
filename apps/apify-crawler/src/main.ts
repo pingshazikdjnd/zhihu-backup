@@ -46,18 +46,23 @@ const syncOwnerId = String(input.syncOwnerId || process.env.SYNC_OWNER_ID || "")
 // 只发一次释放请求并等待在途请求完成再退出。
 let syncLockSkippedOnAbort = false;
 let syncLockReleasePromise: Promise<void> | null = null;
-async function releaseSyncLockBeforeExit(): Promise<void> {
+async function releaseSyncLockBeforeExit(opts?: { status?: "success" | "error"; message?: string }): Promise<void> {
   if (!syncOwnerId || syncLockSkippedOnAbort) return;
   if (!syncLockReleasePromise) {
     syncLockReleasePromise = (async () => {
       const base = apiUrl.endsWith("/") ? apiUrl.slice(0, -1) : apiUrl;
       const headers: Record<string, string> = { "content-type": "application/json" };
       if (apiSecret) headers["authorization"] = `Bearer ${apiSecret}`;
+      const payload: { ownerId: string; status?: "success" | "error"; message?: string } = { ownerId: syncOwnerId };
+      if (opts?.status) payload.status = opts.status;
+      if (typeof opts?.message === "string" && opts.message.trim()) {
+        payload.message = opts.message.trim().slice(0, 500);
+      }
       try {
         await fetch(`${base}/ingest/sync-lock/release`, {
           method: "POST",
           headers,
-          body: JSON.stringify({ ownerId: syncOwnerId }),
+          body: JSON.stringify(payload),
           signal: AbortSignal.timeout(10_000)
         });
       } catch {
@@ -150,7 +155,7 @@ async function stopWorkAndReleaseSyncLock(): Promise<void> {
         await waitForInFlightIngestWrites(INGEST_ABORT_CANCEL_GRACE_MS);
       }
       if (!forcedAbort && inFlightIngestWrites.size === 0) {
-        await releaseSyncLockBeforeExit();
+        await releaseSyncLockBeforeExit({ status: "error", message: "sync aborted before completion" });
       } else {
         syncLockSkippedOnAbort = true;
         console.warn(
@@ -841,6 +846,8 @@ function getCookiesArray() {
   // 逐条过滤而不是整串直接交给 addCookies：Playwright 遇到含控制字符
   // （换行粘贴很常见）的值或 __Host-/__Secure- 前缀（要求 secure:true）
   // 会直接 throw，一条脏 cookie 就炸掉整轮抓取。
+  // 同时过滤知乎前端风控/状态标识 BEC：直连 API 不带配套 x-zse-96 签名头时，
+  // 携带 BEC 会稳定触发 HTTP 403 (code=10003 请求参数异常)。
   if (ZHIHU_COOKIE_STRING) {
     const pairs = ZHIHU_COOKIE_STRING.split(";").map(s => s.trim()).filter(Boolean);
     for (const pair of pairs) {
@@ -848,7 +855,14 @@ function getCookiesArray() {
       if (eq <= 0) continue;
       const name = pair.slice(0, eq).trim();
       const value = pair.slice(eq + 1).trim();
-      if (/[\x00-\x1f\x7f]/.test(value) || name.startsWith("__Host-") || name.startsWith("__Secure-")) continue;
+      if (
+        /[\x00-\x1f\x7f]/.test(value) ||
+        name.startsWith("__Host-") ||
+        name.startsWith("__Secure-") ||
+        name === "BEC"
+      ) {
+        continue;
+      }
       cookies.push({ name, value, domain: ".zhihu.com", path: "/" });
     }
   } else if (ZHIHU_COOKIE_Z_C0) {
@@ -3602,7 +3616,7 @@ try {
   }
   const errMsg = sanitizeErrorForLog(e);
   log.error(errMsg);
-  await releaseSyncLockBeforeExit();
+  await releaseSyncLockBeforeExit({ status: "error", message: `crawler_error: ${errMsg}` });
   await Actor.fail(`crawler_error: ${errMsg}`);
   process.exit(1);
 }
@@ -3618,29 +3632,32 @@ if (abortRequested) {
 }
 
 if (stats.circuitBroken) {
-  log.warning(`本轮触发连续失败断路器暂停（已保存 ${savedForTerminal} 条数据，失败 ${stats.failed} 次），断点已保留供下次继续`);
-  await releaseSyncLockBeforeExit();
+  const circuitMsg = `本轮触发连续失败断路器暂停（已保存 ${savedForTerminal} 条数据，失败 ${stats.failed} 次），断点已保留供下次继续`;
+  log.warning(circuitMsg);
+  await releaseSyncLockBeforeExit({ status: "error", message: `circuit_broken: ${circuitMsg}` });
   await Actor.exit({ exitCode: 2 });
   process.exit(2);
 }
 
 if ((stats.authRejected > 0 || stats.riskEmpty > 0 || stats.riskExhausted) && savedForTerminal === 0) {
-  await releaseSyncLockBeforeExit();
-  await Actor.fail(
+  const authFailMsg =
     `zhihu_auth_failed: 被知乎 401/403 拒绝 ${stats.authRejected} 次、疑似风控空页 ${stats.riskEmpty} 次、` +
-      `风控暂停重试耗尽 ${stats.riskExhausted ? "是" : "否"}（cookie 可能已失效或被风控），本轮零数据入库`
-  );
+    `风控暂停重试耗尽 ${stats.riskExhausted ? "是" : "否"}（cookie 可能已失效或被风控），本轮零数据入库`;
+  await releaseSyncLockBeforeExit({ status: "error", message: authFailMsg });
+  await Actor.fail(authFailMsg);
   process.exit(1);
 }
 if (savedForTerminal === 0 && stats.failed > 0) {
   // failed 只统计 Worker 入库失败；知乎侧 429/5xx 已独立计入 zhihuRejected
-  await releaseSyncLockBeforeExit();
-  await Actor.fail(`ingest_failed: Worker 回传 ${stats.failed} 次全部失败（检查 API_SECRET / WORKER_URL），本轮零数据入库`);
+  const ingestFailMsg = `ingest_failed: Worker 回传 ${stats.failed} 次全部失败（检查 API_SECRET / WORKER_URL），本轮零数据入库`;
+  await releaseSyncLockBeforeExit({ status: "error", message: ingestFailMsg });
+  await Actor.fail(ingestFailMsg);
   process.exit(1);
 }
 if (savedForTerminal === 0 && stats.zhihuRejected > 0) {
-  await releaseSyncLockBeforeExit();
-  await Actor.fail(`zhihu_request_failed: 知乎侧请求失败 ${stats.zhihuRejected} 次（429/5xx/非 JSON/网络错误），本轮零数据入库`);
+  const zhihuFailMsg = `zhihu_request_failed: 知乎侧请求失败 ${stats.zhihuRejected} 次（429/5xx/非 JSON/网络错误），本轮零数据入库`;
+  await releaseSyncLockBeforeExit({ status: "error", message: zhihuFailMsg });
+  await Actor.fail(zhihuFailMsg);
   process.exit(1);
 }
 
@@ -3672,7 +3689,7 @@ if (stats.failed > 0 || stats.zhihuRejected > 0 || stats.riskExhausted) {
   );
 }
 
-await releaseSyncLockBeforeExit();
+await releaseSyncLockBeforeExit({ status: "success", message: finalStatusMessage });
 process.off("SIGINT", handleCrawlerSignal);
 process.off("SIGTERM", handleCrawlerSignal);
 if (finalStatusMessage) {

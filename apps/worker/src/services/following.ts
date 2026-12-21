@@ -317,7 +317,8 @@ export async function updateFollowedUserProgress(
     const map = await getFollowedUsersMap(bucket);
     const target = map[urlToken];
     if (!target) return { ok: false };
-    target.resume_offset = Math.max(0, Math.trunc(Number(progress.resumeOffset) || 0));
+    const rawOffset = Number(progress.resumeOffset);
+    target.resume_offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.trunc(rawOffset) : 0;
     target.history_done = Boolean(progress.historyDone);
     if (progress.lastCheckedAnswerId) {
       target.last_checked_answer_id = String(progress.lastCheckedAnswerId);

@@ -48,6 +48,17 @@ function isCanonicalQuestionAnswerUrl(url: string): boolean {
   }
 }
 
+/** 与 upsertContentInner 完全一致的确定性内容哈希计算，供路由先落内容寻址存储再切 D1 指针 */
+export async function computeContentHash(
+  contentMd?: string | null,
+  contentHtml?: string | null,
+  excerpt?: string | null
+): Promise<string> {
+  return sha256(
+    normalizeForHash(normalizeHtmlForHash((contentMd ?? "") || (contentHtml ?? "") || (excerpt ?? "")))
+  );
+}
+
 export function upsertContent(input: IngestContentInput, bucket?: R2Bucket) {
   // 同 pk 写串行化：消除读-比-写的并发覆盖窗口（详见 lock.ts）
   return withKeyLock(`${input.sourceType}:${input.sourceId}`, () => upsertContentInner(input, bucket));
@@ -64,9 +75,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
   const searchText = buildSearchText(rawMd, rawHtml, SEARCH_TEXT_LIMIT);
   // 哈希只吃归一化后的正文：图片 CDN 域名/签名抖动不应被判定为「正文已更新」。
   // 注意 htmlToStore / R2 里的原文不受影响，归一化结果仅在哈希比较中使用。
-  const rawContentHash = await sha256(
-    normalizeForHash(normalizeHtmlForHash(rawMd || rawHtml || input.excerpt || ""))
-  );
+  const rawContentHash = await computeContentHash(rawMd, rawHtml, input.excerpt);
 
   // If excerpt is missing, extract from markdown/html before clearing them
   if (!input.excerpt || input.excerpt === "null" || input.excerpt.trim() === "") {
@@ -461,7 +470,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       pk
     );
 
-    return { pk, changed: false, created: false, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
+    return { pk, changed: false, created: false, metadataUpdated: true, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
   } else if (counterChanges.length > 0) {
     // 只更新计数字段：单条 UPDATE（4 个数字 + last_seen_at），不写版本、不发事件、
     // changed 保持 false，让爬虫的早停判定生效。
@@ -494,11 +503,11 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       pk
     );
 
-    return { pk, changed: false, created: false, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
+    return { pk, changed: false, created: false, metadataUpdated: true, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
   }
 
   // 什么都没变：不执行任何 UPDATE（无谓的 last_seen_at 写入同样是每日额度黑洞）
-  return { pk, changed: false, created: false, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
+  return { pk, changed: false, created: false, metadataUpdated: false, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
 }
 
 export async function listContents(params: { type?: string; q?: string; author?: string; sort?: string; page?: number }) {

@@ -12,9 +12,9 @@ import { questionRoutes } from "./routes/questions.js";
 import { followingRoutes } from "./routes/following.js";
 import { recommendRoutes } from "./routes/recommend.js";
 import { dbContext } from "./db.js";
-import { getActiveWriteToken } from "./routes/auth.js";
+import { getActiveWriteToken, isLocalDevRequest, localDevContext } from "./routes/auth.js";
 import { runAndRecord } from "./routes/sync.js";
-import { IMAGE_KEY_PREFIX, IMAGE_OBJECT_NAME_RE, contentTypeForImageName, isZhihuImageUrl } from "./services/images.js";
+import { IMAGE_KEY_PREFIX, IMAGE_OBJECT_NAME_RE, SAFE_INLINE_IMAGE_TYPES, contentTypeForImageName, isZhihuImageUrl } from "./services/images.js";
 import { findImageFallbackUrl, processImageBatch, IMAGE_TASK_BATCH_DEFAULT_LIMIT } from "./services/image-tasks.js";
 import type { Bindings } from "./types.js";
 
@@ -51,9 +51,9 @@ app.onError((err, c) => {
   return c.json({ error: "internal error" }, 500);
 });
 
-// Inject the D1 database instance into the AsyncLocalStorage context
+// Inject the D1 database instance and local-dev request flag into AsyncLocalStorage contexts
 app.use("*", async (c, next) => {
-  return dbContext.run(c.env.DB, next);
+  return dbContext.run(c.env.DB, () => localDevContext.run(isLocalDevRequest(c), next));
 });
 
 // 可选读接口门禁：READ_AUTH_REQUIRED="true" 时 /api/* 也要求 Bearer。
@@ -115,16 +115,18 @@ app.get("/api/images/*", async c => {
 
   const headers = new Headers();
   object.writeHttpMetadata(headers);
-  // 历史对象可能没有 httpMetadata，按扩展名兜底，避免浏览器把图片当二进制下载
-  if (!headers.has("content-type")) headers.set("content-type", contentTypeForImageName(name));
+  const rawMetaType = (headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  const resolvedType = SAFE_INLINE_IMAGE_TYPES.has(rawMetaType)
+    ? rawMetaType
+    : contentTypeForImageName(name);
+  headers.set("content-type", resolvedType);
   headers.set("etag", object.httpEtag);
   headers.set("cache-control", "public, max-age=31536000, immutable");
   headers.set("x-content-type-options", "nosniff");
-  // SVG 可以内嵌脚本：直接内联打开会执行同源脚本。只对 .svg 强制下载 +
-  // 完全禁用子资源加载，其他图片保持原行为，不影响既有数据访问。
-  if (name.toLowerCase().endsWith(".svg")) {
+  // 所有图片响应均禁止脚本与子资源执行，防范 MIME 与扩展名不一致导致同源 SVG/HTML XSS
+  headers.set("content-security-policy", "default-src 'none'; sandbox");
+  if (name.toLowerCase().endsWith(".svg") || !SAFE_INLINE_IMAGE_TYPES.has(resolvedType)) {
     headers.set("content-disposition", "attachment");
-    headers.set("content-security-policy", "default-src 'none'; sandbox");
   }
   return new Response(object.body, { headers });
 });
