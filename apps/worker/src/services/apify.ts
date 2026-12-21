@@ -1,6 +1,7 @@
 import type { Bindings } from "../types.js";
 import { getFollowedUsersMap } from "./following.js";
 import { getSyncConfig } from "../routes/auth.js";
+import { isValidZhihuCursorUrl, normalizeFallbackZc0Cookie } from "../utils/zhihu.js";
 
 /**
  * 取知乎 cookie：优先用扫码登录存进 D1 的那份，回落到环境变量。
@@ -16,7 +17,7 @@ async function readZhihuCookie(env: Bindings): Promise<string> {
     // migration 0001 未 apply 时会走到这里，静默回落到 env
     console.error("read zhihu_cookie from D1 failed:", e);
   }
-  return env.ZHIHU_COOKIE_STRING || env.ZHIHU_COOKIE_Z_C0 || "";
+  return (env.ZHIHU_COOKIE_STRING || "").trim() || normalizeFallbackZc0Cookie(env.ZHIHU_COOKIE_Z_C0);
 }
 
 export type TriggerResult = { ok: boolean; runId?: string; error?: string };
@@ -64,7 +65,7 @@ export async function triggerApifyRun(
     const row = await env.DB.prepare(
       `SELECT value FROM app_settings WHERE key = 'upvotes_cursor'`
     ).first() as any;
-    if (typeof row?.value === "string" && row.value.startsWith("https://")) {
+    if (isValidZhihuCursorUrl(row?.value)) {
       upvotesCursor = row.value;
     }
   } catch {

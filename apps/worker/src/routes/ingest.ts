@@ -6,7 +6,7 @@ import {
   IngestCommentsSchema,
   IngestContentSchema
 } from "shared";
-import { upsertContent } from "../services/contents.js";
+import { computeContentHash, upsertContent } from "../services/contents.js";
 import { replaceComments, replaceCommentsByRoot } from "../services/comments.js";
 import { upsertCollectionSnapshot } from "../services/collections.js";
 import { upsertUpvote } from "../services/upvotes.js";
@@ -23,13 +23,39 @@ import {
   updateFollowedUserProgress,
   upsertFollowedUsersSnapshot
 } from "../services/following.js";
-import { getSyncConfig, getExternalTargetsRaw, resolveActiveOffloadTarget, ensureRemoteCommentSchema, putOffloadedContentHtml, supportsSyncOffload, type ExternalSyncScope } from "./auth.js";
-import { acquireSyncLock, releaseSyncLock, renewSyncLock } from "./sync.js";
+import {
+  getSyncConfig,
+  getExternalTargetsRaw,
+  hasOffloadedContentHtml,
+  resolveActiveOffloadTarget,
+  ensureRemoteCommentSchema,
+  putOffloadedContentHtml,
+  supportsSyncOffload,
+  type ExternalSyncScope
+} from "./auth.js";
+import { acquireSyncLock, releaseSyncLock, renewSyncLockThrottled } from "./sync.js";
 import { requireSecret } from "../middleware/require-secret.js";
 import { db, dbContext } from "../db.js";
+import { validateOutboundUrl } from "../utils/ssrf.js";
+import { isValidZhihuCursorUrl, normalizeFallbackZc0Cookie } from "../utils/zhihu.js";
 import type { Bindings } from "../types.js";
 
 export const ingestRoutes = new Hono<{ Bindings: Bindings }>();
+
+// 每个 target（isolate 生命周期内）只建一次 zhihu_backup_mirror 表，遇 no such table 时清除重跑一次
+const initializedMirrorTargets = new Set<string>();
+
+export function resetMirrorSchemaCache(): void {
+  initializedMirrorTargets.clear();
+}
+
+const MIRROR_DDL_SQL = `CREATE TABLE IF NOT EXISTS zhihu_backup_mirror (
+  scope TEXT,
+  entity_key TEXT,
+  payload_json TEXT,
+  synced_at TEXT,
+  PRIMARY KEY (scope, entity_key)
+)`;
 
 export async function forwardToExternalTargets(
   c: any,
@@ -58,9 +84,18 @@ export async function forwardToExternalTargets(
       matched.map(async t => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 10000);
+        const validateDest = (url: string, label: string): boolean => {
+          const err = validateOutboundUrl(url, { allowLocalLoopback: false });
+          if (err) {
+            console.warn(`[mirror:${t.name}] blocked unsafe ${label} URL: ${err}`);
+            return false;
+          }
+          return true;
+        };
         try {
           if (t.provider === "webhook") {
             const destUrl = `${t.endpointUrl.replace(/\/+$/, "")}${eventPath}`;
+            if (!validateDest(destUrl, "webhook")) return;
             const res = await fetch(destUrl, {
               method: "POST",
               redirect: "manual",
@@ -74,71 +109,97 @@ export async function forwardToExternalTargets(
             if (!res.ok) console.warn(`[mirror:${t.name}] webhook HTTP ${res.status}`);
           } else if (t.provider === "turso") {
             const tursoUrl = `${t.endpointUrl.replace(/\/+$/, "")}/v2/pipeline`;
-            const res = await fetch(tursoUrl, {
-              method: "POST",
-              redirect: "manual",
-              headers: {
-                "Content-Type": "application/json",
-                ...(t.authToken ? { Authorization: `Bearer ${t.authToken}` } : {})
-              },
-              body: JSON.stringify({
-                requests: [
-                  {
-                    type: "execute",
-                    stmt: {
-                      sql: "CREATE TABLE IF NOT EXISTS zhihu_backup_mirror (scope TEXT, entity_key TEXT, payload_json TEXT, synced_at TEXT, PRIMARY KEY (scope, entity_key))"
-                    }
-                  },
-                  {
-                    type: "execute",
-                    stmt: {
-                      sql: "INSERT OR REPLACE INTO zhihu_backup_mirror (scope, entity_key, payload_json, synced_at) VALUES (?, ?, ?, ?)",
-                      args: [
-                        { type: "text", value: String(scope) },
-                        { type: "text", value: String(entityKey) },
-                        { type: "text", value: payloadStr },
-                        { type: "text", value: String(now) }
-                      ]
-                    }
-                  },
-                  { type: "close" }
-                ]
-              }),
-              signal: controller.signal
-            });
-            if (!res.ok) console.warn(`[mirror:${t.name}] turso HTTP ${res.status}`);
+            if (!validateDest(tursoUrl, "turso")) return;
+            const schemaKey = `${t.id}|turso|${t.endpointUrl}|${t.databaseId ?? ""}`;
+            const tursoHeaders = {
+              "Content-Type": "application/json",
+              ...(t.authToken ? { Authorization: `Bearer ${t.authToken}` } : {})
+            };
+            const sendTurso = async (withDdl: boolean) => {
+              const requests: any[] = [];
+              if (withDdl) {
+                requests.push({
+                  type: "execute",
+                  stmt: { sql: "CREATE TABLE IF NOT EXISTS zhihu_backup_mirror (scope TEXT, entity_key TEXT, payload_json TEXT, synced_at TEXT, PRIMARY KEY (scope, entity_key))" }
+                });
+              }
+              requests.push({
+                type: "execute",
+                stmt: {
+                  sql: "INSERT OR REPLACE INTO zhihu_backup_mirror (scope, entity_key, payload_json, synced_at) VALUES (?, ?, ?, ?)",
+                  args: [
+                    { type: "text", value: String(scope) },
+                    { type: "text", value: String(entityKey) },
+                    { type: "text", value: payloadStr },
+                    { type: "text", value: String(now) }
+                  ]
+                }
+              });
+              requests.push({ type: "close" });
+              return fetch(tursoUrl, {
+                method: "POST",
+                redirect: "manual",
+                headers: tursoHeaders,
+                body: JSON.stringify({ requests }),
+                signal: controller.signal
+              });
+            };
+
+            const needDdl = !initializedMirrorTargets.has(schemaKey);
+            let res = await sendTurso(needDdl);
+            if (!needDdl) {
+              const errText = res.ok ? JSON.stringify(await res.clone().json().catch(() => null)) : await res.clone().text().catch(() => "");
+              if (/no such table/i.test(errText)) {
+                initializedMirrorTargets.delete(schemaKey);
+                res = await sendTurso(true);
+              }
+            }
+            if (res.ok) {
+              initializedMirrorTargets.add(schemaKey);
+            } else {
+              console.warn(`[mirror:${t.name}] turso HTTP ${res.status}`);
+            }
           } else if (t.provider === "cloudflare_d1") {
             const databaseId = t.databaseId || "";
             const parts = databaseId.includes("/") ? databaseId.split("/") : databaseId.split(":");
-            const accId = parts[0]?.trim();
-            const dbId = parts[1]?.trim();
-            if (accId && dbId) {
-              const d1Base = (t.endpointUrl || "https://api.cloudflare.com")
-                .replace(/\/+$/, "")
-                .replace(/\/client\/v4$/i, "");
-              const d1Url = `${d1Base}/client/v4/accounts/${accId}/d1/database/${dbId}/query`;
-              const d1Headers = {
-                "Content-Type": "application/json",
-                ...(t.authToken ? { Authorization: `Bearer ${t.authToken}` } : {})
-              };
-              // D1 REST /query 一次只接受一条语句：建表和写入必须拆成两次请求
+            if (parts.length !== 2) {
+              console.warn(`[mirror:${t.name}] invalid cloudflare_d1 databaseId format`);
+              return;
+            }
+            const accId = parts[0]?.trim() || "";
+            const dbId = parts[1]?.trim() || "";
+            if (!/^[a-f0-9-]{8,64}$/i.test(accId) || !/^[a-f0-9-]{8,64}$/i.test(dbId)) {
+              console.warn(`[mirror:${t.name}] rejected invalid cloudflare_d1 account/database id`);
+              return;
+            }
+            const d1Base = (t.endpointUrl || "https://api.cloudflare.com")
+              .replace(/\/+$/, "")
+              .replace(/\/client\/v4$/i, "");
+            const d1Url = `${d1Base}/client/v4/accounts/${encodeURIComponent(accId)}/d1/database/${encodeURIComponent(dbId)}/query`;
+            if (!validateDest(d1Url, "cloudflare_d1")) return;
+            const schemaKey = `${t.id}|cloudflare_d1|${t.endpointUrl}|${databaseId}`;
+            const d1Headers = {
+              "Content-Type": "application/json",
+              ...(t.authToken ? { Authorization: `Bearer ${t.authToken}` } : {})
+            };
+            const runD1Ddl = async (): Promise<boolean> => {
               const ddlRes = await fetch(d1Url, {
                 method: "POST",
                 redirect: "manual",
                 headers: d1Headers,
-                body: JSON.stringify({
-                  sql: `CREATE TABLE IF NOT EXISTS zhihu_backup_mirror (
-                    scope TEXT,
-                    entity_key TEXT,
-                    payload_json TEXT,
-                    synced_at TEXT,
-                    PRIMARY KEY (scope, entity_key)
-                  )`
-                }),
+                body: JSON.stringify({ sql: MIRROR_DDL_SQL }),
                 signal: controller.signal
               });
-              if (!ddlRes.ok) console.warn(`[mirror:${t.name}] cloudflare_d1 DDL HTTP ${ddlRes.status}`);
-              const writeRes = await fetch(d1Url, {
+              const ddlJson = await ddlRes.json().catch(() => null) as any;
+              if (!ddlRes.ok || ddlJson?.success === false) {
+                console.warn(`[mirror:${t.name}] cloudflare_d1 DDL failed HTTP ${ddlRes.status}`);
+                return false;
+              }
+              initializedMirrorTargets.add(schemaKey);
+              return true;
+            };
+            const runD1Write = () =>
+              fetch(d1Url, {
                 method: "POST",
                 redirect: "manual",
                 headers: d1Headers,
@@ -148,13 +209,28 @@ export async function forwardToExternalTargets(
                 }),
                 signal: controller.signal
               });
-              if (!writeRes.ok) console.warn(`[mirror:${t.name}] cloudflare_d1 write HTTP ${writeRes.status}`);
+
+            const hadSchema = initializedMirrorTargets.has(schemaKey);
+            if (!hadSchema) {
+              const ddlOk = await runD1Ddl();
+              if (!ddlOk) return;
             }
+            let writeRes = await runD1Write();
+            if (hadSchema) {
+              const writeText = await writeRes.clone().text().catch(() => "");
+              if (/no such table/i.test(writeText)) {
+                initializedMirrorTargets.delete(schemaKey);
+                if (!(await runD1Ddl())) return;
+                writeRes = await runD1Write();
+              }
+            }
+            if (!writeRes.ok) console.warn(`[mirror:${t.name}] cloudflare_d1 write HTTP ${writeRes.status}`);
           } else if (t.provider === "s3_r2") {
             // S3 兼容对象存储：path-style PUT 归档到 <endpoint>/<bucket>/<scope>/<entityKey>.json
             const bucketName = (t.databaseId || "").trim().replace(/^\/+|\/+$/g, "");
             if (!bucketName) return;
             const objectUrl = `${t.endpointUrl.replace(/\/+$/, "")}/${encodeURIComponent(bucketName)}/${encodeURIComponent(scope)}/${encodeURIComponent(entityKey)}.json`;
+            if (!validateDest(objectUrl, "s3_r2")) return;
             const res = await fetch(objectUrl, {
               method: "PUT",
               redirect: "manual",
@@ -167,7 +243,8 @@ export async function forwardToExternalTargets(
             });
             if (!res.ok) console.warn(`[mirror:${t.name}] s3_r2 HTTP ${res.status}`);
           } else if (t.provider === "supabase") {
-            const supaUrl = `${t.endpointUrl.replace(/\/+$/, "")}/rest/v1/zhihu_backup_mirror`;
+            const supaUrl = `${t.endpointUrl.replace(/\/+$/, "")}/rest/v1/zhihu_backup_mirror?on_conflict=scope,entity_key`;
+            if (!validateDest(supaUrl, "supabase")) return;
             const res = await fetch(supaUrl, {
               method: "POST",
               redirect: "manual",
@@ -179,7 +256,8 @@ export async function forwardToExternalTargets(
               body: JSON.stringify({
                 scope,
                 entity_key: entityKey,
-                payload_json: payload,
+                // 与 zhihu_backup_mirror (..., payload_json TEXT, ...) 表结构保持一致
+                payload_json: payloadStr,
                 synced_at: now
               }),
               signal: controller.signal
@@ -197,7 +275,9 @@ export async function forwardToExternalTargets(
 }
 
 function triggerExternalForward(c: any, scope: ExternalSyncScope, eventPath: string, payload: unknown, entityKey: string) {
-  const promise = forwardToExternalTargets(c, scope, eventPath, payload, entityKey).catch(() => {});
+  const database = c.env?.DB;
+  const run = () => forwardToExternalTargets(c, scope, eventPath, payload, entityKey);
+  const promise = (database ? dbContext.run(database, run) : run()).catch(() => {});
   // Hono 的 c.executionCtx getter 在没有 ExecutionContext 的环境（单测 / Hono test harness）
   // 会直接抛异常，可选链拦不住 getter 抛错，导致 /ingest/* 入库成功后 500。
   try {
@@ -231,18 +311,16 @@ function triggerImageDrain(c: Context<{ Bindings: Bindings }>): void {
 // 写接口统一鉴权（fail-closed），详见 middleware/require-secret.ts
 ingestRoutes.use("*", requireSecret);
 
-// 爬虫每批 /ingest/* 请求都带 x-sync-owner：自动为它续租同步锁。
-// 长抓取（几小时）期间只要还在回传数据，15 分钟租约就持续顺延；
-// 爬虫蓝屏/崩溃后停止发请求，锁自然过期，无需人工清理。
+// 爬虫每批 /ingest/* 请求都带 x-sync-owner：同步校验并节流续租分布式锁；
+// 租约丢失或被抢占时立即返回 409 Conflict，阻断僵尸爬虫继续写入。
 ingestRoutes.use("*", async (c, next) => {
+  const reqPath = new URL(c.req.url, "http://127.0.0.1").pathname;
+  const isSyncLockEndpoint = /\/sync-lock\/(acquire|release)$/.test(reqPath);
   const owner = (c.req.header("x-sync-owner") || "").trim();
-  if (owner) {
-    const renewal = renewSyncLock(owner).catch(() => false);
-    try {
-      c.executionCtx.waitUntil(renewal);
-    } catch {
-      // 本地/测试环境没有 executionCtx 时退回同步等待
-      await renewal;
+  if (owner && !isSyncLockEndpoint) {
+    const ok = await renewSyncLockThrottled(owner).catch(() => false);
+    if (!ok) {
+      return c.json({ error: "sync lock lost" }, 409);
     }
   }
   await next();
@@ -277,41 +355,41 @@ ingestRoutes.post("/content", async c => {
     : { html: htmlToStore, tasks: [] as PreparedImageTask[] };
   const storedHtml = prepared.html;
 
-  // 先写库（幂等），成功后再写 R2，避免「R2 已是新正文、D1 还是旧 hash」
-  const result = await upsertContent(
-    storedHtml === htmlToStore ? parsed.data : { ...parsed.data, contentHtml: storedHtml },
-    bucket
-  );
-
-  // 正文真分流：命中扩容目标时 HTML 只写外部库（content_blobs / S3 对象），
-  // 主 R2 的 html/* 一次 PUT 都不发生（省空间 + 省 Class A 写入）。
-  // 主 D1 仍保留轻量标题/摘要/计数元数据，全站列表、搜索、推荐照常工作。
+  // 先落内容寻址存储（html/{pk}/{hash} 与 md/{pk}/{hash}），再切 D1 指针，
+  // 避免 R2 写入失败时 D1 已更新 content_hash 留下悬空快照与虚假变更事件。
+  // 弱数据源（storedHtml 与 mdToStore 均为空）不写 R2，保持 upsertContent 原有防覆盖旧正文逻辑。
   let htmlOffloadedTo: string | null = null;
-  if (storedHtml) {
-    const contentOffload = await resolveActiveOffloadTarget(c.env.BUCKET, "contents").catch(() => null);
-    if (contentOffload) {
-      try {
-        await ensureRemoteCommentSchema(contentOffload);
-        await putOffloadedContentHtml(contentOffload, pk, result.hash, storedHtml);
-        htmlOffloadedTo = contentOffload.name;
-      } catch (err) {
-        // 外部库不可用时绝不能丢正文：降级回主 R2
-        console.warn("[ingest] content offload failed, fallback to main R2:", err);
-        htmlOffloadedTo = null;
+  if (bucket && (storedHtml || mdToStore)) {
+    const targetHash = await computeContentHash(mdToStore, storedHtml, parsed.data.excerpt);
+    const existingRow = await db
+      .prepare(`SELECT content_hash FROM contents WHERE pk = ?`)
+      .get<{ content_hash: string }>(pk)
+      .catch(() => null);
+    const isSameContentHash = existingRow?.content_hash === targetHash;
+
+    if (storedHtml) {
+      const contentOffload = await resolveActiveOffloadTarget(c.env.BUCKET, "contents").catch(() => null);
+      if (contentOffload) {
+        try {
+          const alreadyOffloaded = isSameContentHash
+            ? await hasOffloadedContentHtml(contentOffload, pk, targetHash).catch(() => false)
+            : false;
+          if (!alreadyOffloaded) {
+            await ensureRemoteCommentSchema(contentOffload);
+            await putOffloadedContentHtml(contentOffload, pk, targetHash, storedHtml);
+          }
+          htmlOffloadedTo = contentOffload.name;
+        } catch (err) {
+          // 外部库不可用时绝不能丢正文：降级回主 R2
+          console.warn("[ingest] content offload failed, fallback to main R2:", err);
+          htmlOffloadedTo = null;
+        }
       }
     }
-  }
 
-  if (bucket) {
-    // R2 的 put 是 Class A 且不比对内容：同一 key 同字节也会计费。
-    // key 已带 content_hash（正文一变 key 就变），所以只要对象已存在就无需重写。
-    // 不能只用 created/changed 判断：D1 写成功但 R2 put 失败时，下一轮 changed=false
-    // 会让正文永久缺失；这里用 HEAD 兜底，miss 即补写。
     const putIfAbsent = async (key: string, body: string, contentType: string, kind: string) => {
-      if (!result.created) {
-        const existing = await bucket.head(key).catch(() => null);
-        if (existing) return false;
-      }
+      const existing = await bucket.head(key).catch(() => null);
+      if (existing) return false;
       await bucket.put(key, body, {
         httpMetadata: { contentType },
         customMetadata: { pk, kind }
@@ -319,29 +397,38 @@ ingestRoutes.post("/content", async c => {
       return true;
     };
 
-    // HTML 已成功分流到外部库时跳过主 R2；md/ 体积极小，仍留主 R2
     if (storedHtml && !htmlOffloadedTo) {
-      // versions/ 前缀全仓库无任何读取，且与 html/ 同字节双写，已删除
-      await putIfAbsent(`html/${pk}/${result.hash}`, storedHtml, "text/html; charset=utf-8", "html");
+      await putIfAbsent(`html/${pk}/${targetHash}`, storedHtml, "text/html; charset=utf-8", "html");
     }
     if (mdToStore) {
-      await putIfAbsent(`md/${pk}/${result.hash}`, mdToStore, "text/plain; charset=utf-8", "md");
+      await putIfAbsent(`md/${pk}/${targetHash}`, mdToStore, "text/plain; charset=utf-8", "md");
     }
   }
+
+  // 存储写入成功后，再原子更新 D1 元数据、版本快照与变更事件
+  const result = await upsertContent(
+    storedHtml === htmlToStore ? parsed.data : { ...parsed.data, contentHtml: storedHtml },
+    bucket
+  );
 
   // 图片任务入队放在 upsert 之后（image_tasks 有 contents 外键）。
   // 队列写失败只影响图片备份，绝不能让正文入库失败：吞掉异常并记一行日志。
   if (bucket && prepared.tasks.length) {
+    let enqueued = 0;
     try {
-      await enqueueImageTasks(pk, prepared.tasks);
+      enqueued = await enqueueImageTasks(pk, prepared.tasks);
     } catch (err) {
       console.warn("[ingest] enqueue image tasks failed:", err instanceof Error ? err.message : err);
     }
-    // 正文响应已在返回路上，这里只是把下载挪到 waitUntil 的后台生命周期
-    triggerImageDrain(c);
+    // 仅当有新增或冷却复活任务时才触发后台 drain，避免未变更重同步白跑
+    if (enqueued > 0) {
+      triggerImageDrain(c);
+    }
   }
 
-  triggerExternalForward(c, "contents", "/content", parsed.data, pk);
+  if (result.created || result.changed) {
+    triggerExternalForward(c, "contents", "/content", parsed.data, pk);
+  }
 
   return c.json({ ...result, offloadedTo: htmlOffloadedTo ?? undefined });
 });
@@ -445,9 +532,7 @@ ingestRoutes.get("/sync-state", async c => {
   ).all<{ key: string; value: string; updated_at: string }>();
   const map: Record<string, string> = {};
   for (const r of rows) map[r.key] = r.value;
-  const fallbackZc0 = c.env.ZHIHU_COOKIE_Z_C0
-    ? (c.env.ZHIHU_COOKIE_Z_C0.includes("=") ? c.env.ZHIHU_COOKIE_Z_C0 : `z_c0=${c.env.ZHIHU_COOKIE_Z_C0}`)
-    : null;
+  const fallbackZc0 = normalizeFallbackZc0Cookie(c.env.ZHIHU_COOKIE_Z_C0) || null;
   const followedMap = await getFollowedUsersMap(c.env.BUCKET);
   const fullModeUsers = Object.values(followedMap)
     .filter(u => !u.is_unfollowed && u.sync_mode === "full")
@@ -464,7 +549,7 @@ ingestRoutes.get("/sync-state", async c => {
   }
   const syncConfig = await getSyncConfig(c.env.BUCKET);
   return c.json({
-    upvotesCursor: map["upvotes_cursor"] || null,
+    upvotesCursor: isValidZhihuCursorUrl(map["upvotes_cursor"]) ? map["upvotes_cursor"] : null,
     cookieString: map["zhihu_cookie"] || c.env.ZHIHU_COOKIE_STRING || fallbackZc0 || null,
     zhihuUsername: c.env.ZHIHU_USERNAME || null,
     fullModeUsers,
@@ -483,8 +568,10 @@ ingestRoutes.post("/followed-user-progress", async c => {
   if (!body || typeof body.urlToken !== "string" || !body.urlToken) {
     return c.json({ error: "urlToken is required" }, 400);
   }
+  const rawResumeOffset = Number(body.resumeOffset);
+  const resumeOffset = Number.isFinite(rawResumeOffset) && rawResumeOffset >= 0 ? Math.trunc(rawResumeOffset) : 0;
   const res = await updateFollowedUserProgress(c.env.BUCKET, body.urlToken, {
-    resumeOffset: Number(body.resumeOffset) || 0,
+    resumeOffset,
     historyDone: Boolean(body.historyDone),
     lastCheckedAnswerId: typeof body.lastCheckedAnswerId === "string" ? body.lastCheckedAnswerId : undefined
   });
@@ -519,7 +606,7 @@ ingestRoutes.post("/sync-state", async c => {
     await db.prepare(`DELETE FROM app_settings WHERE key = ?`).run(body.key);
     return c.json({ ok: true, cleared: true });
   }
-  if (typeof body.value !== "string" || !body.value.startsWith("https://")) {
+  if (!isValidZhihuCursorUrl(body.value)) {
     return c.json({ error: "invalid value" }, 400);
   }
   await db.prepare(`
@@ -546,6 +633,9 @@ ingestRoutes.post("/sync-lock/acquire", async c => {
     : "manual";
   const lock = await acquireSyncLock(ownerId, source);
   if (!lock.ok) {
+    if (lock.reason === "error") {
+      return c.json({ ok: false, error: "同步锁存储不可用，请稍后再试", ownerId: lock.ownerId }, 503);
+    }
     return c.json({
       ok: false,
       error: "同步任务正在进行中，请稍后再试",
@@ -557,9 +647,11 @@ ingestRoutes.post("/sync-lock/acquire", async c => {
 });
 
 ingestRoutes.post("/sync-lock/release", async c => {
-  const body = await c.req.json().catch(() => null) as { ownerId?: unknown } | null;
+  const body = await c.req.json().catch(() => null) as { ownerId?: unknown; status?: unknown; message?: unknown } | null;
   const ownerId = typeof body?.ownerId === "string" ? body.ownerId.trim() : "";
   if (!ownerId) return c.json({ error: "ownerId is required" }, 400);
-  const released = await releaseSyncLock(ownerId);
+  const status = body?.status === "error" ? "error" : body?.status === "success" ? "success" : undefined;
+  const message = typeof body?.message === "string" && body.message.trim() ? body.message.trim() : undefined;
+  const released = await releaseSyncLock(ownerId, status || message ? { status, message } : undefined);
   return c.json({ ok: true, released });
 });

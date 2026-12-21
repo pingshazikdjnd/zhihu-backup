@@ -49,12 +49,60 @@ export type R2EdgeCacheOptions = {
   ttlSeconds?: number;
   /** 跳过进程内 Map 与边缘缓存，直接回源 `bucket.get`（写路径强一致读取用） */
   bypassCache?: boolean;
+  /** 版本化缓存键后缀（如 comment_threads.thread_hash），实现跨机房无 purge 失效 */
+  cacheVersion?: string;
+  /** 真实请求 origin（https://...）；传入时优先用于构造 caches.default 请求 URL */
+  cacheOrigin?: string;
 };
 
-function edgeCacheUrl(r2Key: string): string {
+function resolveCacheOrigin(cacheOrigin?: string): string {
+  if (!cacheOrigin) return EDGE_CACHE_ORIGIN;
+  try {
+    const parsed = new URL(cacheOrigin);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      parsed.protocol === "https:" &&
+      host !== "localhost" &&
+      host !== "127.0.0.1" &&
+      !host.endsWith(".internal")
+    ) {
+      return parsed.origin;
+    }
+  } catch {
+    /* invalid origin falls back to EDGE_CACHE_ORIGIN */
+  }
+  return EDGE_CACHE_ORIGIN;
+}
+
+function edgeCacheUrl(r2Key: string, opts?: { cacheVersion?: string; cacheOrigin?: string }): string {
   // 楼中楼缓存路径升级 /v2/ 前缀：自然淘汰历史 max-age=86400 旧边缘缓存条目
   const prefix = r2Key.startsWith("childcomments/") ? "/v2/" : "/";
-  return `${EDGE_CACHE_ORIGIN}${prefix}${encodeURIComponent(r2Key)}`;
+  const origin = resolveCacheOrigin(opts?.cacheOrigin);
+  const baseUrl = `${origin}${prefix}${encodeURIComponent(r2Key)}`;
+  return opts?.cacheVersion ? `${baseUrl}?v=${encodeURIComponent(opts.cacheVersion)}` : baseUrl;
+}
+
+function memoryCacheKey(r2Key: string, cacheVersion?: string): string {
+  return cacheVersion ? `${r2Key}?v=${cacheVersion}` : r2Key;
+}
+
+function computeRemainingEdgeTtl(hit: Response, ttlSeconds: number): number {
+  const ageRaw = hit.headers.get("age");
+  if (ageRaw !== null && ageRaw.trim() !== "") {
+    const ageSec = Number(ageRaw);
+    if (Number.isFinite(ageSec) && ageSec >= 0) {
+      return ttlSeconds - Math.floor(ageSec);
+    }
+  }
+  const dateRaw = hit.headers.get("date");
+  if (dateRaw) {
+    const dateMs = Date.parse(dateRaw);
+    if (Number.isFinite(dateMs)) {
+      const elapsedSec = Math.max(0, Math.floor((Date.now() - dateMs) / 1000));
+      return ttlSeconds - elapsedSec;
+    }
+  }
+  return ttlSeconds;
 }
 
 function resolveTtlSeconds(opts: R2EdgeCacheOptions): number {
@@ -136,18 +184,22 @@ export async function getR2TextWithEdgeCache(
   }
 
   const ttlSeconds = resolveTtlSeconds(opts);
+  const memKey = memoryCacheKey(r2Key, opts.cacheVersion);
 
-  const fromMemory = readMemory(r2Key, bucket);
+  const fromMemory = readMemory(memKey, bucket);
   if (fromMemory !== null) return fromMemory;
 
-  const cacheUrl = edgeCacheUrl(r2Key);
+  const cacheUrl = edgeCacheUrl(r2Key, opts);
   const edge = getDefaultCache();
   if (edge) {
     try {
       const hit = await edge.match(cacheUrl);
       if (hit) {
         const text = await hit.text();
-        writeMemory(r2Key, bucket, text, ttlSeconds);
+        const remainingTtl = computeRemainingEdgeTtl(hit, ttlSeconds);
+        if (remainingTtl > 0) {
+          writeMemory(memKey, bucket, text, remainingTtl);
+        }
         return text;
       }
     } catch {
@@ -159,7 +211,7 @@ export async function getR2TextWithEdgeCache(
   if (!obj) return null;
   const text = await obj.text();
 
-  writeMemory(r2Key, bucket, text, ttlSeconds);
+  writeMemory(memKey, bucket, text, ttlSeconds);
 
   if (edge) {
     try {
@@ -171,7 +223,8 @@ export async function getR2TextWithEdgeCache(
         new Response(text, {
           headers: {
             "Cache-Control": cacheControl,
-            "Content-Type": "text/plain; charset=utf-8"
+            "Content-Type": "text/plain; charset=utf-8",
+            "Date": new Date().toUTCString()
           }
         })
       );
@@ -186,6 +239,10 @@ export async function getR2TextWithEdgeCache(
 /** 仅驱逐进程内 Map 缓存（0 次边缘子请求） */
 export function evictR2MemoryCache(r2Key: string): void {
   evictMemory(r2Key);
+  const versionPrefix = `${r2Key}?v=`;
+  for (const key of Array.from(memoryCache.keys())) {
+    if (key.startsWith(versionPrefix)) evictMemory(key);
+  }
 }
 
 /**
@@ -194,14 +251,14 @@ export function evictR2MemoryCache(r2Key: string): void {
  */
 export async function purgeR2EdgeCache(
   r2Key: string,
-  opts: { skipEdge?: boolean } = {}
+  opts: { skipEdge?: boolean; cacheOrigin?: string } = {}
 ): Promise<void> {
-  evictMemory(r2Key);
+  evictR2MemoryCache(r2Key);
   if (opts.skipEdge) return;
   const edge = getDefaultCache();
   if (!edge || typeof (edge as any).delete !== "function") return;
   try {
-    await (edge as any).delete(edgeCacheUrl(r2Key));
+    await (edge as any).delete(edgeCacheUrl(r2Key, { cacheOrigin: opts.cacheOrigin }));
   } catch {
     // 缓存删除失败不应让写路径失败：最坏情况是缓存条目自然过期
   }

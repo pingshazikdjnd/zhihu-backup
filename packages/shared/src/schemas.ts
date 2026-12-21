@@ -26,7 +26,7 @@ const NullableOptionalBool = z.boolean().nullable().optional().transform(v => (v
 
 export const IngestContentSchema = z.object({
   sourceType: ContentTypeSchema,
-  sourceId: z.string(),
+  sourceId: z.string().trim().min(1),
   title: NullableStringToEmpty,
   sourceUrl: HttpUrl,
   author: z.object({
@@ -42,10 +42,10 @@ export const IngestContentSchema = z.object({
   contentHtml: NullableStringToEmpty,
   contentMd: NullableStringToEmpty,
   excerpt: NullableStringToEmpty,
-  voteupCount: z.number().int().optional().default(0),
-  commentCount: z.number().int().optional().default(0),
-  favoriteCount: z.number().int().optional().default(0),
-  visitCount: z.number().int().optional().default(0),
+  voteupCount: z.number().int().nonnegative().optional().default(0),
+  commentCount: z.number().int().nonnegative().optional().default(0),
+  favoriteCount: z.number().int().nonnegative().optional().default(0),
+  visitCount: z.number().int().nonnegative().optional().default(0),
   // 不给默认值：弱数据源（赞同/收藏动态）常不带这两个字段，
   // 默认 false 会在更新路径把库里已有的折叠/黄标状态冲成 0
   isCollapsed: NullableOptionalBool,
@@ -56,7 +56,7 @@ export const IngestContentSchema = z.object({
 });
 
 export const IngestCommentSchema = z.object({
-  id: z.string(),
+  id: z.string().trim().min(1),
   parentId: z.string().nullable().optional().default(null),
   author: z.string().optional().default(""),
   authorAvatar: z.string().optional().default(""),
@@ -67,20 +67,20 @@ export const IngestCommentSchema = z.object({
   imageUrl: z.string().optional().default(""),
   time: z.string().optional().default(""),
   location: z.string().optional().default(""),
-  likes: z.number().int().optional().default(0),
+  likes: z.number().int().nonnegative().optional().default(0),
   isAuthor: z.boolean().optional().default(false),
   isTop: z.boolean().optional().default(false),
   isFeatured: z.boolean().optional().default(false)
 });
 
 export const IngestCommentsSchema = z.object({
-  contentPk: z.string(),
+  contentPk: z.string().trim().min(1),
   // 单请求上限 1500：×3 语句/条 ÷100 语句/批 = 45 个 D1 batch，
   // 刚好压在 Workers 免费版 50 子请求限制之内（2000 条会到 61 批必炸）
   comments: z.array(IngestCommentSchema).max(1500),
   // 分批提交时由最后一批附带本次抓取的全量评论 id：
   // 删除对账必须对全量做，否则前面批次刚插入的评论会被误判删除
-  allIds: z.array(z.string()).optional(),
+  allIds: z.array(z.string().trim().min(1)).optional(),
   // true = 本次抓取不完整（中途失败），跳过删除检测，避免误标删除
   partial: z.boolean().optional().default(false)
 });
@@ -88,9 +88,9 @@ export const IngestCommentsSchema = z.object({
 // 按「根」分组的评论同步：根评论留 D1 comments，子评论写 R2 childcomments/{rootId}.json。
 // 每请求 ≤20 个根：partial 合并最坏 20 GET + 20 PUT + D1 batch，压在 50 子请求限制内。
 export const IngestCommentsByRootSchema = z.object({
-  contentPk: z.string(),
+  contentPk: z.string().trim().min(1),
   roots: z.array(z.object({
-    id: z.string(),
+    id: z.string().trim().min(1),
     author: z.string(),
     authorAvatar: z.string().optional(),
     content: z.string(),
@@ -98,14 +98,14 @@ export const IngestCommentsByRootSchema = z.object({
     imageUrl: z.string().optional(),
     time: z.string().optional(),
     location: z.string().optional(),
-    likes: z.number(),
+    likes: z.number().int().nonnegative(),
     isAuthor: z.boolean().optional(),
     isTop: z.boolean().optional(),
     isFeatured: z.boolean().optional(),
-    childCount: z.number().default(0),
+    childCount: z.number().int().nonnegative().default(0),
     children: z.array(z.object({
-      id: z.string(),
-      parentId: z.string(),
+      id: z.string().trim().min(1),
+      parentId: z.string().trim().min(1),
       author: z.string(),
       authorAvatar: z.string().optional(),
       beReplied: z.string().nullable().optional(),
@@ -114,14 +114,14 @@ export const IngestCommentsByRootSchema = z.object({
       imageUrl: z.string().optional(),
       time: z.string().optional(),
       location: z.string().optional(),
-      likes: z.number(),
+      likes: z.number().int().nonnegative(),
       isAuthor: z.boolean().optional()
     })).default([]),
     isChildrenComplete: z.boolean().default(false),
     isChildrenClosed: z.boolean().optional()
   })).max(20),  // ≤20 根/请求，避免超 50 子请求限制
   // 全量 root id 列表（分批时用于删除对账）
-  allRootIds: z.array(z.string()).optional(),
+  allRootIds: z.array(z.string().trim().min(1)).optional(),
   partial: z.boolean().optional()
 });
 export type IngestCommentsByRootInput = z.infer<typeof IngestCommentsByRootSchema>;
@@ -130,7 +130,7 @@ export type IngestChildCommentInput = IngestRootCommentInput["children"][number]
 
 export const IngestCollectionItemSchema = z.object({
   sourceType: ContentTypeSchema,
-  sourceId: z.string(),
+  sourceId: z.string().trim().min(1),
   title: z.string().optional().default(""),
   authorName: z.string().optional().default(""),
   sourceUrl: HttpUrl
@@ -138,7 +138,7 @@ export const IngestCollectionItemSchema = z.object({
 
 export const IngestCollectionSnapshotSchema = z.object({
   collection: z.object({
-    id: z.string(),
+    id: z.string().trim().min(1),
     title: z.string(),
     ownerToken: z.string().optional().default(""),
     updatedTime: z.string().optional().default("")

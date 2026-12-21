@@ -18,6 +18,30 @@ import type { Bindings } from "../types.js";
 
 export const contentRoutes = new Hono<{ Bindings: Bindings }>();
 
+function resolveEdgeCacheOrigin(reqUrl: string, allowedOrigin?: string): string | undefined {
+  const candidates = [
+    reqUrl,
+    ...(allowedOrigin || "").split(",").map(s => s.trim()).filter(Boolean)
+  ];
+  for (const raw of candidates) {
+    try {
+      const parsed = new URL(raw);
+      const host = parsed.hostname.toLowerCase();
+      if (
+        parsed.protocol === "https:" &&
+        host !== "localhost" &&
+        host !== "127.0.0.1" &&
+        !host.endsWith(".internal")
+      ) {
+        return parsed.origin;
+      }
+    } catch {
+      /* ignore invalid URL */
+    }
+  }
+  return undefined;
+}
+
 /**
  * 主 R2 未命中时，从外部扩容库透明回读正文 HTML。
  * 正文被 offload 到 Turso / 跨账号 D1 的 content_blobs 或外部 S3 时，详情页依然无感可读。
@@ -74,10 +98,12 @@ contentRoutes.get("/:pk", async c => {
     const hash = detail.content.content_hash as string | null | undefined;
     let htmlFound = false;
 
+    const cacheOrigin = resolveEdgeCacheOrigin(c.req.url, c.env.ALLOWED_ORIGIN);
+
     if (c.env.BUCKET) {
       // 带 content_hash 的正文对象不可变：边缘缓存一年（immutable）
       const hashedHtml = hash
-        ? await getR2TextWithEdgeCache(c.env.BUCKET, `html/${pk}/${hash}`, { immutable: true })
+        ? await getR2TextWithEdgeCache(c.env.BUCKET, `html/${pk}/${hash}`, { immutable: true, cacheOrigin })
         : null;
       if (hashedHtml !== null) {
         detail.content.content_html = hashedHtml;
@@ -96,7 +122,7 @@ contentRoutes.get("/:pk", async c => {
 
     // 外部扩容库仍未命中时再回落主 R2 旧 key html/{pk}（兼容历史未加 hash 数据）
     if (!htmlFound && c.env.BUCKET) {
-      const legacyHtml = await getR2TextWithEdgeCache(c.env.BUCKET, `html/${pk}`, { ttlSeconds: 3600 });
+      const legacyHtml = await getR2TextWithEdgeCache(c.env.BUCKET, `html/${pk}`, { ttlSeconds: 3600, cacheOrigin });
       if (legacyHtml !== null) {
         detail.content.content_html = legacyHtml;
         htmlFound = true;
@@ -167,10 +193,11 @@ contentRoutes.get("/:pk/root-comments", async c => {
 // 读取顺序：主 R2 → 外部扩容库（楼中楼 JSON / 子评论行）→ 主 D1 历史数据。
 contentRoutes.get("/:pk/comments/:rootId/children", async c => {
   const rootId = c.req.param("rootId");
+  const cacheOrigin = resolveEdgeCacheOrigin(c.req.url, c.env.ALLOWED_ORIGIN);
   // 楼中楼的更新由 /ingest/comments-by-root 写 R2 后立即 purge 边缘缓存；
   // 这里 30s 的短缓存只吸收「展开/收起」抖动与并发重复点击。
   c.header("Cache-Control", "public, max-age=30, stale-while-revalidate=300");
-  return c.json({ data: await getChildComments(c.env.BUCKET, rootId, c.env.DB) });
+  return c.json({ data: await getChildComments(c.env.BUCKET, rootId, c.env.DB, { cacheOrigin }) });
 });
 
 // 注意：原来的 /:pk/sync-live 与 /:pk/sync-comments-live 已删除。

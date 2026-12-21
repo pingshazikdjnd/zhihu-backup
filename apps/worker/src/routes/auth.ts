@@ -7,6 +7,7 @@ import {
   normalizeHostForSsrf,
   validateOutboundUrl
 } from "../utils/ssrf.js";
+import { normalizeFallbackZc0Cookie } from "../utils/zhihu.js";
 import type { Bindings } from "../types.js";
 
 export { isPrivateOrLoopbackHost, validateOutboundUrl };
@@ -531,9 +532,12 @@ function parseCloudflareD1DatabaseId(databaseId: string | undefined): { accId: s
   const raw = (databaseId || "").trim();
   if (!raw) return null;
   const parts = raw.includes("/") ? raw.split("/") : raw.split(":");
+  if (parts.length !== 2) return null;
   const accId = parts[0]?.trim();
   const dbId = parts[1]?.trim();
-  return accId && dbId ? { accId, dbId } : null;
+  if (!accId || !dbId) return null;
+  if (!/^[a-z0-9_-]{1,64}$/i.test(accId) || !/^[a-z0-9_-]{1,64}$/i.test(dbId)) return null;
+  return { accId, dbId };
 }
 
 /** 外部库 SQL 调用的可选超时 / 取消控制 */
@@ -644,7 +648,7 @@ async function executeD1Statement(
   const base = (target.endpointUrl || "https://api.cloudflare.com")
     .replace(/\/+$/, "")
     .replace(/\/client\/v4$/i, "");
-  const url = `${base}/client/v4/accounts/${ids.accId}/d1/database/${ids.dbId}/query`;
+  const url = `${base}/client/v4/accounts/${encodeURIComponent(ids.accId)}/d1/database/${encodeURIComponent(ids.dbId)}/query`;
   const res = await fetch(url, {
     method: "POST",
     redirect: "manual",
@@ -921,6 +925,31 @@ function s3OffloadBase(target: ExternalStorageTarget): string | null {
   const bucketName = (target.databaseId || "").trim().replace(/^\/+|\/+$/g, "");
   if (!bucketName) return null;
   return `${target.endpointUrl.replace(/\/+$/, "")}/${encodeURIComponent(bucketName)}`;
+}
+
+/** 检测外部扩容库是否已存在同 (pk, hash) 正文，避免未变更内容重同步产生写放大 */
+export async function hasOffloadedContentHtml(
+  target: ExternalStorageTarget,
+  pk: string,
+  hash: string
+): Promise<boolean> {
+  if (target.provider === "s3_r2") {
+    const base = s3OffloadBase(target);
+    if (!base) return false;
+    const objectUrl = `${base}/html/${encodeURIComponent(pk)}/${encodeURIComponent(hash || "latest")}`;
+    const res = await fetch(objectUrl, {
+      method: "HEAD",
+      redirect: "manual",
+      headers: target.authToken ? { Authorization: `Bearer ${target.authToken}` } : {}
+    }).catch(() => null);
+    return Boolean(res?.ok);
+  }
+  const result = await executeRemoteSql(
+    target,
+    `SELECT 1 AS hit FROM content_blobs WHERE pk = ? AND content_hash = ? LIMIT 1`,
+    [pk, hash]
+  );
+  return result.rows.length > 0;
 }
 
 /** 正文 HTML 写入外部库（SQLite 兼容库的 content_blobs 或 S3 兼容对象存储） */
@@ -1519,7 +1548,7 @@ authRoutes.get("/zhihu-status", async c => {
     console.error("read app_settings failed (migration applied?):", e);
   }
 
-  const envCookie = c.env.ZHIHU_COOKIE_STRING || c.env.ZHIHU_COOKIE_Z_C0 || "";
+  const envCookie = (c.env.ZHIHU_COOKIE_STRING || "").trim() || normalizeFallbackZc0Cookie(c.env.ZHIHU_COOKIE_Z_C0);
   const value = row?.value || envCookie;
   const source = row?.value ? "db" : (envCookie ? "env" : "none");
 

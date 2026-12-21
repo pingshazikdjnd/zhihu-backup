@@ -118,25 +118,36 @@ export async function enqueueImageTasks(
   }
 
   if (stmts.length) await db.batch(stmts);
-  return inserted;
+  return stmts.length;
 }
 
 /**
- * 领取一批任务：pending 或「processing 超时未更新」的都算可领。
- * 所有候选的条件 UPDATE 放进同一个 db.batch 提交（不再逐条 await）：
- * 100 条候选只产生 1 次 D1 往返，避免撞 Workers 子请求上限。
- * 条件 UPDATE 仍是乐观锁：并发两个消费者抢同一条时只有一个 changes=1，
- * 这里按 batch 返回数组里各自的 meta.changes 只取真正抢到的行。
+ * 领取一批任务：拆成先查 pending、不足时再补查超时 processing 两条索引查询，
+ * 命中 idx_image_tasks_status_updated，彻底消除 OR 导致的全队列 TEMP B-TREE 排序扫描。
  */
 async function claimImageTasks(limit: number): Promise<ImageTaskRow[]> {
-  const staleBefore = new Date(Date.now() - PROCESSING_STALE_MS).toISOString();
-  const candidates = await db.prepare(`
+  const pendingRows = await db.prepare(`
     SELECT id, content_pk, image_url, object_key, status, attempts, updated_at
     FROM image_tasks
-    WHERE status = 'pending' OR (status = 'processing' AND updated_at < ?)
-    ORDER BY updated_at ASC, id ASC  -- 失败重试刷新 updated_at 自动退到同期新任务之后，旧重试/陈旧 processing 随 updated_at 老化不饿死
+    WHERE status = 'pending'
+    ORDER BY updated_at ASC, id ASC
     LIMIT ?
-  `).all<ImageTaskRow>(staleBefore, limit);
+  `).all<ImageTaskRow>(limit);
+
+  let candidates: ImageTaskRow[] = pendingRows;
+  if (candidates.length < limit) {
+    const staleBefore = new Date(Date.now() - PROCESSING_STALE_MS).toISOString();
+    const staleRows = await db.prepare(`
+      SELECT id, content_pk, image_url, object_key, status, attempts, updated_at
+      FROM image_tasks
+      WHERE status = 'processing' AND updated_at < ?
+      ORDER BY updated_at ASC, id ASC
+      LIMIT ?
+    `).all<ImageTaskRow>(staleBefore, limit - candidates.length);
+    if (staleRows.length) {
+      candidates = [...candidates, ...staleRows];
+    }
+  }
   if (!candidates.length) return [];
 
   const now = new Date().toISOString();
@@ -197,8 +208,10 @@ export async function processImageBatch(
     const chunk = rows.slice(i, i + IMAGE_FETCH_CONCURRENCY);
     const chunkOps: Array<{ stmt: unknown; kind: "done" | "failed" | "retry" }> = [];
     await Promise.all(chunk.map(async row => {
+      const controller = new AbortController();
+      const timeoutTimer = setTimeout(() => controller.abort(), 25_000);
       try {
-        const localPath = await localizeImage(row.image_url, bucket, quality);
+        const localPath = await localizeImage(row.image_url, bucket, quality, controller.signal);
         const now = new Date().toISOString();
         if (localPath) {
           chunkOps.push({ stmt: markTaskDone(row.id, now, row.updated_at), kind: "done" });
@@ -220,6 +233,8 @@ export async function processImageBatch(
         } else {
           chunkOps.push({ stmt: markTaskRetry(row.id, now, row.updated_at), kind: "retry" });
         }
+      } finally {
+        clearTimeout(timeoutTimer);
       }
     }));
 
@@ -271,18 +286,31 @@ export async function drainImageTasks(
   return total;
 }
 
-// isolate 内单飞：爬虫连续 POST 多篇正文时只跑一个后台 drain，
-// 避免每个响应都拉起一批任务、把槽位等待队列堆满。
-let activeDrain: Promise<ImageBatchResult> | null = null;
+// isolate 内单飞：爬虫连续 POST 多篇正文时只跑一个后台 drain；
+// 严禁把请求 A 的 I/O Promise 返回给请求 B 的 waitUntil，改为带租约上限的时间戳标记，
+// 既避免跨请求共享挂起 Promise，又在旧请求被强杀未进 finally 时 60s 后自动自愈。
+const IMAGE_DRAIN_LEASE_MS = 60_000;
+let drainBusyUntil = 0;
+let activeDrainToken = 0;
 
-/** 单飞版 drain：已有 drain 在跑时直接复用它的 promise */
+export function resetImageDrainState(): void {
+  drainBusyUntil = 0;
+  activeDrainToken += 1;
+}
+
+/** 单飞版 drain：已有 drain 在跑时直接返回已解决空结果，绝不复用旧请求的 Promise */
 export function kickImageDrain(bucket: R2Bucket, limitPerBatch: number): Promise<ImageBatchResult> {
-  if (activeDrain) return activeDrain;
-  const run = drainImageTasks(bucket, limitPerBatch).finally(() => {
-    if (activeDrain === run) activeDrain = null;
+  const now = Date.now();
+  if (now < drainBusyUntil) {
+    return Promise.resolve({ claimed: 0, done: 0, failed: 0, retry: 0 });
+  }
+  const token = ++activeDrainToken;
+  drainBusyUntil = now + IMAGE_DRAIN_LEASE_MS;
+  return drainImageTasks(bucket, limitPerBatch).finally(() => {
+    if (activeDrainToken === token) {
+      drainBusyUntil = 0;
+    }
   });
-  activeDrain = run;
-  return run;
 }
 
 /**
