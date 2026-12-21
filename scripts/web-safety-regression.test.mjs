@@ -384,7 +384,10 @@ test("CollectionDetailPage：id 变化按 key 重建，请求带 alive 且只写
   assert.ok(sortFnMatch, "应能匹配 handleSortChange");
   const afterUnloadedBranch = sortFnMatch[0].split("if (!hasUnloadedPages)")[1] || "";
   const beforeApiCall = afterUnloadedBranch.split("api<CollectionDetailResponse>")[0] || "";
-  const unloadedBeforeApi = beforeApiCall.split("return;")[1] || "";
+  const firstReturnIdx = beforeApiCall.indexOf("return;");
+  assert.ok(firstReturnIdx >= 0, "if (!hasUnloadedPages) 分支应包含提前 return;");
+  const unloadedBeforeApi = beforeApiCall.slice(firstReturnIdx + "return;".length);
+  assert.ok(unloadedBeforeApi.includes("reqSeqRef.current"), "提取的请求前代码段必须覆盖请求准备区");
   assert.doesNotMatch(unloadedBeforeApi, /sortByRef\.current\s*=/, "存在未加载页时请求成功前不得修改 sortByRef.current");
   assert.doesNotMatch(unloadedBeforeApi, /collectionsStore\[id\]\.sortBy\s*=/, "存在未加载页时请求成功前不得修改 collectionsStore[id].sortBy");
 });

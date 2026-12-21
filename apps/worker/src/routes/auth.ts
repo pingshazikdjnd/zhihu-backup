@@ -201,6 +201,8 @@ async function readExternalTargetsWithVersion(
   d1UpdatedAt: string | null;
   r2Etag: string | null | undefined;
   r2UpdatedMs: number;
+  d1ReadErr?: unknown;
+  r2ReadErr?: unknown;
   configVersion: string;
 }> {
   if (cachedExternalTargets && Date.now() - cachedExternalTargets.at < EXTERNAL_TARGETS_CACHE_TTL_MS) {
@@ -216,6 +218,7 @@ async function readExternalTargetsWithVersion(
   let d1Targets: any[] | null = null;
   let d1UpdatedMs = 0;
   let d1UpdatedAt: string | null = null;
+  let d1ReadErr: unknown = null;
   try {
     const row = await db.prepare(
       `SELECT value, updated_at FROM app_settings WHERE key = ?`
@@ -230,12 +233,15 @@ async function readExternalTargetsWithVersion(
         d1UpdatedMs = resolveTargetsUpdatedMs(parsed, row.updated_at);
       }
     }
-  } catch { /* ignore D1 read error */ }
+  } catch (err) {
+    d1ReadErr = err;
+  }
 
   let r2Targets: any[] | null = null;
   let r2UpdatedMs = 0;
-  // R2 CAS 版本：对象不存在为 null；读取失败/拿不到 ETag 为 undefined（禁止降级盲写）
+  // R2 CAS 版本：对象不存在为 null；读取失败/拿不到 ETag 为 undefined（禁止降级或重放盲写）
   let r2Etag: string | null | undefined;
+  let r2ReadErr: unknown = null;
   if (bucket) {
     try {
       const obj = await bucket.get(R2_EXTERNAL_TARGETS_KEY);
@@ -252,9 +258,10 @@ async function readExternalTargetsWithVersion(
       } else {
         r2Etag = null;
       }
-    } catch {
-      // 读失败时保持 undefined：后续 D1 故障降级写 R2 必须拒绝盲写
+    } catch (err) {
+      // 读失败时保持 undefined 并记录错误：写路径必须拒绝在未确认 R2 版本时盲写 D1/R2
       r2Etag = undefined;
+      r2ReadErr = err;
     }
   }
 
@@ -309,6 +316,8 @@ async function readExternalTargetsWithVersion(
     d1UpdatedAt,
     r2Etag,
     r2UpdatedMs,
+    d1ReadErr,
+    r2ReadErr,
     configVersion: cachedExternalTargets.configVersion
   };
 }
@@ -552,9 +561,29 @@ async function runWithExternalTargetsCas<T>(
   ) => Promise<T>
 ): Promise<T> {
   return await withKeyLock(EXTERNAL_TARGETS_LOCK_KEY, async () => {
+    let sawR2Etag = false;
     for (let attempt = 0; attempt <= EXTERNAL_TARGETS_MAX_CAS_RETRIES; attempt++) {
       invalidateExternalTargetsCache();
-      const { targets, d1UpdatedAt, r2Etag, r2UpdatedMs } = await readExternalTargetsWithVersion(bucket);
+      const { targets, d1UpdatedAt, r2Etag, r2UpdatedMs, d1ReadErr, r2ReadErr } =
+        await readExternalTargetsWithVersion(bucket);
+      if (r2Etag !== undefined) sawR2Etag = true;
+
+      // 配置了 R2 bucket 但本轮无法确认 R2 版本（R2 读取失败，或重放时意外丢失 ETag）：
+      // 绝不能仅凭 D1 快照继续写 D1 并跳过 onlyIf 盲写 R2，否则会覆盖另一 isolate 降级写入 R2 的较新配置。
+      const unconfirmedR2 = Boolean(bucket && (r2ReadErr !== null || (attempt > 0 && sawR2Etag && r2Etag === undefined)));
+      if (unconfirmedR2) {
+        cachedExternalTargets = null;
+        if (d1ReadErr !== null) {
+          throw d1ReadErr instanceof Error ? d1ReadErr : new Error("保存外部存储目标失败");
+        }
+        if (attempt < EXTERNAL_TARGETS_MAX_CAS_RETRIES) {
+          continue;
+        }
+        throw r2ReadErr instanceof Error
+          ? r2ReadErr
+          : new Error("无法确认 R2 外部存储目标版本，已中止保存以避免覆盖并发变更");
+      }
+
       try {
         return await fn(targets, d1UpdatedAt, r2Etag, r2UpdatedMs);
       } catch (err) {

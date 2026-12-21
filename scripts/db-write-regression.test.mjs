@@ -13488,10 +13488,10 @@ test("[AUDIT-R2-PR11-3][P2] saveExternalTargetsRaw 预检与 D1 提交后窄窗�
       .run(auth.EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
     bucket.seed(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
 
-    const newerR2Target = { ...initTarget, id: "ext-newer-r2", name: "Newer R2", updatedAt: "2099-12-31T00:00:00.000Z" };
+    const newerR2Target = { ...initTarget, id: "ext-newer-r2", name: "Newer R2", updatedAt: "2101-12-31T00:00:00.000Z" };
     bucket.setBeforePut(({ bucket: b, key, count }) => {
       if (count === 1) {
-        b.seed(key, JSON.stringify([initTarget, newerR2Target]), "2099-12-31T00:00:00.000Z");
+        b.seed(key, JSON.stringify([initTarget, newerR2Target]), "2101-12-31T00:00:00.000Z");
       }
     });
 
@@ -13521,7 +13521,7 @@ test("[AUDIT-R2-PR11-3][P2] saveExternalTargetsRaw 预检与 D1 提交后窄窗�
       .run(auth.EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
     bucket.seed(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
 
-    let bumpYear = 2095;
+    let bumpYear = 2102;
     bucket.setBeforePut(({ bucket: b, key }) => {
       const yr = ++bumpYear;
       const newer = { ...initTarget, id: `ext-newer-${yr}`, name: `Newer ${yr}`, updatedAt: `${yr}-12-31T00:00:00.000Z` };
@@ -13536,6 +13536,83 @@ test("[AUDIT-R2-PR11-3][P2] saveExternalTargetsRaw 预检与 D1 提交后窄窗�
     );
     assert.equal(res.status, 409, "持续遇更新 R2 快照耗尽重试必须明确返回 409 而非假成功");
     assert.equal(res.body.conflict, true);
+  }
+
+  // 5) 冲突重放期间 R2 GET 瞬时失败 -> 必须拒绝盲写 D1/R2 并等待重新读取成功后再合并双方变更
+  {
+    auth.invalidateExternalTargetsCache();
+    const { d1, sqlite } = createMemoryDb();
+    const bucket = createHeadEtagBucket();
+    sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+      .run(auth.EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+    bucket.seed(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+
+    const degradedR2Target = { ...initTarget, id: "ext-degraded-b", name: "Degraded B", updatedAt: "2108-12-31T00:00:00.000Z" };
+    bucket.setBeforePut(({ bucket: b, key, count }) => {
+      if (count === 1) {
+        b.seed(key, JSON.stringify([initTarget, degradedR2Target]), "2108-12-31T00:00:00.000Z");
+      }
+    });
+    const origGet = bucket.get.bind(bucket);
+    let getCalls = 0;
+    bucket.get = async (key) => {
+      getCalls++;
+      // getCalls===1: 首轮读；getCalls===2: 首轮对账读（发现 2096 较新抛冲突）；getCalls===3: 重放第 1 次读模拟瞬时故障
+      if (getCalls === 3) throw new Error("R2 transient get outage");
+      return origGet(key);
+    };
+
+    const res = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets", {
+        headers: authHeaders,
+        body: makeTargetBody("Replay After Transient Get")
+      }, { API_SECRET: "test-secret", BUCKET: bucket })
+    );
+    assert.equal(res.status, 200, "R2 GET 瞬时故障恢复后应基于最新 R2 快照重放合并成功");
+    assert.ok(getCalls >= 4, `应触发瞬时 R2 GET 失败并重试重读，实际 getCalls=${getCalls}`);
+    const d1List = JSON.parse(sqlite.prepare(`SELECT value FROM app_settings WHERE key = ?`).get(auth.EXTERNAL_TARGETS_KEY).value);
+    const r2List = JSON.parse(bucket.objects.get(auth.R2_EXTERNAL_TARGETS_KEY).body);
+    assert.ok(d1List.some(t => t.id === "ext-degraded-b"), "重放期间不得丢弃 R2 中的并发目标 B");
+    assert.ok(r2List.some(t => t.id === "ext-degraded-b"), "R2 中的并发目标 B 必须完整保留");
+    assert.equal(r2List.filter(t => t.name === "Replay After Transient Get").length, 1);
+  }
+
+  // 6) 冲突重放期间 R2 GET 持续失败 -> 明确抛出存储错误，绝不跳过 onlyIf 盲写覆盖 R2
+  {
+    auth.invalidateExternalTargetsCache();
+    const { d1, sqlite } = createMemoryDb();
+    const bucket = createHeadEtagBucket();
+    sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+      .run(auth.EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+    bucket.seed(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+
+    const degradedR2Target = { ...initTarget, id: "ext-degraded-keep", name: "Degraded Keep", updatedAt: "2109-12-31T00:00:00.000Z" };
+    bucket.setBeforePut(({ bucket: b, key, count }) => {
+      if (count === 1) {
+        b.seed(key, JSON.stringify([initTarget, degradedR2Target]), "2109-12-31T00:00:00.000Z");
+      }
+    });
+    const origGet = bucket.get.bind(bucket);
+    let getCalls = 0;
+    bucket.get = async (key) => {
+      getCalls++;
+      if (getCalls >= 3) throw new Error("R2 persistent get outage");
+      return origGet(key);
+    };
+
+    await assert.rejects(
+      () => runWithDb(d1, () =>
+        auth.authRoutes.__call("POST", "/external-targets", {
+          headers: authHeaders,
+          body: makeTargetBody("Must Not Blind Overwrite")
+        }, { API_SECRET: "test-secret", BUCKET: bucket })
+      ),
+      /R2 persistent get outage/
+    );
+    assert.ok(getCalls >= 4, `应实际进入重放并遭遇持续 R2 GET 失败，实际 getCalls=${getCalls}`);
+    assert.equal(bucket.puts.length, 1, "R2 GET 持续失败时绝不可发起无条件盲写 put");
+    const r2List = JSON.parse(bucket.objects.get(auth.R2_EXTERNAL_TARGETS_KEY).body);
+    assert.ok(r2List.some(t => t.id === "ext-degraded-keep"), "R2 中的并发目标必须完好无损");
   }
 });
 
