@@ -4,8 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler d1 migrations apply zhihu-backup --remote && wrangler deploy"
+    "clean:tmp": "node -e \"const fs=require('node:fs'),p='.wrangler/tmp';if(fs.existsSync(p))for(const d of fs.readdirSync(p)){try{fs.rmSync(p+'/'+d,{recursive:true,force:true})}catch{}}\"",
+    "dev": "pnpm run clean:tmp && wrangler dev",
+    "deploy": "pnpm run clean:tmp && wrangler d1 migrations apply zhihu-backup --remote && wrangler deploy"
   },
   "dependencies": {
     "hono": "^4.6.16",

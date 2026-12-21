@@ -3414,3 +3414,51 @@ test("[AUDIT-TIMEOUT-OVERFLOW] resolveRepairTimeoutMs 与 resolveTimeoutMs 遇�
   assert.equal(ctx.resolveRepair("TEST_TIMEOUT", 5000), 5000);
   assert.equal(ctx.resolveSync("TEST_TIMEOUT", 3000), 3000);
 });
+
+test("crawler getCookiesArray 自动过滤 BEC、__Host-/__Secure- 与控制字符并保留有效登录 Cookie", async () => {
+  const crawlerSrc = readScript("apps/apify-crawler/src/main.ts").replace(/\r\n/g, "\n");
+  const { createRequire } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const crawlerRequire = createRequire(path.join(ROOT, "apps", "apify-crawler", "package.json"));
+  const tsMod = await import(pathToFileURL(crawlerRequire.resolve("typescript")).href);
+  const ts = tsMod.default ?? tsMod;
+  const crawlerJs = ts.transpileModule(crawlerSrc, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+  }).outputText;
+
+  const fnCode = extractFunction(crawlerJs, "getCookiesArray");
+  const parseWith = (cookieStr, zc0) => {
+    const ctx = vm.createContext({
+      Error,
+      ZHIHU_COOKIE_STRING: cookieStr,
+      ZHIHU_COOKIE_Z_C0: zc0
+    });
+    vm.runInContext(`${fnCode}\nglobalThis.__getCookies = getCookiesArray;`, ctx);
+    // 将 vm 沙箱对象映射为宿主对象，避免 node:assert/strict deepEqual 因跨 realm 原型不同报错
+    return Array.from(ctx.__getCookies(), c => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path
+    }));
+  };
+
+  // 1) BEC 位于中间/首部/尾部时全部过滤，不误伤含 '=' 的值或非 BEC 键
+  const parsed = parseWith(
+    "BEC=first; _xsrf=abc; d_c0=QtZ|178; __Host-x=1; __Secure-y=2; z_c0=2|1:0|sig; bad=has\nctrl; custom=BEC=1; BEC=tail",
+    undefined
+  );
+  assert.deepEqual(
+    parsed.map(c => `${c.name}=${c.value}`),
+    ["_xsrf=abc", "d_c0=QtZ|178", "z_c0=2|1:0|sig", "custom=BEC=1"]
+  );
+  assert.ok(parsed.every(c => c.domain === ".zhihu.com" && c.path === "/"));
+
+  // 2) 仅含 BEC（无其它有效 Cookie）时抛出空结果异常
+  assert.throws(() => parseWith("BEC=only", undefined), /解析结果为空/);
+
+  // 3) ZHIHU_COOKIE_STRING 为空时回退 ZHIHU_COOKIE_Z_C0
+  assert.deepEqual(parseWith("", "fallback_zc0"), [
+    { name: "z_c0", value: "fallback_zc0", domain: ".zhihu.com", path: "/" }
+  ]);
+});

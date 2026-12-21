@@ -841,6 +841,8 @@ function getCookiesArray() {
   // 逐条过滤而不是整串直接交给 addCookies：Playwright 遇到含控制字符
   // （换行粘贴很常见）的值或 __Host-/__Secure- 前缀（要求 secure:true）
   // 会直接 throw，一条脏 cookie 就炸掉整轮抓取。
+  // 同时过滤知乎前端风控/状态标识 BEC：直连 API 不带配套 x-zse-96 签名头时，
+  // 携带 BEC 会稳定触发 HTTP 403 (code=10003 请求参数异常)。
   if (ZHIHU_COOKIE_STRING) {
     const pairs = ZHIHU_COOKIE_STRING.split(";").map(s => s.trim()).filter(Boolean);
     for (const pair of pairs) {
@@ -848,7 +850,14 @@ function getCookiesArray() {
       if (eq <= 0) continue;
       const name = pair.slice(0, eq).trim();
       const value = pair.slice(eq + 1).trim();
-      if (/[\x00-\x1f\x7f]/.test(value) || name.startsWith("__Host-") || name.startsWith("__Secure-")) continue;
+      if (
+        /[\x00-\x1f\x7f]/.test(value) ||
+        name.startsWith("__Host-") ||
+        name.startsWith("__Secure-") ||
+        name === "BEC"
+      ) {
+        continue;
+      }
       cookies.push({ name, value, domain: ".zhihu.com", path: "/" });
     }
   } else if (ZHIHU_COOKIE_Z_C0) {

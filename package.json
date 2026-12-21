@@ -4,6 +4,7 @@
   "packageManager": "pnpm@10.0.0",
   "scripts": {
     "dev:web": "pnpm --filter web dev",
+    "deploy:worker": "pnpm --filter worker run deploy",
     "sync:local": "node scripts/local-sync.mjs",
     "sync:upvotes": "node scripts/local-sync.mjs --type=upvotes",
     "changeset": "changeset",
