@@ -383,10 +383,11 @@ export async function saveExternalTargetsRaw(
   let r2Conflict = false;
   let nextR2Etag: string | undefined;
   if (bucket) {
-    // D1 故障降级写 R2 时，调用方要求 CAS 就必须用 R2 原生 onlyIf 校验版本；
-    // 读取阶段没拿到可用版本（undefined）时拒绝盲写，避免覆盖别的 isolate 刚写的新配置。
-    const requireR2Cas = d1Err !== null && hasExpected;
-    if (requireR2Cas && opts?.expectedR2Etag === undefined) {
+    // 无论 D1 是否成功，只要读取拿到了预期 R2 ETag 就启用 onlyIf CAS，
+    // 防止 D1 故障恢复瞬间盲写覆盖另一 isolate 降级写入 R2 的并发变更；
+    // D1 失败降级写 R2 且无有效 ETag 时拒绝盲写。
+    const hasExpectedR2Etag = hasExpected && opts?.expectedR2Etag !== undefined;
+    if (d1Err !== null && hasExpected && opts?.expectedR2Etag === undefined) {
       cachedExternalTargets = null;
       throw d1Err instanceof Error ? d1Err : new Error("保存外部存储目标失败");
     }
@@ -394,22 +395,26 @@ export async function saveExternalTargetsRaw(
       httpMetadata: { contentType: "application/json; charset=utf-8" },
       customMetadata: { updatedAt: now }
     };
-    if (requireR2Cas) {
+    if (hasExpectedR2Etag) {
       putOptions.onlyIf = opts!.expectedR2Etag === null
         ? { etagDoesNotMatch: "*" }
         : { etagMatches: opts!.expectedR2Etag };
     }
-    try {
-      const putRes = await bucket.put(R2_EXTERNAL_TARGETS_KEY, payload, putOptions);
-      // 真实 R2 在 onlyIf 不满足时返回 null；必须严格 === null，兼容未返回对象的简单 mock
-      if (putRes === null) {
-        r2Conflict = true;
-      } else {
+    for (let r2Attempt = 0; r2Attempt < 2; r2Attempt++) {
+      try {
+        const putRes = await bucket.put(R2_EXTERNAL_TARGETS_KEY, payload, putOptions);
+        // 真实 R2 在 onlyIf 不满足时返回 null；必须严格 === null，兼容未返回对象的简单 mock
+        if (putRes === null) {
+          r2Conflict = true;
+          break;
+        }
         r2Ok = true;
+        r2Err = null;
         nextR2Etag = typeof putRes?.etag === "string" && putRes.etag ? putRes.etag : undefined;
+        break;
+      } catch (err) {
+        r2Err = err;
       }
-    } catch (err) {
-      r2Err = err;
     }
   }
   if (r2Conflict) {
@@ -421,11 +426,15 @@ export async function saveExternalTargetsRaw(
     cachedExternalTargets = null;
     throw d1Err instanceof Error ? d1Err : (r2Err instanceof Error ? r2Err : new Error("保存外部存储目标失败"));
   }
-  // 写入成功后刷新本 isolate 缓存（若本次是 D1 不可用降级写 R2，不伪造 d1UpdatedAt）
   // 配置切换会改变「当前实际写入库」（offload ↔ overflow / 阈值调整），
   // 主库评论行数缓存必须一起失效，否则 resolveActiveOffloadTarget 会在 5 分钟 TTL 内
   // 继续用旧行数判断，导致 hasIncompleteLiveRoot 认错实际写入目标。
   invalidateMainCommentCountCache();
+  if (bucket && !r2Ok && r2Err !== null) {
+    console.warn("[external-targets] R2 mirror write failed after D1 write:", r2Err);
+    cachedExternalTargets = null;
+    return;
+  }
   const savedD1UpdatedAt = d1Err ? (opts?.expectedUpdatedAt ?? null) : now;
   cachedExternalTargets = {
     at: Date.now(),
@@ -1023,6 +1032,26 @@ export async function listReadableContentOffloadTargets(
   );
 }
 
+const S3_OFFLOAD_TIMEOUT_MS = 9_000;
+const APIFY_LAST_RUN_TIMEOUT_MS = 8_000;
+
+async function withTimeoutAbort<T>(timeoutMs: number, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fn(controller.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 取消未消费或已部分读取的响应体，防止连接泄露（兼容不含 body 的测试 mock） */
+async function cancelResponseBodyQuietly(res: Response | null | undefined): Promise<void> {
+  try {
+    await res?.body?.cancel?.();
+  } catch { /* ignore */ }
+}
+
 // S3 兼容对象存储：path-style key，写入与读取必须用同一套编码
 function s3OffloadBase(target: ExternalStorageTarget): string | null {
   const bucketName = (target.databaseId || "").trim().replace(/^\/+|\/+$/g, "");
@@ -1050,12 +1079,17 @@ export async function hasOffloadedContentHtml(
     ) {
       return false;
     }
-    const res = await fetch(objectUrl, {
-      method: "HEAD",
-      redirect: "manual",
-      headers: target.authToken ? { Authorization: `Bearer ${target.authToken}` } : {}
-    }).catch(() => null);
-    return Boolean(res?.ok);
+    return withTimeoutAbort(S3_OFFLOAD_TIMEOUT_MS, async signal => {
+      const res = await fetch(objectUrl, {
+        method: "HEAD",
+        redirect: "manual",
+        headers: target.authToken ? { Authorization: `Bearer ${target.authToken}` } : {},
+        signal
+      }).catch(() => null);
+      const ok = Boolean(res?.ok);
+      await cancelResponseBodyQuietly(res);
+      return ok;
+    });
   }
   const schemaKey = remoteSchemaCacheKey(target);
   const skippedVersioned = missingVersionedContentTableTargets.has(schemaKey);
@@ -1128,16 +1162,20 @@ export async function putOffloadedContentHtml(
       allowHttpPublic: false
     });
     if (urlErr) throw new Error(`S3 存储地址不安全，已拦截：${urlErr}`);
-    const res = await fetch(objectUrl, {
-      method: "PUT",
-      redirect: "manual",
-      headers: {
-        "Content-Type": "text/html; charset=utf-8",
-        ...(target.authToken ? { Authorization: `Bearer ${target.authToken}` } : {})
-      },
-      body: html
+    await withTimeoutAbort(S3_OFFLOAD_TIMEOUT_MS, async signal => {
+      const res = await fetch(objectUrl, {
+        method: "PUT",
+        redirect: "manual",
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          ...(target.authToken ? { Authorization: `Bearer ${target.authToken}` } : {})
+        },
+        body: html,
+        signal
+      });
+      await cancelResponseBodyQuietly(res);
+      if (!res.ok) throw new Error(`S3 PUT ${res.status}`);
     });
-    if (!res.ok) throw new Error(`S3 PUT ${res.status}`);
     return;
   }
   await executeRemoteSql(
@@ -1173,14 +1211,20 @@ export async function readOffloadedContentHtml(
       ) {
         continue;
       }
-      const res = await fetch(objectUrl, {
-        redirect: "manual",
-        headers: target.authToken ? { Authorization: `Bearer ${target.authToken}` } : {}
-      }).catch(() => null);
-      if (res?.ok) {
-        const text = await res.text().catch(() => "");
-        if (text) return text;
-      }
+      const text = await withTimeoutAbort(S3_OFFLOAD_TIMEOUT_MS, async signal => {
+        const res = await fetch(objectUrl, {
+          redirect: "manual",
+          headers: target.authToken ? { Authorization: `Bearer ${target.authToken}` } : {},
+          signal
+        }).catch(() => null);
+        if (!res) return "";
+        if (!res.ok) {
+          await cancelResponseBodyQuietly(res);
+          return "";
+        }
+        return await readRemoteResponseBody(res, signal, () => res.text()).catch(() => "");
+      });
+      if (text) return text;
     }
     return null;
   }
@@ -1494,7 +1538,9 @@ export async function saveSyncConfig(bucket: any, patch: SyncConfigPatch): Promi
   if (rawKey === "__CLEAR__") {
     try {
       await db.prepare(`DELETE FROM app_settings WHERE key = ?`).run(FALLBACK_AI_KEY_KEY);
-    } catch { /* ignore */ }
+    } catch (err) {
+      throw new Error(`清除替补 AI 密钥失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   } else if (rawKey) {
     try {
       await db.prepare(`
@@ -1502,13 +1548,22 @@ export async function saveSyncConfig(bucket: any, patch: SyncConfigPatch): Promi
         VALUES (?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
       `).run(FALLBACK_AI_KEY_KEY, rawKey, now);
-    } catch { /* ignore */ }
+    } catch (err) {
+      throw new Error(`保存替补 AI 密钥失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
+  let r2Ok = false;
+  let r2Err: unknown = null;
   if (bucket) {
-    await bucket.put(R2_SYNC_CONFIG_KEY, JSON.stringify(next), {
-      httpMetadata: { contentType: "application/json; charset=utf-8" }
-    });
+    try {
+      await bucket.put(R2_SYNC_CONFIG_KEY, JSON.stringify(next), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" }
+      });
+      r2Ok = true;
+    } catch (err) {
+      r2Err = err;
+    }
   }
   try {
     await db.prepare(`
@@ -1516,7 +1571,12 @@ export async function saveSyncConfig(bucket: any, patch: SyncConfigPatch): Promi
       VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
     `).run(SYNC_CONFIG_KEY, JSON.stringify(next), now);
-  } catch { /* D1 每日写入限额满时由 R2 持久化 */ }
+  } catch (err) {
+    // D1 每日写入限额满时，仅当 R2 已成功持久化才放行；无 bucket 或 R2 也失败时显式报错
+    if (!bucket || !r2Ok) {
+      throw err instanceof Error ? err : (r2Err instanceof Error ? r2Err : new Error("Settings storage unavailable"));
+    }
+  }
 
   const savedKey = rawKey && rawKey !== "__CLEAR__" ? rawKey : await readFallbackAiApiKey();
   return { ...next, hasFallbackAiKey: Boolean(savedKey) };
@@ -1534,7 +1594,7 @@ export function isOriginAllowed(c: any, requireHeader = false): boolean {
     .split(",")
     .map(s => s.trim())
     .filter(Boolean);
-  if (allowed.includes(origin) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+  if (allowed.includes(origin)) {
     return true;
   }
   for (const item of allowed) {
@@ -1542,6 +1602,10 @@ export function isOriginAllowed(c: any, requireHeader = false): boolean {
       const host = item.slice("https://".length);
       if (origin.startsWith("https://") && origin.endsWith(`.${host}`)) return true;
     }
+  }
+  // 仅当未配置 ALLOWED_ORIGIN 或本身是本地开发请求时，才放行 localhost / 127.0.0.1 Origin
+  if ((allowed.length === 0 || isLocalDevRequest(c)) && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+    return true;
   }
   return false;
 }
@@ -1586,7 +1650,6 @@ export type WriteTokenSource = "db" | "env" | "api_secret" | "none";
 export async function getActiveWriteTokenInfo(
   c: any
 ): Promise<{ token: string; source: WriteTokenSource }> {
-  let dbError: unknown = null;
   try {
     const row = await db.prepare(
       `SELECT value FROM app_settings WHERE key = ?`
@@ -1595,15 +1658,16 @@ export async function getActiveWriteTokenInfo(
       return { token: row.value.trim(), source: "db" };
     }
   } catch (err) {
-    dbError = err;
+    const msg = err instanceof Error ? err.message : String(err);
+    // 仅兼容尚未跑迁移建表的冷启动状态；真实 D1 故障一律 fail-closed，绝不复活可能已被替换的 env 旧口令
+    if (!/no such table/i.test(msg)) {
+      throw new Error("Auth storage unavailable");
+    }
   }
   const envToken = String(c.env.COOKIE_WRITE_TOKEN || "").trim();
   if (envToken) return { token: envToken, source: "env" };
   const apiSecret = String(c.env.API_SECRET || "").trim();
   if (apiSecret) return { token: apiSecret, source: "api_secret" };
-  if (dbError !== null) {
-    throw new Error("Auth storage unavailable");
-  }
   return { token: "", source: "none" };
 }
 
@@ -1710,8 +1774,8 @@ authRoutes.post("/write-token", async c => {
   const currentInput = typeof body?.currentToken === "string" ? body.currentToken.trim() : "";
   const newToken = typeof body?.newToken === "string" ? body.newToken.trim() : "";
 
-  if (newToken.length < 4 || newToken.length > 128) {
-    return c.json({ error: "新密码长度需在 4 到 128 个字符之间" }, 400);
+  if (newToken.length < 8 || newToken.length > 128) {
+    return c.json({ error: "新密码长度需在 8 到 128 个字符之间" }, 400);
   }
 
   let activeToken = "";
@@ -1762,6 +1826,7 @@ async function getLastApifyRun(c: any) {
 
   const CACHE_KEY = "apify_last_run";
   const CACHE_MS = 60_000;
+  const NEG_CACHE_MS = 30_000;
 
   try {
     const row = await db.prepare(
@@ -1769,8 +1834,13 @@ async function getLastApifyRun(c: any) {
     ).get(CACHE_KEY) as any;
     if (row?.value && row?.updated_at) {
       const age = Date.now() - Date.parse(row.updated_at);
-      if (Number.isFinite(age) && age >= 0 && age < CACHE_MS) {
-        return JSON.parse(row.value);
+      if (Number.isFinite(age) && age >= 0) {
+        const cached = JSON.parse(row.value);
+        if (cached && cached.__negCache === true) {
+          if (age < NEG_CACHE_MS) return null;
+        } else if (age < CACHE_MS) {
+          return cached;
+        }
       }
     }
   } catch {
@@ -1780,31 +1850,35 @@ async function getLastApifyRun(c: any) {
   let data: any = null;
   try {
     // token 放 Authorization 头：URL query 会出现在 Apify 的错误回显里，进而被写进 sync_runs.message
-    const res = await fetch(`https://api.apify.com/v2/acts/${actorId}/runs/last`, {
-      headers: { authorization: `Bearer ${token}` }
+    await withTimeoutAbort(APIFY_LAST_RUN_TIMEOUT_MS, async signal => {
+      const res = await fetch(`https://api.apify.com/v2/acts/${actorId}/runs/last`, {
+        headers: { authorization: `Bearer ${token}` },
+        signal
+      });
+      if (res.ok) {
+        const j = await readRemoteResponseBody(res, signal, () => res.json()) as any;
+        data = {
+          status: j.data?.status ?? null,
+          startedAt: j.data?.startedAt ?? null,
+          finishedAt: j.data?.finishedAt ?? null,
+          message: j.data?.statusMessage ?? null
+        };
+      } else {
+        await cancelResponseBodyQuietly(res);
+      }
     });
-    if (res.ok) {
-      const j = await res.json() as any;
-      data = {
-        status: j.data?.status ?? null,
-        startedAt: j.data?.startedAt ?? null,
-        finishedAt: j.data?.finishedAt ?? null,
-        message: j.data?.statusMessage ?? null
-      };
-    }
   } catch (e) {
     console.error("query apify last run failed", e);
   }
 
-  if (data) {
-    try {
-      await db.prepare(`
-        INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-      `).run(CACHE_KEY, JSON.stringify(data), new Date().toISOString());
-    } catch {
-      // 缓存写失败不影响主流程
-    }
+  try {
+    const cachePayload = data ? JSON.stringify(data) : JSON.stringify({ __negCache: true });
+    await db.prepare(`
+      INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(CACHE_KEY, cachePayload, new Date().toISOString());
+  } catch {
+    // 缓存写失败不影响主流程
   }
 
   return data;
@@ -1841,6 +1915,23 @@ authRoutes.get("/zhihu-status", async c => {
     console.error("read write token failed (migration applied?):", e);
     return c.json({ error: "Auth storage unavailable" }, 503);
   }
+
+  if (c.env.READ_AUTH_REQUIRED === "true") {
+    const authHeader = c.req.header("authorization") || "";
+    const hasValidBearer =
+      (Boolean(c.env.API_SECRET) && authHeader === `Bearer ${c.env.API_SECRET}`) ||
+      (Boolean(activeTokenInfo.token) && authHeader === `Bearer ${activeTokenInfo.token}`);
+    if (!hasValidBearer) {
+      return c.json({
+        hasCookie: !!value,
+        hasZC0: isValidCookieString(value),
+        writeTokenRequired: Boolean(activeTokenInfo.token),
+        tokenSource: activeTokenInfo.source,
+        readAuthRequired: true
+      });
+    }
+  }
+
   const syncConfig = await getSyncConfig(c.env.BUCKET);
   // 环境变量注入的 Key 同样算「已配置」，但明文永不回传：只暴露 hasFallbackAiKey
   const hasFallbackAiKey =
@@ -1942,7 +2033,13 @@ authRoutes.post("/settings", async c => {
       }
     }
   }
-  const saved = await saveSyncConfig(c.env.BUCKET, body);
+  let saved: SyncConfig;
+  try {
+    saved = await saveSyncConfig(c.env.BUCKET, body);
+  } catch (err) {
+    console.error("saveSyncConfig failed:", err);
+    return c.json({ error: err instanceof Error ? err.message : "Settings storage unavailable" }, 503);
+  }
   const hasFallbackAiKey =
     Boolean(saved.hasFallbackAiKey) || Boolean(String(c.env.FALLBACK_AI_API_KEY || "").trim());
   // 响应永不包含 fallbackAiApiKey 明文，只有 hasFallbackAiKey 标记
@@ -2038,8 +2135,20 @@ authRoutes.post("/external-targets", async c => {
 
       if (existingIdx >= 0) {
         const existing = currentTargets[existingIdx];
-        // 如果前端传来的 authToken 为空串或 undefined，保留旧的 existing.authToken
-        const finalToken = rawAuthToken ? rawAuthToken : existing.authToken;
+        const existingEndpoint = existing.endpointUrl || (existing.provider === "cloudflare_d1" ? "https://api.cloudflare.com" : "");
+        let sameOriginAndProvider = existing.provider === provider;
+        if (sameOriginAndProvider) {
+          try {
+            sameOriginAndProvider = new URL(existingEndpoint).origin === new URL(endpointUrl).origin;
+          } catch {
+            sameOriginAndProvider = false;
+          }
+        }
+        if (!sameOriginAndProvider && !rawAuthToken && existing.authToken) {
+          return c.json({ error: "修改存储类型或连接地址 Origin 时禁止沿用旧密钥，请重新填写访问凭据" }, 400);
+        }
+        // 仅当 provider 与规范化 origin 均未改变且未提供新密钥时保留 existing.authToken，严禁跨地址继承
+        const finalToken = rawAuthToken ? rawAuthToken : (sameOriginAndProvider ? existing.authToken : undefined);
         savedTarget = {
           ...existing,
           name,
@@ -2166,9 +2275,7 @@ authRoutes.post("/external-targets/test", async c => {
   let provider = body.provider || existing?.provider;
   let endpointUrl = typeof body.endpointUrl === "string" ? body.endpointUrl.trim() : (existing?.endpointUrl || "");
   let databaseId = typeof body.databaseId === "string" ? body.databaseId.trim() : (existing?.databaseId || "");
-  let authToken = typeof body.authToken === "string" && body.authToken.trim()
-    ? body.authToken.trim()
-    : (existing?.authToken || "");
+  const rawAuthToken = typeof body.authToken === "string" ? body.authToken.trim() : "";
 
   if (provider === "cloudflare_d1" && !endpointUrl) {
     endpointUrl = "https://api.cloudflare.com";
@@ -2181,20 +2288,40 @@ authRoutes.post("/external-targets/test", async c => {
     return c.json({ ok: false, message: "连接地址必须是合法的 http:// 或 https:// URL" }, 400);
   }
 
+  let sameOriginAndProvider = Boolean(existing && existing.provider === provider);
+  if (sameOriginAndProvider && existing) {
+    const existingEndpoint = existing.endpointUrl || (existing.provider === "cloudflare_d1" ? "https://api.cloudflare.com" : "");
+    try {
+      sameOriginAndProvider = new URL(existingEndpoint).origin === new URL(endpointUrl).origin;
+    } catch {
+      sameOriginAndProvider = false;
+    }
+  }
+  if (existing && !sameOriginAndProvider && !rawAuthToken && existing.authToken) {
+    return c.json({ ok: false, message: "修改存储类型或连接地址 Origin 时禁止沿用旧密钥，请重新填写访问凭据" }, 400);
+  }
+  const authToken = rawAuthToken
+    ? rawAuthToken
+    : (sameOriginAndProvider ? (existing?.authToken || "") : "");
+
   // SSRF 防护：生产环境拦截内网/回环地址与云元数据地址；本地开发允许 127.0.0.1 联调 mock 服务
   const urlError = validateExternalTargetUrl(c, endpointUrl);
   if (urlError) {
     return c.json({ ok: false, message: urlError }, 400);
   }
 
+  const d1Ids = provider === "cloudflare_d1" ? parseCloudflareD1DatabaseId(databaseId) : null;
+  if (provider === "cloudflare_d1" && !d1Ids) {
+    return c.json({ ok: false, message: "请按 AccountID/DatabaseID 格式填写合法的数据库标识" }, 400);
+  }
+
   const startTime = Date.now();
   let testOk = false;
   let testMsg = "";
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-
     if (provider === "turso") {
       const pingUrl = `${endpointUrl.replace(/\/+$/, "")}/v2/pipeline`;
       const res = await fetch(pingUrl, {
@@ -2212,9 +2339,9 @@ authRoutes.post("/external-targets/test", async c => {
         }),
         signal: controller.signal
       });
-      clearTimeout(timer);
       if (res.ok) {
         const json = await res.json().catch(() => null) as any;
+        await cancelResponseBodyQuietly(res);
         const sqlErr = Array.isArray(json?.results) ? json.results.find((r: any) => r?.type === "error") : null;
         if (sqlErr) {
           testOk = false;
@@ -2225,47 +2352,41 @@ authRoutes.post("/external-targets/test", async c => {
         }
       } else {
         const text = await res.text().catch(() => "");
+        await cancelResponseBodyQuietly(res);
         testOk = false;
         testMsg = `Turso 响应异常: ${res.status} ${text.slice(0, 100)}`;
       }
     } else if (provider === "cloudflare_d1") {
-      const parts = databaseId.includes("/") ? databaseId.split("/") : databaseId.split(":");
-      const accId = parts[0]?.trim();
-      const dbId = parts[1]?.trim();
-      if (!accId || !dbId) {
-        clearTimeout(timer);
-        testOk = false;
-        testMsg = "请按 AccountID/DatabaseID 格式填写数据库标识";
-      } else {
-        const d1Base = (endpointUrl || "https://api.cloudflare.com")
-          .replace(/\/+$/, "")
-          .replace(/\/client\/v4$/i, "");
-        const d1Url = `${d1Base}/client/v4/accounts/${accId}/d1/database/${dbId}/query`;
-        const res = await fetch(d1Url, {
-          method: "POST",
-          redirect: "manual",
-          headers: {
-            "Content-Type": "application/json",
-            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {})
-          },
-          body: JSON.stringify({ sql: "SELECT 1" }),
-          signal: controller.signal
-        });
-        clearTimeout(timer);
-        if (res.ok) {
-          const json = await res.json().catch(() => null) as any;
-          if (json?.success !== false) {
-            testOk = true;
-            testMsg = `Cloudflare D1 探测成功 (${res.status} OK)`;
-          } else {
-            testOk = false;
-            testMsg = `Cloudflare D1 错误: ${JSON.stringify(json?.errors || json)}`;
-          }
+      const { accId, dbId } = d1Ids!;
+      const d1Base = (endpointUrl || "https://api.cloudflare.com")
+        .replace(/\/+$/, "")
+        .replace(/\/client\/v4$/i, "");
+      const d1Url = `${d1Base}/client/v4/accounts/${encodeURIComponent(accId)}/d1/database/${encodeURIComponent(dbId)}/query`;
+      const res = await fetch(d1Url, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "Content-Type": "application/json",
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {})
+        },
+        body: JSON.stringify({ sql: "SELECT 1" }),
+        signal: controller.signal
+      });
+      if (res.ok) {
+        const json = await res.json().catch(() => null) as any;
+        await cancelResponseBodyQuietly(res);
+        if (json?.success !== false) {
+          testOk = true;
+          testMsg = `Cloudflare D1 探测成功 (${res.status} OK)`;
         } else {
-          const text = await res.text().catch(() => "");
           testOk = false;
-          testMsg = `Cloudflare API 响应异常: ${res.status} ${text.slice(0, 100)}`;
+          testMsg = `Cloudflare D1 错误: ${JSON.stringify(json?.errors || json).slice(0, 120)}`;
         }
+      } else {
+        const text = await res.text().catch(() => "");
+        await cancelResponseBodyQuietly(res);
+        testOk = false;
+        testMsg = `Cloudflare API 响应异常: ${res.status} ${text.slice(0, 100)}`;
       }
     } else if (provider === "supabase") {
       const supaUrl = `${endpointUrl.replace(/\/+$/, "")}/rest/v1/`;
@@ -2277,12 +2398,13 @@ authRoutes.post("/external-targets/test", async c => {
         },
         signal: controller.signal
       });
-      clearTimeout(timer);
       if (res.ok) {
+        await cancelResponseBodyQuietly(res);
         testOk = true;
         testMsg = `Supabase REST API 探测成功 (${res.status} OK)`;
       } else {
         const text = await res.text().catch(() => "");
+        await cancelResponseBodyQuietly(res);
         testOk = false;
         testMsg = `Supabase 响应异常: ${res.status} ${text.slice(0, 100)}`;
       }
@@ -2307,7 +2429,6 @@ authRoutes.post("/external-targets/test", async c => {
           signal: controller.signal
         }).catch(() => null);
       }
-      clearTimeout(timer);
 
       if (res && res.ok) {
         testOk = true;
@@ -2325,19 +2446,22 @@ authRoutes.post("/external-targets/test", async c => {
         testOk = false;
         testMsg = "无法连接到目标服务，请检查网络或地址";
       }
+      await cancelResponseBodyQuietly(res);
     }
   } catch (err: any) {
     testOk = false;
     testMsg = err?.name === "AbortError" ? "连接超时（>8秒）" : `连接失败: ${String(err?.message || err).slice(0, 100)}`;
+  } finally {
+    clearTimeout(timer);
   }
 
   const latencyMs = Date.now() - startTime;
   const now = new Date().toISOString();
+  // 目标服务的错误响应可能回显 Authorization；落库和返回前端前统一脱敏 token
+  const safeMsg = authToken ? testMsg.split(authToken).join("***") : testMsg;
 
   let updatedTarget: ExternalStorageTarget | undefined;
   if (targetId) {
-    // 目标服务的错误响应可能回显 Authorization；落库前抹掉 token，避免 GET 列表二次泄漏
-    const safeMsg = authToken ? testMsg.split(authToken).join("***") : testMsg;
     try {
       updatedTarget = await runWithExternalTargetsCas(c.env.BUCKET, async (latestTargets, expectedUpdatedAt, expectedR2Etag, expectedR2UpdatedMs) => {
         const latestExisting = latestTargets.find(t => t.id === targetId);
@@ -2375,7 +2499,7 @@ authRoutes.post("/external-targets/test", async c => {
   return c.json({
     ok: testOk,
     latencyMs,
-    message: testMsg,
+    message: safeMsg,
     target: updatedTarget ? maskTargetForClient(updatedTarget) : undefined
   });
 });

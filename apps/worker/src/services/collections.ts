@@ -81,10 +81,10 @@ async function upsertCollectionSnapshotInner(input: IngestCollectionSnapshotInpu
       LIMIT 1
     `).get(collectionId) as { item_count: number } | null;
 
-    if (latestSnapshot) {
+    if (latestSnapshot || (input.incremental && uniqueItems.size === 0)) {
       const activeItems = existingItems.filter(i => i.is_removed === 0);
       const activeByKey = new Map(activeItems.map(i => [`${i.source_type}:${i.source_id}`, i]));
-      // incremental 分片只要入参全命中既有未删条目且字段完全一致即可 0 写；
+      // incremental 分片只要入参全命中既有未删条目且字段完全一致（或空 incremental 批次）即可 0 写；
       // 全量快照还必须覆盖全部当前有效条目且与最近一次快照数量一致（遗漏则进入删除对账）。
       const allIncomingUnchanged = Array.from(uniqueItems.entries()).every(([key, item]) => {
         const row = activeByKey.get(key);
@@ -94,8 +94,9 @@ async function upsertCollectionSnapshotInner(input: IngestCollectionSnapshotInpu
           (row.source_url || "") === (item.sourceUrl || "");
       });
       const itemsUnchanged = input.incremental
-        ? (uniqueItems.size > 0 && allIncomingUnchanged)
-        : (latestSnapshot.item_count === activeItems.length &&
+        ? (uniqueItems.size === 0 || allIncomingUnchanged)
+        : (Boolean(latestSnapshot) &&
+           latestSnapshot!.item_count === activeItems.length &&
            uniqueItems.size === activeItems.length &&
            allIncomingUnchanged);
 
@@ -210,6 +211,7 @@ async function upsertCollectionSnapshotInner(input: IngestCollectionSnapshotInpu
             summary: `${input.collection.title} + ${item.title}（重新加入）`,
             payload: item
           }));
+          added++;
         }
       }
   }
@@ -281,7 +283,9 @@ export async function listAllCollectionItems(params?: { page?: number; sort?: st
              WHEN c.content_md IS NOT NULL AND c.content_md != '' THEN SUBSTR(c.content_md, 1, 300) 
              ELSE SUBSTR(c.content_html, 1, 300) 
            END as excerpt, 
-           c.voteup_count, MAX(c.comment_count, c.archived_comment_count) AS comment_count, c.favorite_count, c.visit_count, c.author_url_token, c.author_avatar,
+           c.voteup_count,
+           CASE WHEN c.pk IS NULL THEN NULL ELSE MAX(COALESCE(c.comment_count, 0), COALESCE(c.archived_comment_count, 0)) END AS comment_count,
+           c.favorite_count, c.visit_count, c.author_url_token, c.author_avatar,
            COALESCE(c.pk, ci.content_pk) as content_pk
     FROM collection_items ci
     LEFT JOIN contents c ON ci.content_pk = c.pk
@@ -291,7 +295,18 @@ export async function listAllCollectionItems(params?: { page?: number; sort?: st
   `).all();
 }
 
-export async function getCollectionDetail(collectionId: string) {
+export async function getCollectionDetail(
+  collectionId: string,
+  params?: { page?: number; limit?: number }
+) {
+  const parsedPage = Number(params?.page ?? 1);
+  const page = Number.isFinite(parsedPage) ? Math.min(Math.max(Math.trunc(parsedPage), 1), 10000) : 1;
+  const parsedLimit = Number(params?.limit ?? 1000);
+  const limit = Number.isFinite(parsedLimit) && parsedLimit > 0
+    ? Math.min(Math.max(Math.trunc(parsedLimit), 1), 1000)
+    : 1000;
+  const offset = (page - 1) * limit;
+
   const collection = await db.prepare(`
     SELECT *
     FROM collections
@@ -305,11 +320,14 @@ export async function getCollectionDetail(collectionId: string) {
              WHEN c.content_md IS NOT NULL AND c.content_md != '' THEN SUBSTR(c.content_md, 1, 300) 
              ELSE SUBSTR(c.content_html, 1, 300) 
            END as excerpt,
-           COALESCE(NULLIF(c.author_name, ''), ci.author_name) as author_name, c.voteup_count, MAX(c.comment_count, c.archived_comment_count) AS comment_count, c.favorite_count, c.visit_count
+           COALESCE(NULLIF(c.author_name, ''), ci.author_name) as author_name, c.voteup_count,
+           CASE WHEN c.pk IS NULL THEN NULL ELSE MAX(COALESCE(c.comment_count, 0), COALESCE(c.archived_comment_count, 0)) END AS comment_count,
+           c.favorite_count, c.visit_count
     FROM collection_items ci
     LEFT JOIN contents c ON ci.content_pk = c.pk
     WHERE ci.collection_id = ?
     ORDER BY ci.is_removed ASC, ci.last_seen_at DESC
+    LIMIT ${limit} OFFSET ${offset}
   `).all(collectionId);
 
   const snapshots = await db.prepare(`

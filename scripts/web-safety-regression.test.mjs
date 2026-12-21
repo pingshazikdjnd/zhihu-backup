@@ -951,6 +951,8 @@ test("全链路前端回归：收藏夹编码/排序闭包、内容搜索分页�
   assert.doesNotMatch(authSrc, /setCfg\(res\.syncConfig\)/);
   assert.match(authSrc, /const tokenRef = useRef\(token\)/);
   assert.match(authSrc, /tokenRef\.current\.trim\(\) === reqToken/);
+  assert.match(authSrc, /nextPwd\.length < 8/);
+  assert.match(authSrc, /新密码长度至少 8 位/);
 
   // 8) Layout、CSS 导航与移动端、Dashboard 空状态、Store TTL
   assert.match(layoutSrc, /aria-expanded=\{syncInfoOpen\}/);
