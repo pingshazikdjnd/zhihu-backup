@@ -10909,8 +10909,20 @@ test("[AUDIT-R1-5][P1-3] kickImageDrain 不共享跨请求挂起 Promise，且�
     // 让旧 p1 结束并进入 finally：不得清掉 p3 持有的租约
     releaseFirstFetch();
     await p1;
-    const p4WhileP3Active = await runWithDb(d1, () => imageTasksModule.kickImageDrain(bucket, 4));
+    let p4PrepareCount = 0;
+    const origPrepare = d1.prepare;
+    d1.prepare = (...args) => {
+      p4PrepareCount += 1;
+      return origPrepare(...args);
+    };
+    let p4WhileP3Active;
+    try {
+      p4WhileP3Active = await runWithDb(d1, () => imageTasksModule.kickImageDrain(bucket, 4));
+    } finally {
+      d1.prepare = origPrepare;
+    }
     assert.deepEqual(p4WhileP3Active, { claimed: 0, done: 0, failed: 0, retry: 0 }, "旧 drain 晚结算不得清掉当前活跃 drain 的租约");
+    assert.equal(p4PrepareCount, 0, "活跃租约必须短路拦截，不得执行任何 D1 查询");
 
     releaseSecondFetch();
     const r3 = await p3;
@@ -11409,6 +11421,54 @@ test("[AUDIT-R1-PR9-3] /ingest/comments-by-root 同时清理请求 origin 与 AL
     assert.ok(deletedUrls.includes("https://api-worker.example/v2/childcomments%2Fr-edge-1.json"));
     assert.ok(deletedUrls.includes("https://pages-app.example/v2/childcomments%2Fr-edge-1.json"));
     assert.ok(deletedUrls.includes("https://custom.example/v2/childcomments%2Fr-edge-1.json"));
+
+    // 2) 零回复归档分支：已有根评论 + 旧 R2 线程，提交 childCount=0, children=[], isChildrenComplete=true
+    deletedUrls.length = 0;
+    sqlite.prepare(`
+      INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+      VALUES ('r-edge-zero', ?, NULL, 'A', 'root zero', 1, 'h-zero', ?, ?, 0, 1)
+    `).run(CONTENT_PK, NOW_ISO, NOW_ISO);
+    r2Store.set(
+      "childcomments/r-edge-zero.json",
+      JSON.stringify({
+        children: [{ id: "ch-old-zero", parent_id: "r-edge-zero", author_name: "u", content: "deleted on zhihu", likes: 3 }],
+        complete: true,
+        updatedAt: NOW_ISO
+      })
+    );
+    const resZero = await workerApp.fetch(
+      new Request("https://api-worker.example/ingest/comments-by-root", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sec-edge" },
+        body: JSON.stringify({
+          contentPk: CONTENT_PK,
+          roots: [
+            {
+              id: "r-edge-zero",
+              author: "A",
+              content: "root zero",
+              likes: 1,
+              childCount: 0,
+              children: [],
+              isChildrenComplete: true
+            }
+          ]
+        })
+      }),
+      {
+        DB: d1,
+        BUCKET: bucket,
+        API_SECRET: "sec-edge",
+        ALLOWED_ORIGIN: "https://pages-app.example, https://custom.example"
+      }
+    );
+    assert.equal(resZero.status, 200);
+    assert.ok(deletedUrls.includes("https://pages-app.example/v2/childcomments%2Fr-edge-zero.json"), "零回复归档分支必须清理 ALLOWED_ORIGIN[0]");
+    assert.ok(deletedUrls.includes("https://custom.example/v2/childcomments%2Fr-edge-zero.json"), "零回复归档分支必须清理 ALLOWED_ORIGIN[1]");
+    assert.ok(deletedUrls.includes("https://api-worker.example/v2/childcomments%2Fr-edge-zero.json"), "零回复归档分支必须清理请求 origin");
+    const archivedZero = JSON.parse(r2Store.get("childcomments/r-edge-zero.json"));
+    assert.equal(archivedZero.children.length, 1);
+    assert.equal(archivedZero.children[0].isDeleted, true);
   } finally {
     if (originalCaches === undefined) delete globalThis.caches;
     else globalThis.caches = originalCaches;
@@ -11612,4 +11672,509 @@ test("[AUDIT-R1-PR9-6] IngestCommentSchema.parentId 空白归一为 null；SSRF 
   ]) {
     assert.notEqual(ssrf.validateOutboundUrl(blocked, { allowLocalLoopback: false }), null, `必须拦截 ${blocked}`);
   }
+});
+
+test("[AUDIT-R1-PR9-R2-1] SQL offload content_blob_versions 保留旧版本且兼容回读旧表 content_blobs", async () => {
+  const auth = workerModules.auth;
+  auth.resetRemoteSchemaCache();
+  const remoteDb = new Database(":memory:");
+  const target = {
+    id: "turso-ver-1",
+    name: "Turso Versioned",
+    provider: "turso",
+    endpointUrl: "https://ver-test.turso.io",
+    authToken: "tok-ver",
+    enabled: true,
+    syncScopes: ["contents"],
+    storageRole: "offload"
+  };
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init = {}) => {
+    const body = JSON.parse(String(init.body || "{}"));
+    const results = [];
+    for (const req of body.requests || []) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const sql = req.stmt.sql;
+      const args = (req.stmt.args || []).map(a => (a.type === "null" ? null : a.type === "integer" ? Number(a.value) : a.value));
+      try {
+        if (/^\s*SELECT\b/i.test(sql)) {
+          const rows = remoteDb.prepare(sql).all(...args);
+          const cols = rows.length ? Object.keys(rows[0]).map(name => ({ name })) : [];
+          const encodedRows = rows.map(r =>
+            cols.map(c => {
+              const v = r[c.name];
+              return v === null || v === undefined ? { type: "null" } : { type: "text", value: String(v) };
+            })
+          );
+          results.push({ type: "ok", response: { type: "execute", result: { cols, rows: encodedRows } } });
+        } else {
+          remoteDb.prepare(sql).run(...args);
+          results.push({ type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } });
+        }
+      } catch (err) {
+        results.push({ type: "error", error: { message: err.message } });
+      }
+    }
+    return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+
+  try {
+    await auth.ensureRemoteCommentSchema(target);
+    // 1) 写入 H1 后再写入 H2（模拟 H2 写入后 D1 upsertContent 失败）：H1 必须完整可读
+    await auth.putOffloadedContentHtml(target, "answer:v1", "H1", "<p>version 1</p>");
+    await auth.putOffloadedContentHtml(target, "answer:v1", "H2", "<p>version 2</p>");
+    assert.equal(await auth.hasOffloadedContentHtml(target, "answer:v1", "H1"), true);
+    assert.equal(await auth.hasOffloadedContentHtml(target, "answer:v1", "H2"), true);
+    assert.equal(await auth.readOffloadedContentHtml(target, "answer:v1", "H1"), "<p>version 1</p>");
+    assert.equal(await auth.readOffloadedContentHtml(target, "answer:v1", "H2"), "<p>version 2</p>");
+
+    // 2) 兼容回读仅存在于旧表 content_blobs 的历史数据（带 hash 与不带 hash）
+    remoteDb.prepare(
+      `INSERT INTO content_blobs (pk, content_hash, content_html, updated_at) VALUES (?, ?, ?, ?)`
+    ).run("answer:legacy", "H_OLD", "<p>legacy html</p>", NOW_ISO);
+    assert.equal(await auth.hasOffloadedContentHtml(target, "answer:legacy", "H_OLD"), true);
+    assert.equal(await auth.readOffloadedContentHtml(target, "answer:legacy", "H_OLD"), "<p>legacy html</p>");
+    assert.equal(await auth.readOffloadedContentHtml(target, "answer:legacy"), "<p>legacy html</p>");
+  } finally {
+    globalThis.fetch = originalFetch;
+    remoteDb.close();
+  }
+});
+
+test("[AUDIT-R1-PR9-R2-2] 公网纯 HTTP 外部目标在保存、测试、转发三处统一拒绝", async () => {
+  const indexMod = await loadWorkerWithRealHono(path.join(workerSrc, "index.ts"));
+  const workerApp = indexMod.default;
+  const sharedIndexUrl = await moduleUrlFor(sharedIndexPath);
+  const ingest = await loadTs(
+    path.join(workerSrc, "routes", "ingest.ts"),
+    new Map([["hono", honoMockUrl], ["shared", sharedIndexUrl]])
+  );
+  const auth = workerModules.auth;
+  const { d1 } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const env = { DB: d1, BUCKET: bucket, API_SECRET: "sec-http" };
+
+  // 1) POST /api/auth/external-targets 拒绝公网 http://
+  const saveRes = await workerApp.fetch(
+    new Request("https://worker.example/api/auth/external-targets", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer sec-http" },
+      body: JSON.stringify({
+        name: "Plain HTTP Webhook",
+        provider: "webhook",
+        endpointUrl: "http://mirror.public.example/hook",
+        authToken: "secret-tok"
+      })
+    }),
+    env
+  );
+  assert.equal(saveRes.status, 400);
+
+  // 2) POST /api/auth/external-targets/test 拒绝公网 http://
+  const testRes = await workerApp.fetch(
+    new Request("https://worker.example/api/auth/external-targets/test", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer sec-http" },
+      body: JSON.stringify({
+        name: "Plain HTTP Webhook",
+        provider: "webhook",
+        endpointUrl: "http://mirror.public.example/hook",
+        authToken: "secret-tok"
+      })
+    }),
+    env
+  );
+  assert.equal(testRes.status, 400);
+
+  // 3) forwardToExternalTargets 同样拦截存量公网 http:// 目标，0 次出站 fetch
+  auth.invalidateExternalTargetsCache();
+  await bucket.put(
+    "meta/external_storage_targets.json",
+    JSON.stringify([
+      {
+        id: "legacy-http",
+        name: "Legacy Plain HTTP",
+        provider: "webhook",
+        endpointUrl: "http://mirror.public.example",
+        authToken: "secret-tok",
+        enabled: true,
+        syncScopes: ["contents"],
+        storageRole: "mirror"
+      }
+    ])
+  );
+  let outboundCalls = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    outboundCalls += 1;
+    return new Response("ok", { status: 200 });
+  };
+  try {
+    await runWithDb(d1, () =>
+      ingest.forwardToExternalTargets(
+        { env, req: { url: "https://worker.example/ingest/content" } },
+        "contents",
+        "/content",
+        { hello: 1 },
+        "answer:1"
+      )
+    );
+    assert.equal(outboundCalls, 0, "公网纯 HTTP 外部目标在转发阶段必须拦截");
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
+
+test("[AUDIT-R1-PR9-R2-3] 已有 pending/超时 processing 图片任务时重同步触发 drain，全部 done 时不触发", async () => {
+  const indexMod = await loadWorkerWithRealHono(path.join(workerSrc, "index.ts"));
+  const workerApp = indexMod.default;
+  const { sqlite, d1 } = createMemoryDb();
+  const baseBucket = makeE2eR2();
+  const bucket = { ...baseBucket, async head(key) { return baseBucket.store.has(key) ? { size: 1 } : null; } };
+  const env = { DB: d1, BUCKET: bucket, API_SECRET: "sec-img" };
+  imageTasksModule.resetImageDrainState();
+
+  const imgUrl = "https://picx.zhimg.com/v2-pending-redrain.jpg";
+  const bodyPayload = {
+    sourceType: "answer",
+    sourceId: "img-redrain-1",
+    title: "Image Redrain",
+    contentHtml: `<p><img src="${imgUrl}" /></p>`,
+    contentMd: "img",
+    sourceUrl: "https://www.zhihu.com/question/1/answer/img-redrain-1",
+    authorName: "A",
+    voteupCount: 1,
+    commentCount: 0,
+    favoriteCount: 0,
+    visitCount: 0
+  };
+
+  // 先直接入库内容与一条 pending 图片任务（模拟上次 drain 未完成或被中断）
+  const firstWaitUntil = [];
+  const originalFetch = globalThis.fetch;
+  let imgFetchCount = 0;
+  globalThis.fetch = async () => {
+    imgFetchCount += 1;
+    // 第一次下载失败，任务回到 pending
+    return new Response("err", { status: 500 });
+  };
+  try {
+    const res1 = await workerApp.fetch(
+      new Request("https://worker.example/ingest/content", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sec-img" },
+        body: JSON.stringify(bodyPayload)
+      }),
+      env,
+      { waitUntil: p => firstWaitUntil.push(p) }
+    );
+    assert.equal(res1.status, 200);
+    await Promise.allSettled(firstWaitUntil);
+    assert.ok(firstWaitUntil.length >= 1, "首次新图入队应触发 drain");
+    assert.ok(imgFetchCount >= 1, "首次新图入队应发起图片下载");
+    assert.equal(
+      sqlite.prepare(`SELECT status FROM image_tasks WHERE content_pk = 'answer:img-redrain-1'`).get().status,
+      "pending"
+    );
+
+    // 第二次重同步同一内容：enqueued=0 但存在 pending 任务 -> 必须再次触发 drain 并下载成功
+    const secondWaitUntil = [];
+    globalThis.fetch = async () => {
+      imgFetchCount += 1;
+      return new Response(new Uint8Array([1, 2, 3, 4]), {
+        status: 200,
+        headers: { "content-type": "image/jpeg", "content-length": "4" }
+      });
+    };
+    const res2 = await workerApp.fetch(
+      new Request("https://worker.example/ingest/content", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sec-img" },
+        body: JSON.stringify(bodyPayload)
+      }),
+      env,
+      { waitUntil: p => secondWaitUntil.push(p) }
+    );
+    assert.equal(res2.status, 200);
+    await Promise.allSettled(secondWaitUntil);
+    assert.equal(secondWaitUntil.length, 1, "存在未完成 pending 图片任务时重同步必须触发 drain");
+    assert.equal(
+      sqlite.prepare(`SELECT status FROM image_tasks WHERE content_pk = 'answer:img-redrain-1'`).get().status,
+      "done"
+    );
+
+    // 第三次重同步：全部 done -> 不再触发 drain
+    const thirdWaitUntil = [];
+    const fetchBeforeThird = imgFetchCount;
+    const res3 = await workerApp.fetch(
+      new Request("https://worker.example/ingest/content", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sec-img" },
+        body: JSON.stringify(bodyPayload)
+      }),
+      env,
+      { waitUntil: p => thirdWaitUntil.push(p) }
+    );
+    assert.equal(res3.status, 200);
+    await Promise.allSettled(thirdWaitUntil);
+    assert.equal(thirdWaitUntil.length, 0, "全部图片已 done 时不得触发无意义 drain");
+    assert.equal(imgFetchCount, fetchBeforeThird);
+  } finally {
+    globalThis.fetch = originalFetch;
+    imageTasksModule.resetImageDrainState();
+  }
+});
+
+test("[AUDIT-R1-PR9-R2-4] counterChanges/profileChanges 返回 metadataUpdated=true 并触发镜像，完全未变仍跳过镜像", async () => {
+  const indexMod = await loadWorkerWithRealHono(path.join(workerSrc, "index.ts"));
+  const workerApp = indexMod.default;
+  const auth = workerModules.auth;
+  const { d1 } = createMemoryDb();
+  const baseBucket = makeE2eR2();
+  const bucket = { ...baseBucket, async head(key) { return baseBucket.store.has(key) ? { size: 1 } : null; } };
+  const env = { DB: d1, BUCKET: bucket, API_SECRET: "sec-meta" };
+  const saveTargetRes = await workerApp.fetch(
+    new Request("https://worker.example/api/auth/external-targets", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer sec-meta" },
+      body: JSON.stringify({
+        name: "Meta Mirror",
+        provider: "webhook",
+        endpointUrl: "https://mirror.example.com",
+        authToken: "tok-meta",
+        enabled: true,
+        syncScopes: ["contents"],
+        storageRole: "mirror"
+      })
+    }),
+    env
+  );
+  assert.equal(saveTargetRes.status, 200);
+
+  let forwardCalls = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url).startsWith("https://mirror.example.com")) forwardCalls += 1;
+    return new Response("ok", { status: 200 });
+  };
+
+  const postContent = async patch => {
+    const waitList = [];
+    const res = await workerApp.fetch(
+      new Request("https://worker.example/ingest/content", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sec-meta" },
+        body: JSON.stringify({
+          sourceType: "answer",
+          sourceId: "meta-1",
+          title: "Meta Title",
+          contentHtml: "<p>same body</p>",
+          contentMd: "same body",
+          sourceUrl: "https://www.zhihu.com/question/1/answer/meta-1",
+          author: { name: "Alice", headline: "Bio 1" },
+          voteupCount: 10,
+          commentCount: 2,
+          favoriteCount: 1,
+          visitCount: 5,
+          ...patch
+        })
+      }),
+      env,
+      { waitUntil: p => waitList.push(p) }
+    );
+    await Promise.allSettled(waitList);
+    return res.json();
+  };
+
+  try {
+    // 1) 首次创建 -> 触发镜像
+    const r1 = await postContent({});
+    assert.equal(r1.created, true);
+    assert.equal(forwardCalls, 1);
+
+    // 2) 完全未变重同步 -> changed=false, metadataUpdated=false, 跳过镜像
+    const r2 = await postContent({});
+    assert.equal(r2.changed, false);
+    assert.equal(r2.metadataUpdated, false);
+    assert.equal(forwardCalls, 1);
+
+    // 3) 仅 profileChanges -> changed=false, metadataUpdated=true, 触发镜像
+    const r3 = await postContent({ author: { name: "Alice", headline: "Bio 2" } });
+    assert.equal(r3.changed, false);
+    assert.equal(r3.metadataUpdated, true);
+    assert.equal(forwardCalls, 2);
+
+    // 4) 仅 counterChanges -> changed=false, metadataUpdated=true, 触发镜像
+    const r4 = await postContent({ author: { name: "Alice", headline: "Bio 2" }, voteupCount: 99 });
+    assert.equal(r4.changed, false);
+    assert.equal(r4.metadataUpdated, true);
+    assert.equal(forwardCalls, 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
+
+test("[AUDIT-R1-PR9-R2-5] releaseSyncLock 原子 batch 失败保留锁且重试成功；acquireSyncLock 接管过期锁时原子关闭旧 sync_runs", async () => {
+  const syncMod = await loadTs(
+    path.join(workerSrc, "routes", "sync.ts"),
+    new Map([["hono", honoMockUrl]])
+  );
+  const { sqlite, d1 } = createMemoryDb();
+
+  // 1) releaseSyncLock 原子 batch 失败时锁必须保留，重试后一并关闭 sync_runs 并删锁
+  const run1Id = Number(
+    sqlite.prepare(
+      `INSERT INTO sync_runs (job_type, status, message, started_at, finished_at) VALUES ('manual', 'running', 'running', ?, NULL)`
+    ).run(NOW_ISO).lastInsertRowid
+  );
+  const futureIso = new Date(Date.now() + 600_000).toISOString();
+  sqlite.prepare(`INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('sync_lock', ?, ?)`).run(
+    JSON.stringify({ ownerId: "owner-batch-1", source: "manual", acquiredAt: NOW_ISO, expiresAt: futureIso, syncRunId: run1Id }),
+    NOW_ISO
+  );
+
+  const failingBatchD1 = {
+    prepare: d1.prepare,
+    async batch() {
+      throw new Error("simulated batch failure");
+    }
+  };
+  const failedRelease = await runWithDb(failingBatchD1, () =>
+    syncMod.releaseSyncLock("owner-batch-1", { status: "success", message: "done" })
+  );
+  assert.equal(failedRelease, false);
+  assert.ok(sqlite.prepare(`SELECT value FROM app_settings WHERE key = 'sync_lock'`).get(), "batch 失败不得删掉 sync_lock");
+  assert.equal(sqlite.prepare(`SELECT status FROM sync_runs WHERE id = ?`).get(run1Id).status, "running");
+
+  const okRelease = await runWithDb(d1, () =>
+    syncMod.releaseSyncLock("owner-batch-1", { status: "success", message: "done ok" })
+  );
+  assert.equal(okRelease, true);
+  assert.equal(sqlite.prepare(`SELECT value FROM app_settings WHERE key = 'sync_lock'`).get(), undefined);
+  const closedRun1 = sqlite.prepare(`SELECT status, message, finished_at FROM sync_runs WHERE id = ?`).get(run1Id);
+  assert.equal(closedRun1.status, "success");
+  assert.equal(closedRun1.message, "done ok");
+  assert.ok(closedRun1.finished_at);
+
+  // 2) acquireSyncLock 接管已过期锁时，原子将旧 running sync_runs 标为 error 并填 finished_at
+  const run2Id = Number(
+    sqlite.prepare(
+      `INSERT INTO sync_runs (job_type, status, message, started_at, finished_at) VALUES ('manual', 'running', 'apify run old', ?, NULL)`
+    ).run(NOW_ISO).lastInsertRowid
+  );
+  const pastIso = new Date(Date.now() - 60_000).toISOString();
+  sqlite.prepare(`INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('sync_lock', ?, ?)`).run(
+    JSON.stringify({ ownerId: "owner-expired", source: "manual", acquiredAt: pastIso, expiresAt: pastIso, syncRunId: run2Id }),
+    pastIso
+  );
+
+  const acquired = await runWithDb(d1, () => syncMod.acquireSyncLock("owner-new", "manual"));
+  assert.equal(acquired.ok, true);
+  assert.equal(acquired.ownerId, "owner-new");
+  const expiredRun2 = sqlite.prepare(`SELECT status, message, finished_at FROM sync_runs WHERE id = ?`).get(run2Id);
+  assert.equal(expiredRun2.status, "error");
+  assert.match(expiredRun2.message, /lease expired/);
+  assert.ok(expiredRun2.finished_at);
+});
+
+test("[AUDIT-R1-PR9-R2-6] 并发 R2 内容与 thread_hash 不匹配时不写入 immutable 版本缓存", async () => {
+  const r2Cache = await loadTs(path.join(workerSrc, "utils", "r2-cache.ts"));
+  const hashMod = await loadTs(path.join(workerSrc, "utils", "hash.ts"));
+  const { sqlite, d1 } = createMemoryDb();
+  seedContent(sqlite);
+
+  const childrenV1 = [{ id: "c1", parent_id: "r-hash-race", author_name: "A", content: "v1", likes: 1 }];
+  const childrenV2 = [{ id: "c1", parent_id: "r-hash-race", author_name: "A", content: "v2-newer", likes: 5 }];
+  const hashV1 = await hashMod.sha256(JSON.stringify({ children: childrenV1, complete: true }));
+  const hashV2 = await hashMod.sha256(JSON.stringify({ children: childrenV2, complete: true }));
+
+  sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+    VALUES ('r-hash-race', ?, NULL, 'Root', 'root', 1, 'rh', ?, ?, 0, 1)
+  `).run(CONTENT_PK, NOW_ISO, NOW_ISO);
+  sqlite.prepare(`
+    INSERT INTO comment_threads (root_id, content_pk, r2_key, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at)
+    VALUES ('r-hash-race', ?, 'childcomments/r-hash-race.json', 1, 1, ?, '', '[]', ?)
+  `).run(CONTENT_PK, hashV1, NOW_ISO);
+
+  // R2 已被并发新写入推进到 V2，但 D1 读到的 thread_hash 仍是 V1
+  let r2GetCalls = 0;
+  let r2Payload = JSON.stringify({ children: childrenV2, complete: true });
+  const bucket = {
+    async get(key) {
+      if (key !== "childcomments/r-hash-race.json") return null;
+      r2GetCalls += 1;
+      return { async text() { return r2Payload; } };
+    }
+  };
+  const edgeStore = new Map();
+  const originalCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match(url) { return edgeStore.get(String(url)); },
+      async put(url, resp) { edgeStore.set(String(url), resp.clone()); },
+      async delete(url) { return edgeStore.delete(String(url)); }
+    }
+  };
+
+  try {
+    const resMismatch = await runWithDb(d1, () =>
+      commentsModule.getChildComments(bucket, "r-hash-race", d1, { cacheOrigin: "https://app.example" })
+    );
+    assert.equal(resMismatch.length, 1);
+    assert.equal(edgeStore.size, 0, "R2 内容哈希与 thread_hash 不一致时绝不能写入 immutable 边缘缓存");
+    // 再次读取应继续回源 R2（未写入内存缓存）
+    await runWithDb(d1, () =>
+      commentsModule.getChildComments(bucket, "r-hash-race", d1, { cacheOrigin: "https://app.example" })
+    );
+    assert.equal(r2GetCalls, 2);
+
+    // 当 D1 thread_hash 追平为 hashV2 时，内容匹配，允许写入内存与边缘缓存
+    sqlite.prepare(`UPDATE comment_threads SET thread_hash = ? WHERE root_id = 'r-hash-race'`).run(hashV2);
+    await runWithDb(d1, () =>
+      commentsModule.getChildComments(bucket, "r-hash-race", d1, { cacheOrigin: "https://app.example" })
+    );
+    assert.equal(edgeStore.size, 1, "哈希匹配后应正常写入 immutable 边缘缓存");
+    assert.equal(r2GetCalls, 3);
+    // 再次读取命中内存缓存，不再访问 R2
+    await runWithDb(d1, () =>
+      commentsModule.getChildComments(bucket, "r-hash-race", d1, { cacheOrigin: "https://app.example" })
+    );
+    assert.equal(r2GetCalls, 3);
+  } finally {
+    r2Cache.evictR2MemoryCache("childcomments/r-hash-race.json");
+    if (originalCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = originalCaches;
+  }
+});
+
+test("[AUDIT-R1-PR9-R2-7] resolveEdgeCacheOrigins 优先 ALLOWED_ORIGIN[0] 防止 preview host 缓存分裂且保留 reqUrl fallback", async () => {
+  const r2Cache = await loadTs(path.join(workerSrc, "utils", "r2-cache.ts"));
+  const origins = r2Cache.resolveEdgeCacheOrigins(
+    "https://abc123.zhihu-backup.pages.dev/api/contents/a/comments",
+    "https://zhihu.example.com, https://backup.example.com"
+  );
+  assert.deepEqual(origins, [
+    "https://zhihu.example.com",
+    "https://backup.example.com",
+    "https://abc123.zhihu-backup.pages.dev"
+  ]);
+  assert.equal(
+    r2Cache.resolveEdgeCacheOrigin(
+      "https://abc123.zhihu-backup.pages.dev/api/contents/a/comments",
+      "https://zhihu.example.com, https://backup.example.com"
+    ),
+    "https://zhihu.example.com"
+  );
+  // 未配置 ALLOWED_ORIGIN 时仍回退到 reqUrl，避免退化回 .internal
+  assert.equal(
+    r2Cache.resolveEdgeCacheOrigin("https://api-worker.example/api/contents/a/comments", ""),
+    "https://api-worker.example"
+  );
 });

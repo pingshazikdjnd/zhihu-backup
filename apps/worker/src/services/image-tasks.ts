@@ -79,20 +79,23 @@ function warnTasks(message: string, err?: unknown): void {
  * 重排队用条件 UPDATE 按数据库当前 status='failed' 做 CAS，防止读取后状态被
  * 其他消费者改掉时误复活；done/pending/processing 行完全不动。
  */
-export async function enqueueImageTasks(
+export async function enqueueImageTasksDetailed(
   contentPk: string,
   tasks: PreparedImageTask[]
-): Promise<number> {
-  if (!tasks.length) return 0;
+): Promise<{ enqueued: number; hasPending: boolean }> {
+  if (!tasks.length) return { enqueued: 0, hasPending: false };
 
-  const now = new Date().toISOString();
-  const retryBefore = new Date(Date.now() - FAILED_RETRY_COOLDOWN_MS).toISOString();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const retryBefore = new Date(nowMs - FAILED_RETRY_COOLDOWN_MS).toISOString();
+  const staleBefore = new Date(nowMs - PROCESSING_STALE_MS).toISOString();
   const existing = await db.prepare(
     `SELECT object_key, status, attempts, updated_at FROM image_tasks WHERE content_pk = ?`
   ).all<{ object_key: string; status: string; attempts: number; updated_at: string }>(contentPk);
   const known = new Map(existing.map(row => [row.object_key, row]));
 
   const stmts: unknown[] = [];
+  let hasPending = false;
   for (const task of tasks) {
     const row = known.get(task.objectKey);
     if (!row) {
@@ -101,6 +104,10 @@ export async function enqueueImageTasks(
           (content_pk, image_url, object_key, status, attempts, created_at, updated_at)
         VALUES (?, ?, ?, 'pending', 0, ?, ?)
       `).raw(contentPk, task.imageUrl, task.objectKey, now, now));
+      continue;
+    }
+    if (row.status === "pending" || (row.status === "processing" && row.updated_at < staleBefore)) {
+      hasPending = true;
       continue;
     }
     // 冷却期已过的 failed 行：重置 attempts、换成本轮新签名 URL 后重新排队。
@@ -116,16 +123,23 @@ export async function enqueueImageTasks(
     }
   }
 
-  if (!stmts.length) return 0;
+  if (!stmts.length) return { enqueued: 0, hasPending };
   const batchResults = await db.batch(stmts);
-  if (!Array.isArray(batchResults)) return stmts.length;
+  if (!Array.isArray(batchResults)) return { enqueued: stmts.length, hasPending };
   let changed = 0;
   for (const r of batchResults) {
     if (Number((r as any)?.meta?.changes ?? (r as any)?.changes ?? 0) > 0) {
       changed += 1;
     }
   }
-  return changed;
+  return { enqueued: changed, hasPending };
+}
+
+export async function enqueueImageTasks(
+  contentPk: string,
+  tasks: PreparedImageTask[]
+): Promise<number> {
+  return (await enqueueImageTasksDetailed(contentPk, tasks)).enqueued;
 }
 
 /**

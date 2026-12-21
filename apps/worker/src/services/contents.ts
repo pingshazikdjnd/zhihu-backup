@@ -470,7 +470,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       pk
     );
 
-    return { pk, changed: false, created: false, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
+    return { pk, changed: false, created: false, metadataUpdated: true, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
   } else if (counterChanges.length > 0) {
     // 只更新计数字段：单条 UPDATE（4 个数字 + last_seen_at），不写版本、不发事件、
     // changed 保持 false，让爬虫的早停判定生效。
@@ -503,11 +503,11 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       pk
     );
 
-    return { pk, changed: false, created: false, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
+    return { pk, changed: false, created: false, metadataUpdated: true, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
   }
 
   // 什么都没变：不执行任何 UPDATE（无谓的 last_seen_at 写入同样是每日额度黑洞）
-  return { pk, changed: false, created: false, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
+  return { pk, changed: false, created: false, metadataUpdated: false, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
 }
 
 export async function listContents(params: { type?: string; q?: string; author?: string; sort?: string; page?: number }) {

@@ -12,7 +12,7 @@ import { upsertCollectionSnapshot } from "../services/collections.js";
 import { upsertUpvote } from "../services/upvotes.js";
 import { prepareContentImages, type PreparedImageTask } from "../services/images.js";
 import {
-  enqueueImageTasks,
+  enqueueImageTasksDetailed,
   kickImageDrain,
   processImageBatch,
   IMAGE_TASK_BATCH_DEFAULT_LIMIT,
@@ -27,19 +27,18 @@ import {
   getSyncConfig,
   getExternalTargetsRaw,
   hasOffloadedContentHtml,
-  isLocalDevRequest,
   parseCloudflareD1DatabaseId,
   resolveActiveOffloadTarget,
   ensureRemoteCommentSchema,
   putOffloadedContentHtml,
   supportsSyncOffload,
+  validateExternalTargetUrl,
   type ExternalSyncScope
 } from "./auth.js";
 import { acquireSyncLock, releaseSyncLock, renewSyncLockThrottled } from "./sync.js";
 import { requireSecret } from "../middleware/require-secret.js";
 import { db, dbContext } from "../db.js";
 import { resolveEdgeCacheOrigins } from "../utils/r2-cache.js";
-import { validateOutboundUrl } from "../utils/ssrf.js";
 import { isValidZhihuCursorUrl, normalizeFallbackZc0Cookie } from "../utils/zhihu.js";
 import type { Bindings } from "../types.js";
 
@@ -83,13 +82,12 @@ export async function forwardToExternalTargets(
     const now = new Date().toISOString();
     const payloadStr = typeof payload === "string" ? payload : JSON.stringify(payload);
 
-    const allowLocalLoopback = isLocalDevRequest(c);
     await Promise.allSettled(
       matched.map(async t => {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 10000);
         const validateDest = (url: string, label: string): boolean => {
-          const err = validateOutboundUrl(url, { allowLocalLoopback });
+          const err = validateExternalTargetUrl(c, url);
           if (err) {
             console.warn(`[mirror:${t.name}] blocked unsafe ${label} URL: ${err}`);
             return false;
@@ -441,18 +439,22 @@ ingestRoutes.post("/content", async c => {
   // 队列写失败只影响图片备份，绝不能让正文入库失败：吞掉异常并记一行日志。
   if (bucket && prepared.tasks.length) {
     let enqueued = 0;
+    let hasPending = false;
     try {
-      enqueued = await enqueueImageTasks(pk, prepared.tasks);
+      const queued = await enqueueImageTasksDetailed(pk, prepared.tasks);
+      enqueued = queued.enqueued;
+      hasPending = queued.hasPending;
     } catch (err) {
       console.warn("[ingest] enqueue image tasks failed:", err instanceof Error ? err.message : err);
     }
-    // 仅当有新增或冷却复活任务时才触发后台 drain，避免未变更重同步白跑
-    if (enqueued > 0) {
+    // 有新增/冷却复活任务，或当前正文仍存在 pending / 超时 processing 任务时触发后台 drain；
+    // 全部 done 或冷却期内 failed 时跳过，避免未变更重同步白跑。
+    if (enqueued > 0 || hasPending) {
       triggerImageDrain(c);
     }
   }
 
-  if (result.created || result.changed) {
+  if (result.created || result.changed || result.metadataUpdated) {
     triggerExternalForward(c, "contents", "/content", parsed.data, pk);
   }
 

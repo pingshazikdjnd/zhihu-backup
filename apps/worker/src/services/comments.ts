@@ -475,13 +475,25 @@ async function readStoredChildThread(
   try {
     // 写路径必须跳过进程内/边缘缓存直读 R2（强一致），避免跨 isolate 旧缓存覆盖新写入；
     // 读路径若拿到 comment_threads.thread_hash 则使用版本化不可变缓存键，解决跨机房失效问题。
+    const expectedThreadHash = options.threadHash;
     const text = options.bypassCache
       ? await bucket.get(key).then(obj => (obj ? obj.text() : null))
-      : options.threadHash
+      : expectedThreadHash
       ? await getR2TextWithEdgeCache(bucket, key, {
-          cacheVersion: options.threadHash,
+          cacheVersion: expectedThreadHash,
           immutable: true,
-          cacheOrigin: options.cacheOrigin
+          cacheOrigin: options.cacheOrigin,
+          validateForCache: async rawText => {
+            const parsed = JSON.parse(rawText) as { children?: unknown; complete?: unknown } | null;
+            if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.children)) {
+              return false;
+            }
+            const children = parsed.children.filter(
+              (c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string"
+            );
+            const actualHash = await sha256(JSON.stringify({ children, complete: parsed.complete === true }));
+            return actualHash === expectedThreadHash;
+          }
         })
       : await getR2TextWithEdgeCache(bucket, key, {
           ttlSeconds: CHILD_THREAD_CACHE_TTL_SECONDS,

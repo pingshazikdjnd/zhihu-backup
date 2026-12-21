@@ -53,12 +53,14 @@ export type R2EdgeCacheOptions = {
   cacheVersion?: string;
   /** 真实请求 origin（https://...）；传入时优先用于构造 caches.default 请求 URL */
   cacheOrigin?: string;
+  /** 回源读取 R2 后、写入缓存前的校验钩子；返回 false 或抛错时直接返回文本但不落内存/边缘缓存 */
+  validateForCache?: (text: string) => boolean | Promise<boolean>;
 };
 
 export function resolveEdgeCacheOrigins(reqUrl: string, allowedOrigin?: string): string[] {
   const candidates = [
-    reqUrl,
-    ...(allowedOrigin || "").split(",").map(s => s.trim()).filter(Boolean)
+    ...(allowedOrigin || "").split(",").map(s => s.trim()).filter(Boolean),
+    reqUrl
   ];
   const seen = new Set<string>();
   const out: string[] = [];
@@ -242,6 +244,16 @@ export async function getR2TextWithEdgeCache(
   const obj = await bucket.get(r2Key);
   if (!obj) return null;
   const text = await obj.text();
+
+  if (opts.validateForCache) {
+    let valid = false;
+    try {
+      valid = Boolean(await opts.validateForCache(text));
+    } catch {
+      valid = false;
+    }
+    if (!valid) return text;
+  }
 
   writeMemory(memKey, bucket, text, ttlSeconds);
 

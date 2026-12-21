@@ -795,12 +795,20 @@ const REMOTE_SCHEMA_STATEMENTS: string[] = [
     updated_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_ext_child_comment_blobs_content ON child_comment_blobs(content_pk);`,
-  // 正文大体积 HTML 存外部库：主 R2 的 html/* 也就不必再写
+  // 正文大体积 HTML 存外部库：主 R2 的 html/* 也就不必再写（旧表保留只读兼容）
   `CREATE TABLE IF NOT EXISTS content_blobs (
     pk TEXT PRIMARY KEY,
     content_hash TEXT NOT NULL,
     content_html TEXT NOT NULL,
     updated_at TEXT NOT NULL
+  )`,
+  // 按 (pk, content_hash) 版本化存储正文 HTML：避免新版本先写外部库后 D1 upsert 失败覆写旧版本
+  `CREATE TABLE IF NOT EXISTS content_blob_versions (
+    pk TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    content_html TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (pk, content_hash)
   )`
 ];
 
@@ -944,15 +952,29 @@ export async function hasOffloadedContentHtml(
     }).catch(() => null);
     return Boolean(res?.ok);
   }
-  const result = await executeRemoteSql(
-    target,
-    `SELECT 1 AS hit FROM content_blobs WHERE pk = ? AND content_hash = ? LIMIT 1`,
-    [pk, hash]
-  );
-  return result.rows.length > 0;
+  try {
+    const versioned = await executeRemoteSql(
+      target,
+      `SELECT 1 AS hit FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`,
+      [pk, hash]
+    );
+    if (versioned.rows.length > 0) return true;
+  } catch {
+    // 新表尚未初始化时继续回退检查旧表
+  }
+  try {
+    const legacy = await executeRemoteSql(
+      target,
+      `SELECT 1 AS hit FROM content_blobs WHERE pk = ? AND content_hash = ? LIMIT 1`,
+      [pk, hash]
+    );
+    return legacy.rows.length > 0;
+  } catch {
+    return false;
+  }
 }
 
-/** 正文 HTML 写入外部库（SQLite 兼容库的 content_blobs 或 S3 兼容对象存储） */
+/** 正文 HTML 写入外部库（SQLite 兼容库的 content_blob_versions 或 S3 兼容对象存储） */
 export async function putOffloadedContentHtml(
   target: ExternalStorageTarget,
   pk: string,
@@ -977,7 +999,7 @@ export async function putOffloadedContentHtml(
   }
   await executeRemoteSql(
     target,
-    `INSERT OR REPLACE INTO content_blobs (pk, content_hash, content_html, updated_at) VALUES (?, ?, ?, ?)`,
+    `INSERT OR REPLACE INTO content_blob_versions (pk, content_hash, content_html, updated_at) VALUES (?, ?, ?, ?)`,
     [pk, hash, html, new Date().toISOString()]
   );
 }
@@ -1006,13 +1028,52 @@ export async function readOffloadedContentHtml(
     }
     return null;
   }
-  const result = await executeRemoteSql(
-    target,
-    `SELECT content_html FROM content_blobs WHERE pk = ?`,
-    [pk]
-  );
-  const html = result.rows[0]?.content_html;
-  return typeof html === "string" && html ? html : null;
+  if (hash) {
+    try {
+      const versioned = await executeRemoteSql(
+        target,
+        `SELECT content_html FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`,
+        [pk, hash]
+      );
+      const html = versioned.rows[0]?.content_html;
+      if (typeof html === "string" && html) return html;
+    } catch {
+      // 旧库无 content_blob_versions 时安全回退旧表
+    }
+    try {
+      const legacy = await executeRemoteSql(
+        target,
+        `SELECT content_html FROM content_blobs WHERE pk = ? AND (content_hash = ? OR content_hash IS NULL OR content_hash = '') LIMIT 1`,
+        [pk, hash]
+      );
+      const html = legacy.rows[0]?.content_html;
+      return typeof html === "string" && html ? html : null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const versioned = await executeRemoteSql(
+      target,
+      `SELECT content_html FROM content_blob_versions WHERE pk = ? ORDER BY updated_at DESC LIMIT 1`,
+      [pk]
+    );
+    const html = versioned.rows[0]?.content_html;
+    if (typeof html === "string" && html) return html;
+  } catch {
+    // 旧库无 content_blob_versions 时安全回退旧表
+  }
+  try {
+    const legacy = await executeRemoteSql(
+      target,
+      `SELECT content_html FROM content_blobs WHERE pk = ? LIMIT 1`,
+      [pk]
+    );
+    const html = legacy.rows[0]?.content_html;
+    return typeof html === "string" && html ? html : null;
+  } catch {
+    return null;
+  }
 }
 
 export type CommentSyncMode = "full" | "hot" | "none";
@@ -1288,10 +1349,10 @@ export function isLocalDevRequest(c: any): boolean {
 }
 
 /** 校验外部存储目标 URL，返回错误文案；合法返回 null。 */
-function validateExternalTargetUrl(c: any, rawUrl: string): string | null {
+export function validateExternalTargetUrl(c: any, rawUrl: string): string | null {
   return validateOutboundUrl(rawUrl, {
     allowLocalLoopback: isLocalDevRequest(c),
-    allowHttpPublic: true
+    allowHttpPublic: false
   });
 }
 

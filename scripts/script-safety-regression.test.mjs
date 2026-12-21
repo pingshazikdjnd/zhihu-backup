@@ -3506,6 +3506,14 @@ test("[AUDIT-R1-PR9] releaseSyncLockBeforeExit 透传 status/message 且 worker 
   assert.equal(capturedPayloads[0].status, "error");
   assert.equal(capturedPayloads[0].message.length, 500);
 
+  // 独立测试正常完成路径：透传 status: "success" 与 message
+  ctx.syncLockReleasePromise = null;
+  await ctx.__rel({ status: "success", message: "completed 10 items" });
+  assert.equal(capturedPayloads.length, 2);
+  assert.equal(capturedPayloads[1].ownerId, "owner-status-test");
+  assert.equal(capturedPayloads[1].status, "success");
+  assert.equal(capturedPayloads[1].message, "completed 10 items");
+
   const workerPkg = JSON.parse(readScript("apps/worker/package.json"));
   assert.ok(workerPkg.scripts["clean:tmp"], "clean:tmp 辅助脚本应保留");
   assert.ok(!String(workerPkg.scripts.deploy || "").includes("clean:tmp"), "deploy 不得调用 clean:tmp 误伤并行 dev");

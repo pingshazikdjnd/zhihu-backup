@@ -83,7 +83,26 @@ export async function acquireSyncLock(
   const value = JSON.stringify({ ownerId: owner, source, acquiredAt: nowIso, expiresAt });
 
   try {
-    const res: any = await db.prepare(`
+    const closeExpiredRunStmt = db.prepare(`
+      UPDATE sync_runs
+      SET status = 'error',
+          finished_at = ?,
+          message = CASE
+            WHEN message IS NULL OR message = '' THEN 'sync lock lease expired'
+            ELSE substr(message || ' (lease expired)', 1, 500)
+          END
+      WHERE status = 'running'
+        AND id = (
+          SELECT CAST(CASE WHEN json_valid(value) THEN json_extract(value, '$.syncRunId') ELSE NULL END AS INTEGER)
+          FROM app_settings
+          WHERE key = 'sync_lock'
+            AND json_valid(value) = 1
+            AND CASE WHEN json_valid(value) THEN json_extract(value, '$.expiresAt') ELSE '' END < ?
+            AND CASE WHEN json_valid(value) THEN json_extract(value, '$.syncRunId') ELSE NULL END IS NOT NULL
+          LIMIT 1
+        )
+    `).raw(nowIso, nowIso);
+    const acquireLockStmt = db.prepare(`
       INSERT INTO app_settings (key, value, updated_at)
       VALUES ('sync_lock', ?, ?)
       ON CONFLICT(key) DO UPDATE SET
@@ -96,9 +115,10 @@ export async function acquireSyncLock(
          OR CASE WHEN json_valid(app_settings.value) THEN json_extract(app_settings.value, '$.expiresAt') ELSE NULL END IS NULL
          OR CASE WHEN json_valid(app_settings.value) THEN json_extract(app_settings.value, '$.expiresAt') ELSE '' END < ?
          OR CASE WHEN json_valid(app_settings.value) THEN json_extract(app_settings.value, '$.ownerId') ELSE '' END = ?
-    `).run(value, nowIso, nowIso, owner);
+    `).raw(value, nowIso, nowIso, owner);
+    const batchResults: any[] = await db.batch([closeExpiredRunStmt, acquireLockStmt]);
 
-    if (lockChanges(res) > 0) {
+    if (lockChanges(batchResults?.[1]) > 0) {
       // 抢锁/接管过期锁后清空旧续租节流缓存，防止被抢占的旧 owner 在节流窗口内绕过校验
       getRenewalCache().clear();
       return { ok: true, ownerId: owner };
@@ -191,20 +211,41 @@ export async function releaseSyncLock(
 ): Promise<boolean> {
   if (!ownerId) return false;
   getRenewalCache().delete(ownerId);
-  let syncRunId: number | null = null;
-  try {
-    const row = await db.prepare(`SELECT value FROM app_settings WHERE key = 'sync_lock'`).get<{ value: string }>();
-    const holder = parseLockHolder(row?.value);
-    if (holder && typeof holder === "object" && holder.ownerId === ownerId && holder.syncRunId != null) {
-      const parsedRunId = Number(holder.syncRunId);
-      if (Number.isFinite(parsedRunId) && parsedRunId > 0) syncRunId = Math.trunc(parsedRunId);
-    }
-  } catch {
-    // 读取锁附带的 syncRunId 失败不得影响后续删锁
-  }
+  const finalStatus = opts?.status === "error" ? "error" : "success";
+  const finishedAt = new Date().toISOString();
 
   try {
-    const res: any = await db.prepare(`
+    const updateRunStmt = opts?.message
+      ? db.prepare(`
+          UPDATE sync_runs
+          SET status = ?, message = ?, finished_at = ?
+          WHERE status = 'running'
+            AND id = (
+              SELECT CAST(CASE WHEN json_valid(value) THEN json_extract(value, '$.syncRunId') ELSE NULL END AS INTEGER)
+              FROM app_settings
+              WHERE key = 'sync_lock'
+                AND json_valid(value) = 1
+                AND CASE WHEN json_valid(value) THEN json_extract(value, '$.ownerId') ELSE '' END = ?
+                AND CASE WHEN json_valid(value) THEN json_extract(value, '$.syncRunId') ELSE NULL END IS NOT NULL
+              LIMIT 1
+            )
+        `).raw(finalStatus, opts.message.slice(0, 500), finishedAt, ownerId)
+      : db.prepare(`
+          UPDATE sync_runs
+          SET status = ?, finished_at = ?
+          WHERE status = 'running'
+            AND id = (
+              SELECT CAST(CASE WHEN json_valid(value) THEN json_extract(value, '$.syncRunId') ELSE NULL END AS INTEGER)
+              FROM app_settings
+              WHERE key = 'sync_lock'
+                AND json_valid(value) = 1
+                AND CASE WHEN json_valid(value) THEN json_extract(value, '$.ownerId') ELSE '' END = ?
+                AND CASE WHEN json_valid(value) THEN json_extract(value, '$.syncRunId') ELSE NULL END IS NOT NULL
+              LIMIT 1
+            )
+        `).raw(finalStatus, finishedAt, ownerId);
+
+    const deleteLockStmt = db.prepare(`
       -- 旧版裸字符串（json_valid = 0）没有 ownerId 可比对，直接允许清除，
       -- 否则上行升级后这行畸形锁永远删不掉。合法 JSON 锁仍严格匹配 ownerId。
       DELETE FROM app_settings
@@ -213,26 +254,10 @@ export async function releaseSyncLock(
           json_valid(value) = 0
           OR CASE WHEN json_valid(value) THEN json_extract(value, '$.ownerId') ELSE '' END = ?
         )
-    `).run(ownerId);
-    const released = lockChanges(res) > 0;
-    if (released && syncRunId !== null) {
-      const finalStatus = opts?.status === "error" ? "error" : "success";
-      const finishedAt = new Date().toISOString();
-      try {
-        if (opts?.message) {
-          await db.prepare(`
-            UPDATE sync_runs SET status = ?, message = ?, finished_at = ? WHERE id = ? AND status = 'running'
-          `).run(finalStatus, opts.message.slice(0, 500), finishedAt, syncRunId);
-        } else {
-          await db.prepare(`
-            UPDATE sync_runs SET status = ?, finished_at = ? WHERE id = ? AND status = 'running'
-          `).run(finalStatus, finishedAt, syncRunId);
-        }
-      } catch (e) {
-        console.warn("failed to close sync_runs on releaseSyncLock:", e);
-      }
-    }
-    return released;
+    `).raw(ownerId);
+
+    const batchResults: any[] = await db.batch([updateRunStmt, deleteLockStmt]);
+    return lockChanges(batchResults?.[1]) > 0;
   } catch (e) {
     console.error("releaseSyncLock failed:", e);
     return false;
