@@ -256,10 +256,23 @@ async function runMain() {
         }, isProxyParent ? PROXY_SHUTDOWN_TIMEOUT_MS : CRAWLER_STOP_TIMEOUT_MS);
         childToStop.once("close", finish);
         if (!isProxyParent) {
-          try {
-            childToStop.kill("SIGTERM");
-          } catch {
-            finish(null);
+          let sent = false;
+          if (childToStop.connected && typeof childToStop.send === "function") {
+            try {
+              childToStop.send({ type: "graceful-shutdown", signal });
+              sent = true;
+            } catch { /* ignore */ }
+          }
+          if (!sent) {
+            if (process.platform === "win32") {
+              forceKilledChild = true;
+              retainCloudLockOnExit = true;
+            }
+            try {
+              childToStop.kill("SIGTERM");
+            } catch {
+              finish(null);
+            }
           }
         } else {
           // 代理父进程发 IPC 软退出消息前先检 childToStop.connected；若已断开仅非 Windows 回退 SIGTERM
@@ -333,7 +346,17 @@ async function runMain() {
             }
           );
           activeChild = child;
+          let childSettled = false;
+          child.once("error", err => {
+            if (childSettled) return;
+            childSettled = true;
+            activeChild = null;
+            console.error(`❌ 代理引导子进程启动失败: ${err?.message || err}`);
+            resolve(1);
+          });
           child.on("close", (exitCode, sig) => {
+            if (childSettled) return;
+            childSettled = true;
             activeChild = null;
             if (exitCode === CRAWLER_LOCK_RETAINED_EXIT_CODE || sig === "SIGKILL") {
               retainCloudLockOnExit = true;
@@ -508,9 +531,14 @@ async function runMain() {
       return;
     }
 
+    const safeCursorLog = upvotesCursor
+      ? String(upvotesCursor)
+          .replace(/([?&]session=)[^&\s"']+/gi, "$1[REDACTED]")
+          .replace(/\bz_c0=[^;\s"']+/gi, "z_c0=[REDACTED]")
+      : "";
     console.log(`✅ 账号: ${zhihuUsername}`);
     console.log(`✅ 模式: runType=${runType}, isFast=${isFast}`);
-    console.log(`✅ 赞同断点游标: ${upvotesCursor ? upvotesCursor : "无（日常增量/从头扫描）"}`);
+    console.log(`✅ 赞同断点游标: ${safeCursorLog ? safeCursorLog : "无（日常增量/从头扫描）"}`);
     console.log(`✅ 全量备份关注答主数: ${fullModeUsers.length} 人`);
 
     // 4. 准备 Apify 本地存储目录并写入 INPUT.json
@@ -538,7 +566,7 @@ async function runMain() {
       fs.writeFileSync(
         INPUT_JSON_PATH,
         JSON.stringify(inputPayload, null, 2),
-        "utf8"
+        { encoding: "utf8", mode: 0o600 }
       );
 
       // 5. 编译 apps/apify-crawler 确保 dist/main.js 为最新代码
@@ -547,7 +575,17 @@ async function runMain() {
         const buildCode = await new Promise(resolve => {
           const p = spawn(process.execPath, [tscBin], { cwd: CRAWLER_DIR, stdio: "inherit" });
           activeChild = p;
+          let buildSettled = false;
+          p.once("error", err => {
+            if (buildSettled) return;
+            buildSettled = true;
+            activeChild = null;
+            console.error(`❌ 启动 tsc 编译进程失败: ${err?.message || err}`);
+            resolve(1);
+          });
           p.on("close", (c, sig) => {
+            if (buildSettled) return;
+            buildSettled = true;
             activeChild = null;
             resolve(c !== null ? c : (sig ? 130 : 1));
           });
@@ -572,23 +610,34 @@ async function runMain() {
       if (signalHandled) return;
       console.log("🚀 开始本地同步（Playwright 直连知乎 + 自动写入云端 D1/R2，零 Apify 额度消耗）...\n");
       const hasHttpsProxy = Boolean(process.env.HTTPS_PROXY);
+      const crawlerEnv = {
+        ...process.env,
+        NODE_USE_ENV_PROXY: hasHttpsProxy ? "1" : (process.env.NODE_USE_ENV_PROXY || ""),
+        // 双保险：即使 Actor input schema 剥离未知字段，环境变量也能把租约持有者带到爬虫
+        ...(cloudLockAcquired ? { SYNC_OWNER_ID: syncOwnerId } : {}),
+        APIFY_LOCAL_STORAGE_DIR: STORAGE_DIR,
+        CRAWLEE_STORAGE_DIR: STORAGE_DIR
+      };
       const useEnvProxy = Boolean(hasHttpsProxy && SUPPORTS_USE_ENV_PROXY);
       const nodeArgs = useEnvProxy ? ["--use-env-proxy", "dist/main.js"] : ["dist/main.js"];
       const code = await new Promise(resolve => {
         const runProc = spawn(process.execPath, nodeArgs, {
           cwd: CRAWLER_DIR,
-          stdio: "inherit",
-          env: {
-            ...process.env,
-            NODE_USE_ENV_PROXY: hasHttpsProxy ? "1" : (process.env.NODE_USE_ENV_PROXY || ""),
-            // 双保险：即使 Actor input schema 剥离未知字段，环境变量也能把租约持有者带到爬虫
-            ...(cloudLockAcquired ? { SYNC_OWNER_ID: syncOwnerId } : {}),
-            APIFY_LOCAL_STORAGE_DIR: STORAGE_DIR,
-            CRAWLEE_STORAGE_DIR: STORAGE_DIR
-          }
+          stdio: ["inherit", "inherit", "inherit", "ipc"],
+          env: crawlerEnv
         });
         activeChild = runProc;
+        let runSettled = false;
+        runProc.once("error", err => {
+          if (runSettled) return;
+          runSettled = true;
+          activeChild = null;
+          console.error(`❌ 启动爬虫进程失败: ${err?.message || err}`);
+          resolve(1);
+        });
         runProc.on("close", (c, sig) => {
+          if (runSettled) return;
+          runSettled = true;
           activeChild = null;
           if (c === CRAWLER_LOCK_RETAINED_EXIT_CODE || sig === "SIGKILL") {
             retainCloudLockOnExit = true;

@@ -186,6 +186,8 @@ function computePauseMs(retryAfterMs: number | null, random: () => number): numb
 function safeText(value: unknown): string {
     return String(value ?? "")
         .replace(/([?&]session=)[^&\s"']+/gi, "$1[REDACTED]")
+        .replace(/\bz_c0=[^;\s"']+/gi, "z_c0=[REDACTED]")
+        .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
         .replace(/[\r\n\t]+/g, " ")
         .slice(0, 180);
 }

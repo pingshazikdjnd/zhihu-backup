@@ -1273,11 +1273,11 @@ test("[P0-2][P1-8][P2-3][P2-4][P2-7] crawler/main.ts 与补抓脚本安全回归
   const crawlerSrc = readScript("apps/apify-crawler/src/main.ts").replace(/\r\n/g, "\n");
   const gapRepairSrc = readScript("scripts/repair-upvotes-and-gaps.mjs");
 
-  // P0-2：runScraperBody 与 syncHotCommentsForContent 子评论遇「已关闭评论」只置 chClosed=true，绝不置 chIsEnd=true
+  // P0-2 / 4A P0-2：runScraperBody 与 syncHotCommentsForContent 子评论遇闭评/报错绝不置 chIsEnd=true，且严格仅凭 !chClosed && !childFailed && chIsEnd 判定 childrenComplete
   assert.equal(
-    (crawlerSrc.match(/childrenComplete = !chClosed && \(chIsEnd \|\| children\.length >= childCount\);/g) || []).length,
+    (crawlerSrc.match(/childrenComplete = !chClosed && !childFailed && chIsEnd;/g) || []).length,
     2,
-    "runScraperBody 与 syncHotCommentsForContent 必须统一使用 !chClosed 门控 childrenComplete"
+    "runScraperBody 与 syncHotCommentsForContent 必须统一使用 !chClosed && !childFailed && chIsEnd 门控 childrenComplete"
   );
   assert.ok(
     !/if\s*\(\/已关闭评论\/\.test\(errMsg\)\)\s*\{\s*console\.log\([^\n]*子评论[^\n]*\);\s*chIsEnd = true;/m.test(crawlerSrc),
@@ -1599,6 +1599,7 @@ test("[P0-1][P1-4] crawler score 回退不触发全量删对账，畸形响应�
   }).outputText;
 
   const fnCode = [
+    extractFunction(crawlerJs, "resolveZhihuApiUrl"),
     extractFunction(crawlerJs, "explicitCommentCount"),
     extractFunction(crawlerJs, "pickCommentImageUrl"),
     extractFunction(crawlerJs, "normalizeCommentImage"),
@@ -1885,6 +1886,7 @@ if (process.env.__LOCAL_SYNC_PROXY_BOOTSTRAPPED && process.env.__TEST_CHILD_SIGN
     path.join(distDir, "main.js"),
     `import fs from "node:fs";
      if (process.env.__TEST_CRAWLER_READY_FILE) fs.writeFileSync(process.env.__TEST_CRAWLER_READY_FILE, String(process.pid));
+     process.on("message", m => { if (m && m.type === "graceful-shutdown") process.exit(0); });
      setInterval(() => {}, 1000);`,
     "utf8"
   );
@@ -2237,6 +2239,7 @@ test("[M2][M3] crawler hot 模式不传 partial:false、score 回退保留在 co
   }).outputText;
 
   const fnCode = [
+    extractFunction(crawlerJs, "resolveZhihuApiUrl"),
     extractFunction(crawlerJs, "explicitCommentCount"),
     extractFunction(crawlerJs, "pickCommentImageUrl"),
     extractFunction(crawlerJs, "normalizeCommentImage"),
@@ -2326,7 +2329,9 @@ test("[M2][M3] crawler hot 模式不传 partial:false、score 回退保留在 co
   assert.equal(postRootCalls.length, 1);
   assert.equal(postRootCalls[0].opts.partial, true, "hot 模式绝不允许提交 partial: false");
 
-  // 2) M2: full 模式 score 回退抓满 200 根后，两条链路都必须把 contentPk 保留在 commentSyncIncomplete
+  // 2) M2: full 模式 score 回退抓满 200 根后：
+  //    - runScraperBody 仍保留在 commentSyncIncomplete；
+  //    - syncHotCommentsForContent 在完整翻到 is_end 无失败时保持 partial: true 不做删除对账，但不再置 failed 引发补采死循环
   sandbox.cfg.commentsMyAnswers = "full";
   postRootCalls = [];
   incompleteSet = new Set();
@@ -2354,10 +2359,12 @@ test("[M2][M3] crawler hot 模式不传 partial:false、score 回退保留在 co
   await ctx.__run({});
   assert.equal(incompleteSet.has("answer:ans-score-200"), true, "runScraperBody score 回退必须保留在 commentSyncIncomplete");
 
+  postRootCalls = [];
   incompleteSet = new Set();
   const hotScoreOutcome = await ctx.__syncHot({}, "article", "art-score-200", "full");
-  assert.equal(hotScoreOutcome, "failed");
-  assert.equal(incompleteSet.has("article:art-score-200"), true, "syncHotCommentsForContent score 回退必须保留在 commentSyncIncomplete");
+  assert.equal(hotScoreOutcome, "ok", "syncHotCommentsForContent score 回退且翻到 is_end 无失败时不再返回 failed 触发补采死循环");
+  assert.equal(postRootCalls.every(c => c.opts?.partial === true && c.opts?.allRootIds === undefined), true, "score 回退仍必须全程 partial: true 且不做删除对账");
+  assert.equal(incompleteSet.has("article:art-score-200"), false, "完整 score 回退无失败时不登记 commentSyncIncomplete");
 
   // 3) M3: syncHotCommentsForContent full 模式首页空页二次确认（非 0 预期或未知预期时）
   postRootCalls = [];
@@ -2536,6 +2543,7 @@ test("[PR2-2][PR2-5] fetchStoredCommentState 带 live_only=1；缺失 comment_co
 
   // 2) VM 行为验证：explicitCommentCount、fetchStoredCommentState(?live_only=1) 与 syncHotCommentsForContent(undefined) 二次确认
   const fnCode = [
+    extractFunction(crawlerJs, "resolveZhihuApiUrl"),
     extractFunction(crawlerJs, "explicitCommentCount"),
     extractFunction(crawlerJs, "isStoredRootCommentRow"),
     extractFunction(crawlerJs, "shouldSyncComments"),
@@ -3021,6 +3029,7 @@ test("[AUDIT-10] repair-local-images 在 retry > 0 时短暂退避并继续消�
   }).outputText;
 
   const runBodyCode = [
+    extractFunction(crawlerJs, "resolveZhihuApiUrl"),
     extractFunction(crawlerJs, "explicitCommentCount"),
     extractFunction(crawlerJs, "pickCommentImageUrl"),
     extractFunction(crawlerJs, "normalizeCommentImage"),
@@ -3517,4 +3526,711 @@ test("[AUDIT-R1-PR9] releaseSyncLockBeforeExit 透传 status/message 且 worker 
   const workerPkg = JSON.parse(readScript("apps/worker/package.json"));
   assert.ok(workerPkg.scripts["clean:tmp"], "clean:tmp 辅助脚本应保留");
   assert.ok(!String(workerPkg.scripts.deploy || "").includes("clean:tmp"), "deploy 不得调用 clean:tmp 误伤并行 dev");
+});
+
+// ---------------------------------------------------------------------------
+// Round 4 (4A Apify 爬虫 + 4B 本地主控与 Cloudflare 上云) 回归测试
+// ---------------------------------------------------------------------------
+async function compileCrawlerForTest() {
+  const crawlerSrc = readScript("apps/apify-crawler/src/main.ts").replace(/\r\n/g, "\n");
+  const { createRequire } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const crawlerRequire = createRequire(path.join(ROOT, "apps", "apify-crawler", "package.json"));
+  const tsMod = await import(pathToFileURL(crawlerRequire.resolve("typescript")).href);
+  const ts = tsMod.default ?? tsMod;
+  const crawlerJs = ts.transpileModule(crawlerSrc, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+  }).outputText;
+  return { crawlerSrc, crawlerJs };
+}
+
+test("[AUDIT-R4-1] upload-to-cloudflare 保护 R2 运行态、处理空 blob_id / null r2File / 100KB 上限 / --yes / 429 Retry-After 退避", async () => {
+  // 1) R2 运行态保留规则纯函数 & 在 --export-only 与 A2 wipe 中的使用
+  const exactSrc = /const\s+R2_PRESERVED_EXACT_KEYS\s*=\s*\[[\s\S]*?\];/.exec(uploadSrc);
+  const prefixSrc = /const\s+R2_PRESERVED_PREFIXES\s*=\s*\[[\s\S]*?\];/.exec(uploadSrc);
+  assert.ok(exactSrc && prefixSrc, "缺少 R2 运行态保留常量定义");
+  const { isPreservedRemoteR2Key } = loadPureFunctions(
+    uploadSrc,
+    ["isPreservedRemoteR2Key"],
+    `${exactSrc[0]}\n${prefixSrc[0]}`
+  );
+  assert.equal(isPreservedRemoteR2Key("meta/external_storage_targets.json"), true);
+  assert.equal(isPreservedRemoteR2Key("meta/sync_config.json"), true);
+  assert.equal(isPreservedRemoteR2Key("meta/ai-budget/2026-12-21.json"), true);
+  assert.equal(isPreservedRemoteR2Key("meta/ai-fail/foo.json"), true);
+  assert.equal(isPreservedRemoteR2Key("meta/followed_users.json"), false, "关注快照随用户库导出更新");
+  assert.equal(isPreservedRemoteR2Key("html/answer:1/abc"), false);
+
+  assert.match(uploadSrc, /const remote = remoteAll\.filter\(\(obj\) => !isPreservedRemoteR2Key\(obj\?\.key\)\);/);
+  assert.match(uploadSrc, /if \(isPreservedRemoteR2Key\(row\.key\)\) \{\s*skippedPreservedR2 \+= 1;\s*continue;\s*\}/);
+
+  // 2) 步骤 A1 带 --yes、runWrangler 设 stdio: ignore stdin、r2File 判空、空 blob_id & st.isFile() 校验
+  assert.match(uploadSrc, /runWrangler\(\["d1", "migrations", "apply", DB_NAME, "--remote", "--yes"\]/);
+  assert.match(uploadSrc, /stdio:\s*\["ignore",\s*"pipe",\s*"pipe"\]/);
+  assert.match(uploadSrc, /const r2 = r2File \? openReadonly\(r2File\.file\) : null;/);
+  assert.match(uploadSrc, /if \(!blobId\) \{\s*missingBlobs\.push/);
+  assert.match(uploadSrc, /const st = fs\.statSync\(blobPath\);\s*if \(!st\.isFile\(\)\)/);
+
+  // 3) 导出单行超 98KB 阻断校验（从源码提取 export-only 的 makeChunkWriter 逻辑在 VM 执行）
+  const mwStart = uploadSrc.indexOf("  function makeChunkWriter(table, cols) {");
+  const mwEnd = uploadSrc.indexOf("  try {\n    for (const table of EXPORT_TABLES)", mwStart);
+  assert.ok(mwStart >= 0 && mwEnd > mwStart);
+  const mwSrc = uploadSrc.slice(mwStart, mwEnd);
+  const tmpExportDir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-r4-chunk-"));
+  try {
+    const mwCtx = vm.createContext({
+      Buffer,
+      crypto,
+      fs,
+      path,
+      CHUNK_DIR: tmpExportDir,
+      MAX_STATEMENT_BYTES: 90 * 1024,
+      MAX_SINGLE_STATEMENT_HARD_BYTES: 98 * 1024,
+      CHUNK_BYTES: 5 * 1024 * 1024,
+      opts: { chunkRows: 2000 },
+      chunkMeta: [],
+      chunkSeq: 0,
+      exportedRows: 0,
+      exportedBytes: 0,
+      quoteIdent: id => `"${id}"`
+    });
+    vm.runInContext(`${mwSrc}\nglobalThis.__make = makeChunkWriter;`, mwCtx);
+    const writer = mwCtx.__make("contents", [{ name: "pk" }, { name: "body" }]);
+    const hugeVal = `'a', '${"x".repeat(99 * 1024)}'`;
+    assert.throws(() => writer.addRow(hugeVal), /超过 D1 100 KB 上限/);
+  } finally {
+    fs.rmSync(tmpExportDir, { recursive: true, force: true });
+  }
+
+  // 4) 429 先取消 res.body，并按 Retry-After 退避等待
+  const retryFnsSrc = [
+    "async " + extractFunction(uploadSrc, "withRetry"),
+    extractFunction(uploadSrc, "parseRetryAfterMs"),
+    extractFunction(uploadSrc, "shortErr"),
+    "async " + extractFunction(uploadSrc, "cfApi")
+  ].join("\n");
+  const sleepCalls = [];
+  let cancelCalls = 0;
+  let fetchAttempt = 0;
+  const cfCtx = vm.createContext({
+    AbortSignal,
+    CF_API_BASE: "https://api.cloudflare.com/client/v4",
+    API_TOKEN: "tok",
+    console: { warn() {}, log() {}, error() {} },
+    sleep: async ms => { sleepCalls.push(ms); },
+    fetch: async () => {
+      fetchAttempt++;
+      if (fetchAttempt === 1) {
+        return {
+          status: 429,
+          ok: false,
+          headers: new Map([["retry-after", "3"]]),
+          body: { cancel: async () => { cancelCalls++; } }
+        };
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: new Map(),
+        json: async () => ({ success: true, result: [] })
+      };
+    }
+  });
+  vm.runInContext(`${retryFnsSrc}\nglobalThis.__cfApi = cfApi;`, cfCtx);
+  const apiRes = await cfCtx.__cfApi("GET", "/accounts/acc/r2/buckets");
+  assert.equal(apiRes.success, true);
+  assert.equal(fetchAttempt, 2);
+  assert.equal(cancelCalls, 1, "429 必须先取消响应体 res.body");
+  assert.deepEqual(Array.from(sleepCalls), [3000], "withRetry 必须按 Retry-After=3 等待 3000ms");
+});
+
+test("[AUDIT-R4-2] apify-crawler schema 密文标识、日志脱敏、post() 409 熔断/失锁不释放与超时控制", async () => {
+  // 1) INPUT_SCHEMA.json 校验
+  const schema = JSON.parse(readScript("apps/apify-crawler/.actor/INPUT_SCHEMA.json"));
+  assert.equal(schema.properties.cookieString.isSecret, true, "cookieString 必须标记 isSecret: true");
+  assert.ok(schema.properties.runType.enum.includes("repair-comments"), "runType.enum 必须包含 repair-comments");
+  assert.equal(schema.properties.repairTargets.type, "array", "INPUT_SCHEMA 必须定义 repairTargets 数组属性");
+
+  // 2) sanitizeErrorForLog & safeText 脱敏
+  const { crawlerSrc, crawlerJs } = await compileCrawlerForTest();
+  const fetchSrc = readScript("apps/apify-crawler/src/zhihu-fetch.ts");
+  const fetchJs = (await (async () => {
+    const { createRequire } = await import("node:module");
+    const { pathToFileURL } = await import("node:url");
+    const crawlerRequire = createRequire(path.join(ROOT, "apps", "apify-crawler", "package.json"));
+    const tsMod = await import(pathToFileURL(crawlerRequire.resolve("typescript")).href);
+    const ts = tsMod.default ?? tsMod;
+    return ts.transpileModule(fetchSrc, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+    }).outputText;
+  })());
+  const { safeText } = loadPureFunctions(fetchJs, ["safeText"]);
+  const redactedSafeText = safeText("GET ?session=secret_sess z_c0=2|1:0|mycookie; Bearer top_secret_tok");
+  assert.ok(!redactedSafeText.includes("secret_sess"));
+  assert.ok(!redactedSafeText.includes("mycookie"));
+  assert.ok(!redactedSafeText.includes("top_secret_tok"));
+  assert.ok(redactedSafeText.includes("z_c0=[REDACTED]") && redactedSafeText.includes("Bearer [REDACTED]"));
+
+  const postBlock = [
+    extractFunction(crawlerJs, "sanitizeErrorForLog"),
+    "async " + extractFunction(crawlerJs, "releaseSyncLockBeforeExit"),
+    "async " + extractFunction(crawlerJs, "post"),
+    "async " + extractFunction(crawlerJs, "postCommentsByRoot")
+  ].join("\n");
+
+  let releaseFetches = 0;
+  let ingestFetches = 0;
+  const ctx = vm.createContext({
+    AbortController,
+    AbortSignal,
+    Promise,
+    Set,
+    Array,
+    Math,
+    Number,
+    String,
+    Error,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+    apiUrl: "https://worker.example",
+    apiSecret: "my-api-secret-xyz",
+    cookieString: "z_c0=cookie_val_abc; d_c0=other",
+    syncOwnerId: "owner-r4",
+    UNLIMITED_LOCAL_WRITES: true,
+    MAX_DAILY_ESTIMATED_WRITES: 100000,
+    stats: { saved: 0, failed: 0, consecutiveFailures: 0, circuitBroken: false, estimatedWrites: 0, r2ThreadWrites: 0 },
+    fetch: async (url) => {
+      if (String(url).endsWith("/ingest/sync-lock/release")) {
+        releaseFetches++;
+        return { ok: true, json: async () => ({ ok: true }) };
+      }
+      ingestFetches++;
+      return {
+        ok: false,
+        status: 409,
+        body: { cancel: async () => {} },
+        text: async () => JSON.stringify({ error: "sync lock lost", bearer: "Bearer leakedTok", secret: "my-api-secret-xyz", z: "z_c0=rawSecretCookie" })
+      };
+    }
+  });
+  vm.runInContext(
+    `let syncLockReleasePromise = null;
+     let abortRequested = false;
+     const ingestAbortController = new AbortController();
+     const inFlightIngestWrites = new Set();
+     let syncLockSkippedOnAbort = false;
+     ${postBlock}
+     globalThis.__sanitize = sanitizeErrorForLog;
+     globalThis.__post = post;
+     globalThis.__postRoots = postCommentsByRoot;
+     globalThis.__release = releaseSyncLockBeforeExit;
+     globalThis.__getState = () => ({ circuitBroken: stats.circuitBroken, skipped: syncLockSkippedOnAbort });`,
+    ctx
+  );
+
+  const sanitizedMsg = ctx.__sanitize("auth failed z_c0=secret_val Bearer tok999 secret=my-api-secret-xyz raw=z_c0=cookie_val_abc; d_c0=other");
+  assert.ok(!sanitizedMsg.includes("secret_val") && !sanitizedMsg.includes("tok999") && !sanitizedMsg.includes("my-api-secret-xyz") && !sanitizedMsg.includes("cookie_val_abc"));
+
+  // 3) /ingest/* 返回 409 立即熔断且 syncLockSkippedOnAbort=true；postCommentsByRoot 不再重发；退出时不调用 release
+  await assert.rejects(() => ctx.__post("/ingest/content", { pk: "answer:1" }), /sync_lock_lost/);
+  const stAfter409 = ctx.__getState();
+  assert.deepEqual({ circuitBroken: stAfter409.circuitBroken, skipped: stAfter409.skipped }, { circuitBroken: true, skipped: true });
+  const abortedRes = await ctx.__postRoots("answer:1", [{ id: "r1", children: [] }], { partial: true });
+  assert.equal(abortedRes.aborted, true);
+  assert.equal(ingestFetches, 1, "409 熔断后 postCommentsByRoot 绝不得重发");
+  await ctx.__release();
+  assert.equal(releaseFetches, 0, "409 失锁后退出绝不得误调 sync-lock/release");
+
+  // 4) fetchStoredCommentState 带超时信号 & post() 使用 AbortSignal.any
+  assert.match(crawlerSrc, /AbortSignal\.any\(\[ingestAbortController\.signal,\s*AbortSignal\.timeout\(30_000\)\]\)/);
+  assert.match(crawlerSrc, /fetchStoredCommentState[\s\S]{0,600}AbortSignal\.timeout\(20_000\)/);
+});
+
+test("[AUDIT-R4-3] 子评论不因滞后 child_comment_count=20 且 is_end=false 提前截断，中途报错不标 isChildrenComplete=true", async () => {
+  const { crawlerJs } = await compileCrawlerForTest();
+  const fnCode = [
+    extractFunction(crawlerJs, "resolveZhihuApiUrl"),
+    extractFunction(crawlerJs, "explicitCommentCount"),
+    extractFunction(crawlerJs, "pickCommentImageUrl"),
+    extractFunction(crawlerJs, "normalizeCommentImage"),
+    extractFunction(crawlerJs, "toChildComment"),
+    extractFunction(crawlerJs, "toRootCommentGroup"),
+    "async " + extractFunction(crawlerJs, "runScraperBody"),
+    "async " + extractFunction(crawlerJs.replace("export async function syncHotCommentsForContent(", "async function syncHotCommentsForContent("), "syncHotCommentsForContent")
+  ].join("\n");
+
+  const makeChildren = (prefix, count, startIdx = 0) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `${prefix}-${startIdx + i}`,
+      content: `reply ${startIdx + i}`,
+      author: { name: `C${startIdx + i}`, avatar_url: "" },
+      vote_count: 1
+    }));
+
+  let handler;
+  let capturedRoots = [];
+  const makeStats = () => ({
+    saved: 0, failed: 0, authRejected: 0, riskEmpty: 0, zhihuRejected: 0,
+    riskFailStreak: 0, riskExhausted: false, riskPaused: false, riskPauseMs: 0,
+    consecutiveFailures: 0, circuitBroken: false, estimatedWrites: 0, r2ThreadWrites: 0
+  });
+  const sandbox = {
+    URL, Set, Map, Array, Number, String, Boolean, Math, encodeURIComponent, setTimeout, clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+    MAX_COMMENT_PAGES: 200,
+    ZHIHU_USERNAME: "tester",
+    isFast: false,
+    cfg: { commentsMyAnswers: "full", commentsCollections: "full", commentsUpvotes: "full", commentsFollowing: "full" },
+    stats: makeStats(),
+    commentSyncIncomplete: new Set(),
+    jitterSleep: async () => {},
+    createStealthContext: async () => ({ addCookies: async () => {} }),
+    getCookiesArray: () => [],
+    fetchAnswerTrueStats: async () => null,
+    resolveAnswerQuestionMeta: (q, id) => ({ sourceUrl: `https://www.zhihu.com/question/1/answer/${id}`, question: q }),
+    cleanHtml: s => String(s || ""),
+    toIsoOrNull: () => "2026-01-01T00:00:00.000Z",
+    sendContent: async () => ({ created: false, changed: false, prevCommentCount: 0 }),
+    shouldSyncCommentsDeep: async () => true,
+    sanitizeErrorForLog: e => String(e?.message || e),
+    zhihuJson: async (c, url, opts) => handler(c, url, opts),
+    postCommentsByRoot: async (_pk, roots) => {
+      capturedRoots.push(...roots);
+      return { batches: 1, roots: roots.length, children: 0, aborted: false };
+    }
+  };
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(`${fnCode}\nglobalThis.__run = runScraperBody;\nglobalThis.__syncHot = syncHotCommentsForContent;`, ctx);
+
+  // 1) syncHotCommentsForContent：child_comment_count=20，第 1 页返回 20 条且 is_end=false → 必须继续翻第 2 页！
+  let childPagesHit = 0;
+  capturedRoots = [];
+  sandbox.stats = makeStats();
+  handler = async (_c, url) => {
+    if (url.includes("/root_comment")) {
+      return {
+        json: {
+          data: [{ id: "root-lag", content: "root", author: { name: "A" }, child_comment_count: 20, child_comments: makeChildren("c", 2) }],
+          paging: { is_end: true }
+        }
+      };
+    }
+    if (url.includes("child_comments")) {
+      childPagesHit++;
+      if (childPagesHit === 1) {
+        return {
+          json: {
+            data: makeChildren("p1", 18),
+            paging: { is_end: false, next: "https://www.zhihu.com/api/v4/comments/root-lag/child_comments?offset=20&limit=20" }
+          }
+        };
+      }
+      return {
+        json: {
+          data: makeChildren("p2", 5),
+          paging: { is_end: true }
+        }
+      };
+    }
+    throw new Error(`unexpected URL: ${url}`);
+  };
+  const okOutcome = await ctx.__syncHot({}, "answer", "ans-lag", "full");
+  assert.equal(okOutcome, "ok");
+  assert.equal(childPagesHit, 2, "children.length 达到 20 但 is_end=false 时必须继续翻第 2 页");
+  assert.equal(capturedRoots[0].children.length, 25);
+  assert.equal(capturedRoots[0].isChildrenComplete, true);
+
+  // 2) 第 2 页子评论报错 → isChildrenComplete 必须为 false（绝不把未抓完楼中楼误标删除）
+  childPagesHit = 0;
+  capturedRoots = [];
+  sandbox.stats = makeStats();
+  handler = async (_c, url) => {
+    if (url.includes("/root_comment")) {
+      return {
+        json: {
+          data: [{ id: "root-fail", content: "root", author: { name: "A" }, child_comment_count: 20, child_comments: makeChildren("c", 2) }],
+          paging: { is_end: true }
+        }
+      };
+    }
+    childPagesHit++;
+    if (childPagesHit === 1) {
+      return {
+        json: {
+          data: makeChildren("p1", 18),
+          paging: { is_end: false, next: "https://www.zhihu.com/api/v4/comments/root-fail/child_comments?offset=20&limit=20" }
+        }
+      };
+    }
+    throw new Error("simulated child page 2 failure");
+  };
+  const failOutcome = await ctx.__syncHot({}, "answer", "ans-lag-fail", "full");
+  assert.equal(failOutcome, "failed");
+  assert.equal(capturedRoots[0].isChildrenComplete, false, "第 2 页报错时 isChildrenComplete 绝不得为 true");
+});
+
+test("[AUDIT-R4-4] 收藏夹 zvideo 对账/过滤 api.zhihu.com、AI 配额耗尽/溢出走 fallbackByRisk、hot 只打 1 页、非 zhihu.com 游标拒收", async () => {
+  const { crawlerSrc, crawlerJs } = await compileCrawlerForTest();
+
+  // 1) cfg.commentsCollections 默认为 full；UNLIMITED_LOCAL_WRITES 仅在 !isFast 跳过；关注文章补 pageFailed；cleanHtml 忽略大小写与单双引号
+  assert.match(crawlerSrc, /commentsCollections:\s*syncConfig\?\.commentsCollections\s*\|\|\s*"full"/);
+  assert.match(crawlerSrc, /if\s*\(UNLIMITED_LOCAL_WRITES\s*&&\s*!isFast\s*&&\s*isHistoryDone\)/);
+  assert.match(crawlerSrc, /if\s*\(pageFailed\s*\|\|\s*stats\.circuitBroken\s*\|\|\s*stats\.riskExhausted\)/);
+
+  const fnCode = [
+    extractFunction(crawlerJs, "resolveZhihuApiUrl"),
+    extractFunction(crawlerJs, "resolveAnswerQuestionMeta"),
+    extractFunction(crawlerJs, "isUpvotesTargetTruncated"),
+    extractFunction(crawlerJs, "cleanHtml"),
+    extractFunction(crawlerJs, "explicitCommentCount"),
+    extractFunction(crawlerJs, "followingRiskThreshold"),
+    extractFunction(crawlerJs, "pickCommentImageUrl"),
+    extractFunction(crawlerJs, "normalizeCommentImage"),
+    extractFunction(crawlerJs, "toChildComment"),
+    extractFunction(crawlerJs, "toRootCommentGroup"),
+    "async " + extractFunction(crawlerJs, "evaluateFollowingCandidatesWithAI"),
+    "async " + extractFunction(crawlerJs, "runScraperBody"),
+    "async " + extractFunction(crawlerJs, "runCollectionScraperBody"),
+    "async " + extractFunction(crawlerJs, "runUpvotesScraperBody")
+  ].join("\n");
+
+  let handler;
+  let postCalls = [];
+  let rootPageCalls = 0;
+  let upvotesFetchedUrls = [];
+  const makeStats = () => ({
+    saved: 0, failed: 0, authRejected: 0, riskEmpty: 0, zhihuRejected: 0,
+    riskFailStreak: 0, riskExhausted: false, riskPaused: false, riskPauseMs: 0,
+    consecutiveFailures: 0, circuitBroken: false, estimatedWrites: 0, r2ThreadWrites: 0
+  });
+  const sandbox = {
+    URL, Set, Map, Array, Number, String, Boolean, Math, JSON, encodeURIComponent, setTimeout, clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+    KNOWN_TYPES: new Set(["answer", "article", "pin"]),
+    MAX_COMMENT_PAGES: 200,
+    MAX_AI_CANDIDATES_PER_USER: 10,
+    MAX_AI_EVAL_CALLS: 3,
+    ZHIHU_USERNAME: "tester",
+    isFast: false,
+    upvotesCursor: "https://evil.example/hijack",
+    cfg: { commentsMyAnswers: "hot", commentsCollections: "none", commentsUpvotes: "none", commentsFollowing: "hot", followingSensitivity: "standard" },
+    stats: makeStats(),
+    commentSyncIncomplete: new Set(),
+    jitterSleep: async () => {},
+    createStealthContext: async () => ({ addCookies: async () => {} }),
+    getCookiesArray: () => [],
+    fetchAnswerTrueStats: async () => null,
+    fetchFullContentForUpvote: async () => null,
+    toIsoOrNull: () => "2026-01-01T00:00:00.000Z",
+    sendContent: async () => ({ pk: "answer:1", created: true, changed: true, prevCommentCount: 0 }),
+    sendCollectionSnapshot: async b => { postCalls.push({ path: "/ingest/collection-snapshot", body: b }); return { ok: true }; },
+    post: async (p, b) => { postCalls.push({ path: p, body: b }); return { ok: true, created: true }; },
+    shouldSyncCommentsDeep: async () => true,
+    sanitizeErrorForLog: e => String(e?.message || e),
+    zhihuJson: async (c, url, opts) => {
+      if (String(url).includes("/root_comment")) rootPageCalls++;
+      if (String(url).includes("moments") || String(url).includes("evil.example")) upvotesFetchedUrls.push(String(url));
+      return handler(c, url, opts);
+    },
+    postCommentsByRoot: async () => ({ batches: 1, roots: 1, children: 0, aborted: false })
+  };
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(
+    `let aiEvalCalls = 3;
+     ${fnCode}
+     globalThis.__resolveUrl = resolveZhihuApiUrl;
+     globalThis.__cleanHtml = cleanHtml;
+     globalThis.__evalAI = evaluateFollowingCandidatesWithAI;
+     globalThis.__runAnswers = runScraperBody;
+     globalThis.__runColls = runCollectionScraperBody;
+     globalThis.__runUpvotes = runUpvotesScraperBody;
+     globalThis.__setAiCalls = n => { aiEvalCalls = n; };`,
+    ctx
+  );
+
+  // 2) cleanHtml 支持单引号与大小写不敏感 IMG 标签；resolveZhihuApiUrl 仅允许 https://*.zhihu.com
+  assert.equal(ctx.__cleanHtml(`<IMG DATA-ORIGINAL='https://pic1.zhimg.com/a.jpg' src='' data-pid='123'>`), `<img DATA-ORIGINAL='https://pic1.zhimg.com/a.jpg' src="https://pic1.zhimg.com/a.jpg">`);
+  assert.equal(ctx.__resolveUrl("/api/v4/next"), "https://www.zhihu.com/api/v4/next");
+  assert.equal(ctx.__resolveUrl("http://www.zhihu.com/api/v4/next"), "");
+  assert.equal(ctx.__resolveUrl("https://evil.example/api/next"), "");
+
+  // 3) 收藏夹含 zvideo 仍发 incremental: false，且 api.zhihu.com item.url 回退网页 URL
+  postCalls = [];
+  sandbox.stats = makeStats();
+  handler = async (_c, url) => {
+    if (url.includes("/favlists")) {
+      return { json: { data: [{ id: "col1", title: "测试收藏" }], paging: { is_end: true } } };
+    }
+    return {
+      json: {
+        data: [
+          { content: { id: "vid1", type: "zvideo", title: "视频" } },
+          { content: { id: "ans1", type: "answer", url: "https://api.zhihu.com/answers/ans1", content: "<p>ok</p>", question: { id: "q1", title: "Q" }, comment_count: 0 } }
+        ],
+        paging: { is_end: true }
+      }
+    };
+  };
+  await ctx.__runColls({});
+  const snapCall = postCalls.find(c => c.path === "/ingest/collection-snapshot");
+  assert.ok(snapCall, "应提交收藏夹快照");
+  assert.equal(snapCall.body.incremental, false, "含永久不支持类型 zvideo 的收藏夹仍必须允许 incremental: false 对账");
+  assert.equal(snapCall.body.items[0].sourceUrl, "https://www.zhihu.com/question/q1/answer/ans1", "api.zhihu.com 必须回退到规范网页 URL");
+
+  // 4) evaluateFollowingCandidatesWithAI：aiEvalCalls 已达上限且有 >10 超限候选时，高危条目走 fallbackByRisk 保留
+  const mkCand = (id, riskScore) => ({
+    sourceType: "answer", sourceId: id, title: `T${id}`, questionTitle: "Q", excerpt: "E",
+    voteupCount: 10, commentCount: 0, favoriteCount: 0, isCollapsed: false, isLabeled: false,
+    riskScore, riskTags: [], contentInput: {}
+  });
+  ctx.__setAiCalls(3);
+  const cands = [
+    ...Array.from({ length: 10 }, (_, i) => mkCand(`c${i}`, i === 0 ? 35 : 5)),
+    mkCand("overflow-high-risk", 40),
+    mkCand("overflow-low-risk", 10)
+  ];
+  const keptOnQuotaFull = Array.from(await ctx.__evalAI("u1", cands), c => c.sourceId);
+  assert.deepEqual(keptOnQuotaFull, ["c0", "overflow-high-risk"], "AI 配额满与超单人上限的候选都必须走 fallbackByRisk 保留高危条目");
+
+  // 5) hot 模式只打 1 页根评论（即使 is_end: false）
+  rootPageCalls = 0;
+  sandbox.stats = makeStats();
+  handler = async (_c, url) => {
+    if (url.includes("/answers")) {
+      return { json: { data: [{ id: "a-hot", type: "answer", comment_count: 100, content: "<p>body</p>", question: { id: 1, title: "Q" } }], paging: { is_end: true } } };
+    }
+    return {
+      json: {
+        data: [{ id: "r1", content: "hi", author: { name: "A" }, child_comment_count: 0 }],
+        paging: { is_end: false, next: "https://www.zhihu.com/api/v4/comment_v5/answers/a-hot/root_comment?offset=20" }
+      }
+    };
+  };
+  await ctx.__runAnswers({});
+  assert.equal(rootPageCalls, 1, "hot 模式严格只请求 1 页根评论，不得多打第 2 页");
+
+  // 6) 赞同段拒绝非 zhihu.com 的 upvotesCursor 与 paging.next
+  upvotesFetchedUrls = [];
+  postCalls = [];
+  sandbox.stats = makeStats();
+  handler = async () => ({
+    json: {
+      data: [{ action_text: "赞同了回答", target: { id: "u1", type: "answer", question: { id: 1, title: "Q" }, content: "<p>x</p>" } }],
+      paging: { is_end: false, next: "https://evil.example/steal-cookie" }
+    }
+  });
+  await ctx.__runUpvotes({});
+  assert.equal(upvotesFetchedUrls.some(u => u.includes("evil.example")), false, "绝不得向非 zhihu.com 域名的游标/paging.next 发起带 cookie 请求");
+});
+
+test("[AUDIT-R4-5] full-local-harvest：wx+token 原子锁、信号清理 INPUT.json/锁/子进程、sync-state 失败不误标 completed", async () => {
+  assert.match(harvestSrc, /flag:\s*"wx"/);
+  assert.match(harvestSrc, /holder\?\.token === token/);
+
+  // 1) runStageWithCooldown：stage5_upvotes_all 退出 0 但 fetchLocalSyncState 失败 → 不得标为 completed
+  const stageConst = /const STAGES = \[[\s\S]*?\n\];/.exec(harvestSrc)[0];
+  const stageFnSrc = "async " + extractFunction(harvestSrc, "runStageWithCooldown");
+  const writtenStatuses = [];
+  const stageCtx = vm.createContext({
+    Date, Math, Number, String, Boolean, Array, JSON,
+    opts: { cooldownSeconds: 0 },
+    MAX_COOLDOWN_ROUNDS: 1,
+    IMMEDIATE_RISK_MS: 300_000,
+    shuttingDown: false,
+    log() {},
+    sleep: async () => {},
+    writeProgress: p => { writtenStatuses.push(p.stages.stage5_upvotes_all.status); },
+    formatStats: () => "ok",
+    fetchLocalSyncState: async () => { throw new Error("worker unreachable"); },
+    fetchStats: async () => ({ contents: 1, comments: 0, collection_items: 0, upvotes: 1, followed_users: 0 }),
+    runCrawlerStage: async () => ({ code: 0, signal: null, tail: "" }),
+    detectRiskTerminal: () => false,
+    isPartialRisk: () => false,
+    diffStatsProgress: () => ({ grown: [], comparable: true }),
+    isUnhumanRisk: () => false,
+    humanVerificationHint: () => ""
+  });
+  vm.runInContext(`${stageConst}\n${stageFnSrc}\nglobalThis.__runStage = runStageWithCooldown;`, stageCtx);
+  const progress = { currentStage: null, latestStats: null, stages: { stage5_upvotes_all: {} } };
+  const res = await stageCtx.__runStage(
+    { id: "stage5_upvotes_all", runType: "upvotes", title: "upvotes", note: "" },
+    { secret: "s", upvotesCursor: "https://www.zhihu.com/api/v3/moments/u/activities?offset=1" },
+    progress
+  );
+  assert.equal(res.ok, false);
+  assert.notEqual(progress.stages.stage5_upvotes_all.status, "completed", "fetchLocalSyncState 失败时绝不能把赞同阶段误标为 completed");
+
+  // 2) handleHarvestSignal：终止 activeChild → 删 INPUT_JSON_PATH → 释放 LOCK_PATH
+  const sigDir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-harvest-sig-"));
+  const fakeInput = path.join(sigDir, "INPUT.json");
+  const fakeLock = path.join(sigDir, "full-harvest.lock");
+  fs.writeFileSync(fakeInput, "secret", "utf8");
+  fs.writeFileSync(fakeLock, JSON.stringify({ pid: process.pid, token: "tok-h" }), "utf8");
+  const events = [];
+  const sigFns = [
+    extractFunction(harvestSrc, "stopActiveChild"),
+    extractFunction(harvestSrc, "handleHarvestSignal"),
+    extractFunction(harvestSrc, "releaseInstanceLock")
+  ].join("\n");
+  let closeCb;
+  const fakeChild = {
+    exitCode: null,
+    signalCode: null,
+    once(ev, cb) { if (ev === "close") closeCb = cb; },
+    off() {},
+    kill(sig) {
+      events.push(`kill:${sig}`);
+      setTimeout(() => { fakeChild.exitCode = 0; closeCb?.(0, null); }, 15);
+    }
+  };
+  const hCtx = vm.createContext({
+    fs, setTimeout, clearTimeout,
+    process: { pid: process.pid, exit: code => events.push(`exit:${code}`) },
+    INPUT_JSON_PATH: fakeInput,
+    LOCK_PATH: fakeLock,
+    stopHeartbeat: () => events.push("stopHeartbeat")
+  });
+  try {
+    vm.runInContext(
+      `let activeChild = null;
+       let shuttingDown = false;
+       let signalShutdownPromise = null;
+       let lockAcquired = true;
+       let instanceLockToken = "tok-h";
+       ${sigFns}
+       activeChild = globalThis.__child;
+       globalThis.__handleSig = handleHarvestSignal;`,
+      Object.assign(hCtx, { __child: fakeChild })
+    );
+    await hCtx.__handleSig("SIGTERM");
+    assert.equal(fs.existsSync(fakeInput), false, "信号清理必须删除 INPUT.json");
+    assert.equal(fs.existsSync(fakeLock), false, "信号清理必须释放实例锁");
+    assert.deepEqual(events, ["kill:SIGTERM", "stopHeartbeat", "exit:143"]);
+  } finally {
+    fs.rmSync(sigDir, { recursive: true, force: true });
+  }
+});
+
+test("[AUDIT-R4-6] local-sync：spawn error 时清理 INPUT.json 与锁；win32 强杀子进程不释放云端锁", async () => {
+  // 1) 三处 spawn 都必须挂载 .once("error", ...) 且 INPUT.json 以 0600 写出、upvotesCursor 脱敏打印
+  assert.equal((localSyncSrc.match(/\.once\("error",/g) || []).length >= 3, true, "三处 spawn 都必须监听 error 事件");
+  assert.match(localSyncSrc, /mode:\s*0o600/);
+  assert.match(localSyncSrc, /safeCursorLog/);
+
+  // 2) 当 spawn(dist/main.js) 触发 ENOENT error 时，真实 local-sync 必须退出非零且清理 INPUT.json 和 .local-sync.lock
+  const http = await import("node:http");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-local-sync-err-"));
+  const scriptsDir = path.join(dir, "scripts");
+  const crawlerDir = path.join(dir, "apps", "apify-crawler");
+  const kvDir = path.join(crawlerDir, "storage", "key_value_stores", "default");
+  const lockFile = path.join(crawlerDir, ".local-sync.lock");
+  const inputFile = path.join(kvDir, "INPUT.json");
+  fs.mkdirSync(scriptsDir, { recursive: true });
+  fs.mkdirSync(crawlerDir, { recursive: true });
+
+  // 注入一个仅在 __TEST_INJECT_SPAWN_ERROR=1 时模拟 spawn(dist/main.js) 触发 ENOENT 的前置钩子（不改正常路径）
+  const errTestScript = localSyncSrc.replace(
+    'import { spawn } from "node:child_process";',
+    `import { spawn as realSpawn } from "node:child_process";
+     import { EventEmitter } from "node:events";
+     function spawn(cmd, args, opts) {
+       if (process.env.__TEST_INJECT_SPAWN_ERROR === "1" && Array.isArray(args) && args.some(a => String(a).includes("dist/main.js"))) {
+         const fake = new EventEmitter();
+         fake.exitCode = null;
+         fake.signalCode = null;
+         setTimeout(() => fake.emit("error", Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" })), 10);
+         return fake;
+       }
+       return realSpawn(cmd, args, opts);
+     }`
+  );
+  const testScriptPath = path.join(scriptsDir, "local-sync.mjs");
+  fs.writeFileSync(testScriptPath, errTestScript, "utf8");
+
+  let relCalls = 0;
+  const server = http.createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/ingest/sync-lock/acquire") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/ingest/sync-state") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ cookieString: "z_c0=t", zhihuUsername: "tester" }));
+      return;
+    }
+    if (req.method === "POST" && req.url === "/ingest/sync-lock/release") {
+      relCalls++;
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  try {
+    const cleanEnv = { ...process.env };
+    for (const k of ["HTTPS_PROXY", "HTTP_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"]) {
+      delete cleanEnv[k];
+    }
+    const child = spawn(process.execPath, [testScriptPath], {
+      cwd: dir,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...cleanEnv, WORKER_URL: `http://127.0.0.1:${port}`, API_SECRET: "sec", __TEST_INJECT_SPAWN_ERROR: "1" }
+    });
+    const code = await waitForExit(child);
+    assert.equal(code, 1, "spawn error 后进程应退出 1");
+    assert.equal(fs.existsSync(inputFile), false, "spawn error 后 finally 必须清理 INPUT.json");
+    assert.equal(fs.existsSync(lockFile), false, "spawn error 后 finally 必须清理 .local-sync.lock");
+    assert.equal(relCalls, 1, "未曾启动成功而触发 spawn error 时应释放云端同步锁");
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3) win32 强杀子进程（无可用 IPC 时回退 kill）不得释放云端锁
+  const sigStart = localSyncSrc.indexOf("  let activeChild = null;");
+  const sigEnd = localSyncSrc.indexOf('  process.once("SIGINT", handleSignal);', sigStart);
+  const sigSnippet = localSyncSrc.slice(sigStart, sigEnd);
+  let cloudReleaseOnWinKill = 0;
+  const listeners = new Map();
+  const winChild = {
+    connected: false,
+    exitCode: null,
+    signalCode: null,
+    once(ev, fn) { listeners.set(ev, fn); },
+    off() {},
+    kill() {
+      setTimeout(() => {
+        winChild.signalCode = "SIGTERM";
+        listeners.get("close")?.(null, "SIGTERM");
+      }, 10);
+    }
+  };
+  const winCtx = vm.createContext({
+    setTimeout, clearTimeout,
+    CRAWLER_STOP_TIMEOUT_MS: 50,
+    PROXY_SHUTDOWN_TIMEOUT_MS: 50,
+    FORCE_KILL_CLOSE_WAIT_MS: 20,
+    CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
+    retainCloudLockOnExit: false,
+    INPUT_JSON_PATH: "fake-input.json",
+    ownsLocalLock: true,
+    console: { log() {}, warn() {}, error() {} },
+    fs: { rmSync() {} },
+    releaseLocalLock: () => {},
+    disconnectIpcSafely: () => {},
+    emergencyReleaseCloudLock: async () => { cloudReleaseOnWinKill++; },
+    process: { platform: "win32", exit: () => {} }
+  });
+  vm.runInContext(
+    `${sigSnippet}
+     activeChild = globalThis.__child;
+     globalThis.__trigger = handleSignal;
+     globalThis.__shouldRetain = shouldRetainCloudLock;`,
+    Object.assign(winCtx, { __child: winChild })
+  );
+  await winCtx.__trigger("SIGTERM");
+  assert.equal(winCtx.__shouldRetain(), true, "win32 强杀爬虫子进程必须保留云端同步锁");
+  assert.equal(cloudReleaseOnWinKill, 0, "win32 强杀爬虫子进程绝不得提前释放云端同步锁");
 });

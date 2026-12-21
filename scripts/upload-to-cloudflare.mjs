@@ -70,6 +70,7 @@ const BUCKET_NAME = "zhihu-backup-storage";
 const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 
 const MAX_STATEMENT_BYTES = 90 * 1024; // D1 单条 SQL 上限 100 KB，留 10 KB 余量
+const MAX_SINGLE_STATEMENT_HARD_BYTES = 98 * 1024; // D1 单条单行语句硬上限校验（接近 100 KB 时显式阻断）
 const D1_FREE_DAILY_WRITES = 100_000;  // D1 免费计划每日写入行数
 const D1_FREE_DB_LIMIT = 500 * 1024 ** 2; // D1 免费计划单库上限 500 MB
 
@@ -131,6 +132,26 @@ const APP_SETTINGS_PRESERVE_ON_WIPE = [
 /** 仅导出白名单内的 app_settings 键（纯函数：供回归测试隔离执行） */
 function shouldExportAppSetting(key) {
   return APP_SETTINGS_EXPORT_KEYS.includes(String(key));
+}
+
+const R2_PRESERVED_EXACT_KEYS = [
+  "meta/external_storage_targets.json",
+  "meta/sync_config.json"
+];
+const R2_PRESERVED_PREFIXES = [
+  "meta/ai-budget/",
+  "meta/ai-fail/"
+];
+
+/**
+ * R2 远端运行态保留规则（与 D1 APP_SETTINGS_PRESERVE_ON_WIPE 对齐）：
+ * 保护线上外部存储密钥、同步配置及 AI 预算/冷却对象，上云清空时跳过删除，导出清单时同步排除。
+ */
+function isPreservedRemoteR2Key(key) {
+  const k = String(key || "");
+  if (!k) return false;
+  if (R2_PRESERVED_EXACT_KEYS.includes(k)) return true;
+  return R2_PRESERVED_PREFIXES.some((prefix) => k.startsWith(prefix));
 }
 
 // ---------------------------------------------------------------------------
@@ -564,7 +585,7 @@ if (opts.exportOnly) {
   fs.rmSync(R2_DONE_LOG, { force: true });
 
   const d1 = openReadonly(d1File.file);
-  const r2 = openReadonly(r2File.file);
+  const r2 = r2File ? openReadonly(r2File.file) : null;
 
   console.log("");
   console.log("=".repeat(74));
@@ -629,6 +650,12 @@ if (opts.exportOnly) {
     return {
       addRow(valuesSql) {
         const rowSql = `(${valuesSql})`;
+        const singleRowBytes = Buffer.byteLength(prefix) + Buffer.byteLength(rowSql) + 1;
+        if (singleRowBytes > MAX_SINGLE_STATEMENT_HARD_BYTES) {
+          throw new Error(
+            `表 ${table} 存在单行 INSERT 超过 D1 100 KB 上限的记录（${singleRowBytes} B > ${MAX_SINGLE_STATEMENT_HARD_BYTES} B，行预览: ${rowSql.slice(0, 120)}...）`
+          );
+        }
         let pendingText = stmtText + (stmtRows ? ",\n  " : "") + rowSql;
         let pendingBytes = Buffer.byteLength(prefix) + Buffer.byteLength(pendingText) + 1;
 
@@ -694,7 +721,7 @@ if (opts.exportOnly) {
     }
     console.error(`[FATAL] 导出 D1 失败：${err?.message || err}`);
     d1.close();
-    r2.close();
+    if (r2) r2.close();
     process.exit(1);
   }
 
@@ -719,21 +746,38 @@ if (opts.exportOnly) {
   atomicWrite(WIPE_SQL_PATH, wipeLines.join("\n"));
 
   // R2 清单（零拷贝）
-  const manifestRows = safeAll(
-    r2,
-    "SELECT key, blob_id, size, etag, http_metadata FROM _mf_objects ORDER BY key"
-  );
+  const manifestRows = r2
+    ? safeAll(
+        r2,
+        "SELECT key, blob_id, size, etag, http_metadata FROM _mf_objects ORDER BY key"
+      )
+    : [];
   const manifestLines = [];
   const missingBlobs = [];
+  let skippedPreservedR2 = 0;
   let manifestBytes = 0;
   const prefixSummary = {};
   for (const row of manifestRows) {
-    const blobPath = path.join(R2_BLOB_DIR, row.blob_id || "");
+    if (isPreservedRemoteR2Key(row.key)) {
+      skippedPreservedR2 += 1;
+      continue;
+    }
+    const blobId = typeof row.blob_id === "string" ? row.blob_id.trim() : "";
+    if (!blobId) {
+      missingBlobs.push({ key: row.key, blobId: row.blob_id ?? null });
+      continue;
+    }
+    const blobPath = path.join(R2_BLOB_DIR, blobId);
     let diskSize = -1;
     try {
-      diskSize = fs.statSync(blobPath).size;
+      const st = fs.statSync(blobPath);
+      if (!st.isFile()) {
+        missingBlobs.push({ key: row.key, blobId });
+        continue;
+      }
+      diskSize = st.size;
     } catch {
-      missingBlobs.push({ key: row.key, blobId: row.blob_id });
+      missingBlobs.push({ key: row.key, blobId });
       continue;
     }
     let contentType = "application/octet-stream";
@@ -761,7 +805,7 @@ if (opts.exportOnly) {
 
   const meta = {
     generatedAt: new Date().toISOString(),
-    source: { d1Path: d1File.file, r2Path: r2File.file, r2BlobDir: R2_BLOB_DIR },
+    source: { d1Path: d1File.file, r2Path: r2File ? r2File.file : null, r2BlobDir: R2_BLOB_DIR },
     d1: {
       tables: chunkMeta.length
         ? [...new Set(chunkMeta.map((c) => c.table))].map((table) => ({
@@ -778,6 +822,7 @@ if (opts.exportOnly) {
       count: manifestLines.length,
       bytes: manifestBytes,
       prefixes: prefixSummary,
+      skippedPreserved: skippedPreservedR2,
       missingBlobs
     },
     wipeSql: WIPE_SQL_PATH,
@@ -786,7 +831,7 @@ if (opts.exportOnly) {
   atomicWrite(BUNDLE_META_PATH, JSON.stringify(meta, null, 2));
 
   d1.close();
-  r2.close();
+  if (r2) r2.close();
 
   console.log(`  D1 分片：${fmtInt(chunkMeta.length)} 个，${fmtInt(exportedRows)} 行，SQL 约 ${fmtBytes(exportedBytes)}`);
   for (const line of meta.d1.tables) {
@@ -796,6 +841,9 @@ if (opts.exportOnly) {
   console.log(`  R2 清单：${MANIFEST_PATH}（${fmtInt(manifestLines.length)} 个对象 / ${fmtBytes(manifestBytes)}，零拷贝）`);
   for (const [prefix, v] of Object.entries(prefixSummary).sort((a, b) => b[1].count - a[1].count)) {
     console.log(`    ${prefix.padEnd(16)} ${fmtInt(v.count).padStart(8)} 个  ${fmtBytes(v.bytes)}`);
+  }
+  if (skippedPreservedR2 > 0) {
+    console.log(`  R2 运行态保护：已排除 ${fmtInt(skippedPreservedR2)} 个本地配置/预算对象（不覆盖线上运行态）`);
   }
   if (missingBlobs.length) {
     console.log(`  [WARN] ${fmtInt(missingBlobs.length)} 个 _mf_objects 记录的 blob 文件缺失，已从清单排除：`);
@@ -845,6 +893,7 @@ function runWrangler(args, { timeoutMs = 10 * 60 * 1000 } = {}) {
     const child = spawn(process.execPath, [WRANGLER_BIN, ...args], {
       cwd: WORKER_DIR,
       env: wranglerEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true
     });
     let stdout = "";
@@ -883,12 +932,28 @@ async function withRetry(fn, { attempts = 3, label = "operation", baseDelayMs = 
       lastErr = err;
       if (err?.fatal) break;
       if (attempt >= attempts) break;
-      const delay = baseDelayMs * 2 ** (attempt - 1);
-      console.warn(`  [RETRY] ${label} 第 ${attempt} 次失败：${shortErr(err)}；${Math.round(delay / 1000)} 秒后重试`);
+      const expDelay = baseDelayMs * 2 ** (attempt - 1);
+      const retryAfterMs = Number(err?.retryAfterMs);
+      const delay = Number.isFinite(retryAfterMs) && retryAfterMs >= 0 ? retryAfterMs : expDelay;
+      console.warn(`  [RETRY] ${label} 第 ${attempt} 次失败：${shortErr(err)}；${Math.max(1, Math.round(delay / 1000))} 秒后重试`);
       await sleep(delay);
     }
   }
   throw lastErr;
+}
+
+function parseRetryAfterMs(headerVal, fallbackMs = 5000) {
+  const raw = typeof headerVal === "string" ? headerVal.trim() : "";
+  if (!raw) return fallbackMs;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(120_000, Math.round(seconds * 1000));
+  }
+  const at = Date.parse(raw);
+  if (Number.isFinite(at)) {
+    return Math.max(0, Math.min(120_000, at - Date.now()));
+  }
+  return fallbackMs;
 }
 
 function shortErr(err) {
@@ -910,10 +975,20 @@ async function cfApi(method, apiPath, { body, contentType, timeoutMs = 120000 } 
         signal: AbortSignal.timeout(timeoutMs)
       });
       if (res.status === 429) {
-        const retryAfter = Number(res.headers.get("retry-after") || 5);
-        throw new Error(`HTTP 429 限流，retry-after=${retryAfter}s`);
+        const retryHeader = res.headers?.get?.("retry-after") || "";
+        const retryAfterMs = parseRetryAfterMs(retryHeader, 5000);
+        await res.body?.cancel?.().catch(() => {});
+        const err = new Error(`HTTP 429 限流，retry-after=${Math.round(retryAfterMs / 1000)}s`);
+        err.retryAfterMs = retryAfterMs;
+        throw err;
       }
-      if (res.status >= 500) throw new Error(`HTTP ${res.status} 服务端错误`);
+      if (res.status >= 500) {
+        const retryHeader = res.headers?.get?.("retry-after") || "";
+        await res.body?.cancel?.().catch(() => {});
+        const err = new Error(`HTTP ${res.status} 服务端错误`);
+        if (retryHeader) err.retryAfterMs = parseRetryAfterMs(retryHeader, 1200);
+        throw err;
+      }
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         const err = new Error(`HTTP ${res.status}: ${text.slice(0, 400)}`);
@@ -1196,11 +1271,11 @@ if (shouldWipe) {
   }
   saveProgress(true);
 
-  // A1. 确保线上 schema 已到 0004
-  console.log("  A1. wrangler d1 migrations apply --remote ...");
+  // A1. 确保线上 schema 已到最新迁移
+  console.log("  A1. wrangler d1 migrations apply --remote --yes ...");
   const mig = await withRetry(
     async () => {
-      const r = await runWrangler(["d1", "migrations", "apply", DB_NAME, "--remote"], {
+      const r = await runWrangler(["d1", "migrations", "apply", DB_NAME, "--remote", "--yes"], {
         timeoutMs: 10 * 60 * 1000
       });
       if (r.code !== 0) throw new Error(`wrangler 退出码 ${r.code}：${(r.stderr || r.stdout).slice(-800)}`);
@@ -1219,8 +1294,14 @@ if (shouldWipe) {
       );
     }
     console.log("  A2. 枚举并删除线上 R2 旧对象 ...");
-    const remote = await listRemoteObjects("");
-    console.log(`     线上现有 ${fmtInt(remote.length)} 个对象，开始删除（并发 ${CONCURRENCY}）...`);
+    const remoteAll = await listRemoteObjects("");
+    const remote = remoteAll.filter((obj) => !isPreservedRemoteR2Key(obj?.key));
+    const skippedProtected = remoteAll.length - remote.length;
+    console.log(
+      `     线上现有 ${fmtInt(remoteAll.length)} 个对象，将删除 ${fmtInt(remote.length)} 个` +
+        (skippedProtected > 0 ? `（跳过受保护运行态 ${fmtInt(skippedProtected)} 个）` : "") +
+        `（并发 ${CONCURRENCY}）...`
+    );
     let deleted = 0;
     let deleteFailed = 0;
     await runPool(remote, CONCURRENCY, async (obj) => {

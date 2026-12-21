@@ -183,6 +183,11 @@ const handleCrawlerSignal = () => {
 };
 process.on("SIGINT", handleCrawlerSignal);
 process.on("SIGTERM", handleCrawlerSignal);
+process.on("message", (msg: unknown) => {
+  if (msg && typeof msg === "object" && (msg as { type?: unknown }).type === "graceful-shutdown") {
+    handleCrawlerSignal();
+  }
+});
 
 async function handleAbortExitBeforeExit(): Promise<void> {
   if (!abortRequested) return;
@@ -196,7 +201,7 @@ async function handleAbortExitBeforeExit(): Promise<void> {
 }
 const cfg = {
   commentsMyAnswers: syncConfig?.commentsMyAnswers || "full",
-  commentsCollections: syncConfig?.commentsCollections || "hot",
+  commentsCollections: syncConfig?.commentsCollections || "full",
   commentsUpvotes: syncConfig?.commentsUpvotes || "hot",
   commentsFollowing: syncConfig?.commentsFollowing || "hot",
   followingSensitivity: syncConfig?.followingSensitivity || "standard"
@@ -238,7 +243,8 @@ const stats = {
   riskPauseMs: 0,
   consecutiveFailures: 0,
   circuitBroken: false,
-  estimatedWrites: 0
+  estimatedWrites: 0,
+  r2ThreadWrites: 0
 };
 
 // 评论分页硬上限（与热评链路 full 模式的 200 页一致），防止 paging.is_end
@@ -262,7 +268,7 @@ interface RepairCommentSummary {
 // 终态读取时看不到函数体内的赋值（否则报 TS2339: Property 'ok' does not exist on type 'never'）
 const repairState: { summary: RepairCommentSummary | null } = { summary: null };
 
-// 异常信息脱敏：cookie / authorization 一旦被拼进日志或 Actor.fail 消息，
+// 异常信息脱敏：cookie / authorization / z_c0 / Bearer 一旦被拼进日志或 Actor.fail 消息，
 // 就会随 run 记录永久留在 Apify 控制台，等于把账号凭据公开
 function sanitizeErrorForLog(err: unknown): string {
   const raw =
@@ -271,10 +277,20 @@ function sanitizeErrorForLog(err: unknown): string {
       : err && typeof err === "object" && "message" in err
       ? String((err as { message?: unknown }).message ?? "")
       : String(err ?? "");
-  return raw
+  let redacted = raw
     .replace(/cookie:[^\r\n]*/gi, "cookie: [REDACTED]")
     .replace(/authorization:[^\r\n]*/gi, "authorization: [REDACTED]")
-    .slice(0, 500);
+    .replace(/\bz_c0=[^;\s"']+/gi, "z_c0=[REDACTED]")
+    .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]");
+  const secretVal = typeof apiSecret === "string" ? apiSecret.trim() : "";
+  if (secretVal.length >= 4) {
+    redacted = redacted.split(secretVal).join("[REDACTED]");
+  }
+  const cookieVal = typeof cookieString === "string" ? cookieString.trim() : "";
+  if (cookieVal.length >= 4) {
+    redacted = redacted.split(cookieVal).join("[REDACTED]");
+  }
+  return redacted.slice(0, 500);
 }
 
 // 模型返回的 reason 属于不可信文本，进日志前统一去掉换行/控制字符，防日志注入
@@ -316,13 +332,43 @@ async function post(path: string, body: unknown, opts?: { countStats?: boolean }
   }
 
   try {
+    const reqSignal =
+      typeof AbortSignal !== "undefined" &&
+      typeof AbortSignal.any === "function" &&
+      typeof AbortSignal.timeout === "function"
+        ? AbortSignal.any([ingestAbortController.signal, AbortSignal.timeout(30_000)])
+        : ingestAbortController.signal;
+    const readWithSignal = async <T>(promise: Promise<T>, cancelBody?: () => Promise<void>): Promise<T> => {
+      if (reqSignal.aborted) {
+        if (cancelBody) await cancelBody().catch(() => {});
+        throw reqSignal.reason instanceof Error ? reqSignal.reason : new Error("Request aborted");
+      }
+      return await new Promise<T>((resolve, reject) => {
+        const onAbort = () => {
+          if (cancelBody) void cancelBody().catch(() => {});
+          reject(reqSignal.reason instanceof Error ? reqSignal.reason : new Error("Request aborted"));
+        };
+        reqSignal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+          val => {
+            reqSignal.removeEventListener("abort", onAbort);
+            resolve(val);
+          },
+          err => {
+            reqSignal.removeEventListener("abort", onAbort);
+            reject(err);
+          }
+        );
+      });
+    };
+
     let res: Response;
     try {
       res = await fetch(`${base}${path}`, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
-        signal: ingestAbortController.signal
+        signal: reqSignal
       });
     } catch (e: any) {
       if (countStats && !abortRequested) {
@@ -332,18 +378,29 @@ async function post(path: string, body: unknown, opts?: { countStats?: boolean }
       }
       throw new Error(sanitizeErrorForLog(e));
     }
+    const cancelResBody = () => Promise.resolve(res.body?.cancel?.()).then(() => undefined);
     if (!res.ok) {
+      const errText = await readWithSignal(res.text(), cancelResBody).catch(() => "");
+      if (isIngestWrite && res.status === 409) {
+        stats.circuitBroken = true;
+        syncLockSkippedOnAbort = true;
+        if (countStats && !abortRequested) {
+          stats.failed++;
+          stats.consecutiveFailures++;
+        }
+        throw new Error(sanitizeErrorForLog(`sync_lock_lost: ${path} -> 409 ${errText}`));
+      }
       if (countStats && !abortRequested) {
         stats.failed++;
         stats.consecutiveFailures++;
         if (stats.consecutiveFailures >= 5) stats.circuitBroken = true;
       }
-      throw new Error(sanitizeErrorForLog(`${path} -> ${res.status} ${await res.text()}`));
+      throw new Error(sanitizeErrorForLog(`${path} -> ${res.status} ${errText}`));
     }
     // 成功计数放在 JSON 解析之后：200+非 JSON 体时避免 saved/failed 双计
     let json: any;
     try {
-      json = await res.json();
+      json = await readWithSignal(res.json(), cancelResBody);
     } catch (e: any) {
       if (countStats && !abortRequested) {
         stats.failed++;
@@ -370,6 +427,7 @@ async function post(path: string, body: unknown, opts?: { countStats?: boolean }
         ) {
           const rootWrites = ((Number(json.added) || 0) + (Number(json.updated) || 0) + (Number(json.deleted) || 0)) * 2;
           const threadWrites = typeof json.threadUpserts === "number" ? json.threadUpserts : (Number(json.r2Puts) || 0);
+          if (threadWrites > 0) stats.r2ThreadWrites += threadWrites;
           cost = rootWrites + threadWrites;
         } else {
           const roots: any[] = Array.isArray((body as any)?.roots) ? (body as any).roots : [];
@@ -604,8 +662,15 @@ function shouldSyncComments(commentCount: number, prevCommentCount: number | nul
 // 本轮评论抓取失败/中断的内容：同一进程后续阶段再次遇到时必须补抓，
 // 不能因为 contents.comment_count 已写成新值就跳过。
 const commentSyncIncomplete = new Set<string>();
+// 本轮已经完整翻到 is_end 且无失败的控评/精选内容：同进程后续阶段（如 all 模式多路重合）不重复全量重抓。
+const commentSyncConverged = new Set<string>();
 
-type StoredCommentState = { roots: number; storedComments: number; incompleteRoots: number };
+type StoredCommentState = {
+  roots: number;
+  storedComments: number;
+  incompleteRoots: number;
+  allRootsThreadSynced?: boolean;
+};
 type StoredRootCommentRow = {
   is_complete?: unknown;
   child_count?: unknown;
@@ -626,10 +691,14 @@ async function fetchStoredCommentState(contentPk: string): Promise<StoredComment
   const base = apiUrl.endsWith("/") ? apiUrl.slice(0, -1) : apiUrl;
   const headers: Record<string, string> = {};
   if (apiSecret) headers.authorization = `Bearer ${apiSecret}`;
+  const timeoutSignal =
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(20_000)
+      : undefined;
   try {
     const res = await fetch(
       `${base}/api/contents/${encodeURIComponent(contentPk)}/root-comments?limit=50&live_only=1`,
-      { headers }
+      { headers, ...(timeoutSignal ? { signal: timeoutSignal } : {}) }
     );
     if (!res.ok) return null;
     const json: unknown = await res.json();
@@ -647,6 +716,7 @@ async function fetchStoredCommentState(contentPk: string): Promise<StoredComment
         ? (json as { has_incomplete_roots?: unknown }).has_incomplete_roots
         : undefined;
     let liveRoots = 0;
+    let syncedRoots = 0;
     let incompleteRoots = 0;
     let storedComments = 0;
     for (const row of rows) {
@@ -663,6 +733,9 @@ async function fetchStoredCommentState(contentPk: string): Promise<StoredComment
       if (needsThreadRetry || (Number(row.child_count) > 0 && Number(row.is_complete ?? 0) === 0)) {
         incompleteRoots++;
       }
+      if (Boolean(row.thread_synced_at) && Number(row.is_complete ?? 0) >= 1) {
+        syncedRoots++;
+      }
       storedComments += 1 + (Number(row.child_count) || 0);
     }
     const finalIncompleteRoots =
@@ -672,7 +745,8 @@ async function fetchStoredCommentState(contentPk: string): Promise<StoredComment
     return {
       roots: liveRoots,
       storedComments,
-      incompleteRoots: finalIncompleteRoots
+      incompleteRoots: finalIncompleteRoots,
+      allRootsThreadSynced: liveRoots > 0 && syncedRoots === liveRoots && finalIncompleteRoots === 0
     };
   } catch {
     return null;
@@ -698,6 +772,9 @@ async function shouldSyncCommentsDeep(
   if (commentSyncIncomplete.has(contentPk)) return true;
   const expected = Number(commentCount) || 0;
   if (expected <= 0) return false;
+  if (typeof commentSyncConverged !== "undefined" && commentSyncConverged.has(`${contentPk}:${expected}`)) {
+    return false;
+  }
   const [sourceType] = contentPk.split(":");
   if (sourceType !== "answer" && sourceType !== "article") return false;
   const state = await fetchStoredCommentState(contentPk);
@@ -707,6 +784,9 @@ async function shouldSyncCommentsDeep(
   if (state.roots >= 50) return false;
   // 已入库（根+子）总数已达到站点预期时不再仅凭 roots*3<expected 反复重抓
   if (state.storedComments >= expected) return false;
+  // 防控评/精选帖收敛：单页不足 10 根（小于 comment_v5 最小单页容量）且全部已有完整线程同步记录时，
+  // 表明知乎仅公开少量精选评论，不再每轮重复全量重抓
+  if (state.roots > 0 && state.roots < 10 && state.allRootsThreadSynced) return false;
   // 根评论数本身明显不足：知乎 v4 answers/root_comments 对高评论回答会假 is_end，
   // 把根评论截断在第一页（20 根），但这些根的子评论往往已抓全。仅看 storedComments
   // （根+子）会把这类截断误判为「够完整」而永久跳过。评论 = 根 + 子，正常根数极少
@@ -876,6 +956,22 @@ function getCookiesArray() {
   return cookies;
 }
 
+/** 校验并补全知乎 API/分页 URL：支持相对路径补全为 https://www.zhihu.com，仅放行 https://*.zhihu.com */
+function resolveZhihuApiUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed, "https://www.zhihu.com");
+    if (parsed.protocol !== "https:") return "";
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "zhihu.com" && !host.endsWith(".zhihu.com")) return "";
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
+
 /** 从知乎 API 的 question 对象提取有效 question 引用与规范回答链接，避免拼出 /question/undefined/... */
 function resolveAnswerQuestionMeta(question: any, answerId: string | number) {
   const rawId = question?.id;
@@ -893,19 +989,19 @@ function resolveAnswerQuestionMeta(question: any, answerId: string | number) {
 
 function cleanHtml(html: any) {
   if (typeof html !== "string") return "";
-  let cleaned = html.replace(/<img([^>]*)>/g, (match, attrs) => {
-     const realSrc = attrs.match(/data-(?:original|actualsrc)="([^"]+)"/);
+  let cleaned = html.replace(/<img([^>]*)>/gi, (match, attrs) => {
+     const realSrc = attrs.match(/data-(?:original|actualsrc)=["']([^"']+)["']/i);
      if (!realSrc) return match;
      const src = realSrc[1];
       // 懒加载图常见 src="" 或没有 src 属性；注意 \s 前缀——不带的话正则会
       // 误配到 data-actualsrc 属性名内部的 "src="，替换错位置后图片仍空白
-      if (/\ssrc="[^"]*"/.test(attrs)) {
-        return `<img${attrs.replace(/\ssrc="[^"]*"/, ` src="${src}"`)}>`;
+      if (/\ssrc=["'][^"']*["']/i.test(attrs)) {
+        return `<img${attrs.replace(/\ssrc=["'][^"']*["']/i, ` src="${src}"`)}>`;
       }
      return `<img${attrs} src="${src}">`;
   });
   // Remove data-pid to prevent spurious text updates
-  cleaned = cleaned.replace(/\sdata-pid="[^"]*"/g, "");
+  cleaned = cleaned.replace(/\sdata-pid=["'][^"']*["']/gi, "");
   return cleaned;
 }
 
@@ -971,7 +1067,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
   // 继续按 offset += 20 翻页会把相邻页 40% 的重复项当成"无变化"，
   // 极速模式下 20 条重复就能凑满早停阈值，562 篇只入库 57 篇。
   // 改为跟随服务端 paging.next 翻页，并用 seenIds 去重后计早停。
-  let nextUrl: string = `https://www.zhihu.com/api/v4/members/${ZHIHU_USERNAME}/answers?include=${includeStr}&limit=20&offset=0`;
+  let nextUrl: string = `https://www.zhihu.com/api/v4/members/${encodeURIComponent(ZHIHU_USERNAME)}/answers?include=${includeStr}&limit=20&offset=0`;
   // 服务端 offset 坐标系：记录当前页请求实际使用的 offset。
   // paging.next 缺失时按服务端步长（limit=20）推进；不能按「实际返回条数」累加，
   // 否则第 1 页 37 条 + 第 2 页 38 条会让下一跳 offset=75，而服务端坐标系应为 40，漏抓 40~74。
@@ -1098,7 +1194,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
 
     if (stats.circuitBroken || stats.riskExhausted) break;
     if (!isEnd) isEnd = Boolean(json.paging?.is_end);
-    const nextFromApi = typeof json.paging?.next === "string" ? json.paging.next : "";
+    const nextFromApi = resolveZhihuApiUrl(json.paging?.next);
     if (nextFromApi) {
       // 跟随服务端分页游标，并同步记录它使用的 offset（服务端坐标系）
       try {
@@ -1111,7 +1207,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
       nextUrl = nextFromApi;
     } else {
       currentOffset += 20; // limit 参数固定 20，服务端 offset 步长同为 20
-      nextUrl = isEnd ? "" : `https://www.zhihu.com/api/v4/members/${ZHIHU_USERNAME}/answers?include=${includeStr}&limit=20&offset=${currentOffset}`;
+      nextUrl = isEnd ? "" : `https://www.zhihu.com/api/v4/members/${encodeURIComponent(ZHIHU_USERNAME)}/answers?include=${includeStr}&limit=20&offset=${currentOffset}`;
     }
     await new Promise(r => setTimeout(r, 1000));
   }
@@ -1191,8 +1287,9 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
       };
       let currentOrderBy: "ts" | "score" = cfg.commentsMyAnswers === "full" ? "ts" : "score";
       let fellBackToScore = false;
+      const maxRootPages = cfg.commentsMyAnswers === "full" ? MAX_COMMENT_PAGES : 1;
       let cNextUrl = buildRootCommentsUrl(0, currentOrderBy);
-      while (!cIsEnd && rootPages < MAX_COMMENT_PAGES && !stats.riskExhausted && !stats.circuitBroken) {
+      while (!cIsEnd && rootPages < maxRootPages && !stats.riskExhausted && !stats.circuitBroken) {
         let cJson: any;
         const canFallbackScore = cfg.commentsMyAnswers === "full" && rootPages === 0 && currentOrderBy === "ts";
         try {
@@ -1299,9 +1396,8 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
           break;
         }
         rootPages++;
-        if (cfg.commentsMyAnswers === "hot" && cOffset >= 20) {
+        if (cfg.commentsMyAnswers === "hot" && rootPages >= maxRootPages) {
           cIncomplete = true;
-          break;
         }
         
         for (const c of cJson.data) {
@@ -1332,6 +1428,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
             let chOffset = 0;
             let chIsEnd = false;
             let chClosed = false;
+            let childFailed = false;
             let chPages = 0;
               while (!chIsEnd && chPages < MAX_COMMENT_PAGES && !stats.riskExhausted && !stats.circuitBroken) {
                 // 必须复用带 cookie 的 context.request：裸 fetch 不带登录态，知乎直接 401，
@@ -1351,6 +1448,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
                     break;
                   }
                   console.warn(`⚠️ 评论 ${c.id} 子评论中断: ${errMsg}`);
+                  childFailed = true;
                   cIncomplete = true;
                   cFailed = true;
                   break;
@@ -1359,6 +1457,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
                   if (chJson.paging?.is_end === true) {
                     chIsEnd = true;
                   } else {
+                    childFailed = true;
                     cIncomplete = true;
                   }
                   break;
@@ -1373,11 +1472,14 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
               cIncomplete = true;
               console.warn(`⚠️ 评论 ${c.id} 子评论达到 ${MAX_COMMENT_PAGES} 页上限，本轮标记 partial`);
             }
-            // 翻到 is_end 或已补齐 child_comment_count 才算子评论完整；遇闭评一律不覆盖 R2 历史楼中楼
-            childrenComplete = !chClosed && (chIsEnd || children.length >= childCount);
+            if (!chIsEnd && (stats.riskExhausted || stats.circuitBroken)) {
+              childFailed = true;
+            }
+            // 严格翻到 paging.is_end === true 且无闭评/报错才算子评论完整，绝不凭滞后 child_comment_count 提前截断
+            childrenComplete = !chClosed && !childFailed && chIsEnd;
             childrenClosed = chClosed;
           } else {
-            childrenComplete = children.length >= childCount;
+            childrenComplete = childCount === 0 || children.length >= childCount;
           }
 
           await enqueueRoot(toRootCommentGroup(c, children, childrenComplete, childrenClosed));
@@ -1391,18 +1493,10 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
         cIsEnd = Boolean(cJson.paging?.is_end);
         if (cIsEnd) rootEnded = true;
         cOffset += 20;
-        if (!cIsEnd) {
+        if (!cIsEnd && rootPages < maxRootPages) {
           // comment_v5 的 offset 是游标字符串（如 1380238650_151692731_0），不能按数字步进；
-          // 优先跟随 paging.next，相对路径按知乎域名补全
-          const pagingNext = typeof cJson.paging?.next === "string" ? cJson.paging.next : "";
-          let resolvedNext = "";
-          if (pagingNext) {
-            try {
-              resolvedNext = new URL(pagingNext, "https://www.zhihu.com").toString();
-            } catch {
-              resolvedNext = "";
-            }
-          }
+          // 优先跟随 paging.next，相对路径按知乎域名补全并校验仅允许 https://*.zhihu.com
+          const resolvedNext = resolveZhihuApiUrl(cJson.paging?.next);
           if (resolvedNext && resolvedNext !== cNextUrl) {
             cNextUrl = resolvedNext;
           } else {
@@ -1413,14 +1507,16 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
             break;
           }
         }
-        await jitterSleep(1100, 2000);
+        if (!cIsEnd && rootPages < maxRootPages) {
+          await jitterSleep(1100, 2000);
+        }
       }
       // 没正常翻到 is_end（风控/熔断/页数上限/hot 截断）时本轮必须标记 partial，
       // 否则最后一批会按不完整的根列表做删除对账
       if (!rootEnded) cIncomplete = true;
-      if (!cIsEnd && rootPages >= MAX_COMMENT_PAGES) {
+      if (!cIsEnd && cfg.commentsMyAnswers === "full" && rootPages >= maxRootPages) {
         cIncomplete = true;
-        console.warn(`⚠️ 回答 ${task.answerId} 根评论达到 ${MAX_COMMENT_PAGES} 页上限，本轮标记 partial`);
+        console.warn(`⚠️ 回答 ${task.answerId} 根评论达到 ${maxRootPages} 页上限，本轮标记 partial`);
       }
       
       if (pendingRoots.length > 0) {
@@ -1476,6 +1572,9 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
         commentSyncIncomplete.add(contentPk);
       } else if (!cIncomplete) {
         commentSyncIncomplete.delete(contentPk);
+        if (cfg.commentsMyAnswers === "full" && typeof commentSyncConverged !== "undefined" && task.explicitCommentCount !== undefined) {
+          commentSyncConverged.add(`${contentPk}:${task.explicitCommentCount}`);
+        }
       }
     }
   }
@@ -1610,14 +1709,14 @@ async function runArticleScraperBody(browser: Awaited<ReturnType<typeof setupBro
 
     // 明确翻到末页才结束；否则跟随 paging.next（优先解析其中的 offset）
     if (artJson.paging?.is_end === true) break;
-    const pagingNext = typeof artJson.paging?.next === "string" ? artJson.paging.next : "";
+    const pagingNext = resolveZhihuApiUrl(artJson.paging?.next);
     if (pagingNext && pagingNext !== currentUrl) {
       nextUrl = pagingNext;
       try {
         const nextOffset = Number(new URL(pagingNext).searchParams.get("offset"));
         if (Number.isFinite(nextOffset) && nextOffset >= 0) offset = nextOffset;
       } catch {
-        /* 非绝对 URL：保持原 offset，下一页按步长推进 */
+        /* 解析失败保持原 offset */
       }
     } else {
       // 没有可用 next（或 next 与当前页相同，防止死循环）：按 limit 步长推进
@@ -1670,13 +1769,13 @@ export async function syncHotCommentsForContent(
   let cIncomplete = false;
   let cFailed = false;
   let cClosed = false;
+  let cIsEnd = false;
+  let fellBackToScore = false;
   let pagesFetched = 0;
 
   try {
     let cOffset = 0;
-    let cIsEnd = false;
     let currentOrderBy: "ts" | "score" = mode === "full" ? "ts" : "score";
-    let fellBackToScore = false;
     let nextUrl = buildUrl(cOffset, currentOrderBy);
     const maxPages = mode === "full" ? MAX_COMMENT_PAGES : 1;
     const seenRootIds = new Set<string>();
@@ -1831,7 +1930,7 @@ export async function syncHotCommentsForContent(
 
         // full 模式：楼中楼必须翻页抓全（知乎根评论接口只内联前几条）。
         // hot 模式（赞同内容）保持轻量：只取 1 页根评论 + 内联楼中楼，不额外翻子评论页。
-        let childrenComplete = children.length >= childCount;
+        let childrenComplete = childCount === 0 || (mode === "full" && children.length >= childCount);
         let childrenClosed = false;
         if (mode === "full" && childCount > children.length) {
           const buildChildUrl = (offset: number) =>
@@ -1841,6 +1940,7 @@ export async function syncHotCommentsForContent(
           let chOffset = 0;
           let chIsEnd = false;
           let chClosed = false;
+          let childFailed = false;
           let chPages = 0;
           let chNextUrl = buildChildUrl(chOffset);
           while (!chIsEnd && chPages < MAX_COMMENT_PAGES && !stats.riskExhausted && !stats.circuitBroken) {
@@ -1862,6 +1962,7 @@ export async function syncHotCommentsForContent(
               console.warn(
                 `⚠️ 楼中楼抓取中断 (${sourceType}:${sourceId} 评论 ${c.id}): ${errMsg}`
               );
+              childFailed = true;
               cIncomplete = true;
               cFailed = true;
               break;
@@ -1871,25 +1972,18 @@ export async function syncHotCommentsForContent(
               // 合法空页：只有明确 is_end 才算翻完；否则标记 cIncomplete 避免整篇误做删除对账
               chIsEnd = chJson.paging?.is_end === true;
               if (!chIsEnd) cIncomplete = true;
+              if (!chIsEnd) childFailed = true;
               break;
             }
             chPages++;
             // 内联与翻页结果按 id 合并去重（同一楼中楼可能两边都返回）
             for (const child of chData) pushChild(child);
-            // 收够 child_comment_count 即视为完整，不必再多打一页
-            chIsEnd = chJson.paging?.is_end === true || children.length >= childCount;
+            // 严格以 paging.is_end === true 结束子评论翻页，不用滞后 child_comment_count 提前截断
+            chIsEnd = chJson.paging?.is_end === true;
             if (!chIsEnd) {
               // 子评论分页游标：文章 comment_v5 的 offset 可能是游标字符串，回答接口也可能下发
-              // paging.next；两者都优先跟随 next（相对路径按知乎补全），否则按 limit=20 步进
-              const pagingNext = typeof chJson.paging?.next === "string" ? chJson.paging.next : "";
-              let resolvedNext = "";
-              if (pagingNext) {
-                try {
-                  resolvedNext = new URL(pagingNext, "https://www.zhihu.com").toString();
-                } catch {
-                  resolvedNext = "";
-                }
-              }
+              // paging.next；两者都优先跟随 next（相对路径按知乎补全且校验域名），否则按 limit=20 步进
+              const resolvedNext = resolveZhihuApiUrl(chJson.paging?.next);
               if (resolvedNext && resolvedNext !== chNextUrl) {
                 chNextUrl = resolvedNext;
               } else {
@@ -1907,8 +2001,11 @@ export async function syncHotCommentsForContent(
             cIncomplete = true;
             console.warn(`⚠️ 评论 ${c.id} 楼中楼达到 ${MAX_COMMENT_PAGES} 页上限，本轮标记 partial`);
           }
-          // 翻到 is_end 或已补齐 child_comment_count 才算子评论完整；遇闭评或中途异常一律不覆盖历史楼中楼
-          childrenComplete = !chClosed && (chIsEnd || children.length >= childCount);
+          if (!chIsEnd && (stats.riskExhausted || stats.circuitBroken)) {
+            childFailed = true;
+          }
+          // 严格翻到 paging.is_end === true 且无闭评/中途异常才算子评论完整，否则不覆盖历史楼中楼
+          childrenComplete = !chClosed && !childFailed && chIsEnd;
           childrenClosed = chClosed;
         }
         rootsBuffer.push(toRootCommentGroup(c, children, childrenComplete, childrenClosed));
@@ -1927,16 +2024,8 @@ export async function syncHotCommentsForContent(
       if (!cIsEnd) {
         // comment_v5 的 offset 是游标字符串：回答与文章链路都优先跟随 paging.next。
         // paging.next 也可能是相对路径（/api/v4/comment_v5/...&offset=xxx），
-        // 必须按 www.zhihu.com 补全，否则会退回数字 cOffset 拼 URL 导致游标断页。
-        const pagingNext = typeof cJson.paging?.next === "string" ? cJson.paging.next : "";
-        let resolvedNext = "";
-        if (pagingNext) {
-          try {
-            resolvedNext = new URL(pagingNext, "https://www.zhihu.com").toString();
-          } catch {
-            resolvedNext = "";
-          }
-        }
+        // 必须按 www.zhihu.com 补全并校验域名仅放行 https://*.zhihu.com。
+        const resolvedNext = resolveZhihuApiUrl(cJson.paging?.next);
         if (resolvedNext && resolvedNext !== nextUrl) {
           nextUrl = resolvedNext;
         } else {
@@ -1984,11 +2073,20 @@ export async function syncHotCommentsForContent(
     return "closed";
   }
   if (mode === "full" && cIncomplete) {
+    if (fellBackToScore && cIsEnd && !cFailed) {
+      // order_by=ts 首页空页回退 order_by=score 且完整翻到 is_end 无失败：
+      // 保持 partial: true 不做删除对账，但不再置 cFailed 或返回 "failed" 引发补采死循环
+      commentSyncIncomplete.delete(contentPk);
+      return "ok";
+    }
     commentSyncIncomplete.add(contentPk);
     return "failed";
   }
   if (!cIncomplete) {
     commentSyncIncomplete.delete(contentPk);
+    if (mode === "full" && typeof commentSyncConverged !== "undefined" && typeof expectedCommentCount === "number") {
+      commentSyncConverged.add(`${contentPk}:${expectedCommentCount}`);
+    }
   }
   return "ok";
 }
@@ -2095,7 +2193,7 @@ async function runCollectionScraperBody(browser: Awaited<ReturnType<typeof setup
     try {
       json = (await zhihuJson(
         context,
-        `https://www.zhihu.com/api/v4/members/${ZHIHU_USERNAME}/favlists?limit=20&offset=${offset}`,
+        `https://www.zhihu.com/api/v4/members/${encodeURIComponent(ZHIHU_USERNAME)}/favlists?limit=20&offset=${offset}`,
         { label: "收藏夹列表" }
       )).json;
     } catch (e: any) {
@@ -2168,11 +2266,15 @@ async function runCollectionScraperBody(browser: Awaited<ReturnType<typeof setup
             }
             const item = row.content;
             if (!item || !item.type) continue;
+            if (!KNOWN_TYPES.has(item.type)) {
+              console.warn(`⏭️ 跳过不支持的收藏条目类型 (${item.type}:${item.id})，不阻塞移除对账`);
+              continue;
+            }
 
-            const sourceType = KNOWN_TYPES.has(item.type) ? item.type : "pin";
+            const sourceType = item.type as "answer" | "article" | "pin";
             const answerMeta = item.type === "answer" ? resolveAnswerQuestionMeta(item.question, item.id) : null;
-            // item.url 可能为空串或相对路径，zod .url() 会拒掉整个快照（不是丢一条）。
-            // 拼接 URL 永远语法合法，item.url 仅在通过 URL 校验时才采用。
+            // item.url 可能为空串、相对路径或 api.zhihu.com 后端 API 地址，
+            // 仅采用合法的网页 URL（过滤 api.zhihu.com），否则回退规范网页 URL。
             const fallbackUrl = answerMeta
                  ? answerMeta.sourceUrl
                  : item.type === "article" ? `https://zhuanlan.zhihu.com/p/${item.id}` : `https://www.zhihu.com/pin/${item.id}`;
@@ -2180,7 +2282,12 @@ async function runCollectionScraperBody(browser: Awaited<ReturnType<typeof setup
             if (typeof item.url === "string" && item.url) {
               try {
                 const u = new URL(item.url);
-                if (u.protocol === "http:" || u.protocol === "https:") sourceUrl = item.url;
+                if (
+                  (u.protocol === "http:" || u.protocol === "https:") &&
+                  u.hostname.toLowerCase() !== "api.zhihu.com"
+                ) {
+                  sourceUrl = item.url;
+                }
               } catch { /* item.url 非法则用拼接值 */ }
             }
             const title = item.question?.title || item.title || "无标题";
@@ -2229,7 +2336,7 @@ async function runCollectionScraperBody(browser: Awaited<ReturnType<typeof setup
                     dbRes.prevCommentCount,
                     cfg.commentsCollections
                   );
-                if (needHotComments && !stats.circuitBroken) {
+                if (needHotComments && !stats.circuitBroken && !stats.riskExhausted) {
                   await syncHotCommentsForContent(context, item.type as "answer" | "article" | "pin", String(item.id), cfg.commentsCollections, itemExplicitCommentCount);
                   // 每抓完一篇带新评论的条目额外缓冲：收藏夹是「条目 → 评论 → 楼中楼」
                   // 三连请求最密集的链路，最容易连续高频触发 40352
@@ -2255,10 +2362,10 @@ async function runCollectionScraperBody(browser: Awaited<ReturnType<typeof setup
                 }
               }
             } else {
-              // 正文缺失/类型不支持：不写入快照条目，并标记本轮收藏夹不完整，
+              // 已知类型但正文缺失：不写入快照条目，并标记本轮收藏夹不完整，
               // 避免全量对账把仍在收藏夹里的条目误标 is_removed。
               cIncomplete = true;
-              console.warn(`⚠️ 收藏条目缺正文或类型不支持，跳过快照: ${sourceType}:${item.id}`);
+              console.warn(`⚠️ 收藏条目缺正文，跳过快照: ${sourceType}:${item.id}`);
             }
 
             if (contentSaved) {
@@ -2446,7 +2553,8 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
     return false;
   }
 
-  let nextUrl = `https://www.zhihu.com/api/v3/moments/${ZHIHU_USERNAME}/activities?limit=20`;
+  const safeUpvotesCursor = resolveZhihuApiUrl(upvotesCursor);
+  let nextUrl = `https://www.zhihu.com/api/v3/moments/${encodeURIComponent(ZHIHU_USERNAME)}/activities?limit=20`;
   // resuming=true 表示当前处于"从断点补历史"阶段（不做已存在早停）
   let resuming = false;
   let wantResume = false;
@@ -2580,14 +2688,14 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
 
              if (!upRes.created) {
                existingCount++;
-               if (existingCount >= 20 && isFast && !upvotesCursor) {
+               if (existingCount >= 20 && isFast && !safeUpvotesCursor) {
                  console.log("🛑 连续20个赞同记录无更新，停止本轮极速同步。");
                  isEnd = true;
                  break;
                }
                // 有断点：新增段撞到已入库的，标记切换到断点继续补历史
                // （快速/全量都走这条路径，实际跳转在页尾统一处理）
-               if (existingCount >= 20 && upvotesCursor && !resuming) {
+               if (existingCount >= 20 && safeUpvotesCursor && !resuming) {
                  console.log("🔁 新增段完成（连续 20 条已存在），跳到上次断点继续补历史");
                  wantResume = true;
                  existingCount = 0;
@@ -2628,19 +2736,24 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
 
     // 页尾统一决定下一页：跳断点 > 正常游标
     if (wantResume) {
-      nextUrl = upvotesCursor as string;
+      nextUrl = safeUpvotesCursor;
       wantResume = false;
       resuming = true;
     } else {
       if (!isEnd) isEnd = Boolean(json.paging?.is_end);
-      nextUrl = json.paging?.next || "";
+      const rawNext = typeof json.paging?.next === "string" ? json.paging.next.trim() : "";
+      nextUrl = isEnd ? "" : resolveZhihuApiUrl(rawNext);
+      if (!isEnd && rawNext && !nextUrl) {
+        console.warn("⚠️ 赞同动态分页游标域名非知乎白名单，已拒绝继续请求");
+        break;
+      }
       // 若新增段自然翻到了历史断点所在页（或已越过），自动进入 resuming 状态
-      if (upvotesCursor && !resuming && hasReachedCursor(nextUrl, upvotesCursor)) {
+      if (safeUpvotesCursor && !resuming && hasReachedCursor(nextUrl, safeUpvotesCursor)) {
         resuming = true;
       }
       // 当存在历史断点且尚未进入 resuming 阶段时（正在扫最新动态），
       // 严禁上报游标（不论快速/全量），否则第 1 页未凑齐 20 条已存在记录时就会把深水区断点覆盖回第 2 页！
-      const inHeadBeforeResume = Boolean(upvotesCursor) && !resuming && !isEnd;
+      const inHeadBeforeResume = Boolean(safeUpvotesCursor) && !resuming && !isEnd;
       // isEnd 时必须无条件清游标：否则 fast 模式下头部自然翻到末尾且未进入上报分支，
       // 失效游标会一直留在服务端，之后每轮都从它空转
       if (isEnd) {
@@ -2696,27 +2809,25 @@ async function evaluateFollowingCandidatesWithAI(
   candidates: FollowingAiCandidate[]
 ): Promise<FollowingAiCandidate[]> {
   const capped = candidates.slice(0, MAX_AI_CANDIDATES_PER_USER);
-  const overCap = candidates.length - capped.length;
-  if (overCap > 0) {
-    console.log(`  ⏭️ [${userName}] ${overCap} 条候选超出单次 ${MAX_AI_CANDIDATES_PER_USER} 条 AI 复核上限，按规则跳过`);
-  }
-  if (capped.length === 0) return [];
-  if (aiEvalCalls >= MAX_AI_EVAL_CALLS) {
-    console.log(`  ⏭️ [${userName}] 本轮 AI 复核已达 ${MAX_AI_EVAL_CALLS} 次成功调用上限，${capped.length} 条候选按规则跳过`);
-    return [];
-  }
-
-  // AI 失败/响应异常时的本地兜底：不整批丢弃，按同一风险阈值保留高危候选
-  const fallbackByRisk = (): FollowingAiCandidate[] => {
-    const threshold = followingRiskThreshold();
-    const kept = capped.filter(c => c.riskScore >= threshold);
+  const overflow = candidates.slice(MAX_AI_CANDIDATES_PER_USER);
+  const threshold = followingRiskThreshold();
+  // AI 失败/响应异常/超出单次上限或全局配额时的本地兜底：按同一风险阈值保留高危候选
+  const fallbackByRisk = (list: FollowingAiCandidate[] = capped): FollowingAiCandidate[] => {
+    if (list.length === 0) return [];
+    const kept = list.filter(c => c.riskScore >= threshold);
     console.log(
-      `  ↩️ [${userName}] 本地规则兜底：${kept.length}/${capped.length} 条候选风险>=${threshold} 保留，${
-        capped.length - kept.length
+      `  ↩️ [${userName}] 本地规则兜底：${kept.length}/${list.length} 条候选风险>=${threshold} 保留，${
+        list.length - kept.length
       } 条跳过`
     );
     return kept;
   };
+  const overflowKept = fallbackByRisk(overflow);
+  if (capped.length === 0) return overflowKept;
+  if (aiEvalCalls >= MAX_AI_EVAL_CALLS) {
+    console.log(`  ⏭️ [${userName}] 本轮 AI 复核已达 ${MAX_AI_EVAL_CALLS} 次成功调用上限，${capped.length} 条候选转本地规则兜底`);
+    return [...fallbackByRisk(capped), ...overflowKept];
+  }
 
   try {
     const res = await post("/api/recommend/evaluate-following", {
@@ -2766,13 +2877,13 @@ async function evaluateFollowingCandidatesWithAI(
     if (aiSkipped > 0) {
       console.log(`  ⏭️ [${userName}] AI 判定 ${aiSkipped} 条候选无需保存（已复核，不再走规则兜底）`);
     }
-    return kept;
+    return [...kept, ...overflowKept];
   } catch (e) {
     // 异常/非 2xx/响应结构错误：本批候选回退本地规则（风险>=阈值才保存），绝不整批丢弃
     console.warn(
       `⚠️ [${userName}] AI 复核调用失败，本批 ${capped.length} 条候选回退本地规则（不消耗调用配额）: ${sanitizeErrorForLog(e)}`
     );
-    return fallbackByRisk();
+    return [...fallbackByRisk(capped), ...overflowKept];
   }
 }
 
@@ -2806,7 +2917,7 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
     try {
       json = (await zhihuJson(
         context,
-        `https://www.zhihu.com/api/v4/members/${ZHIHU_USERNAME}/followees?include=data%5B*%5D.answer_count,articles_count,follower_count,headline,avatar_url&limit=20&offset=${offset}`,
+        `https://www.zhihu.com/api/v4/members/${encodeURIComponent(ZHIHU_USERNAME)}/followees?include=data%5B*%5D.answer_count,articles_count,follower_count,headline,avatar_url&limit=20&offset=${offset}`,
         { label: "关注列表" }
       )).json;
     } catch (e: any) {
@@ -3020,9 +3131,8 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
     //   - 默认模式：按 voteups 扫描最热 60 篇。首次摸底（!historyDone）时这 60 篇无条件保存，
     //     规则/AI 过滤只作用于 60 篇之外的内容；扫完即标 historyDone = true；
     //   - 全量模式：先看第 1 页最新增量，然后直接从上次保存的断点 prog.resumeOffset 继续往后抓全量，每页更新断点，抓到底标 historyDone = true！
-    // 本地全量重扒断点续跑优化：已经在前几轮完成完整历史摸底（isHistoryDone=true）的答主，
-    // 直接 0 请求秒跳过，把知乎请求预算 100% 留给尚未摸底的后续答主，避免重扫前人再撞 40352
-    if (UNLIMITED_LOCAL_WRITES && isHistoryDone) {
+    // 仅在全量重扒模式下对已完成摸底的答主秒跳过；--fast 日常增量仍需扫最新动态
+    if (UNLIMITED_LOCAL_WRITES && !isFast && isHistoryDone) {
       console.log(`⏭️ 关注答主 [${u.name}] 已完成全量摸底，断点秒跳过`);
       continue;
     }
@@ -3087,7 +3197,7 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
           try {
             aJson = (await zhihuJson(
               context,
-              `https://www.zhihu.com/api/v4/members/${u.urlToken}/answers?include=${includeStr}&limit=${batchLimit}&offset=${aOffset}&sort_by=${plan.sortBy}`,
+              `https://www.zhihu.com/api/v4/members/${encodeURIComponent(u.urlToken)}/answers?include=${includeStr}&limit=${batchLimit}&offset=${aOffset}&sort_by=${plan.sortBy}`,
               {
                 label: `[${u.name}] 回答列表(${plan.sortBy})`,
                 // voteups 是知乎的静默过滤列表：被折叠/删除/降权的回答不进该索引，实测同一批答主
@@ -3219,24 +3329,23 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
                 const voteup = effectiveVotes(item);
                 const isAiCandidate = voteup >= 100 || plainTextLen >= 600 || evalRes.riskScore >= 18;
                 if (isAiCandidate) {
-                  if (answerAiCandidates.length < MAX_AI_CANDIDATES_PER_USER) {
-                    answerAiCandidates.push({
-                      sourceType: "answer",
-                      sourceId: String(item.id),
-                      title: item.question?.title || "未知问题",
-                      questionTitle: item.question?.title || "",
-                      excerpt: item.excerpt || "",
-                      voteupCount: voteup,
-                      commentCount: answerExplicitCommentCount ?? 0,
-                      explicitCommentCount: answerExplicitCommentCount,
-                      favoriteCount: Number(item.favorite_count ?? item.reaction?.statistics?.favorites) || 0,
-                      isCollapsed: Boolean(item.is_collapsed),
-                      isLabeled: Boolean(item.is_labeled) || Boolean(item.label_info),
-                      riskScore: evalRes.riskScore,
-                      riskTags: evalRes.reason ? evalRes.reason.split("+").filter(Boolean) : [],
-                      contentInput
-                    });
-                  } else {
+                  answerAiCandidates.push({
+                    sourceType: "answer",
+                    sourceId: String(item.id),
+                    title: item.question?.title || "未知问题",
+                    questionTitle: item.question?.title || "",
+                    excerpt: item.excerpt || "",
+                    voteupCount: voteup,
+                    commentCount: answerExplicitCommentCount ?? 0,
+                    explicitCommentCount: answerExplicitCommentCount,
+                    favoriteCount: Number(item.favorite_count ?? item.reaction?.statistics?.favorites) || 0,
+                    isCollapsed: Boolean(item.is_collapsed),
+                    isLabeled: Boolean(item.is_labeled) || Boolean(item.label_info),
+                    riskScore: evalRes.riskScore,
+                    riskTags: evalRes.reason ? evalRes.reason.split("+").filter(Boolean) : [],
+                    contentInput
+                  });
+                  if (answerAiCandidates.length > MAX_AI_CANDIDATES_PER_USER) {
                     answerAiOverflow++;
                   }
                 }
@@ -3288,11 +3397,11 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
           if (!aIsEnd) aIsEnd = Boolean(aJson.paging?.is_end);
           // 服务端虽可能忽略 limit 返回 ~37 条，但分页坐标系仍按 offset=20 步进（详见 runScraperBody）；
           // 优先读取 paging.next 的 offset，否则按 batchLimit 步进，seenAnswerIds 负责去重
-          const nextFromApi = typeof aJson.paging?.next === "string" ? aJson.paging.next : "";
+          const nextFromApi = resolveZhihuApiUrl(aJson.paging?.next);
           let nextOffset = aOffset + batchLimit;
           if (nextFromApi) {
             try {
-              const o = new URL(nextFromApi, "https://www.zhihu.com").searchParams.get("offset");
+              const o = new URL(nextFromApi).searchParams.get("offset");
               if (o !== null && Number.isFinite(Number(o)) && Number(o) > aOffset) {
                 nextOffset = Number(o);
               }
@@ -3364,7 +3473,7 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
         try {
           artJson = (await zhihuJson(
             context,
-            `https://www.zhihu.com/api/v4/members/${u.urlToken}/articles?include=${articleIncludeStr}&limit=${batchLimit}&offset=${artOffset}`,
+            `https://www.zhihu.com/api/v4/members/${encodeURIComponent(u.urlToken)}/articles?include=${articleIncludeStr}&limit=${batchLimit}&offset=${artOffset}`,
             { label: `[${u.name}] 文章列表` }
           )).json;
         } catch (e: any) {
@@ -3387,6 +3496,7 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
           break;
         }
 
+        let pageFailed = false;
         for (const item of artJson.data) {
           if (stats.riskExhausted) break;
           if (!item?.id) continue;
@@ -3439,24 +3549,23 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
               const voteup = Number(item.voteup_count ?? item.reaction?.statistics?.like_count) || 0;
               const isAiCandidate = voteup >= 100 || plainTextLen >= 600 || evalRes.riskScore >= 18;
               if (isAiCandidate) {
-                if (articleAiCandidates.length < MAX_AI_CANDIDATES_PER_USER) {
-                  articleAiCandidates.push({
-                    sourceType: "article",
-                    sourceId: String(item.id),
-                    title: item.title || "未知文章",
-                    questionTitle: "",
-                    excerpt: item.excerpt || "",
-                    voteupCount: voteup,
-                    commentCount: articleExplicitCommentCount ?? 0,
-                    explicitCommentCount: articleExplicitCommentCount,
-                    favoriteCount: Number(item.favorite_count ?? item.reaction?.statistics?.favorites) || 0,
-                    isCollapsed: Boolean(item.is_collapsed),
-                    isLabeled: Boolean(item.is_labeled) || Boolean(item.label_info),
-                    riskScore: evalRes.riskScore,
-                    riskTags: evalRes.reason ? evalRes.reason.split("+").filter(Boolean) : [],
-                    contentInput
-                  });
-                } else {
+                articleAiCandidates.push({
+                  sourceType: "article",
+                  sourceId: String(item.id),
+                  title: item.title || "未知文章",
+                  questionTitle: "",
+                  excerpt: item.excerpt || "",
+                  voteupCount: voteup,
+                  commentCount: articleExplicitCommentCount ?? 0,
+                  explicitCommentCount: articleExplicitCommentCount,
+                  favoriteCount: Number(item.favorite_count ?? item.reaction?.statistics?.favorites) || 0,
+                  isCollapsed: Boolean(item.is_collapsed),
+                  isLabeled: Boolean(item.is_labeled) || Boolean(item.label_info),
+                  riskScore: evalRes.riskScore,
+                  riskTags: evalRes.reason ? evalRes.reason.split("+").filter(Boolean) : [],
+                  contentInput
+                });
+                if (articleAiCandidates.length > MAX_AI_CANDIDATES_PER_USER) {
                   articleAiOverflow++;
                 }
               }
@@ -3491,13 +3600,14 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
               unchanged = 0;
             }
           } catch (err: any) {
+            pageFailed = true;
             completedAllPlans = false;
             console.error(`❌ 保存关注答主文章失败: ${sanitizeErrorForLog(err)}`);
             if (stats.circuitBroken) break;
           }
         }
 
-        if (stats.riskExhausted) {
+        if (pageFailed || stats.circuitBroken || stats.riskExhausted) {
           completedAllPlans = false;
           break;
         }
@@ -3632,11 +3742,14 @@ if (abortRequested) {
 }
 
 if (stats.circuitBroken) {
-  const circuitMsg = `本轮触发连续失败断路器暂停（已保存 ${savedForTerminal} 条数据，失败 ${stats.failed} 次），断点已保留供下次继续`;
+  const exitCode = syncLockSkippedOnAbort ? 131 : 2;
+  const circuitMsg = syncLockSkippedOnAbort
+    ? `本轮因同步锁被抢占或失锁（HTTP 409）立即中止写入（已保存 ${savedForTerminal} 条数据），保留云端锁状态并退出 (${exitCode})`
+    : `本轮触发连续失败断路器暂停（已保存 ${savedForTerminal} 条数据，失败 ${stats.failed} 次），断点已保留供下次继续`;
   log.warning(circuitMsg);
   await releaseSyncLockBeforeExit({ status: "error", message: `circuit_broken: ${circuitMsg}` });
-  await Actor.exit({ exitCode: 2 });
-  process.exit(2);
+  await Actor.exit({ exitCode });
+  process.exit(exitCode);
 }
 
 if ((stats.authRejected > 0 || stats.riskEmpty > 0 || stats.riskExhausted) && savedForTerminal === 0) {
@@ -3680,12 +3793,12 @@ if (partialRisk && savedForTerminal > 0) {
   // 作为 run 终态状态消息输出（Actor.exit 会标记为 terminal），让控制台/本地脚本都能看到「部分被风控」
   finalStatusMessage = msg.slice(0, 200);
 }
-if (stats.failed > 0 || stats.zhihuRejected > 0 || stats.riskExhausted) {
+if (stats.failed > 0 || stats.zhihuRejected > 0 || stats.riskExhausted || stats.r2ThreadWrites > 0) {
   log.warning(
     `本轮完成：${repairSummary ? "补采" : "交付"} ${savedForTerminal} 条数据；Worker 入库失败 ${stats.failed} 次；` +
-      `知乎侧请求失败 ${stats.zhihuRejected} 次（429/5xx/非 JSON/网络）；累计风控暂停 ${Math.round(
-        stats.riskPauseMs / 1000
-      )} 秒`
+      `知乎侧请求失败 ${stats.zhihuRejected} 次（429/5xx/非 JSON/网络）；` +
+      (stats.r2ThreadWrites > 0 ? `楼中楼线程写入 ${stats.r2ThreadWrites} 次；` : "") +
+      `累计风控暂停 ${Math.round(stats.riskPauseMs / 1000)} 秒`
   );
 }
 

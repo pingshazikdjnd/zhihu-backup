@@ -495,6 +495,45 @@ function appendChildLog(text) {
   } catch { /* 子进程日志落盘失败不影响抓取 */ }
 }
 
+let activeChild = null;
+let shuttingDown = false;
+let signalShutdownPromise = null;
+
+function stopActiveChild(timeoutMs = 5_000, forceKillWaitMs = 2_000) {
+  const childToStop = activeChild;
+  if (!childToStop || childToStop.exitCode !== null || childToStop.signalCode !== null) {
+    return Promise.resolve();
+  }
+  return new Promise(resolve => {
+    let done = false;
+    let forceKillTimer = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      childToStop.off?.("close", finish);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (childToStop.exitCode !== null || childToStop.signalCode !== null) {
+        finish();
+        return;
+      }
+      try { childToStop.kill("SIGKILL"); } catch { /* ignore */ }
+      forceKillTimer = setTimeout(finish, forceKillWaitMs);
+      forceKillTimer.unref?.();
+    }, timeoutMs);
+    timer.unref?.();
+    childToStop.once?.("close", finish);
+    try {
+      childToStop.kill("SIGTERM");
+    } catch {
+      finish();
+    }
+  });
+}
+
 function runChild(command, args, { cwd, env, timeoutMs = 0, silent = false, maxCapture = 256 * 1024 } = {}) {
   return new Promise(resolve => {
     const child = spawn(command, args, {
@@ -503,6 +542,7 @@ function runChild(command, args, { cwd, env, timeoutMs = 0, silent = false, maxC
       // stdin 保持管道：wrangler 交互确认可以直接喂 y
       stdio: ["pipe", "pipe", "pipe"]
     });
+    activeChild = child;
     let stdout = "";
     let stderr = "";
     // 长时间抓取会输出海量日志：默认只在内存保留前 256KB（wrangler 校验/错误定位足够），
@@ -516,9 +556,16 @@ function runChild(command, args, { cwd, env, timeoutMs = 0, silent = false, maxC
       tail = (tail + text).slice(-MAX_TAIL);
     };
     let timer = null;
+    let killTimer = null;
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         try { child.kill("SIGTERM"); } catch { /* ignore */ }
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            try { child.kill("SIGKILL"); } catch { /* ignore */ }
+          }
+        }, 3_000);
+        killTimer.unref?.();
       }, timeoutMs);
     }
     child.stdout.on("data", chunk => {
@@ -541,10 +588,14 @@ function runChild(command, args, { cwd, env, timeoutMs = 0, silent = false, maxC
     });
     child.on("error", err => {
       if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (activeChild === child) activeChild = null;
       resolve({ code: 1, signal: null, stdout, stderr: stderr + String(err?.message || err), tail });
     });
     child.on("close", (code, signal) => {
       if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (activeChild === child) activeChild = null;
       resolve({
         code: code !== null ? code : (signal ? 128 : 1),
         signal: signal || null,
@@ -652,7 +703,7 @@ async function fetchOnlineSyncStateOnce() {
 }
 
 function sqlLiteral(value) {
-  return `'${String(value).replace(/'/g, "''")}'`;
+  return `'${String(value ?? "").replace(/\u0000/g, "").replace(/'/g, "''")}'`;
 }
 
 /**
@@ -683,8 +734,15 @@ async function writeLocalD1State(cookieString) {
       { cwd: WORKER_DIR, silent: true }
     );
     if (result.code !== 0) {
-      // 只打印长度受限的 stderr（不含 SQL 内容），便于定位 migrations 未执行等问题
-      const detail = String(result.stderr || "").replace(/\s+/g, " ").slice(0, 300);
+      // 只打印脱敏并限长的 stderr（不含 cookie/z_c0 与完整 SQL），便于定位 migrations 未执行等问题
+      let rawDetail = String(result.stderr || "")
+        .replace(/\bz_c0=[^;\s"']+/gi, "z_c0=[REDACTED]")
+        .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]");
+      const cookieVal = typeof cookieString === "string" ? cookieString.trim() : "";
+      if (cookieVal.length >= 4) {
+        rawDetail = rawDetail.split(cookieVal).join("[REDACTED]");
+      }
+      const detail = rawDetail.replace(/\s+/g, " ").slice(0, 300);
       throw new Error(`写入本地 D1 失败（wrangler 退出码 ${result.code}）${detail ? `: ${detail}` : ""}`);
     }
   } finally {
@@ -1207,6 +1265,7 @@ async function runStageWithCooldown(stage, ctx, progress) {
   let zeroGrowthStreak = 0;
 
   for (let round = 1; round <= MAX_COOLDOWN_ROUNDS; round++) {
+    if (shuttingDown) return { ok: false, code: 130 };
     // 赞同阶段与关注阶段每轮都重新读取最新断点（upvotes_cursor / followedProgress），
     // 确保上一轮已完成摸底的关注答主 0 请求秒跳过、赞同从最新游标续跑
     const latestState = await fetchLocalSyncState(ctx.secret).catch(() => null);
@@ -1235,10 +1294,20 @@ async function runStageWithCooldown(stage, ctx, progress) {
     const riskTerminal = detectRiskTerminal(tail);
     const partialRisk = !signal && isPartialRisk(code, tail);
     const statsAfter = await fetchStats(ctx.secret, true);
-    // 赞同阶段以 upvotes_cursor 是否清空为完成标准；其他阶段以退出码 + 终态标记判断
-    const remainingCursor = isUpvotes
-      ? (await fetchLocalSyncState(ctx.secret).catch(() => null))?.upvotesCursor || null
-      : null;
+    // 赞同阶段以 upvotes_cursor 显式读到且清空为完成标准；读取 sync-state 失败时按未知未结算处理
+    let syncStateAfterOk = !isUpvotes;
+    let remainingCursor = null;
+    if (isUpvotes) {
+      try {
+        const stAfter = await fetchLocalSyncState(ctx.secret);
+        if (stAfter !== null) {
+          syncStateAfterOk = true;
+          remainingCursor = stAfter.upvotesCursor || null;
+        }
+      } catch {
+        syncStateAfterOk = false;
+      }
+    }
     const { grown, comparable } = diffStatsProgress(statsBefore, statsAfter);
 
     entry.exitCode = code;
@@ -1256,7 +1325,7 @@ async function runStageWithCooldown(stage, ctx, progress) {
       grewBy: grown,
       durationMs: roundMs,
       cursorBefore: isUpvotes ? (ctx.upvotesCursor ? "saved" : null) : undefined,
-      cursorAfter: remainingCursor ? "saved" : null,
+      cursorAfter: isUpvotes ? (syncStateAfterOk ? (remainingCursor ? "saved" : null) : "unknown") : null,
       finishedAt: new Date().toISOString(),
       stats: statsAfter
     });
@@ -1266,9 +1335,9 @@ async function runStageWithCooldown(stage, ctx, progress) {
         ` | 本轮进展: ${grown.length > 0 ? grown.join(" / ") : "无新增"}`
     );
 
-    // 完成判定：赞同阶段必须「退出码 0 + 无信号中止 + 游标已清空（明确翻到历史末尾）」，
+    // 完成判定：赞同阶段必须「退出码 0 + 无信号中止 + 成功读取 sync-state 且游标已清空」，
     // 所有阶段都必须没有未恢复的单条失败/风控终态标记，否则冷却续跑补抓。
-    const cursorSettled = !isUpvotes || !remainingCursor;
+    const cursorSettled = !isUpvotes || (syncStateAfterOk && !remainingCursor);
     if (code === 0 && !signal && cursorSettled && !riskTerminal) {
       entry.status = "completed";
       entry.finishedAt = new Date().toISOString();
@@ -1301,9 +1370,11 @@ async function runStageWithCooldown(stage, ctx, progress) {
       return { ok: false, code };
     }
 
-    // 进展统计：stats 取不到时保守按「有进展」处理，避免误判成需要人工滑块而提前退出
+    // 进展统计：stats 取不到、或赞同断点前移、或纯楼中楼 R2 线程有写入时，均视为有真实进展
+    const cursorMoved = isUpvotes && syncStateAfterOk && remainingCursor !== (ctx.upvotesCursor || null);
+    const r2ThreadProgressed = /楼中楼线程写入\s*[1-9]\d*\s*次/.test(String(tail || ""));
     if (comparable) {
-      if (grown.length > 0) zeroGrowthStreak = 0;
+      if (grown.length > 0 || cursorMoved || r2ThreadProgressed) zeroGrowthStreak = 0;
       else zeroGrowthStreak++;
     } else {
       zeroGrowthStreak = 0;
@@ -1426,16 +1497,51 @@ function resetProgress(progress) {
 // 单实例锁 / 心跳
 // ---------------------------------------------------------------------------
 let lockAcquired = false;
+let instanceLockToken = null;
+
+function handleHarvestSignal(sig) {
+  if (signalShutdownPromise) return signalShutdownPromise;
+  shuttingDown = true;
+  signalShutdownPromise = (async () => {
+    try {
+      await stopActiveChild();
+    } catch { /* ignore */ }
+    try {
+      fs.rmSync(INPUT_JSON_PATH, { force: true });
+    } catch { /* ignore */ }
+    try {
+      stopHeartbeat();
+    } catch { /* ignore */ }
+    try {
+      releaseInstanceLock();
+    } catch { /* ignore */ }
+    process.exit(sig === "SIGINT" ? 130 : 143);
+  })();
+  return signalShutdownPromise;
+}
 
 /**
- * logs/full-harvest.lock 单实例锁：
- * - 锁存在且 pid 仍存活 → 打印信息并退出非零，避免两个全量任务同时打知乎；
- * - pid 已不存在（ESRCH）→ 旧进程异常退出留下的陈旧锁，直接覆盖；
- * - 无权限探测（EPERM）说明进程很可能仍存在，按存活处理。
+ * logs/full-harvest.lock 单实例原子锁（wx + token）：
+ * - 锁不存在 → wx 原子创建，附带 pid + token；
+ * - EEXIST 且 pid 仍存活或 EPERM → 打印信息并退出非零；
+ * - pid 已不存在（ESRCH）或锁文件损坏 → 清理旧锁后重试 wx 一次（若仍 EEXIST 则安全放弃）。
  */
 function acquireInstanceLock() {
   fs.mkdirSync(LOGS_DIR, { recursive: true });
-  if (fs.existsSync(LOCK_PATH)) {
+  const tryWriteWx = token => {
+    fs.writeFileSync(
+      LOCK_PATH,
+      JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token }, null, 2),
+      { encoding: "utf8", flag: "wx" }
+    );
+  };
+  const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  let acquired = false;
+  try {
+    tryWriteWx(token);
+    acquired = true;
+  } catch (err) {
+    if (err?.code !== "EEXIST") throw err;
     let holder = null;
     try {
       holder = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
@@ -1449,30 +1555,37 @@ function acquireInstanceLock() {
             `确认其已退出后可删除 ${LOCK_PATH} 再重试`
         );
         return false;
-      } catch (err) {
-        if (err?.code !== "ESRCH") {
+      } catch (killErr) {
+        if (killErr?.code !== "ESRCH") {
           console.error(
-            `❌ 无法确认锁持有进程（pid ${pid}）是否已退出（${err?.code || err?.message}），为避免并发抓取本次退出`
+            `❌ 无法确认锁持有进程（pid ${pid}）是否已退出（${killErr?.code || killErr?.message}），为避免并发抓取本次退出`
           );
           return false;
         }
       }
     }
-    console.warn(`⚠️ 发现陈旧锁（pid ${pid || "未知"} 已不存在），覆盖 ${LOCK_PATH}`);
+    console.warn(`⚠️ 发现陈旧锁（pid ${pid || "未知"} 已不存在），清理后尝试原子抢锁 ${LOCK_PATH}`);
+    try { fs.rmSync(LOCK_PATH, { force: true }); } catch { /* ignore */ }
+    try {
+      tryWriteWx(token);
+      acquired = true;
+    } catch (retryErr) {
+      if (retryErr?.code === "EEXIST") {
+        console.error(`❌ 锁竞争失败（已有另一进程抢先创建 ${LOCK_PATH}），本次退出`);
+        return false;
+      }
+      throw retryErr;
+    }
   }
-  fs.writeFileSync(
-    LOCK_PATH,
-    JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }, null, 2),
-    "utf8"
-  );
+  if (!acquired) return false;
+  instanceLockToken = token;
   lockAcquired = true;
 
   const cleanup = () => releaseInstanceLock();
   process.once("exit", cleanup);
   for (const sig of ["SIGINT", "SIGTERM"]) {
     process.once(sig, () => {
-      cleanup();
-      process.exit(sig === "SIGINT" ? 130 : 143);
+      void handleHarvestSignal(sig);
     });
   }
   return true;
@@ -1481,9 +1594,13 @@ function acquireInstanceLock() {
 function releaseInstanceLock() {
   if (!lockAcquired) return;
   lockAcquired = false;
+  const token = instanceLockToken;
+  instanceLockToken = null;
   try {
     const holder = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
-    if (Number(holder?.pid) === process.pid) fs.rmSync(LOCK_PATH, { force: true });
+    if (Number(holder?.pid) === process.pid && token && holder?.token === token) {
+      fs.rmSync(LOCK_PATH, { force: true });
+    }
   } catch { /* 锁已被删除/损坏：无需处理 */ }
 }
 
@@ -1533,6 +1650,8 @@ async function main() {
   process.once("exit", stopHeartbeat);
   startHeartbeat();
   ensureDirs();
+  // 启动前先清理上次异常中断可能残留的明文 INPUT.json
+  try { fs.rmSync(INPUT_JSON_PATH, { force: true }); } catch { /* ignore */ }
   log("════════════════════════════════════════════════════════");
   log("🧭 本地全量重扒总控启动");
   log(`   本地 Worker: ${LOCAL_WORKER_URL}`);
