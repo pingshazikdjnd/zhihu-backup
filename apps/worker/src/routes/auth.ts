@@ -541,11 +541,38 @@ export function parseCloudflareD1DatabaseId(databaseId: string | undefined): { a
 }
 
 /** 外部库 SQL 调用的可选超时 / 取消控制 */
+export type ExternalTargetUrlPolicy = {
+  /** 是否允许本机回环地址（仅本地开发联调显式开启，默认 false） */
+  allowLocalLoopback?: boolean;
+};
+
+/**
+ * 运行时校验外部存储目标地址（与保存/测试/镜像转发保持同一 SSRF + HTTPS 策略）：
+ * - 公网地址必须使用 https://（禁止明文发送 Bearer 凭据）；
+ * - 内网/回环地址默认拦截，仅本地开发请求显式传 allowLocalLoopback: true 时放行 127.0.0.1 / localhost。
+ */
+export function validateExternalTargetEndpoint(
+  target: ExternalStorageTarget,
+  policy?: ExternalTargetUrlPolicy
+): string | null {
+  const rawUrl =
+    target?.provider === "cloudflare_d1"
+      ? target.endpointUrl || "https://api.cloudflare.com"
+      : target?.endpointUrl || "";
+  if (!rawUrl) return "外部库连接地址为空";
+  return validateOutboundUrl(rawUrl, {
+    allowLocalLoopback: Boolean(policy?.allowLocalLoopback),
+    allowHttpPublic: false
+  });
+}
+
 export type RemoteSqlOptions = {
   /** 整次调用超时毫秒数，默认 10_000ms */
   timeoutMs?: number;
   /** 外部取消信号，可与 timeoutMs 叠加 */
   signal?: AbortSignal;
+  /** 是否允许本机回环地址（仅本地开发联调显式开启，默认 false） */
+  allowLocalLoopback?: boolean;
 };
 
 const DEFAULT_REMOTE_SQL_TIMEOUT_MS = 10_000;
@@ -595,9 +622,12 @@ async function readRemoteResponseBody<T>(
 async function executeTursoBatch(
   target: ExternalStorageTarget,
   statements: RemoteSqlStatement[],
-  signal: AbortSignal
+  signal: AbortSignal,
+  allowLocalLoopback = false
 ): Promise<RemoteSqlResult[]> {
   const url = `${target.endpointUrl.replace(/\/+$/, "")}/v2/pipeline`;
+  const urlErr = validateOutboundUrl(url, { allowLocalLoopback, allowHttpPublic: false });
+  if (urlErr) throw new Error(`Turso 请求地址不安全，已拦截：${urlErr}`);
   const res = await fetch(url, {
     method: "POST",
     redirect: "manual",
@@ -640,7 +670,8 @@ async function executeD1Statement(
   target: ExternalStorageTarget,
   sql: string,
   params: unknown[],
-  signal: AbortSignal
+  signal: AbortSignal,
+  allowLocalLoopback = false
 ): Promise<RemoteSqlResult> {
   const ids = parseCloudflareD1DatabaseId(target.databaseId);
   if (!ids) throw new Error("跨账号 D1 需要按 AccountID/DatabaseID 填写数据库标识");
@@ -649,6 +680,8 @@ async function executeD1Statement(
     .replace(/\/+$/, "")
     .replace(/\/client\/v4$/i, "");
   const url = `${base}/client/v4/accounts/${encodeURIComponent(ids.accId)}/d1/database/${encodeURIComponent(ids.dbId)}/query`;
+  const urlErr = validateOutboundUrl(url, { allowLocalLoopback, allowHttpPublic: false });
+  if (urlErr) throw new Error(`Cloudflare D1 请求地址不安全，已拦截：${urlErr}`);
   const res = await fetch(url, {
     method: "POST",
     redirect: "manual",
@@ -693,7 +726,9 @@ export async function executeRemoteSqlBatch(
   opts: RemoteSqlOptions = {}
 ): Promise<RemoteSqlResult[]> {
   if (!statements.length) return [];
-  if (!target?.endpointUrl) throw new Error("外部库连接地址为空");
+  const endpointErr = validateExternalTargetEndpoint(target, opts);
+  if (endpointErr) throw new Error(`外部库连接地址不安全，已拦截：${endpointErr}`);
+  const allowLocalLoopback = Boolean(opts.allowLocalLoopback);
 
   // 外部已取消：立刻中止，绝不再发起网络请求
   if (opts.signal?.aborted) throw remoteAbortError(opts.signal.reason);
@@ -712,14 +747,20 @@ export async function executeRemoteSqlBatch(
 
   try {
     if (target.provider === "turso") {
-      return await executeTursoBatch(target, statements, controller.signal);
+      return await executeTursoBatch(target, statements, controller.signal, allowLocalLoopback);
     }
     if (target.provider === "cloudflare_d1") {
       const results: RemoteSqlResult[] = [];
       for (const statement of statements) {
         if (controller.signal.aborted) throw remoteAbortError(controller.signal.reason);
         results.push(
-          await executeD1Statement(target, statement.sql, statement.params ?? [], controller.signal)
+          await executeD1Statement(
+            target,
+            statement.sql,
+            statement.params ?? [],
+            controller.signal,
+            allowLocalLoopback
+          )
         );
       }
       return results;
@@ -833,14 +874,20 @@ function markVersionedContentTableMissing(schemaKey: string, capturedGeneration:
  * 远程库建表（幂等）。每个 target 在一个 isolate 生命周期内只跑一次。
  * 建表失败会抛出且不记入缓存：下一批数据会自动重试，绝不会在没表时静默丢数据。
  */
-export async function ensureRemoteCommentSchema(target: ExternalStorageTarget): Promise<void> {
+export async function ensureRemoteCommentSchema(
+  target: ExternalStorageTarget,
+  policy?: ExternalTargetUrlPolicy
+): Promise<void> {
   if (target.provider !== "turso" && target.provider !== "cloudflare_d1") return;
+  const endpointErr = validateExternalTargetEndpoint(target, policy);
+  if (endpointErr) throw new Error(`外部库连接地址不安全，已拦截：${endpointErr}`);
   const key = remoteSchemaCacheKey(target);
   if (initializedSchemaTargets.has(key)) return;
   // Turso 一次 pipeline 完成全部建表（1 个子请求）；D1 REST 内部会按条串行
   await executeRemoteSqlBatch(
     target,
-    REMOTE_SCHEMA_STATEMENTS.map(sql => ({ sql }))
+    REMOTE_SCHEMA_STATEMENTS.map(sql => ({ sql })),
+    policy
   );
   initializedSchemaTargets.add(key);
   missingVersionedContentTableTargets.delete(key);
@@ -900,7 +947,8 @@ export function supportsSyncOffload(target: ExternalStorageTarget, scope: Extern
  */
 export async function resolveActiveOffloadTarget(
   bucket: any,
-  scope: ExternalSyncScope
+  scope: ExternalSyncScope,
+  policy?: ExternalTargetUrlPolicy
 ): Promise<ExternalStorageTarget | null> {
   // 一次性拿到目标列表与配置版本：overflow 行数缓存必须与该版本严格对应，
   // 否则其他 isolate 更新配置后，本 isolate 会在行数缓存 5 分钟 TTL 内用旧行数
@@ -913,6 +961,11 @@ export async function resolveActiveOffloadTarget(
     if (!target.enabled) continue;
     if (!Array.isArray(target.syncScopes) || !target.syncScopes.includes(scope)) continue;
     if (!supportsSyncOffload(target, scope)) continue;
+    const endpointErr = validateExternalTargetEndpoint(target, policy);
+    if (endpointErr) {
+      console.warn(`[external-offload] skip unsafe target ${target.name || target.id}: ${endpointErr}`);
+      continue;
+    }
     const role = target.storageRole || DEFAULT_STORAGE_ROLE;
     if (role === "offload") return target;
     if (role === "mirror") continue;
@@ -926,26 +979,34 @@ export async function resolveActiveOffloadTarget(
  * 可透明回读评论的外部库列表（读路径用）。
  * offload 与 overflow 都可能持有评论数据，读接口必须按顺序逐个回源查找。
  */
-export async function listReadableCommentOffloadTargets(bucket: any): Promise<ExternalStorageTarget[]> {
+export async function listReadableCommentOffloadTargets(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget[]> {
   const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
   return targets.filter(t =>
     t.enabled &&
     Array.isArray(t.syncScopes) &&
     t.syncScopes.includes("comments") &&
     (t.provider === "turso" || t.provider === "cloudflare_d1") &&
-    (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror"
+    (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror" &&
+    !validateExternalTargetEndpoint(t, policy)
   );
 }
 
 /** 可透明回读正文的外部库列表（读路径用） */
-export async function listReadableContentOffloadTargets(bucket: any): Promise<ExternalStorageTarget[]> {
+export async function listReadableContentOffloadTargets(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget[]> {
   const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
   return targets.filter(t =>
     t.enabled &&
     Array.isArray(t.syncScopes) &&
     t.syncScopes.includes("contents") &&
     (t.provider === "turso" || t.provider === "cloudflare_d1" || t.provider === "s3_r2") &&
-    (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror"
+    (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror" &&
+    !validateExternalTargetEndpoint(t, policy)
   );
 }
 
@@ -960,12 +1021,22 @@ function s3OffloadBase(target: ExternalStorageTarget): string | null {
 export async function hasOffloadedContentHtml(
   target: ExternalStorageTarget,
   pk: string,
-  hash: string
+  hash: string,
+  policy?: ExternalTargetUrlPolicy
 ): Promise<boolean> {
+  if (validateExternalTargetEndpoint(target, policy)) return false;
   if (target.provider === "s3_r2") {
     const base = s3OffloadBase(target);
     if (!base) return false;
     const objectUrl = `${base}/html/${encodeURIComponent(pk)}/${encodeURIComponent(hash || "latest")}`;
+    if (
+      validateOutboundUrl(objectUrl, {
+        allowLocalLoopback: Boolean(policy?.allowLocalLoopback),
+        allowHttpPublic: false
+      })
+    ) {
+      return false;
+    }
     const res = await fetch(objectUrl, {
       method: "HEAD",
       redirect: "manual",
@@ -974,13 +1045,15 @@ export async function hasOffloadedContentHtml(
     return Boolean(res?.ok);
   }
   const schemaKey = remoteSchemaCacheKey(target);
-  if (!missingVersionedContentTableTargets.has(schemaKey)) {
+  const skippedVersioned = missingVersionedContentTableTargets.has(schemaKey);
+  if (!skippedVersioned) {
     const schemaGen = remoteSchemaCacheGeneration;
     try {
       const versioned = await executeRemoteSql(
         target,
         `SELECT 1 AS hit FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`,
-        [pk, hash]
+        [pk, hash],
+        policy
       );
       if (versioned.rows.length > 0) return true;
     } catch (err) {
@@ -994,12 +1067,33 @@ export async function hasOffloadedContentHtml(
     const legacy = await executeRemoteSql(
       target,
       `SELECT 1 AS hit FROM content_blobs WHERE pk = ? AND content_hash = ? LIMIT 1`,
-      [pk, hash]
+      [pk, hash],
+      policy
     );
-    return legacy.rows.length > 0;
+    if (legacy.rows.length > 0) return true;
   } catch {
-    return false;
+    // 旧表不可用时，若跳过了版本表仍允许下面重探一次
   }
+  if (skippedVersioned) {
+    // 跨 isolate 自愈：其他 isolate 可能已建表并写入新 hash，旧表未命中时重探一次版本表
+    const reProbeGen = remoteSchemaCacheGeneration;
+    try {
+      const versioned = await executeRemoteSql(
+        target,
+        `SELECT 1 AS hit FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`,
+        [pk, hash],
+        policy
+      );
+      missingVersionedContentTableTargets.delete(schemaKey);
+      remoteSchemaCacheGeneration += 1;
+      return versioned.rows.length > 0;
+    } catch (err) {
+      if (isNoSuchTableError(err)) {
+        markVersionedContentTableMissing(schemaKey, reProbeGen);
+      }
+    }
+  }
+  return false;
 }
 
 /** 正文 HTML 写入外部库（SQLite 兼容库的 content_blob_versions 或 S3 兼容对象存储） */
@@ -1007,12 +1101,20 @@ export async function putOffloadedContentHtml(
   target: ExternalStorageTarget,
   pk: string,
   hash: string,
-  html: string
+  html: string,
+  policy?: ExternalTargetUrlPolicy
 ): Promise<void> {
+  const endpointErr = validateExternalTargetEndpoint(target, policy);
+  if (endpointErr) throw new Error(`外部存储地址不安全，已拦截：${endpointErr}`);
   if (target.provider === "s3_r2") {
     const base = s3OffloadBase(target);
     if (!base) throw new Error("S3 兼容存储需要填写 Bucket 名称");
     const objectUrl = `${base}/html/${encodeURIComponent(pk)}/${encodeURIComponent(hash || "latest")}`;
+    const urlErr = validateOutboundUrl(objectUrl, {
+      allowLocalLoopback: Boolean(policy?.allowLocalLoopback),
+      allowHttpPublic: false
+    });
+    if (urlErr) throw new Error(`S3 存储地址不安全，已拦截：${urlErr}`);
     const res = await fetch(objectUrl, {
       method: "PUT",
       redirect: "manual",
@@ -1028,7 +1130,8 @@ export async function putOffloadedContentHtml(
   await executeRemoteSql(
     target,
     `INSERT OR REPLACE INTO content_blob_versions (pk, content_hash, content_html, updated_at) VALUES (?, ?, ?, ?)`,
-    [pk, hash, html, new Date().toISOString()]
+    [pk, hash, html, new Date().toISOString()],
+    policy
   );
   missingVersionedContentTableTargets.delete(remoteSchemaCacheKey(target));
   remoteSchemaCacheGeneration += 1;
@@ -1038,8 +1141,10 @@ export async function putOffloadedContentHtml(
 export async function readOffloadedContentHtml(
   target: ExternalStorageTarget,
   pk: string,
-  hash?: string
+  hash?: string,
+  policy?: ExternalTargetUrlPolicy
 ): Promise<string | null> {
+  if (validateExternalTargetEndpoint(target, policy)) return null;
   if (target.provider === "s3_r2") {
     const base = s3OffloadBase(target);
     if (!base) return null;
@@ -1047,6 +1152,14 @@ export async function readOffloadedContentHtml(
       ? [`${base}/html/${encodeURIComponent(pk)}/${encodeURIComponent(hash)}`, `${base}/html/${encodeURIComponent(pk)}`]
       : [`${base}/html/${encodeURIComponent(pk)}`];
     for (const objectUrl of candidates) {
+      if (
+        validateOutboundUrl(objectUrl, {
+          allowLocalLoopback: Boolean(policy?.allowLocalLoopback),
+          allowHttpPublic: false
+        })
+      ) {
+        continue;
+      }
       const res = await fetch(objectUrl, {
         redirect: "manual",
         headers: target.authToken ? { Authorization: `Bearer ${target.authToken}` } : {}
@@ -1059,14 +1172,16 @@ export async function readOffloadedContentHtml(
     return null;
   }
   const schemaKey = remoteSchemaCacheKey(target);
+  const skippedVersioned = missingVersionedContentTableTargets.has(schemaKey);
   if (hash) {
-    if (!missingVersionedContentTableTargets.has(schemaKey)) {
+    if (!skippedVersioned) {
       const schemaGen = remoteSchemaCacheGeneration;
       try {
         const versioned = await executeRemoteSql(
           target,
           `SELECT content_html FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`,
-          [pk, hash]
+          [pk, hash],
+          policy
         );
         const html = versioned.rows[0]?.content_html;
         if (typeof html === "string" && html) return html;
@@ -1081,21 +1196,43 @@ export async function readOffloadedContentHtml(
       const legacy = await executeRemoteSql(
         target,
         `SELECT content_html FROM content_blobs WHERE pk = ? AND (content_hash = ? OR content_hash IS NULL OR content_hash = '') LIMIT 1`,
-        [pk, hash]
+        [pk, hash],
+        policy
       );
       const html = legacy.rows[0]?.content_html;
-      return typeof html === "string" && html ? html : null;
+      if (typeof html === "string" && html) return html;
     } catch {
-      return null;
+      // 旧表不可用时，若跳过了版本表仍允许下面重探一次
     }
+    if (skippedVersioned) {
+      const reProbeGen = remoteSchemaCacheGeneration;
+      try {
+        const versioned = await executeRemoteSql(
+          target,
+          `SELECT content_html FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`,
+          [pk, hash],
+          policy
+        );
+        missingVersionedContentTableTargets.delete(schemaKey);
+        remoteSchemaCacheGeneration += 1;
+        const html = versioned.rows[0]?.content_html;
+        return typeof html === "string" && html ? html : null;
+      } catch (err) {
+        if (isNoSuchTableError(err)) {
+          markVersionedContentTableMissing(schemaKey, reProbeGen);
+        }
+      }
+    }
+    return null;
   }
-  if (!missingVersionedContentTableTargets.has(schemaKey)) {
+  if (!skippedVersioned) {
     const schemaGen = remoteSchemaCacheGeneration;
     try {
       const versioned = await executeRemoteSql(
         target,
         `SELECT content_html FROM content_blob_versions WHERE pk = ? ORDER BY updated_at DESC LIMIT 1`,
-        [pk]
+        [pk],
+        policy
       );
       const html = versioned.rows[0]?.content_html;
       if (typeof html === "string" && html) return html;
@@ -1110,13 +1247,34 @@ export async function readOffloadedContentHtml(
     const legacy = await executeRemoteSql(
       target,
       `SELECT content_html FROM content_blobs WHERE pk = ? LIMIT 1`,
-      [pk]
+      [pk],
+      policy
     );
     const html = legacy.rows[0]?.content_html;
-    return typeof html === "string" && html ? html : null;
+    if (typeof html === "string" && html) return html;
   } catch {
-    return null;
+    // 旧表不可用时，若跳过了版本表仍允许下面重探一次
   }
+  if (skippedVersioned) {
+    const reProbeGen = remoteSchemaCacheGeneration;
+    try {
+      const versioned = await executeRemoteSql(
+        target,
+        `SELECT content_html FROM content_blob_versions WHERE pk = ? ORDER BY updated_at DESC LIMIT 1`,
+        [pk],
+        policy
+      );
+      missingVersionedContentTableTargets.delete(schemaKey);
+      remoteSchemaCacheGeneration += 1;
+      const html = versioned.rows[0]?.content_html;
+      return typeof html === "string" && html ? html : null;
+    } catch (err) {
+      if (isNoSuchTableError(err)) {
+        markVersionedContentTableMissing(schemaKey, reProbeGen);
+      }
+    }
+  }
+  return null;
 }
 
 export type CommentSyncMode = "full" | "hot" | "none";

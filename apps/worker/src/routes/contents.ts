@@ -8,10 +8,12 @@ import {
   MAX_ROOT_COMMENT_OFFSET
 } from "../services/comments.js";
 import {
+  isLocalDevRequest,
   listReadableCommentOffloadTargets,
   listReadableContentOffloadTargets,
   readOffloadedContentHtml,
-  type ExternalStorageTarget
+  type ExternalStorageTarget,
+  type ExternalTargetUrlPolicy
 } from "./auth.js";
 import { getR2TextWithEdgeCache, resolveEdgeCacheOrigin } from "../utils/r2-cache.js";
 import type { Bindings } from "../types.js";
@@ -25,17 +27,18 @@ export const contentRoutes = new Hono<{ Bindings: Bindings }>();
 async function readOffloadedHtml(
   pk: string,
   hash: string | null | undefined,
-  bucket: any
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
 ): Promise<string | null> {
   if (!bucket) return null;
   let targets: ExternalStorageTarget[] = [];
   try {
-    targets = await listReadableContentOffloadTargets(bucket);
+    targets = await listReadableContentOffloadTargets(bucket, policy);
   } catch {
     return null;
   }
   for (const target of targets) {
-    const html = await readOffloadedContentHtml(target, pk, hash || undefined).catch(() => null);
+    const html = await readOffloadedContentHtml(target, pk, hash || undefined, policy).catch(() => null);
     if (html) return html;
   }
   return null;
@@ -89,7 +92,9 @@ contentRoutes.get("/:pk", async c => {
 
     // 主 R2 新 key 未命中时先查外部扩容库（content_blobs / 外部 S3），避免主 R2 旧 key html/{pk} 遮蔽新版 offload 正文
     if (!htmlFound) {
-      const remoteHtml = await readOffloadedHtml(pk, hash, c.env.BUCKET);
+      const remoteHtml = await readOffloadedHtml(pk, hash, c.env.BUCKET, {
+        allowLocalLoopback: isLocalDevRequest(c)
+      });
       if (remoteHtml) {
         detail.content.content_html = remoteHtml;
         htmlFound = true;

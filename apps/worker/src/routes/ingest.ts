@@ -27,6 +27,7 @@ import {
   getSyncConfig,
   getExternalTargetsRaw,
   hasOffloadedContentHtml,
+  isLocalDevRequest,
   parseCloudflareD1DatabaseId,
   resolveActiveOffloadTarget,
   ensureRemoteCommentSchema,
@@ -392,15 +393,16 @@ ingestRoutes.post("/content", async c => {
     const isSameContentHash = existingRow?.content_hash === targetHash;
 
     if (storedHtml) {
-      const contentOffload = await resolveActiveOffloadTarget(c.env.BUCKET, "contents").catch(() => null);
+      const targetPolicy = { allowLocalLoopback: isLocalDevRequest(c) };
+      const contentOffload = await resolveActiveOffloadTarget(c.env.BUCKET, "contents", targetPolicy).catch(() => null);
       if (contentOffload) {
         try {
           const alreadyOffloaded = isSameContentHash
-            ? await hasOffloadedContentHtml(contentOffload, pk, targetHash).catch(() => false)
+            ? await hasOffloadedContentHtml(contentOffload, pk, targetHash, targetPolicy).catch(() => false)
             : false;
           if (!alreadyOffloaded) {
-            await ensureRemoteCommentSchema(contentOffload);
-            await putOffloadedContentHtml(contentOffload, pk, targetHash, storedHtml);
+            await ensureRemoteCommentSchema(contentOffload, targetPolicy);
+            await putOffloadedContentHtml(contentOffload, pk, targetHash, storedHtml, targetPolicy);
           }
           htmlOffloadedTo = contentOffload.name;
         } catch (err) {

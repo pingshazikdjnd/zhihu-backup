@@ -9644,6 +9644,9 @@ function makeE2eR2() {
   const store = new Map();
   return {
     store,
+    async head(key) {
+      return store.has(key) ? { key, httpEtag: `"${key}"` } : null;
+    },
     async get(key) {
       if (!store.has(key)) return null;
       const val = store.get(key);
@@ -11848,6 +11851,75 @@ test("[AUDIT-R1-PR9-R2-1] SQL offload content_blob_versions 保留旧版本且�
         globalThis.fetch = racePrevFetch;
         raceDb.close();
       }
+
+      // 5) 跨 isolate 自愈：本 isolate 记住旧库缺表后，另一 isolate 建表并写入新 hash；
+      //    当旧表未命中该 hash 时，readOffloadedContentHtml 与 hasOffloadedContentHtml 均应重探版本表并清除负缓存
+      const crossDb = new Database(":memory:");
+      crossDb.exec(`CREATE TABLE content_blobs (pk TEXT PRIMARY KEY, content_hash TEXT NOT NULL, content_html TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+      crossDb.prepare(`INSERT INTO content_blobs (pk, content_hash, content_html, updated_at) VALUES (?, ?, ?, ?)`).run(
+        "answer:cross", "H_CROSS_OLD", "<p>cross old</p>", NOW_ISO
+      );
+      const crossTargetA = { ...target, id: "turso-cross-a", endpointUrl: "https://cross-a.turso.io" };
+      const crossTargetB = { ...target, id: "turso-cross-b", endpointUrl: "https://cross-b.turso.io" };
+      let crossVersionedProbes = 0;
+      const crossPrevFetch = globalThis.fetch;
+      globalThis.fetch = async (_u, init = {}) => {
+        const body = JSON.parse(String(init.body || "{}"));
+        const results = [];
+        for (const req of body.requests || []) {
+          if (req.type === "close") {
+            results.push({ type: "ok", response: { type: "close" } });
+            continue;
+          }
+          const sql = req.stmt.sql;
+          if (/content_blob_versions/i.test(sql) && /^\s*SELECT\b/i.test(sql)) crossVersionedProbes += 1;
+          const args = (req.stmt.args || []).map(a => (a.type === "null" ? null : a.type === "integer" ? Number(a.value) : a.value));
+          try {
+            if (/^\s*SELECT\b/i.test(sql)) {
+              const rows = crossDb.prepare(sql).all(...args);
+              const cols = rows.length ? Object.keys(rows[0]).map(name => ({ name })) : [];
+              const encodedRows = rows.map(r => cols.map(c => (r[c.name] == null ? { type: "null" } : { type: "text", value: String(r[c.name]) })));
+              results.push({ type: "ok", response: { type: "execute", result: { cols, rows: encodedRows } } });
+            } else {
+              crossDb.prepare(sql).run(...args);
+              results.push({ type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } });
+            }
+          } catch (err) {
+            results.push({ type: "error", error: { message: err.message } });
+          }
+        }
+        return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+      };
+      try {
+        // 先让两个 target 都在本 isolate 写入负缓存
+        assert.equal(await auth.readOffloadedContentHtml(crossTargetA, "answer:cross", "H_CROSS_OLD"), "<p>cross old</p>");
+        assert.equal(await auth.hasOffloadedContentHtml(crossTargetB, "answer:cross", "H_CROSS_OLD"), true);
+        assert.equal(crossVersionedProbes, 2);
+
+        // 模拟另一 isolate 直接在远端建表并写入新 hash（不经过本 isolate 的 ensureRemoteCommentSchema/put）
+        crossDb.exec(
+          `CREATE TABLE content_blob_versions (pk TEXT NOT NULL, content_hash TEXT NOT NULL, content_html TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (pk, content_hash))`
+        );
+        crossDb.prepare(
+          `INSERT INTO content_blob_versions (pk, content_hash, content_html, updated_at) VALUES (?, ?, ?, ?)`
+        ).run("answer:cross", "H_CROSS_NEW", "<p>cross v2</p>", NOW_ISO);
+
+        // readOffloadedContentHtml 遇旧表未命中应重探版本表并返回 H_CROSS_NEW，且清除负缓存
+        assert.equal(await auth.readOffloadedContentHtml(crossTargetA, "answer:cross", "H_CROSS_NEW"), "<p>cross v2</p>");
+        assert.equal(crossVersionedProbes, 3);
+        // 负缓存已清除：下一次读直接命中版本表
+        assert.equal(await auth.readOffloadedContentHtml(crossTargetA, "answer:cross", "H_CROSS_NEW"), "<p>cross v2</p>");
+        assert.equal(crossVersionedProbes, 4);
+
+        // hasOffloadedContentHtml 遇旧表未命中同样重探版本表并返回 true，且清除负缓存
+        assert.equal(await auth.hasOffloadedContentHtml(crossTargetB, "answer:cross", "H_CROSS_NEW"), true);
+        assert.equal(crossVersionedProbes, 5);
+        assert.equal(await auth.hasOffloadedContentHtml(crossTargetB, "answer:cross", "H_CROSS_NEW"), true);
+        assert.equal(crossVersionedProbes, 6);
+      } finally {
+        globalThis.fetch = crossPrevFetch;
+        crossDb.close();
+      }
     } finally {
       globalThis.fetch = prevFetch;
       legacyOnlyDb.close();
@@ -11937,6 +12009,84 @@ test("[AUDIT-R1-PR9-R2-2] 公网纯 HTTP 外部目标在保存、测试、转发
       )
     );
     assert.equal(outboundCalls, 0, "公网纯 HTTP 外部目标在转发阶段必须拦截");
+
+    // 4) 存量公网 http:// offload 目标（SQL + S3）在实际分流选择、存在性检查、写入、回源四处统一拦截，
+    //    且 /ingest/content 拒绝不安全目标后回退主 R2、0 次出站请求
+    auth.invalidateExternalTargetsCache();
+    const legacyHttpSql = {
+      id: "legacy-http-turso",
+      name: "Legacy Plain HTTP Turso",
+      provider: "turso",
+      endpointUrl: "http://legacy-sql.public.example",
+      authToken: "secret-sql-tok",
+      enabled: true,
+      syncScopes: ["contents", "comments"],
+      storageRole: "offload"
+    };
+    const legacyHttpS3 = {
+      id: "legacy-http-s3",
+      name: "Legacy Plain HTTP S3",
+      provider: "s3_r2",
+      endpointUrl: "http://legacy-s3.public.example",
+      databaseId: "backup-bucket",
+      authToken: "secret-s3-tok",
+      enabled: true,
+      syncScopes: ["contents"],
+      storageRole: "offload"
+    };
+    await bucket.put(
+      "meta/external_storage_targets.json",
+      JSON.stringify([legacyHttpSql, legacyHttpS3])
+    );
+
+    assert.equal(await runWithDb(d1, () => auth.resolveActiveOffloadTarget(bucket, "contents")), null);
+    assert.equal(await runWithDb(d1, () => auth.resolveActiveOffloadTarget(bucket, "comments")), null);
+    assert.deepEqual(await auth.listReadableContentOffloadTargets(bucket), []);
+    assert.deepEqual(await auth.listReadableCommentOffloadTargets(bucket), []);
+
+    assert.equal(await auth.hasOffloadedContentHtml(legacyHttpSql, "answer:http1", "H1"), false);
+    assert.equal(await auth.hasOffloadedContentHtml(legacyHttpS3, "answer:http1", "H1"), false);
+    assert.equal(await auth.readOffloadedContentHtml(legacyHttpSql, "answer:http1", "H1"), null);
+    assert.equal(await auth.readOffloadedContentHtml(legacyHttpS3, "answer:http1", "H1"), null);
+    await assert.rejects(() => auth.putOffloadedContentHtml(legacyHttpSql, "answer:http1", "H1", "<p>x</p>"), /不安全/);
+    await assert.rejects(() => auth.putOffloadedContentHtml(legacyHttpS3, "answer:http1", "H1", "<p>x</p>"), /不安全/);
+    await assert.rejects(() => auth.executeRemoteSql(legacyHttpSql, "SELECT 1"), /不安全/);
+
+    const ingestRes = await workerApp.fetch(
+      new Request("https://worker.example/ingest/content", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sec-http" },
+        body: JSON.stringify({
+          sourceType: "answer",
+          sourceId: "http-fallback-1",
+          sourceUrl: "https://www.zhihu.com/question/100/answer/http-fallback-1",
+          title: "HTTP Offload Fallback",
+          author: { name: "tester" },
+          contentHtml: "<p>safe main r2 fallback</p>",
+          contentMd: "safe main r2 fallback",
+          excerpt: "safe main r2 fallback"
+        })
+      }),
+      env
+    );
+    assert.equal(ingestRes.status, 200);
+    const detailRes = await workerApp.fetch(
+      new Request("https://worker.example/api/contents/answer:http-fallback-1"),
+      env
+    );
+    assert.equal(detailRes.status, 200);
+    const detailJson = await detailRes.json();
+    assert.equal(detailJson.content?.content_html, "<p>safe main r2 fallback</p>");
+    // 删掉主 R2 正文后再读详情，强制触发外部回源分支：存量公网 HTTP 目标仍必须 0 次出站请求
+    if (detailJson.content?.content_hash) {
+      await bucket.delete(`html/answer:http-fallback-1/${detailJson.content.content_hash}`);
+    }
+    const missMainRes = await workerApp.fetch(
+      new Request("https://worker.example/api/contents/answer:http-fallback-1"),
+      env
+    );
+    assert.equal(missMainRes.status, 200);
+    assert.equal(outboundCalls, 0, "存量公网 HTTP 分流目标在写入与回源阶段均不得发出带 Bearer 的出站请求");
   } finally {
     globalThis.fetch = originalFetch;
     auth.invalidateExternalTargetsCache();
