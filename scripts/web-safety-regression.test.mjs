@@ -372,6 +372,24 @@ test("CollectionDetailPage：id 变化按 key 重建，请求带 alive 且只写
   assert.doesNotMatch(collectionSrc, /\[id, detail, retryKey\]/, "effect 不能再依赖 detail，否则 B 无法加载");
   assert.match(collectionSrc, /collectionsStore\[id\] = \{ data, scrollPosition: 0, visibleCount: 50 \}/);
   assert.match(collectionSrc, /setDetail\(null\)/, "切换收藏夹时必须先清掉旧 detail");
+  assert.match(collectionSrc, /detail\?\.activeCount/, "优先展示后端聚合 activeCount");
+  assert.match(collectionSrc, /detail\?\.removedCount/, "优先展示后端聚合 removedCount");
+  assert.match(collectionSrc, /page=\$\{nextPage\}&limit=\$\{pageLimit\}&sort=\$\{activeSort\}/, "支持大收藏夹分页加载下一页");
+  assert.match(collectionSrc, /hasUnloadedPages/, "存在未加载页时切换排序需重拉服务端第 1 页");
+  assert.match(collectionSrc, /pendingSort/, "大收藏夹切换排序期间需维护 pendingSort 状态");
+  assert.match(collectionSrc, /pendingSort\s*\?\s*\(\s*"正在切换排序\.\.\."/, "切换排序期间必须禁用或隐藏底部加载更多按钮");
+  assert.match(collectionSrc, /重试切换排序/, "切换排序失败必须在排序栏下方直接展示重试按钮");
+  // 验证 hasUnloadedPages 分支在请求发起前绝不提前写 sortByRef.current 或 collectionsStore[id].sortBy
+  const sortFnMatch = collectionSrc.match(/const handleSortChange = [\s\S]*?\n  \};/);
+  assert.ok(sortFnMatch, "应能匹配 handleSortChange");
+  const afterUnloadedBranch = sortFnMatch[0].split("if (!hasUnloadedPages)")[1] || "";
+  const beforeApiCall = afterUnloadedBranch.split("api<CollectionDetailResponse>")[0] || "";
+  const firstReturnIdx = beforeApiCall.indexOf("return;");
+  assert.ok(firstReturnIdx >= 0, "if (!hasUnloadedPages) 分支应包含提前 return;");
+  const unloadedBeforeApi = beforeApiCall.slice(firstReturnIdx + "return;".length);
+  assert.ok(unloadedBeforeApi.includes("reqSeqRef.current"), "提取的请求前代码段必须覆盖请求准备区");
+  assert.doesNotMatch(unloadedBeforeApi, /sortByRef\.current\s*=/, "存在未加载页时请求成功前不得修改 sortByRef.current");
+  assert.doesNotMatch(unloadedBeforeApi, /collectionsStore\[id\]\.sortBy\s*=/, "存在未加载页时请求成功前不得修改 collectionsStore[id].sortBy");
 });
 
 // ---------------------------------------------------------------------------
@@ -951,6 +969,8 @@ test("全链路前端回归：收藏夹编码/排序闭包、内容搜索分页�
   assert.doesNotMatch(authSrc, /setCfg\(res\.syncConfig\)/);
   assert.match(authSrc, /const tokenRef = useRef\(token\)/);
   assert.match(authSrc, /tokenRef\.current\.trim\(\) === reqToken/);
+  assert.match(authSrc, /nextPwd\.length < 8/);
+  assert.match(authSrc, /新密码长度至少 8 位/);
 
   // 8) Layout、CSS 导航与移动端、Dashboard 空状态、Store TTL
   assert.match(layoutSrc, /aria-expanded=\{syncInfoOpen\}/);

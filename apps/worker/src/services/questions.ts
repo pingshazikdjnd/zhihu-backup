@@ -15,36 +15,24 @@ export async function listQuestions(params?: { page?: number; q?: string }) {
   const limit = 50;
   const offset = (page - 1) * limit;
 
-  const rawQ = (params?.q ?? "").trim();
+  const rawQ = (params?.q ?? "").trim().slice(0, 100);
   const hasQ = rawQ.length > 0;
   const escapedQ = hasQ ? `%${rawQ.replace(/[\\%_]/g, "\\$&")}%` : "";
   const qClause = hasQ ? `AND (c.question_title LIKE ? ESCAPE '\\' OR c.title LIKE ? ESCAPE '\\')` : "";
   const bindArgs = hasQ ? [escapedQ, escapedQ] : [];
 
-  const totalRow = await db.prepare(`
-    SELECT count(*) AS c FROM (
-      SELECT c.question_id
-      FROM contents c
-      LEFT JOIN upvotes u ON u.content_pk = c.pk
-      ${FAV_JOIN_SQL}
-      WHERE c.source_type = 'answer'
-        AND c.question_id IS NOT NULL AND c.question_id != ''
-        AND (u.content_pk IS NOT NULL OR fav.content_pk IS NOT NULL)
-        ${qClause}
-      GROUP BY c.question_id
-    )
-  `).get<{ c: number }>(...bindArgs);
-
   // 仅按 c.question_id 分组：知乎问题改名会导致同一 question_id 下不同回答带有新旧标题，
   // 若按 (question_id, question_title) 分组会把同一问题拆成多行、拆碎计数并导致前端 React key 冲突。
-  const rows = await db.prepare(`
+  // 用窗口函数 COUNT(*) OVER() 将总数统计与当前页读取合并为单次三表聚合扫描。
+  const rawRows = await db.prepare(`
     SELECT
       c.question_id,
       COALESCE(MAX(NULLIF(c.question_title, '')), MAX(NULLIF(c.title, '')), c.question_id) AS question_title,
       count(*) AS answer_count,
       sum(CASE WHEN u.content_pk IS NOT NULL THEN 1 ELSE 0 END) AS upvoted_count,
       sum(CASE WHEN fav.content_pk IS NOT NULL THEN 1 ELSE 0 END) AS faved_count,
-      max(COALESCE(u.upvote_time, fav.fav_added_at, c.last_seen_at)) AS latest_time
+      max(COALESCE(u.upvote_time, fav.fav_added_at, c.last_seen_at)) AS latest_time,
+      COUNT(*) OVER() AS total_count
     FROM contents c
     LEFT JOIN upvotes u ON u.content_pk = c.pk
     ${FAV_JOIN_SQL}
@@ -55,9 +43,30 @@ export async function listQuestions(params?: { page?: number; q?: string }) {
     GROUP BY c.question_id
     ORDER BY answer_count DESC, latest_time DESC
     LIMIT ${limit} OFFSET ${offset}
-  `).all(...bindArgs);
+  `).all<any>(...bindArgs);
 
-  return { rows, total: totalRow?.c ?? 0 };
+  let total = 0;
+  if (rawRows.length > 0) {
+    total = Number(rawRows[0].total_count ?? 0) || 0;
+  } else if (offset > 0) {
+    const totalRow = await db.prepare(`
+      SELECT count(*) AS c FROM (
+        SELECT c.question_id
+        FROM contents c
+        LEFT JOIN upvotes u ON u.content_pk = c.pk
+        ${FAV_JOIN_SQL}
+        WHERE c.source_type = 'answer'
+          AND c.question_id IS NOT NULL AND c.question_id != ''
+          AND (u.content_pk IS NOT NULL OR fav.content_pk IS NOT NULL)
+          ${qClause}
+        GROUP BY c.question_id
+      )
+    `).get<{ c: number }>(...bindArgs);
+    total = totalRow?.c ?? 0;
+  }
+
+  const rows = rawRows.map(({ total_count: _tc, ...rest }) => rest);
+  return { rows, total };
 }
 
 export async function getQuestionAnswers(questionId: string) {

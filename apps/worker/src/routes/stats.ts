@@ -26,7 +26,7 @@ statsRoutes.get("/", async c => {
   const commentsCount = await db.prepare(`SELECT count(*) as c FROM comments`).get() as { c: number };
   const collectionsCount = await db.prepare(`SELECT count(*) as c FROM collections`).get() as { c: number };
   const collectionItemsCount = await db.prepare(`SELECT count(*) as c FROM collection_items WHERE is_removed = 0`).get() as { c: number };
-  const followedUsersCount = await db.prepare(`SELECT count(*) as c FROM followed_users`).get() as { c: number };
+  const followedUsersCount = await db.prepare(`SELECT count(*) as c FROM followed_users WHERE is_unfollowed = 0`).get() as { c: number };
 
   let owner = String(c.env?.ZHIHU_USERNAME || "").trim();
   if (!owner) {

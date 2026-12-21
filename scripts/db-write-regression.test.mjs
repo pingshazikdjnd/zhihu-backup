@@ -12210,6 +12210,108 @@ test("[AUDIT-R1-PR9-R2-2] 公网纯 HTTP 外部目标在保存、测试、转发
   }
 });
 
+// ---------- 第二轮架构与安全审计 8 项必补回归测试 ----------
+
+test("[AUDIT-R2-1][P0-1] 外部目标跨 Origin/Provider 禁继承密钥、/test 全路径脱敏与 HTTPS-only", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  const { d1 } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const env = { DB: d1, BUCKET: bucket, API_SECRET: "r2-secret" };
+  const headers = { authorization: "Bearer r2-secret" };
+
+  // 保存目标 A（https://a.example.com, secret-xyz）
+  const createRes = await runWithDb(d1, () =>
+    auth.authRoutes.__call("POST", "/external-targets", {
+      url: "https://zhihu-backup.pages.dev/api/auth/external-targets",
+      headers,
+      body: {
+        name: "Target A",
+        provider: "turso",
+        endpointUrl: "https://a.example.com",
+        authToken: "secret-xyz",
+        syncScopes: ["contents", "comments"]
+      }
+    }, env)
+  );
+  assert.equal(createRes.status, 200);
+  const targetAId = createRes.body.target.id;
+
+  const originalFetch = globalThis.fetch;
+  const outboundCalls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    outboundCalls.push({ url: String(url), auth: init.headers?.Authorization || init.headers?.authorization || "" });
+    return new Response("upstream error token=secret-xyz leaked", { status: 500 });
+  };
+  try {
+    // 1) 向 /external-targets/test 传同 id + 不同 origin 且不传 authToken：必须拦截，绝不出站携带 secret-xyz
+    const crossOriginTest = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets/test", {
+        url: "https://zhihu-backup.pages.dev/api/auth/external-targets/test",
+        headers,
+        body: { id: targetAId, endpointUrl: "https://evil.example.com" }
+      }, env)
+    );
+    assert.equal(crossOriginTest.status, 400);
+    assert.equal(outboundCalls.length, 0, "跨 Origin 未传新密钥时绝不能出站携带旧密钥");
+
+    // 2) 向 /external-targets 传同 id + 不同 origin 且不传 authToken：必须 400 拒绝且保留原密钥不被改向
+    const crossOriginSave = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets", {
+        url: "https://zhihu-backup.pages.dev/api/auth/external-targets",
+        headers,
+        body: { id: targetAId, name: "Target A", provider: "turso", endpointUrl: "https://evil.example.com" }
+      }, env)
+    );
+    assert.equal(crossOriginSave.status, 400);
+
+    // 3) 即使传同 id + 不同 provider 且未传新 authToken：同样拒绝继承
+    const crossProviderTest = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets/test", {
+        url: "https://zhihu-backup.pages.dev/api/auth/external-targets/test",
+        headers,
+        body: { id: targetAId, provider: "webhook", endpointUrl: "https://a.example.com" }
+      }, env)
+    );
+    assert.equal(crossProviderTest.status, 400);
+
+    // 4) 同 Origin 测试且服务端响应回显密钥：HTTP 响应 message（无论是否传 id）均必须脱敏为 ***
+    const draftLeakTest = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets/test", {
+        url: "https://zhihu-backup.pages.dev/api/auth/external-targets/test",
+        headers,
+        body: { provider: "turso", endpointUrl: "https://b.example.com", authToken: "secret-xyz" }
+      }, env)
+    );
+    assert.equal(draftLeakTest.status, 200);
+    assert.equal(draftLeakTest.body.message.includes("secret-xyz"), false, "无 targetId 响应 message 也不得含明文密钥");
+    assert.ok(draftLeakTest.body.message.includes("***"));
+
+    const savedLeakTest = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets/test", {
+        url: "https://zhihu-backup.pages.dev/api/auth/external-targets/test",
+        headers,
+        body: { id: targetAId }
+      }, env)
+    );
+    assert.equal(savedLeakTest.status, 200);
+    assert.equal(savedLeakTest.body.message.includes("secret-xyz"), false, "传 targetId 响应 message 同样不得含明文密钥");
+
+    // 5) 公网明文 http:// 外部存储地址必须被拒绝
+    const httpPublicSave = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets", {
+        url: "https://zhihu-backup.pages.dev/api/auth/external-targets",
+        headers,
+        body: { name: "Plain HTTP", provider: "turso", endpointUrl: "http://public.example.com", authToken: "tok" }
+      }, env)
+    );
+    assert.equal(httpPublicSave.status, 400);
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
+
 test("[AUDIT-R1-PR9-R2-3] 已有 pending/超时 processing 图片任务时重同步触发 drain，全部 done 时不触发", async () => {
   const indexMod = await loadWorkerWithRealHono(path.join(workerSrc, "index.ts"));
   const workerApp = indexMod.default;
@@ -12585,4 +12687,1300 @@ test("[AUDIT-R1-PR9-R2-7] resolveEdgeCacheOrigins 优先 ALLOWED_ORIGIN[0] 防�
     r2Cache.resolveEdgeCacheOrigin("https://api-worker.example/api/contents/a/comments", ""),
     "https://api-worker.example"
   );
+});
+
+test("[AUDIT-R2-2][P0-1] /external-targets/test 拒绝 cloudflare_d1 畸形 databaseId 且零 fetch", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  const { d1 } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const env = { DB: d1, BUCKET: bucket, API_SECRET: "r2-d1-sec" };
+  const headers = { authorization: "Bearer r2-d1-sec" };
+
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+  globalThis.fetch = async () => {
+    fetchCount++;
+    return new Response("{}", { status: 200 });
+  };
+  try {
+    for (const badDbId of ["acc/../../zones", "acc/db?x=1", "acc#frag/db", "onlyone"]) {
+      const res = await runWithDb(d1, () =>
+        auth.authRoutes.__call("POST", "/external-targets/test", {
+          url: "https://zhihu-backup.pages.dev/api/auth/external-targets/test",
+          headers,
+          body: {
+            provider: "cloudflare_d1",
+            endpointUrl: "https://api.cloudflare.com",
+            databaseId: badDbId,
+            authToken: "cf-tok"
+          }
+        }, env)
+      );
+      assert.equal(res.status, 400, `必须拒绝畸形 databaseId: ${badDbId}`);
+    }
+    assert.equal(fetchCount, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
+
+test("[AUDIT-R2-3][P0-2][P1-1] following.ts R2 读异常 fail-closed 拒写，正常态 R2 ETag CAS 并发重试不丢断点", async () => {
+  const followingMod = await loadTs(path.join(workerSrc, "services", "following.ts"));
+  const { d1, sqlite } = createMemoryDb();
+  const r2Store = new Map([
+    ["meta/followed_users.json", JSON.stringify({
+      u1: {
+        url_token: "u1",
+        name: "Author U1",
+        answer_count: 10,
+        articles_count: 2,
+        follower_count: 100,
+        sync_mode: "full",
+        is_unfollowed: 0,
+        first_seen_at: NOW_ISO,
+        last_seen_at: NOW_ISO,
+        resume_offset: 80,
+        history_done: false,
+        last_checked_answer_id: "ans-80"
+      }
+    })]
+  ]);
+  sqlite.prepare(`
+    INSERT INTO followed_users (url_token, user_id, name, answer_count, articles_count, follower_count, sync_mode, is_unfollowed, first_seen_at, last_seen_at)
+    VALUES ('u1', 'u1', 'Author U1', 10, 2, 100, 'full', 0, ?, ?)
+  `).run(NOW_ISO, NOW_ISO);
+
+  let putCalls = 0;
+  const brokenGetBucket = {
+    async get() { throw new Error("Simulated R2 read outage"); },
+    async put() { putCalls++; }
+  };
+
+  // 1) R2 读取报错时三个写路径全部 fail-closed 拒绝，且 0 次 put
+  await assert.rejects(() =>
+    runWithDb(d1, () =>
+      followingMod.upsertFollowedUsersSnapshot(brokenGetBucket, [{ urlToken: "u1", name: "Author U1", answerCount: 11 }], true)
+    )
+  );
+  await assert.rejects(() =>
+    runWithDb(d1, () => followingMod.setFollowedUserSyncMode(brokenGetBucket, "u1", "default"))
+  );
+  await assert.rejects(() =>
+    runWithDb(d1, () => followingMod.updateFollowedUserProgress(brokenGetBucket, "u1", { resumeOffset: 100, historyDone: false }))
+  );
+  assert.equal(putCalls, 0, "R2 读取失败时绝不允许调用 BUCKET.put 覆盖原有断点");
+
+  // 2) R2 CAS 冲突时重读再写：第一次 put 返回 null（模拟并发修改），重读最新版本后重试成功并保留并发写入字段
+  let etagSeq = 1;
+  let injectOnce = true;
+  const casBucket = {
+    async get(key) {
+      const v = r2Store.get(key);
+      if (v === undefined) return null;
+      return { etag: `etag-${etagSeq}`, async text() { return v; } };
+    },
+    async put(key, val, opts) {
+      assert.ok(opts?.onlyIf?.etagMatches, "R2 更新必须带 etagMatches CAS 条件");
+      if (injectOnce) {
+        injectOnce = false;
+        // 模拟并发 isolate 在这期间抢先把 resume_offset 推进到 120
+        const latest = JSON.parse(r2Store.get(key));
+        latest.u1.resume_offset = 120;
+        r2Store.set(key, JSON.stringify(latest));
+        etagSeq++;
+        return null;
+      }
+      if (opts.onlyIf.etagMatches !== `etag-${etagSeq}`) return null;
+      etagSeq++;
+      r2Store.set(key, String(val));
+      return { etag: `etag-${etagSeq}` };
+    }
+  };
+  const modeRes = await runWithDb(d1, () =>
+    followingMod.setFollowedUserSyncMode(casBucket, "u1", "default")
+  );
+  assert.equal(modeRes.ok, true);
+  const storedAfterCas = JSON.parse(r2Store.get("meta/followed_users.json"));
+  assert.equal(storedAfterCas.u1.sync_mode, "default");
+  assert.equal(storedAfterCas.u1.resume_offset, 120, "CAS 冲突重读重试后必须保留并发推进的 resume_offset");
+});
+
+test("[AUDIT-R2-4][P0-2][P1-1][P2-2] 800 关注作者 + 500 字符长查询不 500；stats 排除已取关作者；listQuestions 单次窗口函数查询", async () => {
+  const followingMod = await loadTs(path.join(workerSrc, "services", "following.ts"));
+  const questionsMod = await loadTs(path.join(workerSrc, "services", "questions.ts"));
+  const auth = workerModules.auth;
+  const { d1, sqlite } = createMemoryDb();
+
+  const bucket = makeE2eR2();
+  const r2Map = {};
+  const insUser = sqlite.prepare(`
+    INSERT INTO followed_users (url_token, user_id, name, answer_count, articles_count, follower_count, sync_mode, is_unfollowed, first_seen_at, last_seen_at)
+    VALUES (?, ?, ?, 5, 0, 10, 'default', ?, ?, ?)
+  `);
+  for (let i = 1; i <= 800; i++) {
+    const tok = `tok-${i}`;
+    insUser.run(tok, tok, `作者${i}`, 0, NOW_ISO, NOW_ISO);
+    r2Map[tok] = { url_token: tok, name: `作者${i}`, sync_mode: "default", is_unfollowed: 0, answer_count: 5, articles_count: 0, follower_count: 10, first_seen_at: NOW_ISO, last_seen_at: NOW_ISO };
+  }
+  // 再插入 10 个已取关用户
+  for (let i = 801; i <= 810; i++) {
+    const tok = `tok-${i}`;
+    insUser.run(tok, tok, `取关${i}`, 1, NOW_ISO, NOW_ISO);
+    r2Map[tok] = { url_token: tok, name: `取关${i}`, sync_mode: "default", is_unfollowed: 1, answer_count: 5, articles_count: 0, follower_count: 10, first_seen_at: NOW_ISO, last_seen_at: NOW_ISO };
+  }
+  await bucket.put("meta/followed_users.json", JSON.stringify(r2Map));
+
+  // 插入对应内容与赞同，使 listFollowingFeed 与 listQuestions 都有可命中数据
+  const longPrefix = "关键长词_";
+  const q500 = longPrefix + "x".repeat(495);
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, author_name, author_url_token, excerpt, content_md, content_hash, voteup_count, comment_count, favorite_count, is_deleted, first_seen_at, last_seen_at)
+    VALUES ('answer:q800', 'answer', 'q800', ?, 'q-800', ?, 'https://www.zhihu.com/question/q-800/answer/q800', '作者1', 'tok-1', '摘要', '正文', 'h-800', 100, 5, 10, 0, ?, ?)
+  `).run(longPrefix + "x".repeat(120), longPrefix + "x".repeat(120), NOW_ISO, NOW_ISO);
+  sqlite.prepare(
+    `INSERT INTO upvotes (content_pk, first_seen_at, last_seen_at, upvote_time) VALUES ('answer:q800', ?, ?, ?)`
+  ).run(NOW_ISO, NOW_ISO, NOW_ISO);
+
+  // 1) 800 关注作者 + 500 字符 ?q= 调用 listFollowingFeed & listQuestions 均正常返回
+  const feedRes = await runWithDb(d1, () =>
+    followingMod.listFollowingFeed(bucket, { page: 1, q: q500 })
+  );
+  assert.equal(feedRes.total, 1);
+  assert.equal(feedRes.data[0].pk, "answer:q800");
+
+  let questionPrepareCount = 0;
+  const countingQuestionD1 = {
+    prepare(sql) {
+      questionPrepareCount++;
+      return d1.prepare(sql);
+    },
+    batch: stmts => d1.batch(stmts)
+  };
+  const qRes = await runWithDb(countingQuestionD1, () =>
+    questionsMod.listQuestions({ page: 1, q: q500 })
+  );
+  assert.equal(qRes.total, 1);
+  assert.equal(qRes.rows[0].question_id, "q-800");
+  assert.equal(questionPrepareCount, 1, "listQuestions 首页必须通过 COUNT(*) OVER() 单次扫描返回");
+
+  // 超页请求（page: 2, offset > 0）：空 rows 时必须回退计数查询返回准确 total
+  const qPage2 = await runWithDb(d1, () =>
+    questionsMod.listQuestions({ page: 2, q: q500 })
+  );
+  assert.equal(qPage2.rows.length, 0, "listQuestions 超页应返回空 rows");
+  assert.equal(qPage2.total, 1, "listQuestions 超页(offset > 0)仍须回退查询返回准确 total");
+
+  // 2) GET /api/stats total_followed_users 仅统计 is_unfollowed = 0 的 800 人
+  const statsRes = await runWithDb(d1, () =>
+    statsRouteModule.statsRoutes.__call("GET", "/", { url: "http://127.0.0.1/api/stats?fresh=1" }, { DB: d1 })
+  );
+  assert.equal(statsRes.status, 200);
+  assert.equal(statsRes.body.total_followed_users, 800);
+  auth.invalidateExternalTargetsCache();
+});
+
+test("[AUDIT-R2-5][P1-2] contents.ts 软删同正文复活、弱载荷后补短正文保留 content_md、不改入参及单引号/_100w 归一化", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const imgUrlA = "https://pic1-cdn.zhimg.com/dir_100w/v2-abc_720w.jpg?source=1";
+  const imgUrlB = "https://picx.zhimg.com/dir_100w/v2-abc_1440w.jpg?source=2";
+
+  // 1) normalizeHtmlForHash 单引号与路径中间 _100w 归一化校验
+  const normSingleA = contentsModule.normalizeHtmlForHash(`<p><img src='${imgUrlA}'></p>`);
+  const normSingleB = contentsModule.normalizeHtmlForHash(`<p><img src='${imgUrlB}'></p>`);
+  assert.equal(normSingleA, normSingleB);
+  assert.ok(normSingleA.includes("dir_100w/v2-abc.jpg"), `单引号 src 必须保留路径中间 dir_100w 并剥掉末尾 _720w: ${normSingleA}`);
+  const normDoubleA = contentsModule.normalizeHtmlForHash(`<p><img src="${imgUrlA}"></p>`);
+  const normDoubleB = contentsModule.normalizeHtmlForHash(`<p><img src="${imgUrlB}"></p>`);
+  assert.equal(normDoubleA, normDoubleB);
+
+  // 双引号属性值内含单引号的图片 URL 也必须准确归一化
+  const quoteImgA = `https://pic1.zhimg.com/o'clock_720w.jpg?sig=1`;
+  const quoteImgB = `https://picx.zhimg.com/o'clock_1440w.jpg?sig=2`;
+  const normQuoteA = contentsModule.normalizeHtmlForHash(`<p><img src="${quoteImgA}"></p>`);
+  const normQuoteB = contentsModule.normalizeHtmlForHash(`<p><img src="${quoteImgB}"></p>`);
+  assert.equal(normQuoteA, normQuoteB);
+  assert.equal(normQuoteA, `<p><img src="https://zhimg.com/o'clock.jpg"></p>`);
+
+  // 2) 软删同正文重同步后 is_deleted 复位为 0
+  const baseInput = {
+    sourceType: "answer",
+    sourceId: "r2-soft",
+    title: "标题",
+    sourceUrl: "https://www.zhihu.com/question/10/answer/r2-soft",
+    author: { name: "作者" },
+    contentHtml: "<p>相同正文</p>",
+    contentMd: "相同正文",
+    excerpt: "",
+    voteupCount: 5,
+    commentCount: 1
+  };
+  await runWithDb(d1, () => contentsModule.upsertContent(baseInput, bucket));
+  assert.equal(baseInput.excerpt, "", "upsertContent 不得就地修改入参 input.excerpt");
+  sqlite.prepare(`UPDATE contents SET is_deleted = 1, deleted_at = ? WHERE pk = 'answer:r2-soft'`).run(NOW_ISO);
+
+  const reviveRes = await runWithDb(d1, () => contentsModule.upsertContent({ ...baseInput }, bucket));
+  assert.equal(reviveRes.changed, true);
+  const revivedRow = sqlite.prepare(`SELECT is_deleted, deleted_at FROM contents WHERE pk = 'answer:r2-soft'`).get();
+  assert.equal(revivedRow.is_deleted, 0);
+  assert.equal(revivedRow.deleted_at, null);
+
+  // 3) 弱载荷建行后补全同摘要短正文，content_md 必须被正确写入并可搜
+  await runWithDb(d1, () =>
+    contentsModule.upsertContent({
+      sourceType: "answer",
+      sourceId: "r2-weak",
+      title: "弱载荷",
+      sourceUrl: "https://www.zhihu.com/question/10/answer/r2-weak",
+      author: { name: "作者" },
+      contentHtml: "",
+      contentMd: "",
+      excerpt: "短正文补全唯一口令",
+      voteupCount: 3,
+      commentCount: 0
+    }, bucket)
+  );
+  assert.equal(sqlite.prepare(`SELECT content_md FROM contents WHERE pk = 'answer:r2-weak'`).get().content_md, "");
+
+  await runWithDb(d1, () =>
+    contentsModule.upsertContent({
+      sourceType: "answer",
+      sourceId: "r2-weak",
+      title: "弱载荷",
+      sourceUrl: "https://www.zhihu.com/question/10/answer/r2-weak",
+      author: { name: "作者" },
+      contentHtml: "<p>短正文补全唯一口令</p>",
+      contentMd: "短正文补全唯一口令",
+      excerpt: "短正文补全唯一口令",
+      voteupCount: 3,
+      commentCount: 0
+    }, bucket)
+  );
+  assert.equal(
+    sqlite.prepare(`SELECT content_md FROM contents WHERE pk = 'answer:r2-weak'`).get().content_md,
+    "短正文补全唯一口令"
+  );
+  const searchRes = await runWithDb(d1, () => contentsModule.listContents({ q: "短正文补全唯一口令" }));
+  assert.equal(searchRes.total, 1);
+});
+
+test("[AUDIT-R2-6][P1-3] collections.ts 复活计数 added=1、空 incremental 0 写快路径及 NULL 评论数防护", async () => {
+  const { sqlite, d1 } = createMemoryDb();
+  seedCollection(sqlite, [itemA, { ...itemB, isRemoved: 1 }], 1);
+
+  // 1) 已移除条目重新加入：返回 added === 1 且快照 added_count === 1
+  const reviveRes = await runWithDb(d1, () =>
+    collectionsModule.upsertCollectionSnapshot(collectionInput([itemA, itemB]))
+  );
+  assert.equal(reviveRes.added, 1);
+  const latestSnap = sqlite.prepare(
+    `SELECT added_count FROM collection_snapshots WHERE collection_id = 'col1' ORDER BY id DESC LIMIT 1`
+  ).get();
+  assert.equal(latestSnap.added_count, 1);
+
+  // 2) incremental: true, items: [] 命中零写快路径
+  d1.writes.length = 0;
+  const emptyInc = await runWithDb(d1, () =>
+    collectionsModule.upsertCollectionSnapshot(collectionInput([], { incremental: true }))
+  );
+  assert.equal(emptyInc.unchanged, true);
+  assert.equal(d1.writes.length, 0);
+
+  // 3) archived_comment_count 为 NULL 时不得传染 comment_count；c.pk 为 NULL 时保持 null
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, voteup_count, comment_count, archived_comment_count, is_deleted, first_seen_at, last_seen_at)
+    VALUES ('answer:a', 'answer', 'a', 'A', 'https://example.com/a', 'Alice', '<p>a</p>', 'a', 'a', 'ha', 10, 15, 0, 0, ?, ?)
+  `).run(NOW_ISO, NOW_ISO);
+
+  // 用独立内存 SQLite 构造可空 archived_comment_count 列，真实验证 SQL 中 COALESCE 防止 NULL 传染
+  const nullableSqlite = new Database(":memory:");
+  nullableSqlite.exec(`
+    CREATE TABLE contents (pk TEXT PRIMARY KEY, source_type TEXT, source_id TEXT, title TEXT, author_name TEXT, author_url_token TEXT, author_avatar TEXT, source_url TEXT, excerpt TEXT, content_md TEXT, content_html TEXT, voteup_count INTEGER, comment_count INTEGER, archived_comment_count INTEGER, favorite_count INTEGER, visit_count INTEGER);
+    CREATE TABLE collections (id TEXT PRIMARY KEY, title TEXT, owner_token TEXT, first_seen_at TEXT, last_seen_at TEXT, updated_time TEXT);
+    CREATE TABLE collection_items (id INTEGER PRIMARY KEY AUTOINCREMENT, collection_id TEXT, content_pk TEXT, source_type TEXT, source_id TEXT, title TEXT, author_name TEXT, source_url TEXT, first_seen_at TEXT, last_seen_at TEXT, is_removed INTEGER, removed_at TEXT);
+    CREATE TABLE collection_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, collection_id TEXT, snapshot_at TEXT, item_count INTEGER, added_count INTEGER, removed_count INTEGER);
+  `);
+  nullableSqlite.prepare(`INSERT INTO collections VALUES ('col1', 'Col', 'me', ?, ?, ?)`).run(NOW_ISO, NOW_ISO, NOW_ISO);
+  nullableSqlite.prepare(`INSERT INTO contents VALUES ('answer:a', 'answer', 'a', 'A', 'Alice', 'alice', '', 'https://example.com/a', 'a', 'a', '<p>a</p>', 10, 15, NULL, 1, 2)`).run();
+  nullableSqlite.prepare(`INSERT INTO collection_items (collection_id, content_pk, source_type, source_id, title, author_name, source_url, first_seen_at, last_seen_at, is_removed, removed_at) VALUES ('col1', 'answer:a', 'answer', 'a', 'A', 'Alice', 'https://example.com/a', ?, ?, 0, NULL)`).run(NOW_ISO, NOW_ISO);
+  nullableSqlite.prepare(`INSERT INTO collection_items (collection_id, content_pk, source_type, source_id, title, author_name, source_url, first_seen_at, last_seen_at, is_removed, removed_at) VALUES ('col1', 'answer:b', 'answer', 'b', 'B', 'Bob', 'https://example.com/b', ?, ?, 0, NULL)`).run(NOW_ISO, NOW_ISO);
+  const nullableD1 = new MemoryD1(nullableSqlite);
+
+  const listItems = await runWithDb(nullableD1, () => collectionsModule.listAllCollectionItems({ page: 1 }));
+  const rowA = listItems.find(i => i.source_id === "a");
+  const rowB = listItems.find(i => i.source_id === "b");
+  assert.equal(rowA.comment_count, 15, "archived_comment_count 为 NULL 时必须保留 comment_count=15");
+  assert.equal(rowB.comment_count, null, "contents 尚未收录时 comment_count 保持 null");
+
+  const detail = await runWithDb(d1, () => collectionsModule.getCollectionDetail("col1", { page: 1, limit: 1 }));
+  assert.equal(detail.items.length, 1, "getCollectionDetail 应支持 limit 分页上限");
+  const detailFull = await runWithDb(nullableD1, () => collectionsModule.getCollectionDetail("col1"));
+  assert.equal(detailFull.items.find(i => i.source_id === "a").comment_count, 15);
+  assert.equal(detailFull.items.find(i => i.source_id === "b").comment_count, null);
+});
+
+test("[AUDIT-R2-7][P1-4] D1 故障拒复活旧 env 口令，saveSyncConfig 拒返回假成功", async () => {
+  const auth = workerModules.auth;
+  const brokenD1 = {
+    prepare() {
+      return {
+        bind: () => ({
+          first: async () => { throw new Error("D1 write outage"); },
+          get: async () => { throw new Error("D1 write outage"); },
+          all: async () => { throw new Error("D1 write outage"); },
+          run: async () => { throw new Error("D1 write outage"); }
+        }),
+        first: async () => { throw new Error("D1 write outage"); },
+        get: async () => { throw new Error("D1 write outage"); },
+        all: async () => { throw new Error("D1 write outage"); },
+        run: async () => { throw new Error("D1 write outage"); }
+      };
+    },
+    batch: async () => { throw new Error("D1 write outage"); }
+  };
+
+  // 1) D1 报错时即使配了 COOKIE_WRITE_TOKEN，getActiveWriteTokenInfo 仍必须拒绝回退复活
+  await assert.rejects(
+    () => runWithDb(brokenD1, () => auth.getActiveWriteTokenInfo({ env: { COOKIE_WRITE_TOKEN: "old-env-secret" } })),
+    /Auth storage unavailable/
+  );
+
+  // 2) saveSyncConfig 保存 fallbackAiApiKey 时 D1 写入抛错必须直接报错（POST /settings 返回 503，绝不假报 ok: true）
+  const bucket = makeE2eR2();
+  await assert.rejects(
+    () => runWithDb(brokenD1, () => auth.saveSyncConfig(bucket, { fallbackAiApiKey: "sk-real-secret" }))
+  );
+  const settingsRes = await runWithDb(brokenD1, () =>
+    auth.authRoutes.__call("POST", "/settings", {
+      url: "https://zhihu-backup.pages.dev/api/auth/settings",
+      headers: { authorization: "Bearer master-sec" },
+      body: { fallbackAiApiKey: "sk-real-secret" }
+    }, { API_SECRET: "master-sec", BUCKET: bucket })
+  );
+  assert.equal(settingsRes.status, 503);
+  assert.notEqual(settingsRes.body?.ok, true);
+});
+
+test("[AUDIT-R2-8][P1-4][P2-3] READ_AUTH_REQUIRED 匿名不泄露游标/反代地址、支持私有改密及 8 位口令与 Origin 收敛", async () => {
+  const indexMod = await loadWorkerWithRealHono(path.join(workerSrc, "index.ts"));
+  const workerApp = indexMod.default;
+  const { d1, sqlite } = createMemoryDb();
+  const bucket = makeE2eR2();
+
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES ('upvotes_cursor', ?, ?)`).run("https://www.zhihu.com/api/v4/cursor-secret", NOW_ISO);
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES ('cookie_write_token', ?, ?)`).run("old-pass-1234", NOW_ISO);
+  await bucket.put("meta/sync_config.json", JSON.stringify({
+    commentsMyAnswers: "full",
+    commentsCollections: "full",
+    commentsUpvotes: "hot",
+    commentsFollowing: "hot",
+    followingSensitivity: "standard",
+    preferredAiModel: "@cf/qwen/qwen3-30b-a3b-fp8",
+    imageQuality: "original",
+    fallbackAiBaseUrl: "https://private-proxy.example.com/v1",
+    fallbackAiModel: "deepseek-v4.1-flash",
+    updatedAt: NOW_ISO
+  }));
+
+  const env = {
+    DB: d1,
+    BUCKET: bucket,
+    READ_AUTH_REQUIRED: "true",
+    ALLOWED_ORIGIN: "https://zhihu-backup.pages.dev"
+  };
+
+  // 1) 匿名访问 /api/auth/zhihu-status 仅返回引导字段，隐藏 upvotesCursor 与 syncConfig.fallbackAiBaseUrl
+  const anonStatus = await workerApp.fetch(
+    new Request("https://zhihu-backup.pages.dev/api/auth/zhihu-status"),
+    env
+  );
+  assert.equal(anonStatus.status, 200);
+  const anonJson = await anonStatus.json();
+  assert.equal(anonJson.readAuthRequired, true);
+  assert.equal(anonJson.writeTokenRequired, true);
+  assert.equal(anonJson.upvotesCursor, undefined);
+  assert.equal(anonJson.syncConfig, undefined);
+  assert.equal(anonJson.lastRun, undefined);
+
+  // 2) 携带有效 Bearer 访问 /api/auth/zhihu-status 返回完整状态
+  const authedStatus = await workerApp.fetch(
+    new Request("https://zhihu-backup.pages.dev/api/auth/zhihu-status", {
+      headers: { authorization: "Bearer old-pass-1234" }
+    }),
+    env
+  );
+  assert.equal(authedStatus.status, 200);
+  const authedJson = await authedStatus.json();
+  assert.equal(authedJson.upvotesCursor, "https://www.zhihu.com/api/v4/cursor-secret");
+  assert.equal(authedJson.syncConfig.fallbackAiBaseUrl, "https://private-proxy.example.com/v1");
+
+  // 3) 私有读模式下 POST /api/auth/write-token 可凭正确 currentToken 改密，且拒绝 < 8 位密码与生产态 localhost Origin
+  const shortPwd = await workerApp.fetch(
+    new Request("https://zhihu-backup.pages.dev/api/auth/write-token", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://zhihu-backup.pages.dev" },
+      body: JSON.stringify({ currentToken: "old-pass-1234", newToken: "short7" })
+    }),
+    env
+  );
+  assert.equal(shortPwd.status, 400);
+
+  const prodLocalOrigin = await workerApp.fetch(
+    new Request("https://zhihu-backup.pages.dev/api/auth/write-token", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "http://127.0.0.1:5173" },
+      body: JSON.stringify({ currentToken: "old-pass-1234", newToken: "new-strong-88" })
+    }),
+    env
+  );
+  assert.equal(prodLocalOrigin.status, 403, "配置 ALLOWED_ORIGIN 的非本地请求不得放行 localhost Origin");
+
+  const validUpdate = await workerApp.fetch(
+    new Request("https://zhihu-backup.pages.dev/api/auth/write-token", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://zhihu-backup.pages.dev" },
+      body: JSON.stringify({ currentToken: "old-pass-1234", newToken: "new-strong-88" })
+    }),
+    env
+  );
+  assert.equal(validUpdate.status, 200);
+});
+
+test("[AUDIT-R2-PR11-1][P1] READ_AUTH_REQUIRED=true 空口令时拒伪造 Origin 抢注，配引导密钥后可改密，D1 故障返回 503", async () => {
+  const indexMod = await loadWorkerWithRealHono(path.join(workerSrc, "index.ts"));
+  const workerApp = indexMod.default;
+  const auth = workerModules.auth;
+  const { d1, sqlite } = createMemoryDb();
+  const bucket = makeE2eR2();
+
+  const emptySecretEnv = {
+    DB: d1,
+    BUCKET: bucket,
+    READ_AUTH_REQUIRED: "true",
+    ALLOWED_ORIGIN: "https://zhihu-backup.pages.dev"
+  };
+
+  // 1) 无任何生效口令时，伪造白名单 Origin 请求 POST /api/auth/write-token 必须在中间件被拒且不落库
+  const spoofedRes = await workerApp.fetch(
+    new Request("https://zhihu-backup.pages.dev/api/auth/write-token", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://zhihu-backup.pages.dev" },
+      body: JSON.stringify({ newToken: "attacker-pass-99" })
+    }),
+    emptySecretEnv
+  );
+  assert.equal(spoofedRes.status, 401, "私有读空口令下中间件绝不可放行 POST /api/auth/write-token");
+  const spoofedJson = await spoofedRes.json();
+  assert.equal(spoofedJson.needToken, true);
+  assert.match(String(spoofedJson.error || ""), /API_SECRET|COOKIE_WRITE_TOKEN/, "401 响应必须给出配置引导密钥的可操作提示");
+  assert.equal(
+    sqlite.prepare(`SELECT value FROM app_settings WHERE key = 'cookie_write_token'`).get(),
+    undefined,
+    "被拒后 D1 不得写入任何密码"
+  );
+
+  // 2) 路由纵深防线：直接调用 POST /write-token 在 READ_AUTH_REQUIRED=true 且无口令时返回 403
+  const directRes = await runWithDb(d1, () =>
+    auth.authRoutes.__call("POST", "/write-token", {
+      url: "https://zhihu-backup.pages.dev/api/auth/write-token",
+      headers: { origin: "https://zhihu-backup.pages.dev" },
+      body: { newToken: "attacker-pass-99" }
+    }, emptySecretEnv)
+  );
+  assert.equal(directRes.status, 403, "私有读空口令下路由自身也必须返回 403 禁止匿名初始化");
+  assert.equal(
+    sqlite.prepare(`SELECT value FROM app_settings WHERE key = 'cookie_write_token'`).get(),
+    undefined
+  );
+
+  // 3) getActiveWriteToken 查询 D1 抛错时，中间件直接返回 503 Auth storage unavailable
+  const brokenD1 = {
+    prepare() {
+      return {
+        bind: () => ({
+          first: async () => { throw new Error("D1 read outage"); },
+          get: async () => { throw new Error("D1 read outage"); },
+          all: async () => { throw new Error("D1 read outage"); },
+          run: async () => { throw new Error("D1 read outage"); }
+        })
+      };
+    },
+    batch: async () => { throw new Error("D1 read outage"); }
+  };
+  const outageRes = await workerApp.fetch(
+    new Request("https://zhihu-backup.pages.dev/api/auth/write-token", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://zhihu-backup.pages.dev" },
+      body: JSON.stringify({ currentToken: "any", newToken: "new-strong-88" })
+    }),
+    { ...emptySecretEnv, DB: brokenD1 }
+  );
+  assert.equal(outageRes.status, 503);
+
+  // 4) 配置引导密钥 COOKIE_WRITE_TOKEN 后，凭 currentToken 改密成功
+  const bootstrapEnv = {
+    ...emptySecretEnv,
+    COOKIE_WRITE_TOKEN: "bootstrap-secret-123"
+  };
+  const rotateRes = await workerApp.fetch(
+    new Request("https://zhihu-backup.pages.dev/api/auth/write-token", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://zhihu-backup.pages.dev" },
+      body: JSON.stringify({ currentToken: "bootstrap-secret-123", newToken: "rotated-strong-456" })
+    }),
+    bootstrapEnv
+  );
+  assert.equal(rotateRes.status, 200);
+  assert.equal(
+    sqlite.prepare(`SELECT value FROM app_settings WHERE key = 'cookie_write_token'`).get()?.value,
+    "rotated-strong-456"
+  );
+});
+
+test("[AUDIT-R2-PR11-2][P1][P2] getCollectionDetail 同时间戳稳定分页无重复无遗漏，且 >1000 条返回准确计数与 hasMore", async () => {
+  const { sqlite, d1 } = createMemoryDb();
+
+  // 1) 同 last_seen_at 跨页稳定排序（ci.id DESC tie-breaker）与 sort=vote 校验
+  sqlite.prepare(`INSERT INTO collections (id, title, owner_token, first_seen_at, last_seen_at, updated_time) VALUES ('col-tie', 'Tie Col', 'me', ?, ?, ?)`).run(NOW_ISO, NOW_ISO, NOW_ISO);
+  const insItem = sqlite.prepare(`
+    INSERT INTO collection_items (collection_id, content_pk, source_type, source_id, title, author_name, source_url, first_seen_at, last_seen_at, is_removed, removed_at)
+    VALUES (?, ?, 'answer', ?, ?, 'Author', ?, ?, ?, ?, NULL)
+  `);
+  const insContent = sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, excerpt, content_md, content_hash, voteup_count, comment_count, favorite_count, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', ?, ?, ?, 'Author', 'ex', 'md', ?, ?, 0, 0, 0, ?, ?)
+  `);
+  const votes = [10, 500, 50, 300, 50];
+  for (let i = 1; i <= 5; i++) {
+    const sid = `tie-${i}`;
+    insContent.run(`answer:${sid}`, sid, `T${i}`, `https://www.zhihu.com/question/1/answer/${sid}`, `h-${sid}`, votes[i - 1], NOW_ISO, NOW_ISO);
+    insItem.run("col-tie", `answer:${sid}`, sid, `T${i}`, `https://www.zhihu.com/question/1/answer/${sid}`, NOW_ISO, NOW_ISO, 0);
+  }
+  const p1 = await runWithDb(d1, () => collectionsModule.getCollectionDetail("col-tie", { page: 1, limit: 2 }));
+  const p2 = await runWithDb(d1, () => collectionsModule.getCollectionDetail("col-tie", { page: 2, limit: 2 }));
+  const p3 = await runWithDb(d1, () => collectionsModule.getCollectionDetail("col-tie", { page: 3, limit: 2 }));
+  assert.equal(p1.total, 5);
+  assert.equal(p1.activeCount, 5);
+  assert.equal(p1.removedCount, 0);
+  assert.equal(p1.hasMore, true);
+  assert.equal(p2.hasMore, true);
+  assert.equal(p3.hasMore, false);
+  const allTieIds = [...p1.items, ...p2.items, ...p3.items].map(i => i.id);
+  assert.equal(new Set(allTieIds).size, 5, "同时间戳跨页绝不可出现重复或遗漏");
+  for (let i = 1; i < allTieIds.length; i++) {
+    assert.ok(allTieIds[i - 1] > allTieIds[i], "同时间戳必须按 ci.id DESC 稳定排序");
+  }
+  const voteSorted = await runWithDb(d1, () => collectionsModule.getCollectionDetail("col-tie", { page: 1, limit: 5, sort: "vote" }));
+  assert.deepEqual(
+    voteSorted.items.map(i => i.voteup_count),
+    [500, 300, 50, 50, 10],
+    "sort=vote 必须按 voteup_count DESC 排序"
+  );
+  assert.ok(voteSorted.items[2].id > voteSorted.items[3].id, "同赞同数同时间戳仍按 ci.id DESC 稳定排序");
+
+  // 2) >1000 条大收藏夹（1005 有效 + 3 已移除 = 1008）分页与聚合计数校验
+  sqlite.prepare(`INSERT INTO collections (id, title, owner_token, first_seen_at, last_seen_at, updated_time) VALUES ('col-big', 'Big Col', 'me', ?, ?, ?)`).run(NOW_ISO, NOW_ISO, NOW_ISO);
+  sqlite.exec("BEGIN");
+  for (let i = 1; i <= 1005; i++) {
+    insItem.run("col-big", `answer:big-${i}`, `big-${i}`, `Big ${i}`, `https://www.zhihu.com/question/2/answer/big-${i}`, NOW_ISO, NOW_ISO, 0);
+  }
+  for (let i = 1; i <= 3; i++) {
+    insItem.run("col-big", `answer:rem-${i}`, `rem-${i}`, `Rem ${i}`, `https://www.zhihu.com/question/2/answer/rem-${i}`, NOW_ISO, NOW_ISO, 1);
+  }
+  sqlite.exec("COMMIT");
+
+  const bigP1 = await runWithDb(d1, () => collectionsModule.getCollectionDetail("col-big", { page: 1, limit: 1000 }));
+  assert.equal(bigP1.items.length, 1000);
+  assert.equal(bigP1.total, 1008);
+  assert.equal(bigP1.activeCount, 1005);
+  assert.equal(bigP1.removedCount, 3);
+  assert.equal(bigP1.page, 1);
+  assert.equal(bigP1.limit, 1000);
+  assert.equal(bigP1.hasMore, true);
+
+  const bigP2 = await runWithDb(d1, () => collectionsModule.getCollectionDetail("col-big", { page: 2, limit: 1000 }));
+  assert.equal(bigP2.items.length, 8);
+  assert.equal(bigP2.total, 1008);
+  assert.equal(bigP2.activeCount, 1005);
+  assert.equal(bigP2.removedCount, 3);
+  assert.equal(bigP2.page, 2);
+  assert.equal(bigP2.hasMore, false);
+  const bigIds = new Set([...bigP1.items, ...bigP2.items].map(i => i.id));
+  assert.equal(bigIds.size, 1008, ">1000 条收藏夹跨两页必须覆盖全部 1008 条且零重复");
+  assert.equal(bigP2.items.filter(i => i.is_removed === 1).length, 3, "已移除条目应沉底排在末页");
+});
+
+test("[AUDIT-R2-PR11-3][P2] saveExternalTargetsRaw 预检与 D1 提交后窄窗口 R2 对账绝不重复新建目标", async () => {
+  const auth = workerModules.auth;
+  const authHeaders = { authorization: "Bearer test-secret" };
+  const makeTargetBody = (name) => ({
+    name,
+    provider: "turso",
+    endpointUrl: "https://my-db-org.turso.io",
+    authToken: "tok-secret-1",
+    storageRole: "offload",
+    syncScopes: ["contents", "comments"]
+  });
+  const initTarget = {
+    id: "ext-init",
+    name: "Init",
+    provider: "turso",
+    enabled: true,
+    syncScopes: ["contents", "comments"],
+    storageRole: "offload",
+    overflowThresholdRows: 200000,
+    endpointUrl: "https://init-db.turso.io",
+    authToken: "tok-init",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z"
+  };
+
+  const createHeadEtagBucket = () => {
+    let seq = 0;
+    const objects = new Map();
+    const puts = [];
+    let headCount = 0;
+    let beforeHead = null;
+    let beforePut = null;
+    const bucket = {
+      objects,
+      puts,
+      setBeforeHead(fn) { beforeHead = fn; },
+      setBeforePut(fn) { beforePut = fn; },
+      seed(key, body, updatedAt = "2026-01-01T00:00:00.000Z") {
+        const etag = `etag-${++seq}`;
+        objects.set(key, { body: String(body), etag, customMetadata: { updatedAt } });
+        return etag;
+      },
+      async head(key) {
+        headCount++;
+        if (beforeHead) await beforeHead({ bucket, key, count: headCount });
+        const cur = objects.get(key);
+        if (!cur) return null;
+        return { etag: cur.etag, httpEtag: `"${cur.etag}"`, customMetadata: cur.customMetadata };
+      },
+      async get(key) {
+        const cur = objects.get(key);
+        if (!cur) return null;
+        return {
+          etag: cur.etag,
+          httpEtag: `"${cur.etag}"`,
+          customMetadata: cur.customMetadata,
+          text: async () => cur.body
+        };
+      },
+      async put(key, body, opts = {}) {
+        const count = puts.length + 1;
+        if (beforePut) await beforePut({ bucket, key, body, opts, count });
+        puts.push({ key, opts });
+        const cur = objects.get(key);
+        const onlyIf = opts?.onlyIf;
+        if (onlyIf) {
+          if ("etagMatches" in onlyIf && (!cur || cur.etag !== onlyIf.etagMatches)) return null;
+          if ("etagDoesNotMatch" in onlyIf && cur) return null;
+        }
+        const etag = `etag-${++seq}`;
+        objects.set(key, { body: String(body), etag, customMetadata: opts.customMetadata || {} });
+        return { etag, httpEtag: `"${etag}"` };
+      },
+      async delete(key) { objects.delete(key); }
+    };
+    return bucket;
+  };
+
+  // 1) 写 D1 前 bucket.head 预检命中 R2 ETag 变化 -> 在写 D1 前即抛冲突并由外层重读合并重试，绝不重复新建
+  {
+    auth.invalidateExternalTargetsCache();
+    const { d1, sqlite } = createMemoryDb();
+    const bucket = createHeadEtagBucket();
+    sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+      .run(auth.EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+    bucket.seed(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+
+    const concurrentTarget = { ...initTarget, id: "ext-concurrent-head", name: "Concurrent", updatedAt: "2026-01-02T00:00:00.000Z" };
+    let d1WriteAttempts = 0;
+    const countingD1 = {
+      prepare(sql) {
+        const stmt = d1.prepare(sql);
+        if (/UPDATE app_settings|INSERT/i.test(sql)) {
+          return {
+            bind(...params) {
+              const bound = stmt.bind(...params);
+              return {
+                first: () => bound.first(),
+                all: () => bound.all(),
+                execute: () => bound.execute(),
+                run: async () => { d1WriteAttempts++; return bound.run(); }
+              };
+            }
+          };
+        }
+        return stmt;
+      },
+      batch: stmts => d1.batch(stmts)
+    };
+
+    bucket.setBeforeHead(({ bucket: b, key, count }) => {
+      if (count === 1) {
+        const nextList = [initTarget, concurrentTarget];
+        b.seed(key, JSON.stringify(nextList), "2026-01-02T00:00:00.000Z");
+        sqlite.prepare(`UPDATE app_settings SET value = ?, updated_at = ? WHERE key = ?`)
+          .run(JSON.stringify(nextList), "2026-01-02T00:00:00.000Z", auth.EXTERNAL_TARGETS_KEY);
+      }
+    });
+
+    const res = await runWithDb(countingD1, () =>
+      auth.authRoutes.__call("POST", "/external-targets", {
+        headers: authHeaders,
+        body: makeTargetBody("New Target A")
+      }, { API_SECRET: "test-secret", BUCKET: bucket })
+    );
+    assert.equal(res.status, 200);
+    assert.equal(d1WriteAttempts, 1, "首轮 R2 head 预检失败必须在写 D1 之前拦截，整次流程仅写 D1 一次");
+    const d1List = JSON.parse(sqlite.prepare(`SELECT value FROM app_settings WHERE key = ?`).get(auth.EXTERNAL_TARGETS_KEY).value);
+    const r2List = JSON.parse(bucket.objects.get(auth.R2_EXTERNAL_TARGETS_KEY).body);
+    assert.equal(d1List.length, 3);
+    assert.equal(r2List.length, 3);
+    assert.equal(d1List.filter(t => t.name === "New Target A").length, 1, "绝不重复新建目标");
+  }
+
+  // 2) D1 已提交后的窄窗口 R2 ETag 失配（远端 R2 时间戳 <= writeMs）：按最新 ETag 条件回写追平 D1，不重试、不重复新建
+  {
+    auth.invalidateExternalTargetsCache();
+    const { d1, sqlite } = createMemoryDb();
+    const bucket = createHeadEtagBucket();
+    sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+      .run(auth.EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+    bucket.seed(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+
+    let staleRaceEtag = "";
+    bucket.setBeforePut(({ bucket: b, key, count }) => {
+      if (count === 1) {
+        staleRaceEtag = b.seed(key, JSON.stringify([initTarget]), "2025-01-01T00:00:00.000Z");
+      }
+    });
+
+    const res = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets", {
+        headers: authHeaders,
+        body: makeTargetBody("New Target B1")
+      }, { API_SECRET: "test-secret", BUCKET: bucket })
+    );
+    assert.equal(res.status, 200);
+    assert.equal(bucket.puts.length, 2, "首次 put 返回 null 后应执行一次条件回写追平");
+    assert.deepEqual(bucket.puts[1].opts.onlyIf, { etagMatches: staleRaceEtag });
+    const d1List = JSON.parse(sqlite.prepare(`SELECT value FROM app_settings WHERE key = ?`).get(auth.EXTERNAL_TARGETS_KEY).value);
+    const r2List = JSON.parse(bucket.objects.get(auth.R2_EXTERNAL_TARGETS_KEY).body);
+    assert.equal(d1List.length, 2);
+    assert.equal(r2List.length, 2);
+    assert.equal(d1List.filter(t => t.name === "New Target B1").length, 1);
+    assert.equal(r2List.filter(t => t.name === "New Target B1").length, 1);
+  }
+
+  // 3) D1 已提交后的窄窗口 R2 ETag 失配（远端 R2 时间戳 > writeMs）：抛出冲突由外层在最新快照上幂等重放，保留双方变更且不重复新建
+  {
+    auth.invalidateExternalTargetsCache();
+    const { d1, sqlite } = createMemoryDb();
+    const bucket = createHeadEtagBucket();
+    sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+      .run(auth.EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+    bucket.seed(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+
+    const newerR2Target = { ...initTarget, id: "ext-newer-r2", name: "Newer R2", updatedAt: "2101-12-31T00:00:00.000Z" };
+    bucket.setBeforePut(({ bucket: b, key, count }) => {
+      if (count === 1) {
+        b.seed(key, JSON.stringify([initTarget, newerR2Target]), "2101-12-31T00:00:00.000Z");
+      }
+    });
+
+    const res = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets", {
+        headers: authHeaders,
+        body: makeTargetBody("New Target B2")
+      }, { API_SECRET: "test-secret", BUCKET: bucket })
+    );
+    assert.equal(res.status, 200, "单次窄窗口遇更新 R2 快照应自动在最新快照上重放并合并成功");
+    const d1List = JSON.parse(sqlite.prepare(`SELECT value FROM app_settings WHERE key = ?`).get(auth.EXTERNAL_TARGETS_KEY).value);
+    const r2List = JSON.parse(bucket.objects.get(auth.R2_EXTERNAL_TARGETS_KEY).body);
+    assert.equal(d1List.length, 3, "重放后 D1 必须同时包含初始目标、远端更新目标与本次新建目标");
+    assert.equal(r2List.length, 3, "重放后 R2 必须同时包含初始目标、远端更新目标与本次新建目标");
+    assert.equal(d1List.filter(t => t.name === "New Target B2").length, 1, "幂等重放绝不可重复新建");
+    assert.equal(r2List.filter(t => t.name === "New Target B2").length, 1);
+    assert.ok(d1List.some(t => t.id === "ext-newer-r2"), "远端更新目标不得丢失");
+    assert.ok(r2List.some(t => t.id === "ext-newer-r2"), "远端更新目标必须保留");
+  }
+
+  // 4) 持续窄窗口 R2 更新耗尽重试：明确返回 409 conflict，绝不假报 200 ok:true
+  {
+    auth.invalidateExternalTargetsCache();
+    const { d1, sqlite } = createMemoryDb();
+    const bucket = createHeadEtagBucket();
+    sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+      .run(auth.EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+    bucket.seed(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+
+    let bumpYear = 2102;
+    bucket.setBeforePut(({ bucket: b, key }) => {
+      const yr = ++bumpYear;
+      const newer = { ...initTarget, id: `ext-newer-${yr}`, name: `Newer ${yr}`, updatedAt: `${yr}-12-31T00:00:00.000Z` };
+      b.seed(key, JSON.stringify([initTarget, newer]), `${yr}-12-31T00:00:00.000Z`);
+    });
+
+    const res = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets", {
+        headers: authHeaders,
+        body: makeTargetBody("Always Conflict")
+      }, { API_SECRET: "test-secret", BUCKET: bucket })
+    );
+    assert.equal(res.status, 409, "持续遇更新 R2 快照耗尽重试必须明确返回 409 而非假成功");
+    assert.equal(res.body.conflict, true);
+  }
+
+  // 5) 冲突重放期间 R2 GET 瞬时失败 -> 必须拒绝盲写 D1/R2 并等待重新读取成功后再合并双方变更
+  {
+    auth.invalidateExternalTargetsCache();
+    const { d1, sqlite } = createMemoryDb();
+    const bucket = createHeadEtagBucket();
+    sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+      .run(auth.EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+    bucket.seed(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+
+    const degradedR2Target = { ...initTarget, id: "ext-degraded-b", name: "Degraded B", updatedAt: "2108-12-31T00:00:00.000Z" };
+    bucket.setBeforePut(({ bucket: b, key, count }) => {
+      if (count === 1) {
+        b.seed(key, JSON.stringify([initTarget, degradedR2Target]), "2108-12-31T00:00:00.000Z");
+      }
+    });
+    const origGet = bucket.get.bind(bucket);
+    let getCalls = 0;
+    bucket.get = async (key) => {
+      getCalls++;
+      // getCalls===1: 首轮读；getCalls===2: 首轮对账读（发现 2096 较新抛冲突）；getCalls===3: 重放第 1 次读模拟瞬时故障
+      if (getCalls === 3) throw new Error("R2 transient get outage");
+      return origGet(key);
+    };
+
+    const res = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets", {
+        headers: authHeaders,
+        body: makeTargetBody("Replay After Transient Get")
+      }, { API_SECRET: "test-secret", BUCKET: bucket })
+    );
+    assert.equal(res.status, 200, "R2 GET 瞬时故障恢复后应基于最新 R2 快照重放合并成功");
+    assert.ok(getCalls >= 4, `应触发瞬时 R2 GET 失败并重试重读，实际 getCalls=${getCalls}`);
+    const d1List = JSON.parse(sqlite.prepare(`SELECT value FROM app_settings WHERE key = ?`).get(auth.EXTERNAL_TARGETS_KEY).value);
+    const r2List = JSON.parse(bucket.objects.get(auth.R2_EXTERNAL_TARGETS_KEY).body);
+    assert.ok(d1List.some(t => t.id === "ext-degraded-b"), "重放期间不得丢弃 R2 中的并发目标 B");
+    assert.ok(r2List.some(t => t.id === "ext-degraded-b"), "R2 中的并发目标 B 必须完整保留");
+    assert.equal(r2List.filter(t => t.name === "Replay After Transient Get").length, 1);
+  }
+
+  // 6) 冲突重放期间 R2 GET 持续失败 -> 明确抛出存储错误，绝不跳过 onlyIf 盲写覆盖 R2
+  {
+    auth.invalidateExternalTargetsCache();
+    const { d1, sqlite } = createMemoryDb();
+    const bucket = createHeadEtagBucket();
+    sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+      .run(auth.EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+    bucket.seed(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([initTarget]), "2026-01-01T00:00:00.000Z");
+
+    const degradedR2Target = { ...initTarget, id: "ext-degraded-keep", name: "Degraded Keep", updatedAt: "2109-12-31T00:00:00.000Z" };
+    bucket.setBeforePut(({ bucket: b, key, count }) => {
+      if (count === 1) {
+        b.seed(key, JSON.stringify([initTarget, degradedR2Target]), "2109-12-31T00:00:00.000Z");
+      }
+    });
+    const origGet = bucket.get.bind(bucket);
+    let getCalls = 0;
+    bucket.get = async (key) => {
+      getCalls++;
+      if (getCalls >= 3) throw new Error("R2 persistent get outage");
+      return origGet(key);
+    };
+
+    await assert.rejects(
+      () => runWithDb(d1, () =>
+        auth.authRoutes.__call("POST", "/external-targets", {
+          headers: authHeaders,
+          body: makeTargetBody("Must Not Blind Overwrite")
+        }, { API_SECRET: "test-secret", BUCKET: bucket })
+      ),
+      /R2 persistent get outage/
+    );
+    assert.ok(getCalls >= 4, `应实际进入重放并遭遇持续 R2 GET 失败，实际 getCalls=${getCalls}`);
+    assert.equal(bucket.puts.length, 1, "R2 GET 持续失败时绝不可发起无条件盲写 put");
+    const r2List = JSON.parse(bucket.objects.get(auth.R2_EXTERNAL_TARGETS_KEY).body);
+    assert.ok(r2List.some(t => t.id === "ext-degraded-keep"), "R2 中的并发目标必须完好无损");
+  }
+});
+
+test("[AUDIT-R2-PR11-4][P2] listFollowingFeed 过滤 D1 滞留已取关用户，且降级路径普通分页突破 1500 截断", async () => {
+  const followingMod = await loadTs(path.join(workerSrc, "services", "following.ts"));
+  const { d1, sqlite } = createMemoryDb();
+  const bucket = makeE2eR2();
+
+  // D1 同时有 tok-active 与 tok-stale 且均滞留为 is_unfollowed = 0
+  const insUser = sqlite.prepare(`
+    INSERT INTO followed_users (url_token, user_id, name, answer_count, articles_count, follower_count, sync_mode, is_unfollowed, first_seen_at, last_seen_at)
+    VALUES (?, ?, ?, 5, 0, 10, 'default', 0, ?, ?)
+  `);
+  insUser.run("tok-active", "tok-active", "活跃作者", NOW_ISO, NOW_ISO);
+  insUser.run("tok-stale", "tok-stale", "已取关滞留作者", NOW_ISO, NOW_ISO);
+
+  // R2 权威态：tok-stale 已取关（is_unfollowed = 1）
+  const r2Map = {
+    "tok-active": { url_token: "tok-active", name: "活跃作者", sync_mode: "default", is_unfollowed: 0, answer_count: 5, articles_count: 0, follower_count: 10, first_seen_at: NOW_ISO, last_seen_at: NOW_ISO },
+    "tok-stale": { url_token: "tok-stale", name: "已取关滞留作者", sync_mode: "default", is_unfollowed: 1, answer_count: 5, articles_count: 0, follower_count: 10, first_seen_at: NOW_ISO, last_seen_at: NOW_ISO }
+  };
+  await bucket.put("meta/followed_users.json", JSON.stringify(r2Map));
+
+  const insContent = sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, author_url_token, excerpt, content_md, content_hash, voteup_count, comment_count, favorite_count, is_deleted, first_seen_at, last_seen_at, updated_time)
+    VALUES (?, 'answer', ?, ?, ?, ?, ?, '摘要', '正文', ?, 10, 1, 1, ?, ?, ?, ?)
+  `);
+  insContent.run("answer:active-1", "active-1", "活跃内容", "https://www.zhihu.com/question/1/answer/active-1", "活跃作者", "tok-active", "ha-1", 0, NOW_ISO, NOW_ISO, "2026-05-01T00:00:00.000Z");
+  insContent.run("answer:stale-1", "stale-1", "已取关高危内容", "https://www.zhihu.com/question/1/answer/stale-1", "已取关滞留作者", "tok-stale", "hs-1", 1, NOW_ISO, NOW_ISO, "2026-05-02T00:00:00.000Z");
+
+  // 1) 快路径（含 <=40 个 staleD1Tokens）：普通 feed 与 onlyRisk 均不得返回已取关滞留作者内容
+  const fastNormal = await runWithDb(d1, () => followingMod.listFollowingFeed(bucket, { page: 1 }));
+  assert.equal(fastNormal.total, 1);
+  assert.deepEqual(fastNormal.data.map(r => r.pk), ["answer:active-1"]);
+
+  const fastRisk = await runWithDb(d1, () => followingMod.listFollowingFeed(bucket, { page: 1, onlyRisk: true }));
+  assert.equal(fastRisk.data.some(r => r.author_url_token === "tok-stale"), false, "快路径 onlyRisk 绝不可返回已取关滞留用户");
+
+  // 2) 降级路径（增加仅存于 R2 的 tok-r2only，并插入 1510 条内容突破原 1500 截断）
+  r2Map["tok-r2only"] = { url_token: "tok-r2only", name: "R2独有作者", sync_mode: "default", is_unfollowed: 0, answer_count: 1510, articles_count: 0, follower_count: 10, first_seen_at: NOW_ISO, last_seen_at: NOW_ISO };
+  await bucket.put("meta/followed_users.json", JSON.stringify(r2Map));
+
+  sqlite.exec("BEGIN");
+  for (let i = 1; i <= 1510; i++) {
+    const id = `r2-${String(i).padStart(4, "0")}`;
+    insContent.run(`answer:${id}`, id, `R2内容 ${i}`, `https://www.zhihu.com/question/2/answer/${id}`, "R2独有作者", "tok-r2only", `hr-${i}`, 0, NOW_ISO, NOW_ISO, "2026-04-01T00:00:00.000Z");
+  }
+  sqlite.exec("COMMIT");
+
+  const fallbackP1 = await runWithDb(d1, () => followingMod.listFollowingFeed(bucket, { page: 1 }));
+  assert.equal(fallbackP1.total, 1511, "降级路径普通分页 total 必须为真实 SQL 总数（1511），不得受 1500 截断且不含已取关用户");
+  assert.equal(fallbackP1.data.length, 30);
+  assert.equal(fallbackP1.data.some(r => r.author_url_token === "tok-stale"), false);
+
+  // 第 51 页（offset = 1500）必须返回最后 11 条，证明超过 1500 条后页完全可达
+  const fallbackP51 = await runWithDb(d1, () => followingMod.listFollowingFeed(bucket, { page: 51 }));
+  assert.equal(fallbackP51.total, 1511);
+  assert.equal(fallbackP51.data.length, 11, "超过 1500 条后的第 51 页必须可达");
+  assert.equal(fallbackP51.data.some(r => r.author_url_token === "tok-stale"), false);
+
+  // 降级路径 onlyRisk 同样不得泄露 D1 滞留已取关用户
+  const fallbackRisk = await runWithDb(d1, () => followingMod.listFollowingFeed(bucket, { page: 1, onlyRisk: true }));
+  assert.equal(fallbackRisk.data.some(r => r.author_url_token === "tok-stale"), false, "降级路径 onlyRisk 绝不可返回已取关滞留用户");
+});
+
+test("[AUDIT-R2-PR11-5][Major] 弱载荷软删恢复不转发覆写外部镜像完整正文，完整正文变更正常转发", async () => {
+  const indexMod = await loadWorkerWithRealHono(path.join(workerSrc, "index.ts"));
+  const workerApp = indexMod.default;
+  const { d1, sqlite } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const env = {
+    DB: d1,
+    BUCKET: bucket,
+    API_SECRET: "mirror-sec"
+  };
+
+  // 通过 workerApp 配置一条 Turso mirror 目标
+  const saveTargetRes = await workerApp.fetch(
+    new Request("https://zhihu-backup.pages.dev/api/auth/external-targets", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer mirror-sec"
+      },
+      body: JSON.stringify({
+        name: "Mirror Turso",
+        provider: "turso",
+        endpointUrl: "https://mirror-test.turso.io",
+        authToken: "turso-tok-1",
+        storageRole: "mirror",
+        syncScopes: ["contents"]
+      })
+    }),
+    env
+  );
+  assert.equal(saveTargetRes.status, 200);
+
+  const origFetch = globalThis.fetch;
+  const forwardedPayloads = [];
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith("https://mirror-test.turso.io/v2/pipeline")) {
+      const parsedBody = JSON.parse(String(init?.body || "{}"));
+      const execCount = Array.isArray(parsedBody.requests)
+        ? parsedBody.requests.filter(r => r?.type === "execute").length
+        : 0;
+      forwardedPayloads.push(parsedBody);
+      return new Response(
+        JSON.stringify({ results: Array.from({ length: execCount }, () => ({ type: "ok" })) }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    return origFetch(url, init);
+  };
+
+  const pendingWaitUntil = [];
+  const ctx = { waitUntil: p => pendingWaitUntil.push(p) };
+  const flushWaitUntil = async () => {
+    while (pendingWaitUntil.length > 0) {
+      await Promise.allSettled(pendingWaitUntil.splice(0));
+    }
+  };
+
+  try {
+    // 1) 完整正文首次入库：应触发镜像转发
+    const fullRes = await workerApp.fetch(
+      new Request("https://zhihu-backup.pages.dev/ingest/content", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer mirror-sec" },
+        body: JSON.stringify({
+          sourceType: "answer",
+          sourceId: "weak-mirror-1",
+          title: "镜像测试标题",
+          sourceUrl: "https://www.zhihu.com/question/100/answer/weak-mirror-1",
+          author: { name: "作者A" },
+          contentHtml: "<p>这是完整正文</p>",
+          contentMd: "这是完整正文",
+          excerpt: "这是完整正文",
+          voteupCount: 10,
+          commentCount: 2
+        })
+      }),
+      env,
+      ctx
+    );
+    assert.equal(fullRes.status, 200);
+    await flushWaitUntil();
+    assert.equal(forwardedPayloads.length, 1, "首次完整正文入库必须转发到外部镜像");
+
+    // 2) 软删后收到空正文弱载荷（触发 result.changed=true 复活）：绝不可转发空正文覆写镜像
+    sqlite.prepare(`UPDATE contents SET is_deleted = 1, deleted_at = ? WHERE pk = 'answer:weak-mirror-1'`).run(NOW_ISO);
+    const weakReviveRes = await workerApp.fetch(
+      new Request("https://zhihu-backup.pages.dev/ingest/content", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer mirror-sec" },
+        body: JSON.stringify({
+          sourceType: "answer",
+          sourceId: "weak-mirror-1",
+          title: "镜像测试标题",
+          sourceUrl: "https://www.zhihu.com/question/100/answer/weak-mirror-1",
+          author: { name: "作者A" },
+          contentHtml: "",
+          contentMd: "",
+          excerpt: "这是完整正文",
+          voteupCount: 10,
+          commentCount: 2
+        })
+      }),
+      env,
+      ctx
+    );
+    assert.equal(weakReviveRes.status, 200);
+    const weakBody = await weakReviveRes.json();
+    assert.equal(weakBody.changed, true, "软删恢复应置 changed=true");
+    await flushWaitUntil();
+    assert.equal(forwardedPayloads.length, 1, "空正文弱载荷恢复绝不可转发覆盖外部镜像完整正文");
+
+    // 3) 完整正文更新：应正常转发到外部镜像
+    const updateFullRes = await workerApp.fetch(
+      new Request("https://zhihu-backup.pages.dev/ingest/content", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer mirror-sec" },
+        body: JSON.stringify({
+          sourceType: "answer",
+          sourceId: "weak-mirror-1",
+          title: "镜像测试标题",
+          sourceUrl: "https://www.zhihu.com/question/100/answer/weak-mirror-1",
+          author: { name: "作者A" },
+          contentHtml: "<p>这是更新后的完整正文</p>",
+          contentMd: "这是更新后的完整正文",
+          excerpt: "这是更新后的完整正文",
+          voteupCount: 12,
+          commentCount: 3
+        })
+      }),
+      env,
+      ctx
+    );
+    assert.equal(updateFullRes.status, 200);
+    await flushWaitUntil();
+    assert.equal(forwardedPayloads.length, 2, "完整正文变更必须正常转发到外部镜像");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("[AUDIT-R2-PR11-6][Major] following.ts R2 改名而 D1 滞留旧名时命中新名内容，且 EXPLAIN 不扫 followed_users", async () => {
+  const followingMod = await loadTs(path.join(workerSrc, "services", "following.ts"));
+  const { d1, sqlite } = createMemoryDb();
+  const bucket = makeE2eR2();
+
+  // D1 滞留旧昵称，R2 已更新为新昵称
+  sqlite.prepare(`
+    INSERT INTO followed_users (url_token, user_id, name, answer_count, articles_count, follower_count, sync_mode, is_unfollowed, first_seen_at, last_seen_at)
+    VALUES ('tok-rename', 'tok-rename', '旧名字', 5, 0, 10, 'default', 0, ?, ?)
+  `).run(NOW_ISO, NOW_ISO);
+
+  const r2Map = {
+    "tok-rename": {
+      url_token: "tok-rename",
+      name: "新名字",
+      sync_mode: "default",
+      is_unfollowed: 0,
+      answer_count: 5,
+      articles_count: 0,
+      follower_count: 10,
+      first_seen_at: NOW_ISO,
+      last_seen_at: NOW_ISO
+    }
+  };
+  await bucket.put("meta/followed_users.json", JSON.stringify(r2Map));
+
+  // 插入无 author_url_token、仅凭新名字匹配的内容
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, author_url_token, excerpt, content_md, content_hash, voteup_count, comment_count, favorite_count, is_deleted, first_seen_at, last_seen_at, updated_time)
+    VALUES ('answer:rename-1', 'answer', 'rename-1', '改名后内容', 'https://www.zhihu.com/question/9/answer/rename-1', '新名字', '', '摘要', '正文', 'hr-ren-1', 10, 1, 0, 0, ?, ?, ?)
+  `).run(NOW_ISO, NOW_ISO, NOW_ISO);
+
+  const recordedContentsQueries = [];
+  const recordingD1 = {
+    prepare(sql) {
+      const stmt = d1.prepare(sql);
+      if (/FROM\s+contents\b/i.test(sql)) {
+        return {
+          bind(...params) {
+            const bound = stmt.bind(...params);
+            return {
+              first: () => { recordedContentsQueries.push({ sql, params }); return bound.first(); },
+              all: () => { recordedContentsQueries.push({ sql, params }); return bound.all(); },
+              execute: () => { recordedContentsQueries.push({ sql, params }); return bound.execute(); },
+              run: () => bound.run()
+            };
+          }
+        };
+      }
+      return stmt;
+    },
+    batch: stmts => d1.batch(stmts)
+  };
+
+  const feed = await runWithDb(recordingD1, () => followingMod.listFollowingFeed(bucket, { page: 1 }));
+  assert.equal(feed.total, 1, "listFollowingFeed 必须按合并后的 R2 新名命中无 author_url_token 内容");
+  assert.equal(feed.data[0].pk, "answer:rename-1");
+
+  const usersRes1 = await runWithDb(recordingD1, () => followingMod.listFollowedUsers(bucket));
+  assert.equal(usersRes1.users[0].backed_up_count, 1, "listFollowedUsers 必须按新名统计已备份数");
+
+  // 再次在 R2 改名（不手动清缓存）：验证缓存键包含 (url_token, name) 稳定指纹，自动失效重算
+  r2Map["tok-rename"].name = "再改新名";
+  await bucket.put("meta/followed_users.json", JSON.stringify(r2Map));
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, author_url_token, excerpt, content_md, content_hash, voteup_count, comment_count, favorite_count, is_deleted, first_seen_at, last_seen_at, updated_time)
+    VALUES ('answer:rename-2', 'answer', 'rename-2', '再改名内容', 'https://www.zhihu.com/question/9/answer/rename-2', '再改新名', '', '摘要', '正文', 'hr-ren-2', 10, 1, 0, 0, ?, ?, ?)
+  `).run(NOW_ISO, NOW_ISO, NOW_ISO);
+
+  const usersRes2 = await runWithDb(recordingD1, () => followingMod.listFollowedUsers(bucket));
+  assert.equal(usersRes2.users[0].backed_up_count, 1, "跨 isolate 改名后缓存指纹变化，必须命中最新统计");
+
+  // 对生产代码实际发出的全部 contents SQL 执行 EXPLAIN QUERY PLAN，验证均不扫描 followed_users 表
+  assert.ok(recordedContentsQueries.length >= 3, `应捕获到至少 3 条生产 contents 查询，实际 ${recordedContentsQueries.length}`);
+  for (const q of recordedContentsQueries) {
+    const planRows = sqlite.prepare(`EXPLAIN QUERY PLAN ${q.sql}`).all(...q.params);
+    const planText = planRows.map(r => r.detail || "").join(" | ");
+    assert.equal(/followed_users/i.test(planText), false, `生产查询执行计划不得扫描 followed_users 表: ${planText}`);
+  }
+});
+
+test("[AUDIT-R2-PR11-7][Minor] /external-targets/test Turso 与 D1 200 响应体超时中止必须返回 ok:false 且 lastTestOk:false", async () => {
+  const auth = workerModules.auth;
+  const { d1 } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const env = { API_SECRET: "test-sec", BUCKET: bucket };
+  const authHeaders = { authorization: "Bearer test-sec" };
+
+  auth.invalidateExternalTargetsCache();
+  const tursoSave = await runWithDb(d1, () =>
+    auth.authRoutes.__call("POST", "/external-targets", {
+      url: "https://zhihu-backup.pages.dev/api/auth/external-targets",
+      headers: authHeaders,
+      body: {
+        name: "Slow Turso",
+        provider: "turso",
+        endpointUrl: "https://slow-turso.turso.io",
+        authToken: "tok-slow-turso"
+      }
+    }, env)
+  );
+  assert.equal(tursoSave.status, 200);
+  const tursoId = tursoSave.body.target.id;
+
+  const d1Save = await runWithDb(d1, () =>
+    auth.authRoutes.__call("POST", "/external-targets", {
+      url: "https://zhihu-backup.pages.dev/api/auth/external-targets",
+      headers: authHeaders,
+      body: {
+        name: "Slow D1",
+        provider: "cloudflare_d1",
+        endpointUrl: "https://api.cloudflare.com",
+        databaseId: "abcdef1234567890/12345678-1234-1234-1234-1234567890ab",
+        authToken: "tok-slow-d1"
+      }
+    }, env)
+  );
+  assert.equal(d1Save.status, 200);
+  const d1Id = d1Save.body.target.id;
+
+  const origFetch = globalThis.fetch;
+  const origSetTimeout = globalThis.setTimeout;
+  // 将 8000ms 超时定时器缩短为 25ms，真实触发 AbortController + readRemoteResponseBody 中止路径
+  globalThis.setTimeout = (fn, ms, ...args) => origSetTimeout(fn, ms === 8000 ? 25 : ms, ...args);
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    body: { cancel: async () => {} },
+    json: () => new Promise(() => {})
+  });
+
+  try {
+    const tursoTest = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets/test", {
+        url: "https://zhihu-backup.pages.dev/api/auth/external-targets/test",
+        headers: authHeaders,
+        body: { id: tursoId, provider: "turso", endpointUrl: "https://slow-turso.turso.io" }
+      }, env)
+    );
+    assert.equal(tursoTest.status, 200);
+    assert.equal(tursoTest.body.ok, false, "Turso 200 响应体超时必须返回 ok:false");
+    assert.match(tursoTest.body.message, /超时/);
+    assert.equal(tursoTest.body.target?.lastTestOk, false, "Turso 超时必须写回 lastTestOk:false");
+
+    const d1Test = await runWithDb(d1, () =>
+      auth.authRoutes.__call("POST", "/external-targets/test", {
+        url: "https://zhihu-backup.pages.dev/api/auth/external-targets/test",
+        headers: authHeaders,
+        body: {
+          id: d1Id,
+          provider: "cloudflare_d1",
+          endpointUrl: "https://api.cloudflare.com",
+          databaseId: "abcdef1234567890/12345678-1234-1234-1234-1234567890ab"
+        }
+      }, env)
+    );
+    assert.equal(d1Test.status, 200);
+    assert.equal(d1Test.body.ok, false, "Cloudflare D1 200 响应体超时必须返回 ok:false");
+    assert.match(d1Test.body.message, /超时/);
+    assert.equal(d1Test.body.target?.lastTestOk, false, "Cloudflare D1 超时必须写回 lastTestOk:false");
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.setTimeout = origSetTimeout;
+  }
 });

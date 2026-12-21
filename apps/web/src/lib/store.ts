@@ -20,7 +20,7 @@ export const contentsStore = {
   upvotesFetchedAt: 0
 };
 
-export const collectionsStore: Record<string, { data: any; scrollPosition: number; visibleCount: number }> = {};
+export const collectionsStore: Record<string, { data: any; scrollPosition: number; visibleCount: number; sortBy?: "time" | "vote" }> = {};
 
 export const allCollectionsStore = {
   activeTab: "collections" as "collections" | "items",

@@ -14,14 +14,17 @@ const SEARCH_TEXT_LIMIT = 4000;
  * 每次请求都可能不同，直接参与哈希会导致同一篇回答每轮都被判为「正文已更新」，
  * 进而无限追加版本与变更事件。这里只改哈希输入，不改落库/R2 的原始 HTML。
  */
-function normalizeHtmlForHash(html: string): string {
+export function normalizeHtmlForHash(html: string): string {
   return html
-    .replace(/https?:\/\/pic[0-9a-z]*\.zhimg\.com/gi, "https://zhimg.com")
-    // 仅对 <img src> 归一化尺寸后缀与查询签名；正文纯文本里的 _720w 不得被剥掉，
-    // 否则不同正文（如教程里的文件名对比）可能归一成同一串、变更漏检
-    .replace(/(<img\b[^>]*?\ssrc=")([^"]*)"/gi, (_m, prefix, url) =>
-      `${prefix}${String(url).replace(/_\d+w(?=[.\/]?)/, "").replace(/\?.*$/, "")}"`
-    );
+    .replace(/https?:\/\/pic[0-9a-z-]*\.zhimg\.com/gi, "https://zhimg.com")
+    // 仅对 <img src> 归一化尺寸后缀与查询签名（兼容单/双引号，正则对齐 images.ts 的 _\d+w(?=\.[^./]+$)）；
+    // 正文纯文本里的 _720w 不得被剥掉，否则不同正文可能归一成同一串
+    .replace(/(<img\b[^>]*?\ssrc=)(?:"([^"]*)"|'([^']*)')/gi, (_m, prefix, doubleUrl, singleUrl) => {
+      const quote = doubleUrl !== undefined ? '"' : "'";
+      const url = doubleUrl ?? singleUrl ?? "";
+      const cleanUrl = String(url).replace(/\?.*$/, "").replace(/_\d+w(?=\.[^./]+$)/i, "");
+      return `${prefix}${quote}${cleanUrl}${quote}`;
+    });
 }
 
 /**
@@ -77,11 +80,12 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
   // 注意 htmlToStore / R2 里的原文不受影响，归一化结果仅在哈希比较中使用。
   const rawContentHash = await computeContentHash(rawMd, rawHtml, input.excerpt);
 
-  // If excerpt is missing, extract from markdown/html before clearing them
-  if (!input.excerpt || input.excerpt === "null" || input.excerpt.trim() === "") {
+  // If excerpt is missing, extract from markdown/html into a local variable without mutating input.excerpt
+  let effectiveExcerpt = input.excerpt ?? "";
+  if (!effectiveExcerpt || effectiveExcerpt === "null" || effectiveExcerpt.trim() === "") {
     const raw = (rawMd || rawHtml).replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
     if (raw) {
-      input.excerpt = safeTruncate(raw, 300);
+      effectiveExcerpt = safeTruncate(raw, 300);
     }
   }
 
@@ -99,7 +103,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
            content_hash, voteup_count, comment_count, archived_comment_count, favorite_count, visit_count,
            author_name, author_avatar, author_headline,
            content_html, content_md,
-           is_collapsed, is_labeled, label_info
+           is_collapsed, is_labeled, label_info, is_deleted
     FROM contents
     WHERE pk = ?
   `).get(pk) as any;
@@ -134,7 +138,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       input.question?.title || null,
       "",           // content_html 清空，原文在 R2
       searchText,   // content_md 存纯文本，供检索
-      input.excerpt,
+      effectiveExcerpt,
       input.voteupCount,
       input.commentCount,
       input.commentCount,
@@ -164,7 +168,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
         input.title,
         "", // 版本正文不写进 D1（原文在 R2 的 versions/{pk}/{hash}）
         "",
-        input.excerpt,
+        effectiveExcerpt,
         input.voteupCount,
         input.commentCount,
         now
@@ -212,7 +216,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
   const isContentOrTitleChanged = existing.content_hash !== contentHash || existing.title !== safeTitle;
   const safeExcerpt =
     (!existing.excerpt || isContentOrTitleChanged)
-      ? (input.excerpt || existing.excerpt || "")
+      ? (effectiveExcerpt || existing.excerpt || "")
       : existing.excerpt;
   const safeQuestionId = (input.question?.id || existing.question_id) || null;
   const incomingQuestionTitle =
@@ -338,6 +342,13 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
     profileChanges.push("摘要更新");
   }
   // 未传（弱数据源）时保留库里的既有值；显式 false 才置 0
+  if (existing.is_deleted === 1) {
+    bodyChanges.push("内容恢复");
+  }
+  if (!existing.content_md && searchText) {
+    // 弱载荷首次建行后补全短正文时（即使 hash 与摘要一致），必须落库 content_md 保证全文检索有效
+    profileChanges.push("补全检索正文");
+  }
   const nextCollapsed = input.isCollapsed !== undefined ? (input.isCollapsed ? 1 : 0) : existing.is_collapsed;
   if (existing.is_collapsed !== nextCollapsed) {
     bodyChanges.push("折叠状态更新");
@@ -423,7 +434,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
         safeTitle,
         "", // 版本正文不写进 D1（原文在 R2 的 versions/{pk}/{hash}）
         "",
-        input.excerpt,
+        safeExcerpt,
         safeVoteupCount,
         safeCommentCount,
         now
@@ -437,8 +448,8 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       entityType: "content",
       entityPk: pk,
       contentPk: pk,
-      summary: `[数据更新] ${input.title || pk} - ${changes.join(", ")}`,
-      payload: { pk, sourceUrl: input.sourceUrl }
+      summary: `[数据更新] ${safeTitle || pk} - ${changes.join(", ")}`,
+      payload: { pk, sourceUrl: safeSourceUrl }
     }));
 
     await db.batch(stmts);
@@ -452,7 +463,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       UPDATE contents
       SET author_name = ?, author_url_token = ?, author_avatar = ?, author_headline = ?,
           source_url = ?, question_id = ?, question_title = ?, label_info = ?,
-          excerpt = ?, created_time = ?, updated_time = ?, last_seen_at = ?
+          excerpt = ?, content_md = ?, created_time = ?, updated_time = ?, last_seen_at = ?
       WHERE pk = ?
     `).run(
       safeAuthorName,
@@ -464,6 +475,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       safeQuestionTitle ?? null,
       safeLabelInfo ?? null,
       safeExcerpt,
+      safeContentMd,
       safeCreatedTime ?? null,
       safeUpdatedTime ?? null,
       now,
@@ -480,7 +492,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       SET voteup_count = ?, comment_count = ?, archived_comment_count = MAX(COALESCE(archived_comment_count, 0), comment_count, ?), favorite_count = ?, visit_count = ?,
           author_name = ?, author_url_token = ?, author_avatar = ?, author_headline = ?,
           source_url = ?, question_id = ?, question_title = ?, label_info = ?,
-          excerpt = ?, created_time = ?, updated_time = ?, last_seen_at = ?
+          excerpt = ?, content_md = ?, created_time = ?, updated_time = ?, last_seen_at = ?
       WHERE pk = ?
     `).run(
       safeVoteupCount,
@@ -497,6 +509,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       safeQuestionTitle ?? null,
       safeLabelInfo ?? null,
       safeExcerpt,
+      safeContentMd,
       safeCreatedTime ?? null,
       safeUpdatedTime ?? null,
       now,

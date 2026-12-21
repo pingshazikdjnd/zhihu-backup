@@ -393,8 +393,8 @@ export default function AuthPage() {
       setPwdMsg({ type: "err", text: "请填写当前密码" });
       return;
     }
-    if (nextPwd.length < 4) {
-      setPwdMsg({ type: "err", text: "新密码长度至少 4 位" });
+    if (nextPwd.length < 8) {
+      setPwdMsg({ type: "err", text: "新密码长度至少 8 位" });
       return;
     }
 
@@ -846,9 +846,9 @@ export default function AuthPage() {
               )}
               <input
                 id="auth-new-pwd"
-                aria-label="新密码（至少 4 位）"
+                aria-label="新密码（至少 8 位）"
                 type={showToken ? "text" : "password"}
-                placeholder="新密码（至少 4 位）"
+                placeholder="新密码（至少 8 位）"
                 value={newPwdInput}
                 onChange={e => setNewPwdInput(e.target.value)}
                 style={{ padding: "8px 12px", borderRadius: 6, border: "1px solid var(--zhihu-border)", fontSize: 13 }}

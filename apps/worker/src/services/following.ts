@@ -1,4 +1,4 @@
-import { db, FAV_JOIN_SQL } from "../db.js";
+import { db, dbContext, FAV_JOIN_SQL } from "../db.js";
 import { evaluateContentRisk } from "./risk.js";
 import { withKeyLock } from "./lock.js";
 
@@ -25,7 +25,82 @@ export type FollowedUserRecord = {
   last_checked_answer_id?: string;
 };
 
+const FOLLOWED_STATS_CACHE_TTL_MS = 60_000;
+type AuthorAggStat = { backed: number; upvoted: number; faved: number; latest: string | null };
+const followedAuthorStatsCache = new WeakMap<
+  object,
+  {
+    at: number;
+    activeUsersKey: string;
+    byToken: Map<string, AuthorAggStat>;
+    byName: Map<string, AuthorAggStat>;
+  }
+>();
+
+export function invalidateFollowedUsersStatsCache(): void {
+  const store = dbContext.getStore();
+  if (store && typeof store === "object") {
+    followedAuthorStatsCache.delete(store);
+  }
+}
+
 const R2_FOLLOWED_KEY = "meta/followed_users.json";
+const FOLLOWED_MAX_CAS_RETRIES = 2;
+const RISK_FEED_CANDIDATE_LIMIT = 1500;
+const USER_RISK_CANDIDATE_LIMIT = 2000;
+
+export class FollowedUsersConflictError extends Error {
+  readonly code = "CONFLICT";
+  constructor(message = "关注列表 R2 状态已被并发修改，请重试") {
+    super(message);
+    this.name = "FollowedUsersConflictError";
+  }
+}
+
+function readR2ObjectEtag(obj: any): string | undefined {
+  if (!obj) return undefined;
+  if (typeof obj.etag === "string" && obj.etag) return obj.etag;
+  if (typeof obj.httpEtag === "string") {
+    const stripped = obj.httpEtag.trim().replace(/^"+|"+$/g, "");
+    if (stripped) return stripped;
+  }
+  return undefined;
+}
+
+const FOLLOWED_CONTENT_SELECT_SQL = `
+  SELECT c.pk, c.source_type, c.source_id, c.title, c.question_id, c.question_title,
+         c.source_url, c.author_name, c.author_url_token, c.author_avatar, c.author_headline,
+         c.excerpt, c.voteup_count, MAX(c.comment_count, COALESCE(c.archived_comment_count, 0)) AS comment_count, c.comment_count AS live_comment_count, c.archived_comment_count, c.favorite_count, c.visit_count,
+         c.is_deleted, c.is_collapsed, c.is_labeled, c.label_info,
+         c.created_time, c.updated_time, c.last_seen_at,
+         u.upvote_time,
+         CASE WHEN fav.content_pk IS NOT NULL THEN 1 ELSE 0 END AS in_favorites
+`;
+
+// 基于 R2+D1 合并后的活跃关注答主集合，通过 SQLite json_each(?)（仅 2 个绑定参数）精确过滤 contents，
+// 既避免 correlated EXISTS 对 followed_users 的全扫与改名滞留漏数据，又绕开 D1 100 绑定参数上限。
+const ACTIVE_AUTHOR_FILTER_SQL = `(
+  c.author_url_token IN (SELECT value FROM json_each(?))
+  OR ((c.author_url_token IS NULL OR c.author_url_token = '') AND c.author_name IN (SELECT value FROM json_each(?)))
+)`;
+
+function buildActiveAuthorFilter(activeUsers: FollowedUserRecord[]): {
+  sql: string;
+  bindArgs: [string, string];
+  cacheKey: string;
+} {
+  const activeTokens = Array.from(new Set(activeUsers.map(u => u.url_token).filter(Boolean))).sort();
+  const activeNames = Array.from(new Set(activeUsers.map(u => u.name).filter(Boolean))).sort();
+  const cacheKey = activeUsers
+    .map(u => JSON.stringify([u.url_token, u.name]))
+    .sort()
+    .join(",");
+  return {
+    sql: ACTIVE_AUTHOR_FILTER_SQL,
+    bindArgs: [JSON.stringify(activeTokens), JSON.stringify(activeNames)],
+    cacheKey
+  };
+}
 
 /** 「有变化」只看这些业务字段：时间戳/断点类字段每次都会被重写，不能拿来判断是否要写库 */
 const SIGNIFICANT_FIELDS = [
@@ -68,28 +143,64 @@ function hasSignificantChange(prev: FollowedUserRecord | undefined, next: Follow
   );
 }
 
-async function readR2Map(bucket: any): Promise<Record<string, FollowedUserRecord>> {
-  if (!bucket) return {};
-  try {
-    const obj = await bucket.get(R2_FOLLOWED_KEY);
-    if (!obj) return {};
-    const text = await obj.text();
-    const parsed = JSON.parse(text);
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
+async function readR2Map(
+  bucket: any
+): Promise<{ map: Record<string, FollowedUserRecord>; etag: string | null | undefined }> {
+  if (!bucket) return { map: {}, etag: null };
+  const obj = await bucket.get(R2_FOLLOWED_KEY);
+  if (!obj) return { map: {}, etag: null };
+  const text = await obj.text();
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid followed_users map in R2");
+  }
+  return {
+    map: parsed as Record<string, FollowedUserRecord>,
+    etag: readR2ObjectEtag(obj)
+  };
+}
+
+async function writeR2Map(
+  bucket: any,
+  map: Record<string, FollowedUserRecord>,
+  expectedEtag?: string | null
+): Promise<void> {
+  if (!bucket) return;
+  const putOptions: any = {
+    httpMetadata: { contentType: "application/json; charset=utf-8" }
+  };
+  if (expectedEtag === null) {
+    putOptions.onlyIf = { etagDoesNotMatch: "*" };
+  } else if (typeof expectedEtag === "string" && expectedEtag) {
+    putOptions.onlyIf = { etagMatches: expectedEtag };
+  }
+  const putRes = await bucket.put(R2_FOLLOWED_KEY, JSON.stringify(map), putOptions);
+  if (putRes === null) {
+    throw new FollowedUsersConflictError();
   }
 }
 
-async function writeR2Map(bucket: any, map: Record<string, FollowedUserRecord>): Promise<void> {
-  if (!bucket) return;
-  await bucket.put(R2_FOLLOWED_KEY, JSON.stringify(map), {
-    httpMetadata: { contentType: "application/json; charset=utf-8" }
+async function runWithFollowedUsersCas<T>(
+  bucket: any,
+  fn: (map: Record<string, FollowedUserRecord>, etag: string | null | undefined) => Promise<T>
+): Promise<T> {
+  return withKeyLock("followed_users_map", async () => {
+    for (let attempt = 0; attempt <= FOLLOWED_MAX_CAS_RETRIES; attempt++) {
+      const { map, etag } = await readFollowedUsersForWrite(bucket);
+      try {
+        return await fn(map, etag);
+      } catch (err) {
+        if (err instanceof FollowedUsersConflictError && attempt < FOLLOWED_MAX_CAS_RETRIES) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new FollowedUsersConflictError();
   });
 }
 
-export async function getFollowedUsersMap(bucket: any): Promise<Record<string, FollowedUserRecord>> {
-  const map = await readR2Map(bucket);
+async function mergeD1FollowedUsers(map: Record<string, FollowedUserRecord>): Promise<Record<string, FollowedUserRecord>> {
   try {
     const d1Rows = await db.prepare(`SELECT * FROM followed_users`).all<FollowedUserRecord>();
     for (const r of d1Rows) {
@@ -119,6 +230,28 @@ export async function getFollowedUsersMap(bucket: any): Promise<Record<string, F
 }
 
 /**
+ * 写路径专用严格读取：R2 读取/解析异常直接向上抛出（fail-closed），
+ * 绝不用缺少断点字段的 D1 行降级反写覆写 meta/followed_users.json。
+ */
+async function readFollowedUsersForWrite(
+  bucket: any
+): Promise<{ map: Record<string, FollowedUserRecord>; etag: string | null | undefined }> {
+  const { map, etag } = await readR2Map(bucket);
+  await mergeD1FollowedUsers(map);
+  return { map, etag };
+}
+
+export async function getFollowedUsersMap(bucket: any): Promise<Record<string, FollowedUserRecord>> {
+  let map: Record<string, FollowedUserRecord> = {};
+  try {
+    ({ map } = await readR2Map(bucket));
+  } catch (err) {
+    console.warn("[following] read R2 followed_users failed on read path:", err instanceof Error ? err.message : err);
+  }
+  return mergeD1FollowedUsers(map);
+}
+
+/**
  * 批量写入关注的人列表（D1 + R2 双写，保留已设置的 sync_mode）
  */
 export async function upsertFollowedUsersSnapshot(
@@ -135,9 +268,8 @@ export async function upsertFollowedUsersSnapshot(
   }>,
   incremental = false
 ) {
-  return withKeyLock("followed_users_map", async () => {
+  return runWithFollowedUsersCas(bucket, async (map, etag) => {
     const now = new Date().toISOString();
-    const map = await getFollowedUsersMap(bucket);
     const incomingTokens = new Set<string>();
     // 只记录真正需要落库的 token：空集合时 D1/R2 都不写，避免数据没变也产生写入放大
     const changedTokens = new Set<string>();
@@ -198,8 +330,9 @@ export async function upsertFollowedUsersSnapshot(
       };
     }
 
-    // 1. 先写 R2（不受 D1 每日 100K 行写入限制影响，100% 实时成功）
-    await writeR2Map(bucket, map);
+    // 1. 先按 R2 ETag CAS 写 R2（避免进度上报与模式切换跨 isolate 互相覆盖）
+    await writeR2Map(bucket, map, etag);
+    invalidateFollowedUsersStatsCache();
 
     // 2. 尝试同步写 D1（只写有变化的用户，迁移 0003 已建表，无需再执行 DDL）
     try {
@@ -265,8 +398,7 @@ export async function setFollowedUserSyncMode(
   urlToken: string,
   syncMode: "default" | "full"
 ) {
-  return withKeyLock("followed_users_map", async () => {
-    const map = await getFollowedUsersMap(bucket);
+  return runWithFollowedUsersCas(bucket, async (map, etag) => {
     const target = map[urlToken];
     if (!target) {
       return { ok: false, error: "未找到该关注用户" };
@@ -283,7 +415,8 @@ export async function setFollowedUserSyncMode(
     }
     map[urlToken] = target;
 
-    await writeR2Map(bucket, map);
+    await writeR2Map(bucket, map, etag);
+    invalidateFollowedUsersStatsCache();
 
     try {
       // 迁移 0003 已建表，这里直接 UPDATE；D1 配额满时由 R2 持久化
@@ -313,8 +446,7 @@ export async function updateFollowedUserProgress(
   urlToken: string,
   progress: { resumeOffset: number; historyDone: boolean; lastCheckedAnswerId?: string }
 ) {
-  return withKeyLock("followed_users_map", async () => {
-    const map = await getFollowedUsersMap(bucket);
+  return runWithFollowedUsersCas(bucket, async (map, etag) => {
     const target = map[urlToken];
     if (!target) return { ok: false };
     const rawOffset = Number(progress.resumeOffset);
@@ -325,7 +457,8 @@ export async function updateFollowedUserProgress(
     }
     target.last_synced_at = new Date().toISOString();
     map[urlToken] = target;
-    await writeR2Map(bucket, map);
+    await writeR2Map(bucket, map, etag);
+    invalidateFollowedUsersStatsCache();
     return { ok: true };
   });
 }
@@ -340,55 +473,78 @@ export async function listFollowedUsers(
   const map = await getFollowedUsersMap(bucket);
   let users = Object.values(map).filter(u => !u.is_unfollowed);
 
-  // 从 contents 表聚合每位作者已入库的数量、赞同数、收藏数、最新时间
-  const authorStatsByToken = new Map<string, { backed: number; upvoted: number; faved: number; latest: string | null }>();
-  const authorStatsByName = new Map<string, { backed: number; upvoted: number; faved: number; latest: string | null }>();
+  // 从 contents 表聚合每位活跃关注作者的统计（60s 短期缓存，写操作/切模式时自动失效）
+  let authorStatsByToken = new Map<string, AuthorAggStat>();
+  let authorStatsByName = new Map<string, AuthorAggStat>();
 
-  try {
-    const statRows = await db.prepare(`
-      SELECT
-        c.author_url_token,
-        c.author_name,
-        count(*) AS backed_cnt,
-        sum(CASE WHEN u.content_pk IS NOT NULL THEN 1 ELSE 0 END) AS upvoted_cnt,
-        sum(CASE WHEN fav.content_pk IS NOT NULL THEN 1 ELSE 0 END) AS faved_cnt,
-        max(COALESCE(c.updated_time, c.created_time, c.last_seen_at)) AS latest_time
-      FROM contents c
-      LEFT JOIN upvotes u ON u.content_pk = c.pk
-      ${FAV_JOIN_SQL}
-      WHERE c.author_name IS NOT NULL AND c.author_name != ''
-      GROUP BY c.author_url_token, c.author_name
-    `).all<any>();
+  if (users.length > 0) {
+    const dbStore = dbContext.getStore();
+    const authorFilter = buildActiveAuthorFilter(users);
 
-    for (const r of statRows) {
-      const token = String(r.author_url_token || "").trim();
-      const name = String(r.author_name || "").trim();
-      const item = {
-        backed: Number(r.backed_cnt) || 0,
-        upvoted: Number(r.upvoted_cnt) || 0,
-        faved: Number(r.faved_cnt) || 0,
-        latest: r.latest_time || null
-      };
-      if (token) {
-        const prev = authorStatsByToken.get(token);
-        authorStatsByToken.set(token, {
-          backed: (prev?.backed || 0) + item.backed,
-          upvoted: (prev?.upvoted || 0) + item.upvoted,
-          faved: (prev?.faved || 0) + item.faved,
-          latest: !prev?.latest || (item.latest && item.latest > prev.latest) ? item.latest : prev.latest
-        });
-      } else if (name) {
-        const prev = authorStatsByName.get(name);
-        authorStatsByName.set(name, {
-          backed: (prev?.backed || 0) + item.backed,
-          upvoted: (prev?.upvoted || 0) + item.upvoted,
-          faved: (prev?.faved || 0) + item.faved,
-          latest: !prev?.latest || (item.latest && item.latest > prev.latest) ? item.latest : prev.latest
-        });
+    const cached = dbStore && typeof dbStore === "object" ? followedAuthorStatsCache.get(dbStore) : undefined;
+    if (
+      cached &&
+      cached.activeUsersKey === authorFilter.cacheKey &&
+      Date.now() - cached.at < FOLLOWED_STATS_CACHE_TTL_MS
+    ) {
+      authorStatsByToken = cached.byToken;
+      authorStatsByName = cached.byName;
+    } else {
+      try {
+        const statRows = await db.prepare(`
+          SELECT
+            c.author_url_token,
+            c.author_name,
+            count(*) AS backed_cnt,
+            sum(CASE WHEN u.content_pk IS NOT NULL THEN 1 ELSE 0 END) AS upvoted_cnt,
+            sum(CASE WHEN fav.content_pk IS NOT NULL THEN 1 ELSE 0 END) AS faved_cnt,
+            max(COALESCE(c.updated_time, c.created_time, c.last_seen_at)) AS latest_time
+          FROM contents c
+          LEFT JOIN upvotes u ON u.content_pk = c.pk
+          ${FAV_JOIN_SQL}
+          WHERE c.author_name IS NOT NULL AND c.author_name != '' AND ${authorFilter.sql}
+          GROUP BY c.author_url_token, c.author_name
+        `).all<any>(...authorFilter.bindArgs);
+
+        for (const r of statRows) {
+          const token = String(r.author_url_token || "").trim();
+          const name = String(r.author_name || "").trim();
+          const item = {
+            backed: Number(r.backed_cnt) || 0,
+            upvoted: Number(r.upvoted_cnt) || 0,
+            faved: Number(r.faved_cnt) || 0,
+            latest: r.latest_time || null
+          };
+          if (token) {
+            const prev = authorStatsByToken.get(token);
+            authorStatsByToken.set(token, {
+              backed: (prev?.backed || 0) + item.backed,
+              upvoted: (prev?.upvoted || 0) + item.upvoted,
+              faved: (prev?.faved || 0) + item.faved,
+              latest: !prev?.latest || (item.latest && item.latest > prev.latest) ? item.latest : prev.latest
+            });
+          } else if (name) {
+            const prev = authorStatsByName.get(name);
+            authorStatsByName.set(name, {
+              backed: (prev?.backed || 0) + item.backed,
+              upvoted: (prev?.upvoted || 0) + item.upvoted,
+              faved: (prev?.faved || 0) + item.faved,
+              latest: !prev?.latest || (item.latest && item.latest > prev.latest) ? item.latest : prev.latest
+            });
+          }
+        }
+        if (dbStore && typeof dbStore === "object") {
+          followedAuthorStatsCache.set(dbStore, {
+            at: Date.now(),
+            activeUsersKey: authorFilter.cacheKey,
+            byToken: authorStatsByToken,
+            byName: authorStatsByName
+          });
+        }
+      } catch {
+        // ignore
       }
     }
-  } catch {
-    // ignore
   }
 
   const enriched = users.map(u => {
@@ -475,32 +631,55 @@ export async function getFollowedUserContents(
     : `c.author_url_token = ?`;
   const bindArgs = user?.name ? [urlToken, user.name] : [urlToken];
 
+  const countRow = await db.prepare(
+    `SELECT count(*) AS c FROM contents c WHERE ${whereSql}`
+  ).get<{ c: number }>(...bindArgs);
+  const backedUpTotal = Number(countRow?.c ?? 0);
+
+  if (!params?.onlyRisk) {
+    const rows = await db.prepare(`
+      ${FOLLOWED_CONTENT_SELECT_SQL}
+      FROM contents c
+      LEFT JOIN upvotes u ON u.content_pk = c.pk
+      ${FAV_JOIN_SQL}
+      WHERE ${whereSql}
+      ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC
+      LIMIT ? OFFSET ?
+    `).all<any>(...bindArgs, limit, offset);
+    const enriched = rows.map(r => ({
+      ...r,
+      ...evaluateContentRisk(r)
+    }));
+    return {
+      user: user
+        ? {
+            ...user,
+            backed_up_count: backedUpTotal,
+            total_zhihu_items: (user.answer_count || 0) + (user.articles_count || 0),
+            default_quota_items: Math.min((user.answer_count || 0) + (user.articles_count || 0), 50)
+          }
+        : { url_token: urlToken, name: rows[0]?.author_name || urlToken, answer_count: 0, articles_count: 0, backed_up_count: backedUpTotal, sync_mode: "default" },
+      backed_up_count: backedUpTotal,
+      total: backedUpTotal,
+      data: enriched
+    };
+  }
+
+  // onlyRisk 需要内存评估风险分并重排，在受控候选集窗口内扫描
   const rows = await db.prepare(`
-    SELECT c.pk, c.source_type, c.source_id, c.title, c.question_id, c.question_title,
-           c.source_url, c.author_name, c.author_url_token, c.author_avatar, c.author_headline,
-           c.excerpt, c.voteup_count, MAX(c.comment_count, COALESCE(c.archived_comment_count, 0)) AS comment_count, c.comment_count AS live_comment_count, c.archived_comment_count, c.favorite_count, c.visit_count,
-           c.is_deleted, c.is_collapsed, c.is_labeled, c.label_info,
-           c.created_time, c.updated_time, c.last_seen_at,
-           u.upvote_time,
-           CASE WHEN fav.content_pk IS NOT NULL THEN 1 ELSE 0 END AS in_favorites
+    ${FOLLOWED_CONTENT_SELECT_SQL}
     FROM contents c
     LEFT JOIN upvotes u ON u.content_pk = c.pk
     ${FAV_JOIN_SQL}
     WHERE ${whereSql}
     ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC
-    LIMIT 1000
+    LIMIT ${USER_RISK_CANDIDATE_LIMIT}
   `).all<any>(...bindArgs);
 
-  const backedUpTotal = rows.length;
-  let enriched = rows.map(r => ({
-    ...r,
-    ...evaluateContentRisk(r)
-  }));
-
-  if (params?.onlyRisk) {
-    enriched = enriched.filter(r => r.risk_level === "high" || r.risk_level === "medium");
-    enriched.sort((a, b) => b.risk_score - a.risk_score);
-  }
+  let enriched = rows
+    .map(r => ({ ...r, ...evaluateContentRisk(r) }))
+    .filter(r => r.risk_level === "high" || r.risk_level === "medium");
+  enriched.sort((a, b) => b.risk_score - a.risk_score);
 
   return {
     user: user
@@ -535,53 +714,57 @@ export async function listFollowingFeed(
   const limit = 30;
   const offset = (page - 1) * limit;
 
-  const sqlQuote = (s: string) => `'${String(s).replace(/'/g, "''")}'`;
-  const tokensIn = activeUsers
-    .map(u => u.url_token)
-    .filter(Boolean)
-    .map(sqlQuote)
-    .join(",");
-  const namesIn = activeUsers
-    .map(u => u.name)
-    .filter(Boolean)
-    .map(sqlQuote)
-    .join(",");
-
-  const rawQ = (params?.q ?? "").trim();
+  const rawQ = (params?.q ?? "").trim().slice(0, 100);
   const hasQ = rawQ.length > 0;
   const escapedQ = hasQ ? `%${rawQ.replace(/[\\%_]/g, "\\$&")}%` : "";
   const qClause = hasQ ? `AND (c.title LIKE ? ESCAPE '\\' OR c.excerpt LIKE ? ESCAPE '\\' OR c.author_name LIKE ? ESCAPE '\\')` : "";
   const bindArgs = hasQ ? [escapedQ, escapedQ, escapedQ] : [];
 
+  const authorFilter = buildActiveAuthorFilter(activeUsers);
+  const activeBindArgs = [...authorFilter.bindArgs, ...bindArgs];
+
+  if (!params?.onlyRisk) {
+    const totalRow = await db.prepare(`
+      SELECT count(*) AS c
+      FROM contents c
+      WHERE ${authorFilter.sql}
+      ${qClause}
+    `).get<{ c: number }>(...activeBindArgs);
+    const total = Number(totalRow?.c ?? 0);
+
+    const rows = await db.prepare(`
+      ${FOLLOWED_CONTENT_SELECT_SQL}
+      FROM contents c
+      LEFT JOIN upvotes u ON u.content_pk = c.pk
+      ${FAV_JOIN_SQL}
+      WHERE ${authorFilter.sql}
+      ${qClause}
+      ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC, c.pk DESC
+      LIMIT ? OFFSET ?
+    `).all<any>(...activeBindArgs, limit, offset);
+
+    return {
+      total,
+      data: rows.map(r => ({ ...r, ...evaluateContentRisk(r) }))
+    };
+  }
+
+  // onlyRisk 需要内存评估风险分并重排，在受控候选集窗口内扫描
   const rows = await db.prepare(`
-    SELECT c.pk, c.source_type, c.source_id, c.title, c.question_id, c.question_title,
-           c.source_url, c.author_name, c.author_url_token, c.author_avatar, c.author_headline,
-           c.excerpt, c.voteup_count, MAX(c.comment_count, COALESCE(c.archived_comment_count, 0)) AS comment_count, c.comment_count AS live_comment_count, c.archived_comment_count, c.favorite_count, c.visit_count,
-           c.is_deleted, c.is_collapsed, c.is_labeled, c.label_info,
-           c.created_time, c.updated_time, c.last_seen_at,
-           u.upvote_time,
-           CASE WHEN fav.content_pk IS NOT NULL THEN 1 ELSE 0 END AS in_favorites
+    ${FOLLOWED_CONTENT_SELECT_SQL}
     FROM contents c
     LEFT JOIN upvotes u ON u.content_pk = c.pk
     ${FAV_JOIN_SQL}
-    WHERE (
-      ${tokensIn ? `c.author_url_token IN (${tokensIn})` : "0"}
-      OR ${namesIn ? `((c.author_url_token IS NULL OR c.author_url_token = '') AND c.author_name IN (${namesIn}))` : "0"}
-    )
+    WHERE ${authorFilter.sql}
     ${qClause}
-    ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC
-    LIMIT 600
-  `).all<any>(...bindArgs);
+    ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC, c.pk DESC
+    LIMIT ${RISK_FEED_CANDIDATE_LIMIT}
+  `).all<any>(...activeBindArgs);
 
-  let enriched = rows.map(r => ({
-    ...r,
-    ...evaluateContentRisk(r)
-  }));
-
-  if (params?.onlyRisk) {
-    enriched = enriched.filter(r => r.risk_level === "high" || r.risk_level === "medium");
-    enriched.sort((a, b) => b.risk_score - a.risk_score || b.value_score - a.value_score);
-  }
+  const enriched = rows
+    .map(r => ({ ...r, ...evaluateContentRisk(r) }))
+    .filter(r => r.risk_level === "high" || r.risk_level === "medium");
+  enriched.sort((a, b) => b.risk_score - a.risk_score || b.value_score - a.value_score);
 
   return {
     total: enriched.length,
