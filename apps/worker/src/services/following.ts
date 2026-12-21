@@ -92,9 +92,9 @@ function buildActiveAuthorFilter(activeUsers: FollowedUserRecord[]): {
   const activeTokens = Array.from(new Set(activeUsers.map(u => u.url_token).filter(Boolean))).sort();
   const activeNames = Array.from(new Set(activeUsers.map(u => u.name).filter(Boolean))).sort();
   const cacheKey = activeUsers
-    .map(u => `${u.url_token}\u0000${u.name}`)
+    .map(u => JSON.stringify([u.url_token, u.name]))
     .sort()
-    .join("\u0001");
+    .join(",");
   return {
     sql: ACTIVE_AUTHOR_FILTER_SQL,
     bindArgs: [JSON.stringify(activeTokens), JSON.stringify(activeNames)],

@@ -377,6 +377,7 @@ test("CollectionDetailPage：id 变化按 key 重建，请求带 alive 且只写
   assert.match(collectionSrc, /page=\$\{nextPage\}&limit=\$\{pageLimit\}&sort=\$\{activeSort\}/, "支持大收藏夹分页加载下一页");
   assert.match(collectionSrc, /hasUnloadedPages/, "存在未加载页时切换排序需重拉服务端第 1 页");
   assert.match(collectionSrc, /pendingSort/, "大收藏夹切换排序期间需维护 pendingSort 状态");
+  assert.match(collectionSrc, /pendingSort\s*\?\s*\(\s*"正在切换排序\.\.\."/, "切换排序期间必须禁用或隐藏底部加载更多按钮");
   assert.match(collectionSrc, /重试切换排序/, "切换排序失败必须在排序栏下方直接展示重试按钮");
   // 验证 hasUnloadedPages 分支在请求发起前绝不提前写 sortByRef.current 或 collectionsStore[id].sortBy
   const sortFnMatch = collectionSrc.match(/const handleSortChange = [\s\S]*?\n  \};/);

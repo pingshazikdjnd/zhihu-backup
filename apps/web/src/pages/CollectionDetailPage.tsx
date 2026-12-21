@@ -422,6 +422,8 @@ function CollectionDetail({ id }: { id: string }) {
         <div className="loading-state">
           {loadingMore ? (
             "正在加载更多条目..."
+          ) : pendingSort ? (
+            "正在切换排序..."
           ) : loadMoreError ? (
             <>
               <p style={{ marginBottom: 8 }}>{loadMoreError}</p>

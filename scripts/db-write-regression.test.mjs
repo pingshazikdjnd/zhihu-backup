@@ -13774,11 +13774,33 @@ test("[AUDIT-R2-PR11-6][Major] following.ts R2 改名而 D1 滞留旧名时命�
     VALUES ('answer:rename-1', 'answer', 'rename-1', '改名后内容', 'https://www.zhihu.com/question/9/answer/rename-1', '新名字', '', '摘要', '正文', 'hr-ren-1', 10, 1, 0, 0, ?, ?, ?)
   `).run(NOW_ISO, NOW_ISO, NOW_ISO);
 
-  const feed = await runWithDb(d1, () => followingMod.listFollowingFeed(bucket, { page: 1 }));
+  const recordedContentsQueries = [];
+  const recordingD1 = {
+    prepare(sql) {
+      const stmt = d1.prepare(sql);
+      if (/FROM\s+contents\b/i.test(sql)) {
+        return {
+          bind(...params) {
+            const bound = stmt.bind(...params);
+            return {
+              first: () => { recordedContentsQueries.push({ sql, params }); return bound.first(); },
+              all: () => { recordedContentsQueries.push({ sql, params }); return bound.all(); },
+              execute: () => { recordedContentsQueries.push({ sql, params }); return bound.execute(); },
+              run: () => bound.run()
+            };
+          }
+        };
+      }
+      return stmt;
+    },
+    batch: stmts => d1.batch(stmts)
+  };
+
+  const feed = await runWithDb(recordingD1, () => followingMod.listFollowingFeed(bucket, { page: 1 }));
   assert.equal(feed.total, 1, "listFollowingFeed 必须按合并后的 R2 新名命中无 author_url_token 内容");
   assert.equal(feed.data[0].pk, "answer:rename-1");
 
-  const usersRes1 = await runWithDb(d1, () => followingMod.listFollowedUsers(bucket));
+  const usersRes1 = await runWithDb(recordingD1, () => followingMod.listFollowedUsers(bucket));
   assert.equal(usersRes1.users[0].backed_up_count, 1, "listFollowedUsers 必须按新名统计已备份数");
 
   // 再次在 R2 改名（不手动清缓存）：验证缓存键包含 (url_token, name) 稳定指纹，自动失效重算
@@ -13789,20 +13811,16 @@ test("[AUDIT-R2-PR11-6][Major] following.ts R2 改名而 D1 滞留旧名时命�
     VALUES ('answer:rename-2', 'answer', 'rename-2', '再改名内容', 'https://www.zhihu.com/question/9/answer/rename-2', '再改新名', '', '摘要', '正文', 'hr-ren-2', 10, 1, 0, 0, ?, ?, ?)
   `).run(NOW_ISO, NOW_ISO, NOW_ISO);
 
-  const usersRes2 = await runWithDb(d1, () => followingMod.listFollowedUsers(bucket));
+  const usersRes2 = await runWithDb(recordingD1, () => followingMod.listFollowedUsers(bucket));
   assert.equal(usersRes2.users[0].backed_up_count, 1, "跨 isolate 改名后缓存指纹变化，必须命中最新统计");
 
-  // EXPLAIN QUERY PLAN 验证不走 followed_users 相关全扫
-  const planRows = sqlite.prepare(`
-    EXPLAIN QUERY PLAN
-    SELECT c.pk FROM contents c
-    WHERE (
-      c.author_url_token IN (SELECT value FROM json_each(?))
-      OR ((c.author_url_token IS NULL OR c.author_url_token = '') AND c.author_name IN (SELECT value FROM json_each(?)))
-    )
-  `).all(JSON.stringify(["tok-rename"]), JSON.stringify(["再改新名"]));
-  const planText = planRows.map(r => r.detail || "").join(" | ");
-  assert.equal(/followed_users/i.test(planText), false, `执行计划不得扫描 followed_users 表: ${planText}`);
+  // 对生产代码实际发出的全部 contents SQL 执行 EXPLAIN QUERY PLAN，验证均不扫描 followed_users 表
+  assert.ok(recordedContentsQueries.length >= 3, `应捕获到至少 3 条生产 contents 查询，实际 ${recordedContentsQueries.length}`);
+  for (const q of recordedContentsQueries) {
+    const planRows = sqlite.prepare(`EXPLAIN QUERY PLAN ${q.sql}`).all(...q.params);
+    const planText = planRows.map(r => r.detail || "").join(" | ");
+    assert.equal(/followed_users/i.test(planText), false, `生产查询执行计划不得扫描 followed_users 表: ${planText}`);
+  }
 });
 
 test("[AUDIT-R2-PR11-7][Minor] /external-targets/test Turso 与 D1 200 响应体超时中止必须返回 ok:false 且 lastTestOk:false", async () => {
