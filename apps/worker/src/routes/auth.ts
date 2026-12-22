@@ -303,22 +303,28 @@ async function readExternalTargetsWithVersion(
     if (cleaned.length >= 10) break;
   }
 
-  cachedExternalTargets = {
-    at: Date.now(),
-    list: cloneTargets(cleaned),
-    d1UpdatedAt,
-    r2Etag,
-    r2UpdatedMs,
-    configVersion: computeExternalTargetsVersion(cleaned, d1UpdatedAt, r2Etag)
-  };
+  // D1 与 R2 同时读取失败时不能把空列表缓存整个 TTL：那会毒化后续正常请求，
+  // 让「本来能读到外部目标」的配置在缓存期内一直表现为「没有外部库」。
+  const allReadsFailed = Boolean(d1ReadErr) && (!bucket || Boolean(r2ReadErr));
+  const configVersion = computeExternalTargetsVersion(cleaned, d1UpdatedAt, r2Etag);
+  if (!allReadsFailed) {
+    cachedExternalTargets = {
+      at: Date.now(),
+      list: cloneTargets(cleaned),
+      d1UpdatedAt,
+      r2Etag,
+      r2UpdatedMs,
+      configVersion
+    };
+  }
   return {
-    targets: cleaned,
+    targets: allReadsFailed ? [] : cleaned,
     d1UpdatedAt,
     r2Etag,
     r2UpdatedMs,
     d1ReadErr,
     r2ReadErr,
-    configVersion: cachedExternalTargets.configVersion
+    configVersion
   };
 }
 
@@ -1126,11 +1132,10 @@ export async function resolveActiveOffloadTarget(
  * 可透明回读评论的外部库列表（读路径用）。
  * offload 与 overflow 都可能持有评论数据，读接口必须按顺序逐个回源查找。
  */
-export async function listReadableCommentOffloadTargets(
-  bucket: any,
+function filterReadableCommentOffloadTargets(
+  targets: ExternalStorageTarget[],
   policy?: ExternalTargetUrlPolicy
-): Promise<ExternalStorageTarget[]> {
-  const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
+): ExternalStorageTarget[] {
   return targets.filter(t =>
     t.enabled &&
     Array.isArray(t.syncScopes) &&
@@ -1139,6 +1144,35 @@ export async function listReadableCommentOffloadTargets(
     (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror" &&
     !validateExternalTargetEndpoint(t, policy)
   );
+}
+
+/**
+ * 与 listReadableCommentOffloadTargets 同源，但把「配置读取整体失败」的真实状态透出来。
+ * D1 与 R2 同时读取失败（或未预期异常）时返回 failed: true，调用方据此降级，
+ * 而不是把「读不到配置」误当成「没有外部库」。
+ */
+export async function listReadableCommentOffloadTargetsWithStatus(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<{ targets: ExternalStorageTarget[]; failed: boolean }> {
+  try {
+    const result = await readExternalTargetsWithVersion(bucket);
+    const allReadsFailed = Boolean(result.d1ReadErr) && (!bucket || Boolean(result.r2ReadErr));
+    if (allReadsFailed) {
+      return { targets: [], failed: true };
+    }
+    return { targets: filterReadableCommentOffloadTargets(result.targets, policy), failed: false };
+  } catch {
+    return { targets: [], failed: true };
+  }
+}
+
+export async function listReadableCommentOffloadTargets(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget[]> {
+  const { targets } = await listReadableCommentOffloadTargetsWithStatus(bucket, policy);
+  return targets;
 }
 
 /** 可透明回读正文的外部库列表（读路径用） */

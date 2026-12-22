@@ -8,6 +8,7 @@ import {
   executeRemoteSql,
   executeRemoteSqlBatch,
   listReadableCommentOffloadTargets,
+  listReadableCommentOffloadTargetsWithStatus,
   resolveActiveOffloadTarget,
   type ExternalStorageTarget,
   type RemoteSqlStatement
@@ -1717,13 +1718,18 @@ export async function listRootCommentsPage(
 
   // 外部目标发现失败不能静默吞成「没有外部库」：那会让带游标的续扫退回 OFFSET 0，
   // 重复吐出首页并可能永久遮蔽后面的评论。必须记下来并按降级处理。
+  // 真实状态由 auth 的 listReadableCommentOffloadTargetsWithStatus 透出
+  // （D1 与 R2 配置读取同时失败即 failed），外层 catch 只作兜底。
   let targetDiscoveryFailed = false;
-  const offloadTargets = bucket
-    ? await listReadableCommentOffloadTargets(bucket).catch(() => {
-        targetDiscoveryFailed = true;
-        return [];
-      })
-    : [];
+  let offloadTargets: ExternalStorageTarget[] = [];
+  if (bucket) {
+    const discovery = await listReadableCommentOffloadTargetsWithStatus(bucket).catch(() => ({
+      targets: [] as ExternalStorageTarget[],
+      failed: true
+    }));
+    offloadTargets = discovery.targets;
+    targetDiscoveryFailed = discovery.failed;
+  }
 
   // 1) 无外部扩容库：纯主 D1 原生 LIMIT/OFFSET，零额外开销。
   //    带有效游标时必须保留 after 的 keyset 边界，否则续扫会从 OFFSET 0 重新开始。
@@ -1814,6 +1820,10 @@ export async function listRootCommentsPage(
   let scanGuardHit = false;
   // 本轮推进到的最新有效安全水位：扫描护栏中途截断时据此产出可续扫游标
   let lastWatermark: RootSortKey | null = null;
+  // 本次调用已消耗的子请求数：与主拉取共享 MULTI_SOURCE_MAX_SUBREQUESTS 护栏
+  let subrequestsUsed = 0;
+  // 游标续扫路径的跨源权威副本校验结果（id -> 当前候选是否就是权威副本）
+  const verifiedWinnerCache = new Map<string, boolean>();
 
   if (parsedCursor) {
     // 续扫：所有源从 after 排序键之后继续，skipRemaining 用游标里的 skip。
@@ -1829,7 +1839,7 @@ export async function listRootCommentsPage(
   for (let round = 0; ; round++) {
     const pending = sources.filter(s => !s.exhausted);
     if (pending.length === 0) break;
-    if (round >= maxRounds) {
+    if (round >= maxRounds || subrequestsUsed + pending.length > MULTI_SOURCE_MAX_SUBREQUESTS) {
       scanGuardHit = true;
       break;
     }
@@ -1858,6 +1868,7 @@ export async function listRootCommentsPage(
     const outcomes = await Promise.all(
       pending.map(s => fetchRootMergeBatch(database, s, contentPk, batchRows, jumpOffset, liveOnly))
     );
+    subrequestsUsed += pending.length;
     for (let i = 0; i < pending.length; i++) {
       const source = pending[i];
       const outcome = outcomes[i];
@@ -1941,6 +1952,50 @@ export async function listRootCommentsPage(
     }
 
     const sorted = Array.from(merged.values()).sort((a, b) => compareRootComments(a.row, b.row));
+
+    // 游标续扫路径：消费候选前先做跨源权威副本校验。
+    // 游标只记录末行排序键（保持 O(1) 无状态），每次调用都会重建 emittedIds，
+    // 所以此前调用里已被淘汰的旧副本可能在后续页「复活」——它们仍满足新的 keyset 边界。
+    // 这里只对本轮准备消费的候选做一次有界的轻量 id IN (...) 点查，
+    // 复用 pickPreferredRootRow 判定当前副本是否仍是权威副本。普通 offset 分页完全不触发。
+    if (parsedCursor !== null) {
+      const want = Math.min(
+        Math.max(0, limit - pageEntries.length) + 1 + skipRemaining,
+        D1_MAX_SQL_PARAMS - 1
+      );
+      const batch: RootMergeEntry[] = [];
+      for (const entry of sorted) {
+        if (batch.length >= want) break;
+        if (emittedIds.has(entry.row.id)) continue;
+        if (verifiedWinnerCache.has(entry.row.id)) continue;
+        batch.push(entry);
+      }
+      if (batch.length > 0) {
+        const probeTargets = countAuthoritativeProbeTargets(sources, batch);
+        if (subrequestsUsed + probeTargets > MULTI_SOURCE_MAX_SUBREQUESTS) {
+          // 剩余子请求预算不足以完成校验：提前收尾，避免突破 Workers 50 子请求上限
+          scanGuardHit = true;
+          break;
+        }
+        subrequestsUsed += probeTargets;
+        const failedSources = await verifyCursorCandidates(
+          database,
+          sources,
+          contentPk,
+          liveOnly,
+          batch,
+          verifiedWinnerCache
+        );
+        for (const s of failedSources) {
+          s.failed = true;
+          s.exhausted = true;
+          anyRemoteFailed = true;
+        }
+        for (const [id, isWinner] of verifiedWinnerCache) {
+          if (!isWinner) emittedIds.add(id);
+        }
+      }
+    }
 
     leftoverExists = false;
     for (const entry of sorted) {
@@ -2031,6 +2086,128 @@ type RootMergeSource = {
   exhausted: boolean;
   failed: boolean;
 };
+
+// ---------------------------------------------------------------------------
+// 游标续扫的跨源权威副本轻量点查
+// 只取排序键与新鲜度元数据，走主键索引，不拉正文与预览。
+// ---------------------------------------------------------------------------
+type RootProbeRow = {
+  id: string;
+  is_top: number;
+  likes: number;
+  last_seen_at: string | null;
+  thread_synced_at: string | null;
+};
+
+function buildAuthoritativeCopyProbeSql(liveOnly: boolean, idCount: number): string {
+  const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
+  const placeholders = new Array(idCount).fill("?").join(", ");
+  return `
+    SELECT c.id, c.is_top, c.likes, c.last_seen_at, t.synced_at AS thread_synced_at
+    FROM comments c
+    LEFT JOIN comment_threads t ON t.root_id = c.id
+    WHERE c.content_pk = ? AND c.parent_comment_id IS NULL${liveFilter}
+      AND c.id IN (${placeholders})
+  `;
+}
+
+function normalizeProbeRow(raw: Record<string, any>): RootProbeRow {
+  return {
+    id: raw?.id == null ? "" : String(raw.id),
+    is_top: Number(raw?.is_top ?? 0) || 0,
+    likes: Number(raw?.likes ?? 0) || 0,
+    last_seen_at: raw?.last_seen_at == null ? null : String(raw.last_seen_at),
+    thread_synced_at: raw?.thread_synced_at == null ? null : String(raw.thread_synced_at)
+  };
+}
+
+/** 候选所属源以外、且未失败的源：每源只需 1 次批量点查 */
+function selectAuthoritativeProbeTargets(
+  sources: RootMergeSource[],
+  batch: RootMergeEntry[]
+): RootMergeSource[] {
+  const sourceIdxSet = new Set(batch.map(e => e.sourceIndex));
+  return sources.filter(
+    s => !s.failed && !(sourceIdxSet.size === 1 && sourceIdxSet.has(s.index))
+  );
+}
+
+function countAuthoritativeProbeTargets(
+  sources: RootMergeSource[],
+  batch: RootMergeEntry[]
+): number {
+  return selectAuthoritativeProbeTargets(sources, batch).length;
+}
+
+/**
+ * 对一批即将消费的候选做跨源权威副本校验，结果写入 verifiedWinnerCache。
+ * 另一源存在更优副本时记 false（当前旧副本不得输出、也不占用 offset/页位）。
+ * 返回点查失败的源，由调用方标记 failed + anyRemoteFailed（确保降级且不签发游标）。
+ */
+async function verifyCursorCandidates(
+  database: D1Database,
+  sources: RootMergeSource[],
+  contentPk: string,
+  liveOnly: boolean,
+  batch: RootMergeEntry[],
+  verifiedWinnerCache: Map<string, boolean>
+): Promise<RootMergeSource[]> {
+  const targets = selectAuthoritativeProbeTargets(sources, batch);
+  if (targets.length === 0) {
+    for (const entry of batch) verifiedWinnerCache.set(entry.row.id, true);
+    return [];
+  }
+  const ids = batch.map(e => e.row.id);
+  const sql = buildAuthoritativeCopyProbeSql(liveOnly, ids.length);
+
+  const foundById = new Map<string, Array<{ row: RootProbeRow; source: RootMergeSource }>>();
+  const failedSources: RootMergeSource[] = [];
+  await Promise.all(
+    targets.map(async s => {
+      try {
+        const rawRows = s.isMain
+          ? (await database.prepare(sql).bind(contentPk, ...ids).all<Record<string, any>>()).results ?? []
+          : (await executeRemoteSql(s.target as ExternalStorageTarget, sql, [contentPk, ...ids])).rows ?? [];
+        for (const raw of rawRows) {
+          const row = normalizeProbeRow(raw);
+          if (!row.id) continue;
+          const list = foundById.get(row.id) ?? [];
+          list.push({ row, source: s });
+          foundById.set(row.id, list);
+        }
+      } catch {
+        failedSources.push(s);
+      }
+    })
+  );
+
+  for (const entry of batch) {
+    const id = entry.row.id;
+    const others = (foundById.get(id) ?? []).filter(f => f.source.index !== entry.sourceIndex);
+    let defeated = false;
+    for (const other of others) {
+      const otherEntry: RootMergeEntry = {
+        row: {
+          id: other.row.id,
+          content_pk: contentPk,
+          is_top: other.row.is_top,
+          likes: other.row.likes,
+          last_seen_at: other.row.last_seen_at,
+          thread_synced_at: other.row.thread_synced_at
+        } as unknown as RootCommentRow,
+        isMain: other.source.isMain,
+        isActiveSource: other.source.isActiveSource,
+        sourceIndex: other.source.index
+      };
+      if (pickPreferredRootRow(entry, otherEntry)) {
+        defeated = true;
+        break;
+      }
+    }
+    verifiedWinnerCache.set(id, !defeated);
+  }
+  return failedSources;
+}
 
 /** 多源归并的单批 keyset 拉取：主库走 D1，外部库走 executeRemoteSql（失败只记 failed，不抛） */
 async function fetchRootMergeBatch(
