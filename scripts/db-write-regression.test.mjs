@@ -14000,7 +14000,9 @@ test("[AUDIT-R3-1][P0-1] 切外部 offload 迁移期提交部分回复根，合�
   auth.resetRemoteSchemaCache();
 
   const { d1, sqlite } = createMemoryDb();
-  const { sqlite: remoteSqlite } = createMemoryDb();
+  // 外部扩容库必须是生产形态：空库 + ensureRemoteCommentSchema 自建表（无 contents 外键），
+  // 不能套主 D1 的迁移（那会带上 comments → contents 的外键，offload 写入必然 FOREIGN KEY 失败）
+  const remoteSqlite = new Database(":memory:");
   const pk = "answer:audit-r3-migrate";
   sqlite.prepare(`
     INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
@@ -14041,12 +14043,19 @@ test("[AUDIT-R3-1][P0-1] 切外部 offload 迁移期提交部分回复根，合�
   sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
     .run("external_storage_targets", JSON.stringify([target]), NOW_ISO);
   await bucket.put(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([target]));
+  // 第 1 步的无外部库写入已经填过 auth 的外部目标缓存：必须显式失效，
+  // 否则第 2 次写入仍按「无外部库」处理，整条 offload 迁移路径根本不会被执行（假绿）。
+  auth.invalidateExternalTargetsCache();
+  auth.invalidateMainCommentCountCache();
+  auth.resetRemoteSchemaCache();
 
+  let remoteFetchCount = 0;
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
     if (!String(url).startsWith("https://audit-r3-offload.example.com")) {
       throw new Error(`unexpected fetch: ${url}`);
     }
+    remoteFetchCount++;
     const body = JSON.parse(String(init.body));
     const results = [];
     for (const req of body.requests) {
@@ -14098,6 +14107,17 @@ test("[AUDIT-R3-1][P0-1] 切外部 offload 迁移期提交部分回复根，合�
       }, { DB: d1, BUCKET: bucket })
     );
 
+    // 必须真的走了外部库：mock fetch 被调用过，且根评论与楼中楼索引确实写进了外部库
+    assert.ok(remoteFetchCount > 0, "启用 offload 后第二次写入必须真实请求外部库（mock fetch 调用次数必须 > 0）");
+    const remoteRootCount = remoteSqlite.prepare(
+      `SELECT COUNT(*) AS n FROM comments WHERE content_pk = ? AND parent_comment_id IS NULL`
+    ).get(pk).n;
+    assert.equal(remoteRootCount, 1, "外部库必须写入根评论 r3-m1");
+    const remoteThreadCount = remoteSqlite.prepare(
+      `SELECT COUNT(*) AS n FROM comment_threads WHERE root_id = ?`
+    ).get("r3-m1").n;
+    assert.equal(remoteThreadCount, 1, "外部库必须写入 comment_threads 楼中楼索引");
+
     const children = await runWithDb(d1, () => commentsModule.getChildComments(bucket, "r3-m1", d1));
     assert.equal(children.length, 3, "必须完整迁移并保留全部 3 条历史子评论");
     const byId = new Map(children.map(c => [c.id, c]));
@@ -14107,6 +14127,7 @@ test("[AUDIT-R3-1][P0-1] 切外部 offload 迁移期提交部分回复根，合�
   } finally {
     globalThis.fetch = originalFetch;
     auth.invalidateExternalTargetsCache();
+    auth.invalidateMainCommentCountCache();
     auth.resetRemoteSchemaCache();
   }
 });
@@ -14181,14 +14202,20 @@ test("[AUDIT-R3-2][P0-2] listRootCommentsPage 主 D1 1050 条 + 外部置顶与�
 
   try {
     const seenIds = new Set();
+    const allRows = [];
+    let totalReturned = 0;
     let offset = 0;
     let firstPageIds = [];
-    for (let guard = 0; guard < 100; guard++) {
+    for (let guard = 0; guard < 200; guard++) {
       const page = await runWithDb(d1, () =>
         commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset }, bucket)
       );
       if (offset === 0) firstPageIds = page.data.map(r => r.id);
-      for (const r of page.data) seenIds.add(r.id);
+      for (const r of page.data) {
+        seenIds.add(r.id);
+        allRows.push(r);
+        totalReturned++;
+      }
       if (!page.hasMore) break;
       offset += 20;
     }
@@ -14197,9 +14224,637 @@ test("[AUDIT-R3-2][P0-2] listRootCommentsPage 主 D1 1050 条 + 外部置顶与�
     for (let i = 1; i <= 5; i++) {
       assert.ok(seenIds.has(`ext-new-${i}`), `翻页至末尾必须能到达 ext-new-${i}`);
     }
+
+    // 主 D1 的 1050 条必须一条不漏，且跨源重复不得让总返回行数虚高
+    assert.equal(totalReturned, 1056, "总返回行数必须正好 1056（无重复返回）");
+    assert.equal(seenIds.size, 1056, "去重后必须正好 1056 个根评论");
+    for (let i = 1; i <= 1050; i++) {
+      assert.ok(seenIds.has(`m-${String(i).padStart(4, "0")}`), `主库 m-${String(i).padStart(4, "0")} 必须可达`);
+    }
+    // 跨页拼接后的整体顺序必须严格满足 compareRootComments（全局热度序，不因 offset 突破 1000 而错乱）
+    for (let i = 1; i < allRows.length; i++) {
+      const prev = allRows[i - 1];
+      const cur = allRows[i];
+      assert.ok(
+        commentsModule.compareRootComments(prev, cur) < 0,
+        `第 ${i - 1}→${i} 行顺序错误：${prev.id} 应排在 ${cur.id} 之前`
+      );
+    }
   } finally {
     globalThis.fetch = originalFetch;
     auth.invalidateExternalTargetsCache();
+  }
+});
+
+// ---------- 本轮 review 修复点的专项回归测试 ----------
+
+/**
+ * 构造一个「主 D1 + 多个可读外部库」的 listRootCommentsPage 测试台。
+ * 每个外部库都是独立内存 SQLite，按 Turso v2 pipeline 协议真实执行 Worker 发来的 SQL。
+ */
+function makeMultiSourcePagingHarness(pk, remoteDbs) {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  auth.invalidateMainCommentCountCache();
+  auth.resetRemoteSchemaCache();
+
+  const { d1, sqlite } = createMemoryDb();
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', ?, 'T', 'https://zhihu.com/mm', 'A', '<p>x</p>', 'x', 'x', 'h-mm', 0, ?, ?)
+  `).run(pk, pk.split(":")[1], NOW_ISO, NOW_ISO);
+
+  const targets = remoteDbs.map(({ id, endpointUrl }) => ({
+    ...makeTursoTarget(id, endpointUrl),
+    storageRole: "overflow",
+    overflowThresholdRows: 100
+  }));
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify(targets), NOW_ISO);
+  const bucket = makeE2eR2();
+  bucket.store.set(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify(targets));
+
+  const byEndpoint = new Map(remoteDbs.map(r => [r.endpointUrl, r.sqlite]));
+  const failEndpoints = new Set();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const endpoint = String(url);
+    const matched = remoteDbs.find(r => endpoint.startsWith(r.endpointUrl));
+    if (!matched) throw new Error(`unexpected fetch: ${endpoint}`);
+    if (failEndpoints.has(matched.endpointUrl)) throw new Error(`remote ${matched.endpointUrl} down`);
+    const remoteSqlite = matched.sqlite;
+    const body = JSON.parse(String(init.body));
+    const results = [];
+    for (const req of body.requests) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const args = (req.stmt.args || []).map(arg => {
+        if (!arg || arg.type === "null") return null;
+        if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+        return String(arg.value);
+      });
+      const statement = remoteSqlite.prepare(req.stmt.sql);
+      if (statement.reader) {
+        const cols = statement.columns().map(col => ({ name: col.name }));
+        const rows = statement.all(...args).map(row => cols.map(col => tursoCell(row[col.name])));
+        results.push({ type: "ok", response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } } });
+      } else {
+        const info = statement.run(...args);
+        results.push({ type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes, last_insert_rowid: null } } });
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+  };
+
+  return {
+    d1,
+    sqlite,
+    bucket,
+    targets,
+    failEndpoints,
+    restore() {
+      globalThis.fetch = originalFetch;
+      auth.invalidateExternalTargetsCache();
+      auth.invalidateMainCommentCountCache();
+      auth.resetRemoteSchemaCache();
+    }
+  };
+}
+
+function ensureRemoteRootTable(remoteSqlite) {
+  remoteSqlite.exec(`
+    CREATE TABLE IF NOT EXISTS comments (
+      id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, parent_comment_id TEXT,
+      author_name TEXT, author_avatar TEXT, be_replied TEXT, content_md TEXT,
+      img_url TEXT, time_text TEXT, location TEXT, likes INTEGER NOT NULL DEFAULT 0,
+      is_author INTEGER NOT NULL DEFAULT 0, is_top INTEGER NOT NULL DEFAULT 0,
+      is_featured INTEGER NOT NULL DEFAULT 0, comment_hash TEXT NOT NULL,
+      first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+      is_deleted INTEGER NOT NULL DEFAULT 0, deleted_at TEXT,
+      child_count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS comment_threads (
+      root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, r2_key TEXT NOT NULL,
+      child_count INTEGER NOT NULL DEFAULT 0, is_complete INTEGER NOT NULL DEFAULT 0,
+      thread_hash TEXT NOT NULL DEFAULT '', incoming_hash TEXT NOT NULL DEFAULT '',
+      preview_json TEXT NOT NULL DEFAULT '[]', synced_at TEXT NOT NULL
+    );
+  `);
+}
+
+function insertRootRows(sqlite, pk, rows) {
+  const ins = sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, is_top, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+    VALUES (?, ?, NULL, 'U', 'body', ?, ?, ?, ?, ?, 0, 0)
+  `);
+  sqlite.exec("BEGIN");
+  for (const row of rows) ins.run(row.id, pk, row.likes, row.isTop ?? 0, `h-${row.id}`, NOW_ISO, NOW_ISO);
+  sqlite.exec("COMMIT");
+}
+
+test("[AUDIT-R3-NEW-1][P0] 多可读外库（主库 + 2 外库，1400 条排名交错且含跨库重复）翻页突破 offset=1000 全量可达、无漏无重", async () => {
+  const pk = "answer:audit-r3-kway";
+  const remoteA = new Database(":memory:");
+  const remoteB = new Database(":memory:");
+  ensureRemoteRootTable(remoteA);
+  ensureRemoteRootTable(remoteB);
+
+  // 三库 likes 按 10000-3i / 10001-3i / 10002-3i 交错，全局顺序必须严格按热度穿插
+  const mainRows = [];
+  for (let i = 1; i <= 700; i++) mainRows.push({ id: `m-${String(i).padStart(4, "0")}`, likes: 10000 - 3 * i });
+  const aRows = [];
+  for (let i = 1; i <= 400; i++) aRows.push({ id: `a-${String(i).padStart(4, "0")}`, likes: 10001 - 3 * i });
+  const bRows = [];
+  for (let i = 1; i <= 300; i++) bRows.push({ id: `b-${String(i).padStart(4, "0")}`, likes: 10002 - 3 * i });
+  // 迁移期跨库重复：外库 A 带主库前 50 条副本，外库 B 带外库 A 前 30 条副本（排序键完全一致）
+  for (let i = 1; i <= 50; i++) aRows.push({ id: `m-${String(i).padStart(4, "0")}`, likes: 10000 - 3 * i });
+  for (let i = 1; i <= 30; i++) bRows.push({ id: `a-${String(i).padStart(4, "0")}`, likes: 10001 - 3 * i });
+
+  const h = makeMultiSourcePagingHarness(pk, [
+    { id: "kway-a", endpointUrl: "https://kway-a.example.com", sqlite: remoteA },
+    { id: "kway-b", endpointUrl: "https://kway-b.example.com", sqlite: remoteB }
+  ]);
+  insertRootRows(h.sqlite, pk, mainRows);
+  insertRootRows(remoteA, pk, aRows);
+  insertRootRows(remoteB, pk, bRows);
+
+  try {
+    const seen = new Set();
+    const all = [];
+    let total = 0;
+    let offset = 0;
+    let maxOffsetReached = 0;
+    for (let guard = 0; guard < 400; guard++) {
+      const page = await runWithDb(h.d1, () =>
+        commentsModule.listRootCommentsPage(h.d1, pk, { limit: 20, offset }, h.bucket)
+      );
+      for (const r of page.data) {
+        seen.add(r.id);
+        all.push(r);
+        total++;
+      }
+      if (!page.hasMore) break;
+      offset += 20;
+      maxOffsetReached = Math.max(maxOffsetReached, offset);
+    }
+
+    assert.ok(maxOffsetReached >= 1000, `必须真正翻过 offset=1000（实际最大 offset=${maxOffsetReached}）`);
+    assert.equal(total, 1400, "总返回行数必须正好 1400（跨库重复不得重复返回）");
+    assert.equal(seen.size, 1400, "去重后必须正好 1400 个唯一根评论");
+    for (const row of mainRows) assert.ok(seen.has(row.id), `主库 ${row.id} 必须可达`);
+    for (let i = 1; i <= 400; i++) assert.ok(seen.has(`a-${String(i).padStart(4, "0")}`), `外库 A a-${i} 必须可达`);
+    for (let i = 1; i <= 300; i++) assert.ok(seen.has(`b-${String(i).padStart(4, "0")}`), `外库 B b-${i} 必须可达`);
+    for (let i = 1; i < all.length; i++) {
+      assert.ok(
+        commentsModule.compareRootComments(all[i - 1], all[i]) < 0,
+        `跨页全局顺序错误：${all[i - 1].id} 应排在 ${all[i].id} 之前`
+      );
+    }
+  } finally {
+    h.restore();
+  }
+});
+
+test("[AUDIT-R3-NEW-2][P0] 迁移期外库前 25 条全与主库重复 + 后 5 条独有：不得提前 hasMore=false，独有根全可达", async () => {
+  const pk = "answer:audit-r3-migdups";
+  const remote = new Database(":memory:");
+  ensureRemoteRootTable(remote);
+
+  const mainRows = [];
+  for (let i = 1; i <= 1050; i++) mainRows.push({ id: `m-${String(i).padStart(4, "0")}`, likes: 2001 - i });
+  // 外库前 25 条全是主库副本（排序键一致），后 5 条是主库没有的独有根（点赞最低，排在最后）
+  const remoteRows = [];
+  for (let i = 1; i <= 25; i++) remoteRows.push({ id: `m-${String(i).padStart(4, "0")}`, likes: 2001 - i });
+  for (let i = 1; i <= 5; i++) remoteRows.push({ id: `ext-only-${i}`, likes: 6 - i });
+
+  const h = makeMultiSourcePagingHarness(pk, [
+    { id: "migdups-ext", endpointUrl: "https://migdups-ext.example.com", sqlite: remote }
+  ]);
+  insertRootRows(h.sqlite, pk, mainRows);
+  insertRootRows(remote, pk, remoteRows);
+
+  try {
+    const seen = new Set();
+    const all = [];
+    let total = 0;
+    let offset = 0;
+    let lastHasMore = true;
+    for (let guard = 0; guard < 400; guard++) {
+      const page = await runWithDb(h.d1, () =>
+        commentsModule.listRootCommentsPage(h.d1, pk, { limit: 20, offset }, h.bucket)
+      );
+      for (const r of page.data) {
+        seen.add(r.id);
+        all.push(r);
+        total++;
+      }
+      lastHasMore = page.hasMore;
+      if (!page.hasMore) break;
+      offset += 20;
+    }
+
+    assert.equal(total, 1055, "总返回行数必须正好 1055（25 条重复副本不得重复返回）");
+    assert.equal(seen.size, 1055, "去重后必须正好 1055 个唯一根评论");
+    for (let i = 1; i <= 5; i++) {
+      assert.ok(seen.has(`ext-only-${i}`), `外库独有根 ext-only-${i} 必须可达（重复副本不得吃掉 offset）`);
+    }
+    for (let i = 1; i <= 1050; i++) {
+      assert.ok(seen.has(`m-${String(i).padStart(4, "0")}`), `主库 m-${i} 必须可达`);
+    }
+    assert.equal(lastHasMore, false, "全部 1055 条读完后 hasMore 才允许为 false");
+    for (let i = 1; i < all.length; i++) {
+      assert.ok(commentsModule.compareRootComments(all[i - 1], all[i]) < 0, "跨页全局顺序必须严格满足 compareRootComments");
+    }
+  } finally {
+    h.restore();
+  }
+});
+
+test("[AUDIT-R3-NEW-3][P1] 纯外库页远端故障时 hasMore 必须为 true（不得把临时故障报成到底）", async () => {
+  const pk = "answer:audit-r3-remotefail";
+  const remote = new Database(":memory:");
+  ensureRemoteRootTable(remote);
+
+  const h = makeMultiSourcePagingHarness(pk, [
+    { id: "remotefail-ext", endpointUrl: "https://remotefail-ext.example.com", sqlite: remote }
+  ]);
+  // 主 D1 没有任何根评论：这一页完全依赖外部库
+  h.failEndpoints.add("https://remotefail-ext.example.com");
+
+  try {
+    for (const offset of [0, 20, 1000, 5000]) {
+      const page = await runWithDb(h.d1, () =>
+        commentsModule.listRootCommentsPage(h.d1, pk, { limit: 20, offset }, h.bucket)
+      );
+      assert.equal(page.data.length, 0, `offset=${offset} 主库为空时不应返回任何行`);
+      assert.equal(page.hasMore, true, `offset=${offset} 远端故障必须返回 hasMore=true，让调用方重试`);
+    }
+  } finally {
+    h.restore();
+  }
+});
+
+test("[AUDIT-R3-NEW-4][P1] 根评论同步省略 isAuthor/isTop/isFeatured 时主库与外库均保留原有 1 标记", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  auth.invalidateMainCommentCountCache();
+  auth.resetRemoteSchemaCache();
+
+  const { d1, sqlite } = createMemoryDb();
+  const remote = new Database(":memory:");
+  ensureRemoteRootTable(remote);
+  const pk = "answer:audit-r3-badges";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'audit-r3-badges', 'T', 'https://zhihu.com/mb', 'A', '<p>x</p>', 'x', 'x', 'h-mb', 0, ?, ?)
+  `).run(pk, NOW_ISO, NOW_ISO);
+
+  const bucket = makeE2eR2();
+  const rootBase = {
+    id: "badge-root",
+    author: "BadgeUser",
+    authorAvatar: "",
+    content: "body v1",
+    img: "",
+    time: NOW_ISO,
+    location: "北京",
+    likes: 10,
+    childCount: 0,
+    isChildrenComplete: true,
+    children: []
+  };
+  const withBadges = { ...rootBase, isAuthor: true, isTop: true, isFeatured: true };
+
+  // 1) 主库：先带徽标写入，再分别走「hash 变化更新分支」与「hash 未变刷新分支」省略字段
+  await runWithDb(d1, () =>
+    commentsModule.replaceCommentsByRoot({ contentPk: pk, partial: true, roots: [withBadges] }, { DB: d1, BUCKET: bucket })
+  );
+  assert.deepEqual(
+    sqlite.prepare(`SELECT is_author, is_top, is_featured FROM comments WHERE id = 'badge-root'`).get(),
+    { is_author: 1, is_top: 1, is_featured: 1 },
+    "首次写入必须落 1"
+  );
+
+  // hash 变化（正文变更）→ 更新分支，入参省略徽标字段
+  await runWithDb(d1, () =>
+    commentsModule.replaceCommentsByRoot(
+      { contentPk: pk, partial: true, roots: [{ ...rootBase, content: "body v2" }] },
+      { DB: d1, BUCKET: bucket }
+    )
+  );
+  assert.deepEqual(
+    sqlite.prepare(`SELECT is_author, is_top, is_featured FROM comments WHERE id = 'badge-root'`).get(),
+    { is_author: 1, is_top: 1, is_featured: 1 },
+    "更新分支省略徽标字段时必须保留库内已有 1"
+  );
+
+  // hash 未变但 location 变化 → 轻量刷新分支，入参省略徽标字段
+  await runWithDb(d1, () =>
+    commentsModule.replaceCommentsByRoot(
+      { contentPk: pk, partial: true, roots: [{ ...rootBase, content: "body v2", location: "上海" }] },
+      { DB: d1, BUCKET: bucket }
+    )
+  );
+  assert.deepEqual(
+    sqlite.prepare(`SELECT is_author, is_top, is_featured FROM comments WHERE id = 'badge-root'`).get(),
+    { is_author: 1, is_top: 1, is_featured: 1 },
+    "刷新分支省略徽标字段时必须保留库内已有 1"
+  );
+
+  // 2) 外库：同样两条分支都必须保留 1
+  const target = makeTursoTarget("badges-ext", "https://badges-ext.example.com");
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify([target]), NOW_ISO);
+  await bucket.put(auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([target]));
+  auth.invalidateExternalTargetsCache();
+  auth.invalidateMainCommentCountCache();
+  auth.resetRemoteSchemaCache();
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (!String(url).startsWith("https://badges-ext.example.com")) throw new Error(`unexpected fetch: ${url}`);
+    const body = JSON.parse(String(init.body));
+    const results = [];
+    for (const req of body.requests) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const args = (req.stmt.args || []).map(arg => {
+        if (!arg || arg.type === "null") return null;
+        if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+        return String(arg.value);
+      });
+      const statement = remote.prepare(req.stmt.sql);
+      if (statement.reader) {
+        const cols = statement.columns().map(col => ({ name: col.name }));
+        const rows = statement.all(...args).map(row => cols.map(col => tursoCell(row[col.name])));
+        results.push({ type: "ok", response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } } });
+      } else {
+        const info = statement.run(...args);
+        results.push({ type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes, last_insert_rowid: null } } });
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+  };
+
+  try {
+    const remoteBadgeRow = () =>
+      remote.prepare(`SELECT is_author, is_top, is_featured FROM comments WHERE id = 'badge-root'`).get();
+
+    await runWithDb(d1, () =>
+      commentsModule.replaceCommentsByRoot({ contentPk: pk, partial: true, roots: [withBadges] }, { DB: d1, BUCKET: bucket })
+    );
+    assert.deepEqual(remoteBadgeRow(), { is_author: 1, is_top: 1, is_featured: 1 }, "外库首次写入必须落 1");
+
+    await runWithDb(d1, () =>
+      commentsModule.replaceCommentsByRoot(
+        { contentPk: pk, partial: true, roots: [{ ...rootBase, content: "body v3" }] },
+        { DB: d1, BUCKET: bucket }
+      )
+    );
+    assert.deepEqual(remoteBadgeRow(), { is_author: 1, is_top: 1, is_featured: 1 }, "外库更新分支省略徽标字段必须保留 1");
+
+    await runWithDb(d1, () =>
+      commentsModule.replaceCommentsByRoot(
+        { contentPk: pk, partial: true, roots: [{ ...rootBase, content: "body v3", location: "广州" }] },
+        { DB: d1, BUCKET: bucket }
+      )
+    );
+    assert.deepEqual(remoteBadgeRow(), { is_author: 1, is_top: 1, is_featured: 1 }, "外库刷新分支省略徽标字段必须保留 1");
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+    auth.invalidateMainCommentCountCache();
+    auth.resetRemoteSchemaCache();
+  }
+});
+
+test("[AUDIT-R3-NEW-5][P0] flushAiBudget 并发 ETag 冲突重试不得双倍扣减 R2 日用量", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const freshRecommend = await loadFreshRecommend("audit-r3-flush-cas");
+
+  // 预算 150：前两次预留（各 60）刚好放得下，第三次起超预算 → 走 flushAiBudget(force=true)
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("ai_daily_neuron_budget", "150", NOW_ISO);
+
+  const day = new Date().toISOString().slice(0, 10);
+  const budgetKey = `meta/ai-budget/${day}.json`;
+  let store = null;
+  let etagSeq = 0;
+  const putLog = [];
+
+  const bucket = {
+    async get(key) {
+      if (key !== budgetKey) return null;
+      if (!store) return null;
+      return {
+        text: async () => JSON.stringify({ day, used: store.used, budget: 150 }),
+        httpEtag: store.etag,
+        etag: store.etag
+      };
+    },
+    async put(key, value, opts) {
+      const onlyIf = opts?.onlyIf;
+      const payload = JSON.parse(String(value));
+      putLog.push({ used: payload.used, onlyIf });
+      // R2 条件写语义：etagMatches 不符或 etagDoesNotMatch:"*" 但对象已存在 → 返回 null（前置条件失败）
+      if (onlyIf?.etagMatches && onlyIf.etagMatches !== store?.etag) return null;
+      if (onlyIf?.etagDoesNotMatch === "*" && store) return null;
+      store = { used: payload.used, etag: `"e${++etagSeq}"` };
+      return { httpEtag: store.etag };
+    },
+    async delete() {}
+  };
+
+  const env = { DB: d1, BUCKET: bucket };
+
+  // 1) 顺序预留 2 次：pending=120，但未达落盘阈值，不会写 R2
+  assert.equal(await runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 60)), true);
+  assert.equal(await runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 60)), true);
+  assert.equal(store, null, "未达落盘阈值前不得写 R2");
+
+  // 2) 并发两次超预算预留：两个 flushAiBudget(force=true) 同时进入，
+  //    旧实现会在入口各自快照同一批 pending=120，CAS 冲突重试时把同一批再写一次 → R2 变成 240
+  const [r1, r2] = await runWithDb(d1, () =>
+    Promise.all([
+      freshRecommend.reserveAiBudget(env, 60),
+      freshRecommend.reserveAiBudget(env, 60)
+    ])
+  );
+  assert.equal(r1, false, "超出每日预算必须返回 false");
+  assert.equal(r2, false, "超出每日预算必须返回 false");
+  assert.ok(store !== null, "强制落盘必须写入 R2");
+  assert.equal(
+    store.used,
+    120,
+    `R2 日用量必须正好是 120（两次预留各计一次），实际 ${store.used}（putLog=${JSON.stringify(putLog)}）`
+  );
+});
+
+test("[AUDIT-R3-NEW-6][P1] assessContentWithWorkersAI 仅在真正发起模型/远端调用前消耗限流", async () => {
+  const pk = "answer:audit-r3-ratelimit";
+  const failKey = `meta/ai-fail/single-${pk.replace(/[^a-zA-Z0-9_-]/g, "_")}.json`;
+
+  const seedContentRow = sqlite => {
+    sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, question_title, source_url, author_name, content_html, content_md, excerpt, content_hash, voteup_count, comment_count, favorite_count, is_deleted, is_collapsed, is_labeled, first_seen_at, last_seen_at)
+      VALUES (?, 'answer', 'audit-r3-ratelimit', 'T', 'Q', 'https://zhihu.com/rl', 'A', '<p>x</p>', 'x', 'x', 'h-rl', 10, 1, 1, 0, 0, 0, ?, ?)
+    `).run(pk, NOW_ISO, NOW_ISO);
+  };
+
+  const makeCountingBucket = (extra = new Map()) => {
+    const store = new Map(extra);
+    const counters = { htmlGets: 0, gets: 0 };
+    return {
+      counters,
+      store,
+      async get(key) {
+        counters.gets++;
+        if (String(key).startsWith("html/")) counters.htmlGets++;
+        if (!store.has(key)) return null;
+        const val = store.get(key);
+        return { text: async () => val, httpEtag: `"${key}"` };
+      },
+      async put(key, val) {
+        store.set(key, String(val));
+        return { httpEtag: `"${key}"` };
+      },
+      async delete(key) {
+        store.delete(key);
+      }
+    };
+  };
+
+  // 1) 无 AI 绑定 + 未配置可用反代 → 规则兜底：既不消耗限流，也不读 R2 正文
+  {
+    const { d1, sqlite } = createMemoryDb();
+    seedContentRow(sqlite);
+    const freshRecommend = await loadFreshRecommend("audit-r3-rl-noai");
+    const bucket = makeCountingBucket();
+    let limitCalls = 0;
+    const res = await runWithDb(d1, () =>
+      freshRecommend.assessContentWithWorkersAI(
+        { DB: d1, BUCKET: bucket },
+        pk,
+        { consumeRateLimit: () => { limitCalls++; return true; } }
+      )
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.ai.model, "rule-fallback", "无 AI 且无可用反代必须走规则兜底");
+    assert.equal(limitCalls, 0, "规则兜底路径不得消耗 AI 调用限流配额");
+    assert.equal(bucket.counters.htmlGets, 0, "规则兜底路径不得读取 R2/外库正文");
+  }
+
+  // 2) Workers AI 处于失败冷却期 + 无可用反代 → 规则兜底：同样不消耗限流、不读正文
+  {
+    const { d1, sqlite } = createMemoryDb();
+    seedContentRow(sqlite);
+    const freshRecommend = await loadFreshRecommend("audit-r3-rl-cooldown");
+    const bucket = makeCountingBucket([
+      [failKey, JSON.stringify({ failedAt: new Date().toISOString(), models: ["@cf/x"] })]
+    ]);
+    let limitCalls = 0;
+    let aiRuns = 0;
+    const res = await runWithDb(d1, () =>
+      freshRecommend.assessContentWithWorkersAI(
+        {
+          DB: d1,
+          BUCKET: bucket,
+          AI: { async run() { aiRuns++; return { response: "should-not-run" }; } }
+        },
+        pk,
+        { consumeRateLimit: () => { limitCalls++; return true; } }
+      )
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.ai.model, "rule-fallback", "冷却期且无可用反代必须走规则兜底");
+    assert.equal(aiRuns, 0, "冷却期不得再调 Workers AI");
+    assert.equal(limitCalls, 0, "冷却期规则兜底不得消耗限流配额");
+    assert.equal(bucket.counters.htmlGets, 0, "冷却期规则兜底不得读取正文");
+  }
+
+  // 3) Workers AI 可用：限流在 reserveAiBudget / 读正文 / 调模型之前消耗，超限直接 429
+  {
+    const { d1, sqlite } = createMemoryDb();
+    seedContentRow(sqlite);
+    const freshRecommend = await loadFreshRecommend("audit-r3-rl-ai-429");
+    const bucket = makeCountingBucket();
+    let limitCalls = 0;
+    let aiRuns = 0;
+    const res = await runWithDb(d1, () =>
+      freshRecommend.assessContentWithWorkersAI(
+        {
+          DB: d1,
+          BUCKET: bucket,
+          AI: { async run() { aiRuns++; return { response: "ai text" }; } }
+        },
+        pk,
+        { consumeRateLimit: () => { limitCalls++; return false; } }
+      )
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.rateLimited, true, "有可用模型时超限必须返回 rateLimited");
+    assert.equal(limitCalls, 1, "限流闭包必须且只能被调用一次");
+    assert.equal(aiRuns, 0, "超限不得调用模型");
+    assert.equal(bucket.counters.htmlGets, 0, "超限不得读取正文");
+  }
+
+  // 4) Workers AI 可用且限流放行：正常调用模型，限流只扣一次
+  {
+    const { d1, sqlite } = createMemoryDb();
+    seedContentRow(sqlite);
+    const freshRecommend = await loadFreshRecommend("audit-r3-rl-ai-ok");
+    const bucket = makeCountingBucket();
+    let limitCalls = 0;
+    let aiRuns = 0;
+    const res = await runWithDb(d1, () =>
+      freshRecommend.assessContentWithWorkersAI(
+        {
+          DB: d1,
+          BUCKET: bucket,
+          AI: { async run() { aiRuns++; return { response: "ai text" }; } }
+        },
+        pk,
+        { consumeRateLimit: () => { limitCalls++; return true; } }
+      )
+    );
+    assert.equal(res.ok, true);
+    assert.equal(aiRuns, 1, "放行后必须真正调用模型");
+    assert.equal(limitCalls, 1, "同一请求限流最多扣一次（Workers AI 失败转反代也不得扣第二次）");
+  }
+
+  // 5) 无 AI 绑定但反代 endpoint 可用：限流在 fetch 之前消耗，超限直接 429 且不读正文
+  {
+    const { d1, sqlite } = createMemoryDb();
+    seedContentRow(sqlite);
+    const freshRecommend = await loadFreshRecommend("audit-r3-rl-fallback-429");
+    const bucket = makeCountingBucket();
+    let limitCalls = 0;
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls++;
+      throw new Error("should not fetch");
+    };
+    try {
+      const res = await runWithDb(d1, () =>
+        freshRecommend.assessContentWithWorkersAI(
+          { DB: d1, BUCKET: bucket },
+          pk,
+          { allowLocalLoopback: true, consumeRateLimit: () => { limitCalls++; return false; } }
+        )
+      );
+      assert.equal(res.ok, false);
+      assert.equal(res.rateLimited, true, "反代可用时超限必须返回 rateLimited");
+      assert.equal(limitCalls, 1, "限流闭包必须且只能被调用一次");
+      assert.equal(fetchCalls, 0, "超限不得发起远端 fetch");
+      assert.equal(bucket.counters.htmlGets, 0, "超限不得读取正文");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   }
 });
 

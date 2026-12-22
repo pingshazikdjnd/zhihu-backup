@@ -39,6 +39,9 @@ type AiBudgetState = {
   used: number;
   pendingCalls: number;
   pendingNeurons: number;
+  /** 已认领、正在落盘 CAS 中的增量：既不再算 pending（避免被重复写入），也还没落盘（不能丢） */
+  inFlightCalls: number;
+  inFlightNeurons: number;
   lastFlushAt: number;
 };
 
@@ -85,7 +88,7 @@ async function ensureAiBudgetState(env: Bindings): Promise<AiBudgetState> {
   }
   if (aiBudgetState && aiBudgetState.day === day) {
     if (diskUsed > aiBudgetState.used) {
-      aiBudgetState.used = diskUsed + aiBudgetState.pendingNeurons;
+      aiBudgetState.used = diskUsed + aiBudgetState.pendingNeurons + aiBudgetState.inFlightNeurons;
     }
     return aiBudgetState;
   }
@@ -95,6 +98,8 @@ async function ensureAiBudgetState(env: Bindings): Promise<AiBudgetState> {
     used: diskUsed,
     pendingCalls: 0,
     pendingNeurons: 0,
+    inFlightCalls: 0,
+    inFlightNeurons: 0,
     lastFlushAt: Date.now()
   };
   aiBudgetState = state;
@@ -112,11 +117,12 @@ async function flushAiBudget(env: Bindings, state: AiBudgetState, force = false)
     return;
   }
   const objectKey = `${AI_BUDGET_OBJECT_PREFIX}${state.day}.json`;
-  const toFlushCalls = state.pendingCalls;
-  const toFlushNeurons = state.pendingNeurons;
-  if (toFlushCalls <= 0 && toFlushNeurons <= 0) return;
 
-  // 多 isolate 并发时读 diskUsed + ETag CAS，累加未落盘增量 pendingNeurons，避免覆盖其他 isolate 额度
+  // 多 isolate 并发时读 diskUsed + ETag CAS，累加未落盘增量，避免覆盖其他 isolate 额度。
+  // 每一轮重试都重新读 R2（不跨请求共享 I/O Promise，避免 Cloudflare 跨请求取消 I/O），
+  // 并在 await 之前同步原子认领当前未落盘增量：pending → inFlight。
+  // 旧实现把 pending 快照取在循环外，CAS 冲突重试时会复用同一批增量，
+  // 并发预留会被写两次，日用量被双倍扣减、额度提前耗尽。
   for (let attempt = 0; attempt < 3; attempt++) {
     let diskUsed = 0;
     let existing: R2ObjectBody | null = null;
@@ -129,7 +135,16 @@ async function flushAiBudget(env: Bindings, state: AiBudgetState, force = false)
       }
     } catch { /* 读失败按 0 增量写入 */ }
 
-    const nextTotal = diskUsed + toFlushNeurons;
+    // 同步原子认领：认领期间新增的预留进入新的 pending，不会被本轮重复写入
+    const claimedCalls = state.pendingCalls;
+    const claimedNeurons = state.pendingNeurons;
+    if (claimedCalls <= 0 && claimedNeurons <= 0) return;
+    state.pendingCalls = 0;
+    state.pendingNeurons = 0;
+    state.inFlightCalls += claimedCalls;
+    state.inFlightNeurons += claimedNeurons;
+
+    const nextTotal = diskUsed + claimedNeurons;
     const payload = JSON.stringify({
       day: state.day,
       used: nextTotal,
@@ -140,23 +155,40 @@ async function flushAiBudget(env: Bindings, state: AiBudgetState, force = false)
     const onlyIf: R2Conditional | undefined = existing
       ? (typeof etag === "string" && etag ? { etagMatches: etag } : undefined)
       : { etagDoesNotMatch: "*" };
+
+    let committed = false;
     try {
       const putRes = await env.BUCKET.put(objectKey, payload, {
         httpMetadata: { contentType: "application/json; charset=utf-8" },
         ...(onlyIf ? { onlyIf } : {})
       });
-      if (putRes === null && onlyIf) {
-        continue;
-      }
-      state.pendingCalls = Math.max(0, state.pendingCalls - toFlushCalls);
-      state.pendingNeurons = Math.max(0, state.pendingNeurons - toFlushNeurons);
-      state.used = Math.max(state.used, nextTotal + state.pendingNeurons);
-      state.lastFlushAt = Date.now();
-      return;
+      // null = ETag 前置条件不成立（别的 isolate 抢先写了），本轮增量未落盘
+      if (!(putRes === null && onlyIf)) committed = true;
     } catch {
       // Precondition failed or R2 transient failure -> retry CAS up to 3 attempts
+    } finally {
+      // 无论成败都要把认领的增量从 inFlight 里摘掉，绝不能泄漏
+      state.inFlightCalls = Math.max(0, state.inFlightCalls - claimedCalls);
+      state.inFlightNeurons = Math.max(0, state.inFlightNeurons - claimedNeurons);
+      if (!committed) {
+        // 未落盘：退回 pending 交给下一轮重新认领，既不能丢也不能重复计入
+        state.pendingCalls += claimedCalls;
+        state.pendingNeurons += claimedNeurons;
+      }
+    }
+
+    if (committed) {
+      state.used = Math.max(state.used, nextTotal + state.pendingNeurons + state.inFlightNeurons);
+      state.lastFlushAt = Date.now();
+      return;
     }
   }
+}
+
+/** 只读判断每日预算是否还够一次调用：不占用额度，用于在扣限流/读正文之前先做 0 算力判定 */
+async function hasAiBudgetHeadroom(env: Bindings, estimatedNeurons: number): Promise<boolean> {
+  const state = await ensureAiBudgetState(env);
+  return state.used + estimatedNeurons <= state.budget;
 }
 
 // 预留预算：超额返回 false，调用方直接规则兜底、不调 AI
@@ -280,6 +312,31 @@ export type FallbackChatResult = {
   model: string;
   error?: string;
 };
+
+/**
+ * 反代调用前置校验：冷却期 / 配置读取 / SSRF 地址校验全部通过才返回 endpoint。
+ * 调用方据此判断「确实会发起一次远端调用」——只有这样才允许消耗限流配额并读取正文，
+ * 避免配置缺失或冷却期也白扣 AI 调用额度、白读一次 R2/外库。
+ */
+export async function prepareFallbackOpenAiChat(
+  env: Bindings,
+  opts?: { allowLocalLoopback?: boolean }
+): Promise<{ endpoint: string; error?: string }> {
+  if (Date.now() < fallbackAiCoolDownUntil) {
+    return { endpoint: "", error: "fallback-cooldown" };
+  }
+  let cfg: Awaited<ReturnType<typeof getFallbackAiConfig>>;
+  try {
+    cfg = await getFallbackAiConfig(env);
+  } catch {
+    return { endpoint: "", error: "fallback-config-error" };
+  }
+  const endpoint = resolveFallbackEndpoint(cfg.baseUrl, Boolean(opts?.allowLocalLoopback));
+  if (!endpoint) {
+    return { endpoint: "", error: "fallback-not-configured" };
+  }
+  return { endpoint };
+}
 
 /**
  * OpenAI 兼容的替补引擎调用器：POST {baseUrl}/chat/completions。
@@ -880,15 +937,28 @@ export async function assessContentWithWorkersAI(
   let aiText = "";
   let modelUsed = "rule-fallback";
 
-  // 2. 未命中 R2 缓存后才计入触发推理的速率限制；命中缓存或无效 pk 均不占额度
-  if (opts?.consumeRateLimit && !opts.consumeRateLimit()) {
-    return { ok: false, rateLimited: true as const, error: "AI 评估请求过于频繁，请稍后再试" };
-  }
+  // 限流只在真正要发起模型/远端调用前消耗：命中缓存、无效 pk、AI 未绑定、
+  // 冷却期、预算耗尽、规则兜底这些 0 算力路径一律不占额度。
+  // 幂等闭包：同一请求最多扣一次，Workers AI 失败转反代兜底时不会重复扣 2 次。
+  let rateLimitConsumed = false;
+  const consumeRateLimitOnce = (): boolean => {
+    if (rateLimitConsumed) return true;
+    if (opts?.consumeRateLimit && !opts.consumeRateLimit()) return false;
+    rateLimitConsumed = true;
+    return true;
+  };
+  const rateLimitedResult = () =>
+    ({ ok: false, rateLimited: true as const, error: "AI 评估请求过于频繁，请稍后再试" }) as const;
 
-  // 3. 模型链冷却 / 每日预算 都是 0 算力判定，先于 R2 正文读取与模型调用
+  // 2. 模型链冷却 / 每日预算 都是 0 算力判定，先于 R2 正文读取与模型调用
   if (env.AI) {
     if (await isAiFailureFresh(env, failKey)) {
       // 5 分钟冷却：上次模型链全部失败，交给下面的反代兜底，不重复烧 CF 配额
+    } else if (!(await hasAiBudgetHeadroom(env, AI_EST_NEURONS_SINGLE))) {
+      // 只读预算判定：不占用额度，避免先 reserve 再被限流拦下白扣一次
+      modelUsed = "budget-exhausted";
+    } else if (!consumeRateLimitOnce()) {
+      return rateLimitedResult();
     } else if (!(await reserveAiBudget(env, AI_EST_NEURONS_SINGLE))) {
       modelUsed = "budget-exhausted";
     } else {
@@ -931,22 +1001,30 @@ export async function assessContentWithWorkersAI(
 
   // 3. 兜底：Workers AI 未绑定 / 每日额度耗尽 / 模型链全部失败 → 反代 DeepSeek（OpenAI 兼容）。
   //    成功则直接采用其结论并写入 R2 缓存，且完全不消耗 CF neurons 预算。
+  //    冷却期 / 未配置可调用 endpoint 时直接降级：不扣限流、不读正文。
   let fallbackError: string | undefined;
   if (!aiText) {
-    const fb = await runFallbackOpenAiChat(
-      env,
-      [
-        { role: "system", content: ASSESS_SYSTEM_PROMPT },
-        { role: "user", content: buildAssessmentPrompt(await getBodySnippet()) }
-      ],
-      360,
-      opts
-    );
-    if (fb.ok && fb.text) {
-      aiText = fb.text;
-      modelUsed = fb.model;
-    } else if (fb.error) {
-      fallbackError = fb.error;
+    const prepared = await prepareFallbackOpenAiChat(env, opts);
+    if (!prepared.endpoint) {
+      fallbackError = prepared.error;
+    } else if (!consumeRateLimitOnce()) {
+      return rateLimitedResult();
+    } else {
+      const fb = await runFallbackOpenAiChat(
+        env,
+        [
+          { role: "system", content: ASSESS_SYSTEM_PROMPT },
+          { role: "user", content: buildAssessmentPrompt(await getBodySnippet()) }
+        ],
+        360,
+        opts
+      );
+      if (fb.ok && fb.text) {
+        aiText = fb.text;
+        modelUsed = fb.model;
+      } else if (fb.error) {
+        fallbackError = fb.error;
+      }
     }
   }
 
