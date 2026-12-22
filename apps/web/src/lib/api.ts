@@ -182,9 +182,22 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   }
 }
 
-export async function fetchRootComments(contentPk: string, opts?: { limit?: number; offset?: number }) {
-  return api<{ data: any[]; limit: number; offset: number; hasMore?: boolean }>(
-    `/api/contents/${encodeURIComponent(contentPk)}/root-comments?limit=${opts?.limit ?? 20}&offset=${opts?.offset ?? 0}`
+export async function fetchRootComments(
+  contentPk: string,
+  opts?: { limit?: number; offset?: number; cursor?: string }
+) {
+  // 多源扫描护栏中途截断时后端会返回空页 + hasMore:true + nextCursor：
+  // 必须把游标带回来，客户端才能继续推进，而不是原地空转。
+  const cursorQuery = opts?.cursor ? `&cursor=${encodeURIComponent(opts.cursor)}` : "";
+  return api<{
+    data: any[];
+    limit: number;
+    offset: number;
+    hasMore?: boolean;
+    nextCursor?: string;
+    degraded?: boolean;
+  }>(
+    `/api/contents/${encodeURIComponent(contentPk)}/root-comments?limit=${opts?.limit ?? 20}&offset=${opts?.offset ?? 0}${cursorQuery}`
   );
 }
 

@@ -1091,3 +1091,87 @@ test("[P2-2] _worker.js：非 HTML 静态资源补全安全头，/assets/* 200 �
   assert.equal(missRes.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
   assert.equal(missRes.headers.get("cache-control"), null);
 });
+
+test("评论分页游标贯穿：fetchRootComments / ContentDetailPage / CommentTree 全链路透传 cursor 与 nextCursor", () => {
+  const commentTreeSrc = read("apps/web/src/components/CommentTree.tsx");
+  const detailSrc = read("apps/web/src/pages/ContentDetailPage.tsx");
+
+  // 1) api.ts：接受 cursor，仅在非空时追加查询串；返回类型带 nextCursor / degraded
+  assert.match(apiSrc, /opts\?: \{ limit\?: number; offset\?: number; cursor\?: string \}/);
+  assert.match(
+    apiSrc,
+    /const cursorQuery = opts\?\.cursor \? `&cursor=\$\{encodeURIComponent\(opts\.cursor\)\}` : "";/,
+    "只有非空 cursor 才追加查询串"
+  );
+  assert.match(apiSrc, /offset=\$\{opts\?\.offset \?\? 0\}\$\{cursorQuery\}/);
+  assert.match(apiSrc, /hasMore\?: boolean;\s*nextCursor\?: string;\s*degraded\?: boolean;/);
+
+  // 2) ContentDetailPage：状态、切换 pk 重置、首页保存、透传给 CommentTree
+  assert.match(
+    detailSrc,
+    /const \[commentsNextCursor, setCommentsNextCursor\] = useState<string \| undefined>\(undefined\);/
+  );
+  assert.match(
+    detailSrc,
+    /setCommentsHasMore\(undefined\);\s*setCommentsNextCursor\(undefined\);/,
+    "切换 pk 时必须同步重置游标"
+  );
+  assert.match(
+    detailSrc,
+    /setCommentsNextCursor\(typeof res\.nextCursor === "string" && res\.nextCursor \? res\.nextCursor : undefined\);/,
+    "首页请求成功后必须保存 nextCursor"
+  );
+  assert.match(detailSrc, /initialNextCursor=\{commentsNextCursor\}/);
+
+  // 3) CommentTree：props / 外层 / 内层逐层透传
+  const propDecls = commentTreeSrc.match(/initialNextCursor\?: string;/g) || [];
+  assert.equal(propDecls.length, 2, "CommentTreeProps 与 RootCommentList 参数都必须声明 initialNextCursor");
+  assert.match(
+    commentTreeSrc,
+    /initialHasMore=\{initialHasMore\}\s*initialNextCursor=\{initialNextCursor\}/,
+    "外层必须把 initialNextCursor 透传给 RootCommentList"
+  );
+
+  // 4) RootCommentList：cursor 状态 + useEffect 依赖与同步
+  assert.match(
+    commentTreeSrc,
+    /const \[cursor, setCursor\] = useState<string \| undefined>\(initialNextCursor\);/
+  );
+  assert.match(commentTreeSrc, /setCursor\(initialNextCursor\);/);
+  assert.match(
+    commentTreeSrc,
+    /\}, \[initialComments, initialHasMore, initialNextCursor\]\);/,
+    "useEffect 依赖必须包含 initialNextCursor"
+  );
+
+  // 5) handleLoadMore：带 cursor 请求；降级页绝不推进 offset / cursor
+  assert.match(
+    commentTreeSrc,
+    /fetchRootComments\(reqPk, cursor \? \{ limit, offset, cursor \} : \{ limit, offset \}\)/,
+    "有游标时必须随请求带上"
+  );
+  const degradedBlock = /if \(res\.degraded\) \{([\s\S]*?)\} else \{/.exec(commentTreeSrc);
+  assert.ok(degradedBlock, "必须存在 degraded 分支");
+  assert.doesNotMatch(
+    degradedBlock[1],
+    /setOffset|setCursor/,
+    "降级页不得推进 offset / cursor，否则外库恢复后漏掉的高赞评论找不回来"
+  );
+  assert.match(degradedBlock[1], /setHasMore\(typeof res\.hasMore === "boolean" \? res\.hasMore : true\);/);
+
+  // 6) 非降级分支：offset 与 cursor 一起推进（空页 + nextCursor 也能继续，不再原地空转）
+  assert.match(
+    commentTreeSrc,
+    /setOffset\(prev => prev \+ newItems\.length\);\s*setCursor\(typeof res\.nextCursor === "string" && res\.nextCursor \? res\.nextCursor : undefined\);/,
+    "非降级时必须同时推进 offset 与 cursor"
+  );
+  assert.match(
+    commentTreeSrc,
+    /setHasMore\(typeof res\.hasMore === "boolean" \? res\.hasMore : newItems\.length >= limit\);/,
+    "非降级时的 hasMore 逻辑保持不变"
+  );
+
+  // 7) 竞态保护与按 id 去重追加必须原样保留
+  assert.match(commentTreeSrc, /if \(reqPk !== resolvedPkRef\.current \|\| reqSeq !== loadMoreSeqRef\.current\) return;/);
+  assert.match(commentTreeSrc, /const seen = new Set\(prev\.map\(item => item\.id\)\);/);
+});

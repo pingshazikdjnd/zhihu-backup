@@ -18,6 +18,8 @@ export default function ContentDetailPage() {
   const [detail, setDetail] = useState<any>(null);
   const [comments, setComments] = useState<any[]>([]);
   const [commentsHasMore, setCommentsHasMore] = useState<boolean | undefined>(undefined);
+  // 多源扫描护栏截断时首页可能返回空页 + nextCursor：必须透传给 CommentTree 才能继续推进
+  const [commentsNextCursor, setCommentsNextCursor] = useState<string | undefined>(undefined);
   const [syncMsg, setSyncMsg] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -45,6 +47,8 @@ export default function ContentDetailPage() {
       if (requestIdRef.current !== reqId) return;
       setComments(res.data || []);
       setCommentsHasMore(typeof res.hasMore === "boolean" ? res.hasMore : undefined);
+      // degraded 时后端本就不签发 nextCursor，这里自然为 undefined
+      setCommentsNextCursor(typeof res.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined);
     } catch (e: any) {
       if (requestIdRef.current !== reqId) return;
       setCommentError(e?.message || "评论加载失败");
@@ -59,6 +63,7 @@ export default function ContentDetailPage() {
     setDetail(null);
     setComments([]);
     setCommentsHasMore(undefined);
+    setCommentsNextCursor(undefined);
     setSyncMsg("");
     setLoading(true);
     setError("");
@@ -202,7 +207,13 @@ export default function ContentDetailPage() {
         {commentLoading && comments.length === 0 && (
           <p className="loading-state">评论加载中…</p>
         )}
-        <CommentTree key={pk} comments={comments} contentPk={pk} initialHasMore={commentsHasMore} />
+        <CommentTree
+          key={pk}
+          comments={comments}
+          contentPk={pk}
+          initialHasMore={commentsHasMore}
+          initialNextCursor={commentsNextCursor}
+        />
       </div>
     </>
   );

@@ -68,6 +68,7 @@ interface CommentTreeProps {
   comments: (RootComment | LegacyCommentItem)[];
   contentPk?: string;
   initialHasMore?: boolean;
+  initialNextCursor?: string;
 }
 
 const fmtTime = (t?: string) => {
@@ -504,7 +505,12 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
   );
 }
 
-export default function CommentTree({ comments: initialComments, contentPk = "", initialHasMore }: CommentTreeProps) {
+export default function CommentTree({
+  comments: initialComments,
+  contentPk = "",
+  initialHasMore,
+  initialNextCursor
+}: CommentTreeProps) {
   // 5. 向后兼容检测：如果数组元素有 parent_comment_id 字段，走旧的扁平 DFS 树形渲染
   const isLegacy = useMemo(() => {
     if (initialComments.length === 0) return false;
@@ -521,6 +527,7 @@ export default function CommentTree({ comments: initialComments, contentPk = "",
       initialComments={initialComments as RootComment[]}
       contentPk={contentPk}
       initialHasMore={initialHasMore}
+      initialNextCursor={initialNextCursor}
     />
   );
 }
@@ -528,11 +535,13 @@ export default function CommentTree({ comments: initialComments, contentPk = "",
 function RootCommentList({
   initialComments,
   contentPk,
-  initialHasMore
+  initialHasMore,
+  initialNextCursor
 }: {
   initialComments: RootComment[];
   contentPk: string;
   initialHasMore?: boolean;
+  initialNextCursor?: string;
 }) {
   const [rootComments, setRootComments] = useState<RootComment[]>(initialComments);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -540,6 +549,8 @@ function RootCommentList({
     initialHasMore !== undefined ? initialHasMore : initialComments.length >= 20
   );
   const [offset, setOffset] = useState(initialComments.length);
+  // 续扫游标：扫描护栏返回空页时靠它继续推进，否则 offset 不变会原地空转
+  const [cursor, setCursor] = useState<string | undefined>(initialNextCursor);
   const [loadError, setLoadError] = useState("");
   const loadMoreSeqRef = useRef(0);
 
@@ -548,9 +559,10 @@ function RootCommentList({
     setRootComments(initialComments);
     setOffset(initialComments.length);
     setHasMore(initialHasMore !== undefined ? initialHasMore : initialComments.length >= 20);
+    setCursor(initialNextCursor);
     setLoadError("");
     setLoadingMore(false);
-  }, [initialComments, initialHasMore]);
+  }, [initialComments, initialHasMore, initialNextCursor]);
 
   const resolvedPk = contentPk || (rootComments[0]?.content_pk ?? "");
   // 异步返回后要拿最新的 pk 比对，闭包里的 resolvedPk 永远是发起时的旧值
@@ -565,7 +577,7 @@ function RootCommentList({
     setLoadError("");
     try {
       const limit = 20;
-      const res = await fetchRootComments(reqPk, { limit, offset });
+      const res = await fetchRootComments(reqPk, cursor ? { limit, offset, cursor } : { limit, offset });
       if (reqPk !== resolvedPkRef.current || reqSeq !== loadMoreSeqRef.current) return;
       const newItems: RootComment[] = res.data || [];
       setRootComments(prev => {
@@ -579,8 +591,14 @@ function RootCommentList({
           })
         ];
       });
-      setOffset(prev => prev + newItems.length);
-      setHasMore(typeof res.hasMore === "boolean" ? res.hasMore : newItems.length >= limit);
+      if (res.degraded) {
+        // 外库故障降级页：绝不推进 offset / cursor，否则恢复后之前漏掉的高赞评论找不回来
+        setHasMore(typeof res.hasMore === "boolean" ? res.hasMore : true);
+      } else {
+        setOffset(prev => prev + newItems.length);
+        setCursor(typeof res.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined);
+        setHasMore(typeof res.hasMore === "boolean" ? res.hasMore : newItems.length >= limit);
+      }
     } catch (e: any) {
       if (reqPk !== resolvedPkRef.current || reqSeq !== loadMoreSeqRef.current) return;
       setLoadError(e?.message || "加载更多评论失败");
