@@ -20,6 +20,8 @@ export default function ContentDetailPage() {
   const [commentsHasMore, setCommentsHasMore] = useState<boolean | undefined>(undefined);
   // 多源扫描护栏截断时首页可能返回空页 + nextCursor：必须透传给 CommentTree 才能继续推进
   const [commentsNextCursor, setCommentsNextCursor] = useState<string | undefined>(undefined);
+  // 首页本身是降级页时，CommentTree 必须把主库行当临时行（不计入已确认基线）
+  const [commentsDegraded, setCommentsDegraded] = useState(false);
   const [syncMsg, setSyncMsg] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -49,6 +51,7 @@ export default function ContentDetailPage() {
       setCommentsHasMore(typeof res.hasMore === "boolean" ? res.hasMore : undefined);
       // degraded 时后端本就不签发 nextCursor，这里自然为 undefined
       setCommentsNextCursor(typeof res.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined);
+      setCommentsDegraded(Boolean(res.degraded));
     } catch (e: any) {
       if (requestIdRef.current !== reqId) return;
       setCommentError(e?.message || "评论加载失败");
@@ -64,6 +67,7 @@ export default function ContentDetailPage() {
     setComments([]);
     setCommentsHasMore(undefined);
     setCommentsNextCursor(undefined);
+    setCommentsDegraded(false);
     setSyncMsg("");
     setLoading(true);
     setError("");
@@ -213,6 +217,7 @@ export default function ContentDetailPage() {
           contentPk={pk}
           initialHasMore={commentsHasMore}
           initialNextCursor={commentsNextCursor}
+          initialDegraded={commentsDegraded}
         />
       </div>
     </>

@@ -1,3 +1,5 @@
+import { buildRootCommentsQueryPath } from "./root-comment-pager.js";
+
 // 生产环境：默认走同源空 base（由 Pages _worker.js 通过 Service Binding 内部直连 Worker，
 // 无论部署在 *.pages.dev 还是 Pages 自定义域名，均彻底绕开国内对 *.workers.dev 的 DNS 污染且免去 CORS 预检）；
 // 除非显式设置了 VITE_API_BASE（例如独立部署在其他 CDN/静态托管需直连 Worker 时）。
@@ -186,9 +188,8 @@ export async function fetchRootComments(
   contentPk: string,
   opts?: { limit?: number; offset?: number; cursor?: string }
 ) {
-  // 多源扫描护栏中途截断时后端会返回空页 + hasMore:true + nextCursor：
-  // 必须把游标带回来，客户端才能继续推进，而不是原地空转。
-  const cursorQuery = opts?.cursor ? `&cursor=${encodeURIComponent(opts.cursor)}` : "";
+  // URL 构造（含「仅非空 cursor 才追加」规则）统一走 root-comment-pager 的纯函数，
+  // 便于回归测试真实执行。
   return api<{
     data: any[];
     limit: number;
@@ -196,9 +197,7 @@ export async function fetchRootComments(
     hasMore?: boolean;
     nextCursor?: string;
     degraded?: boolean;
-  }>(
-    `/api/contents/${encodeURIComponent(contentPk)}/root-comments?limit=${opts?.limit ?? 20}&offset=${opts?.offset ?? 0}${cursorQuery}`
-  );
+  }>(buildRootCommentsQueryPath(contentPk, opts));
 }
 
 export async function fetchChildComments(contentPk: string, rootId: string) {

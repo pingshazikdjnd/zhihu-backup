@@ -1,6 +1,11 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { sanitizeHtml } from "../lib/sanitize.js";
 import { fetchChildComments, fetchRootComments } from "../lib/api.js";
+import {
+  applyRootCommentsPage,
+  buildNextRootCommentsRequest,
+  createRootCommentPagerState
+} from "../lib/root-comment-pager.js";
 
 export type PreviewReply = {
   id: string;
@@ -69,6 +74,7 @@ interface CommentTreeProps {
   contentPk?: string;
   initialHasMore?: boolean;
   initialNextCursor?: string;
+  initialDegraded?: boolean;
 }
 
 const fmtTime = (t?: string) => {
@@ -509,7 +515,8 @@ export default function CommentTree({
   comments: initialComments,
   contentPk = "",
   initialHasMore,
-  initialNextCursor
+  initialNextCursor,
+  initialDegraded
 }: CommentTreeProps) {
   // 5. 向后兼容检测：如果数组元素有 parent_comment_id 字段，走旧的扁平 DFS 树形渲染
   const isLegacy = useMemo(() => {
@@ -528,6 +535,7 @@ export default function CommentTree({
       contentPk={contentPk}
       initialHasMore={initialHasMore}
       initialNextCursor={initialNextCursor}
+      initialDegraded={initialDegraded}
     />
   );
 }
@@ -536,33 +544,33 @@ function RootCommentList({
   initialComments,
   contentPk,
   initialHasMore,
-  initialNextCursor
+  initialNextCursor,
+  initialDegraded
 }: {
   initialComments: RootComment[];
   contentPk: string;
   initialHasMore?: boolean;
   initialNextCursor?: string;
+  initialDegraded?: boolean;
 }) {
-  const [rootComments, setRootComments] = useState<RootComment[]>(initialComments);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [hasMore, setHasMore] = useState(
-    initialHasMore !== undefined ? initialHasMore : initialComments.length >= 20
+  // 分页进度合并为单个 pager state：items / committedCount / offset / cursor / hasMore
+  // 一起原子转移，避免降级页与恢复页之间出现半推进的中间态。
+  const [pager, setPager] = useState(() =>
+    createRootCommentPagerState(initialComments, initialHasMore, initialNextCursor, initialDegraded)
   );
-  const [offset, setOffset] = useState(initialComments.length);
-  // 续扫游标：扫描护栏返回空页时靠它继续推进，否则 offset 不变会原地空转
-  const [cursor, setCursor] = useState<string | undefined>(initialNextCursor);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState("");
   const loadMoreSeqRef = useRef(0);
 
   useEffect(() => {
     loadMoreSeqRef.current++;
-    setRootComments(initialComments);
-    setOffset(initialComments.length);
-    setHasMore(initialHasMore !== undefined ? initialHasMore : initialComments.length >= 20);
-    setCursor(initialNextCursor);
+    setPager(createRootCommentPagerState(initialComments, initialHasMore, initialNextCursor, initialDegraded));
     setLoadError("");
     setLoadingMore(false);
-  }, [initialComments, initialHasMore, initialNextCursor]);
+  }, [initialComments, initialHasMore, initialNextCursor, initialDegraded]);
+
+  const rootComments = pager.items as RootComment[];
+  const hasMore = pager.hasMore;
 
   const resolvedPk = contentPk || (rootComments[0]?.content_pk ?? "");
   // 异步返回后要拿最新的 pk 比对，闭包里的 resolvedPk 永远是发起时的旧值
@@ -577,28 +585,9 @@ function RootCommentList({
     setLoadError("");
     try {
       const limit = 20;
-      const res = await fetchRootComments(reqPk, cursor ? { limit, offset, cursor } : { limit, offset });
+      const res = await fetchRootComments(reqPk, buildNextRootCommentsRequest(pager, limit));
       if (reqPk !== resolvedPkRef.current || reqSeq !== loadMoreSeqRef.current) return;
-      const newItems: RootComment[] = res.data || [];
-      setRootComments(prev => {
-        const seen = new Set(prev.map(item => item.id));
-        return [
-          ...prev,
-          ...newItems.filter(item => {
-            if (seen.has(item.id)) return false;
-            seen.add(item.id);
-            return true;
-          })
-        ];
-      });
-      if (res.degraded) {
-        // 外库故障降级页：绝不推进 offset / cursor，否则恢复后之前漏掉的高赞评论找不回来
-        setHasMore(typeof res.hasMore === "boolean" ? res.hasMore : true);
-      } else {
-        setOffset(prev => prev + newItems.length);
-        setCursor(typeof res.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined);
-        setHasMore(typeof res.hasMore === "boolean" ? res.hasMore : newItems.length >= limit);
-      }
+      setPager(prev => applyRootCommentsPage(prev, res, limit));
     } catch (e: any) {
       if (reqPk !== resolvedPkRef.current || reqSeq !== loadMoreSeqRef.current) return;
       setLoadError(e?.message || "加载更多评论失败");
