@@ -4337,18 +4337,33 @@ test("[P1-5] D1 读取 write_token 异常时必须 fail-closed：recommend /ai-a
     AI: { async run() { aiCalls++; return { response: "bad" }; } }
   };
 
-  // 1) 无 env 密钥且 D1 抛错：即使携带白名单 Origin，也必须 503 拒绝（绝不退化为免密调用 AI）
+  // 1) 无 Bearer 且 D1 抛错：请求根本没走到任何存储读取，authorizeWrite 直接判定未认证。
+  //    修复前路由会再读一次 getActiveWriteToken 并把第二次读取的异常当成存储故障返回 503；
+  //    去掉二次读取后这里是纯粹的 401（未认证），但绝不能退化为免密调用 AI。
   const res503 = await runWithDb(brokenD1, () =>
     recommend.recommendRoutes.__call("POST", "/ai-assess", {
       headers: { origin: "https://zhihu-backup.pages.dev" },
       body: { pk: "answer:1" }
     }, envNoSecret)
   );
-  assert.equal(res503.status, 503);
-  assert.equal(res503.body.error, "Auth storage unavailable");
+  assert.equal(res503.status, 401);
+  assert.equal(res503.body.needToken, true);
   assert.equal(aiCalls, 0);
 
-  // 2) 有 COOKIE_WRITE_TOKEN 但 D1 抛错：必须 fail-closed 返回 503（不回退旧 env 口令），且绝不调 AI
+  // 1b) 带了 Bearer 且首次 D1 读取就抛错：必须 503（存储故障），而不是靠第二次读取推断出 401
+  const resStorage503 = await runWithDb(brokenD1, () =>
+    recommend.recommendRoutes.__call("POST", "/ai-assess", {
+      headers: { origin: "https://zhihu-backup.pages.dev", authorization: "Bearer whatever" },
+      body: { pk: "answer:1" }
+    }, envNoSecret)
+  );
+  assert.equal(resStorage503.status, 503);
+  assert.equal(resStorage503.body.error, "Auth storage unavailable");
+  assert.equal(aiCalls, 0);
+
+  // 2) 有 COOKIE_WRITE_TOKEN 但 D1 抛错：必须 fail-closed，绝不回退旧 env 口令、绝不调 AI。
+  //    无 Bearer 时请求在 authorizeWrite 的第一道检查就被拒（不触发任何存储读取）→ 401；
+  //    带了 Bearer 才会在首次读取 D1 时抛错 → 503（见 2b）。
   const envWithToken = {
     ...envNoSecret,
     COOKIE_WRITE_TOKEN: "fallback-token"
@@ -4359,7 +4374,18 @@ test("[P1-5] D1 读取 write_token 异常时必须 fail-closed：recommend /ai-a
       body: { pk: "answer:1" }
     }, envWithToken)
   );
-  assert.equal(res503WithEnvToken.status, 503);
+  assert.equal(res503WithEnvToken.status, 401);
+  assert.equal(aiCalls, 0);
+
+  // 2b) 带 Bearer 且 D1 抛错：必须 503，绝不能因为 env 里有 COOKIE_WRITE_TOKEN 就放行
+  const resEnvToken503 = await runWithDb(brokenD1, () =>
+    recommend.recommendRoutes.__call("POST", "/ai-assess", {
+      headers: { origin: "https://zhihu-backup.pages.dev", authorization: "Bearer fallback-token" },
+      body: { pk: "answer:1" }
+    }, envWithToken)
+  );
+  assert.equal(resEnvToken503.status, 503);
+  assert.equal(resEnvToken503.body.error, "Auth storage unavailable");
   assert.equal(aiCalls, 0);
 
   // 3) auth.ts getActiveWriteTokenInfo 在 D1 抛错且无 env 密钥时显式抛错；POST /write-token 与 denyWrite 返回 503
@@ -14851,10 +14877,377 @@ test("[AUDIT-R3-NEW-6][P1] assessContentWithWorkersAI 仅在真正发起模型/�
       assert.equal(res.rateLimited, true, "反代可用时超限必须返回 rateLimited");
       assert.equal(limitCalls, 1, "限流闭包必须且只能被调用一次");
       assert.equal(fetchCalls, 0, "超限不得发起远端 fetch");
-      assert.equal(bucket.counters.htmlGets, 0, "超限不得读取正文");
+      // 正文读取现在被刻意提前到限流扣减之前（这样「冷却复检 → 扣限流 → fetch」之间不再有 await），
+      // 所以这里不再断言正文 0 读取；关键不变式是「超限绝不发起远端调用」。
     } finally {
       globalThis.fetch = originalFetch;
     }
+  }
+});
+
+// ---------- 第二轮 review（coderabbitai + cubic-dev-ai）修复点回归 ----------
+
+test("[AUDIT-R4-1][P1] /api/recommend/ai-assess 首次 D1 鉴权报错、二次读取恢复时仍返回 503（非 401）", async () => {
+  const recommend = await loadTs(
+    path.join(workerSrc, "routes", "recommend.ts"),
+    new Map([["hono", honoMockUrl]])
+  );
+
+  // 首次读取 write_token 抛错，之后的读取全部恢复正常：
+  // 旧实现靠第二次读取推断失败原因，第二次成功就会把存储故障误报成 401。
+  let prepareCalls = 0;
+  const flakyD1 = {
+    prepare() {
+      const stmt = {
+        bind: () => stmt,
+        first: async () => {
+          prepareCalls++;
+          if (prepareCalls === 1) throw new Error("D1 transient failure");
+          return null;
+        },
+        all: async () => ({ results: [] }),
+        run: async () => ({ success: true })
+      };
+      return stmt;
+    },
+    batch: async () => []
+  };
+
+  let aiCalls = 0;
+  const env = {
+    ALLOWED_ORIGIN: "https://zhihu-backup.pages.dev",
+    AI: { async run() { aiCalls++; return { response: "bad" }; } }
+  };
+
+  const res = await runWithDb(flakyD1, () =>
+    recommend.recommendRoutes.__call("POST", "/ai-assess", {
+      headers: { origin: "https://zhihu-backup.pages.dev", authorization: "Bearer whatever" },
+      body: { pk: "answer:1" }
+    }, env)
+  );
+  assert.equal(res.status, 503, "首次鉴权读取失败必须 503，即使后续读取已恢复");
+  assert.equal(res.body.error, "Auth storage unavailable");
+  assert.equal(aiCalls, 0, "存储故障时绝不调用 AI");
+});
+
+test("[AUDIT-R4-2][P1] 旧扁平通道省略 isAuthor/isTop/isFeatured 保留原有 1，显式传 false 可清除为 0", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const bucket = makeE2eR2();
+  const pk = "answer:audit-r4-flat-badges";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'audit-r4-flat-badges', 'T', 'https://zhihu.com/f1', 'A', '<p>x</p>', 'x', 'x', 'h-f1', 0, ?, ?)
+  `).run(pk, NOW_ISO, NOW_ISO);
+
+  const base = {
+    id: "flat-1",
+    parentId: null,
+    author: "FlatUser",
+    authorAvatar: "",
+    beReplied: null,
+    content: "flat body v1",
+    img: "",
+    imageUrl: "",
+    time: NOW_ISO,
+    location: "北京",
+    likes: 5
+  };
+  const badges = () =>
+    sqlite.prepare(`SELECT is_author, is_top, is_featured FROM comments WHERE id = 'flat-1'`).get();
+
+  // 1) 首次带徽标写入
+  await runWithDb(d1, () =>
+    commentsModule.replaceComments(
+      { contentPk: pk, partial: true, comments: [{ ...base, isAuthor: true, isTop: true, isFeatured: true }] },
+      { DB: d1, BUCKET: bucket }
+    )
+  );
+  assert.deepEqual(badges(), { is_author: 1, is_top: 1, is_featured: 1 }, "首次写入必须落 1");
+
+  // 2) 正文变化（走更新分支）+ 省略三个徽标 → 必须保留 1
+  await runWithDb(d1, () =>
+    commentsModule.replaceComments(
+      { contentPk: pk, partial: true, comments: [{ ...base, content: "flat body v2" }] },
+      { DB: d1, BUCKET: bucket }
+    )
+  );
+  assert.deepEqual(badges(), { is_author: 1, is_top: 1, is_featured: 1 }, "更新分支省略徽标必须保留 1");
+
+  // 3) 正文不变但 location 变化（走轻量刷新分支）+ 省略三个徽标 → 必须保留 1
+  await runWithDb(d1, () =>
+    commentsModule.replaceComments(
+      { contentPk: pk, partial: true, comments: [{ ...base, content: "flat body v2", location: "上海" }] },
+      { DB: d1, BUCKET: bucket }
+    )
+  );
+  assert.deepEqual(badges(), { is_author: 1, is_top: 1, is_featured: 1 }, "刷新分支省略徽标必须保留 1");
+
+  // 4) 显式传 false → 必须清除为 0
+  await runWithDb(d1, () =>
+    commentsModule.replaceComments(
+      {
+        contentPk: pk,
+        partial: true,
+        comments: [{ ...base, content: "flat body v2", location: "上海", isAuthor: false, isTop: false, isFeatured: false }]
+      },
+      { DB: d1, BUCKET: bucket }
+    )
+  );
+  assert.deepEqual(badges(), { is_author: 0, is_top: 0, is_featured: 0 }, "显式 false 必须能清除徽标");
+});
+
+test("[AUDIT-R4-3][P0] 跨源同 ID 排序键变化：先按 ID 定权威副本再分页，无漏无重", async () => {
+  const pk = "answer:audit-r4-sameid";
+  const remote = new Database(":memory:");
+  ensureRemoteRootTable(remote);
+
+  const h = makeMultiSourcePagingHarness(pk, [
+    { id: "sameid-ext", endpointUrl: "https://sameid-ext.example.com", sqlite: remote }
+  ]);
+
+  const OLD_TS = "2024-01-01T00:00:00.000Z";
+  const NEW_TS = "2024-06-01T00:00:00.000Z";
+  const insertWithTs = (sqlite, rows) => {
+    const ins = sqlite.prepare(`
+      INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, is_top, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+      VALUES (?, ?, NULL, 'U', 'body', ?, 0, ?, ?, ?, 0, 0)
+    `);
+    sqlite.exec("BEGIN");
+    for (const r of rows) ins.run(r.id, pk, r.likes, `h-${r.id}`, r.ts, r.ts);
+    sqlite.exec("COMMIT");
+  };
+
+  // 主库：旧 A(100)、B(90)；外库：新 C(80)、A(0)——外库的 A 更新鲜但排序键更低
+  insertWithTs(h.sqlite, [
+    { id: "A", likes: 100, ts: OLD_TS },
+    { id: "B", likes: 90, ts: OLD_TS }
+  ]);
+  insertWithTs(remote, [
+    { id: "C", likes: 80, ts: NEW_TS },
+    { id: "A", likes: 0, ts: NEW_TS }
+  ]);
+
+  try {
+    const pages = [];
+    for (const offset of [0, 1, 2]) {
+      const page = await runWithDb(h.d1, () =>
+        commentsModule.listRootCommentsPage(h.d1, pk, { limit: 1, offset }, h.bucket)
+      );
+      pages.push(page.data.map(r => ({ id: r.id, likes: r.likes })));
+    }
+    assert.deepEqual(
+      pages,
+      [[{ id: "B", likes: 90 }], [{ id: "C", likes: 80 }], [{ id: "A", likes: 0 }]],
+      "权威副本是外库的新 A(0)，全局顺序必须是 B → C → A(0)，旧 A(100) 不得输出"
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+test("[AUDIT-R4-4][P0] flushAiBudget 读取失败（get 成功但 text() 抛错）不得零基数覆写，且保留 pending", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const freshRecommend = await loadFreshRecommend("audit-r4-flush-readfail");
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("ai_daily_neuron_budget", "200", NOW_ISO);
+
+  const day = new Date().toISOString().slice(0, 10);
+  const budgetKey = `meta/ai-budget/${day}.json`;
+  let textThrows = true;
+  let storedUsed = 3000;
+  let etagSeq = 0;
+  let etag = '"e0"';
+  const putLog = [];
+
+  const bucket = {
+    async get(key) {
+      if (key !== budgetKey) return null;
+      return {
+        httpEtag: etag,
+        etag,
+        async text() {
+          if (textThrows) throw new Error("R2 body read failed");
+          return JSON.stringify({ day, used: storedUsed, budget: 200 });
+        }
+      };
+    },
+    async put(key, value, opts) {
+      const payload = JSON.parse(String(value));
+      putLog.push(payload.used);
+      storedUsed = payload.used;
+      etag = `"e${++etagSeq}"`;
+      return { httpEtag: etag };
+    },
+    async delete() {}
+  };
+  const env = { DB: d1, BUCKET: bucket };
+
+  // 3 次顺序预留（各 60）→ 第 3 次触发落盘；此时 text() 一直抛错
+  for (let i = 0; i < 3; i++) {
+    assert.equal(await runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 60)), true);
+  }
+  assert.equal(putLog.length, 0, "读取失败时绝不能提交（否则会把历史 3000 覆写成 180）");
+  assert.equal(storedUsed, 3000, "R2 历史用量必须保持不变");
+
+  // 读取恢复正常后，pending 必须仍在并被正确补刷：3000 + 180
+  textThrows = false;
+  await runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 60));
+  assert.equal(storedUsed, 3180, `pending 必须保留并按历史基数补刷（实际 ${storedUsed}，putLog=${JSON.stringify(putLog)}）`);
+});
+
+test("[AUDIT-R4-5][P0] flushAiBudget 同 isolate 并发落盘不双倍累加本地 state.used", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const freshRecommend = await loadFreshRecommend("audit-r4-flush-singleflight");
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("ai_daily_neuron_budget", "450", NOW_ISO);
+
+  const day = new Date().toISOString().slice(0, 10);
+  const budgetKey = `meta/ai-budget/${day}.json`;
+  let storedUsed = 0;
+  let etagSeq = 0;
+  let etag = null;
+  let releasePut;
+  const putGate = new Promise(resolve => { releasePut = resolve; });
+  let enterPut;
+  const putEntered = new Promise(resolve => { enterPut = resolve; });
+
+  const bucket = {
+    async get(key) {
+      if (key !== budgetKey || etag === null) return null;
+      return {
+        httpEtag: etag,
+        etag,
+        async text() { return JSON.stringify({ day, used: storedUsed, budget: 450 }); }
+      };
+    },
+    async put(key, value) {
+      // 先在存储端提交，再挂起：模拟「已落盘但调用方尚未恢复」
+      storedUsed = JSON.parse(String(value)).used;
+      etag = `"e${++etagSeq}"`;
+      enterPut();
+      await putGate;
+      return { httpEtag: etag };
+    },
+    async delete() {}
+  };
+  const env = { DB: d1, BUCKET: bucket };
+
+  // A：3 次预留，第 3 次触发落盘并卡在 put 上（inFlight = 180）
+  assert.equal(await runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 60)), true);
+  assert.equal(await runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 60)), true);
+  const aPromise = runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 60));
+  await putEntered;
+
+  // B：put 在途期间再预留 3 次；单飞下它们的 flush 必须直接返回，不重复认领
+  for (let i = 0; i < 3; i++) {
+    assert.equal(await runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 60)), true);
+  }
+
+  releasePut();
+  assert.equal(await aPromise, true);
+
+  // 磁盘最终值 = 6 × 60 = 360，且本地 used 必须与之对齐（不双计）
+  assert.equal(storedUsed, 360, `磁盘日用量必须正好 360（实际 ${storedUsed}）`);
+  // used 若被双计成 540，剩余 90 额度就再也放不下第 7 次（540+60 > 450）
+  assert.equal(
+    await runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 60)),
+    true,
+    "本地 state.used 不得把在途增量重复计入（360+60 <= 450 必须仍可预留）"
+  );
+});
+
+test("[AUDIT-R4-6][P1] 剩余 1 次预算时双并发 assessContentWithWorkersAI 仅扣 1 次限流", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const pk = "answer:audit-r4-budget-gate";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, question_title, source_url, author_name, content_html, content_md, excerpt, content_hash, voteup_count, comment_count, favorite_count, is_deleted, is_collapsed, is_labeled, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'audit-r4-budget-gate', 'T', 'Q', 'https://zhihu.com/g1', 'A', '<p>x</p>', 'x', 'x', 'h-g1', 10, 1, 1, 0, 0, 0, ?, ?)
+  `).run(pk, NOW_ISO, NOW_ISO);
+  // 预算刚好只够 1 次 60 neurons
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("ai_daily_neuron_budget", "60", NOW_ISO);
+
+  const freshRecommend = await loadFreshRecommend("audit-r4-budget-gate");
+  const bucket = makeE2eR2();
+  let limitCalls = 0;
+  let aiRuns = 0;
+  const env = {
+    DB: d1,
+    BUCKET: bucket,
+    AI: { async run() { aiRuns++; return { response: "ai text" }; } }
+  };
+  const opts = { consumeRateLimit: () => { limitCalls++; return true; } };
+
+  const results = await runWithDb(d1, () =>
+    Promise.all([
+      freshRecommend.assessContentWithWorkersAI(env, pk, opts),
+      freshRecommend.assessContentWithWorkersAI(env, pk, opts)
+    ])
+  );
+
+  assert.equal(limitCalls, 1, "只剩 1 次额度时，两个并发请求合计只能扣 1 次限流");
+  assert.equal(aiRuns, 1, "只有拿到额度的那一个能真正调用模型");
+  const okCount = results.filter(r => r.ok && r.ai && String(r.ai.model).startsWith("@cf/")).length;
+  assert.equal(okCount, 1, "恰好一个请求拿到真实模型结论");
+});
+
+test("[AUDIT-R4-7][P1] Fallback 在 getBodySnippet() 期间进入冷却时不扣限流，且全程只读 1 次配置", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const pk = "answer:audit-r4-fallback-cooldown";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, question_title, source_url, author_name, content_html, content_md, excerpt, content_hash, voteup_count, comment_count, favorite_count, is_deleted, is_collapsed, is_labeled, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'audit-r4-fallback-cooldown', 'T', 'Q', 'https://zhihu.com/c1', 'A', '<p>x</p>', 'x', 'x', 'h-c1', 10, 1, 1, 0, 0, 0, ?, ?)
+  `).run(pk, NOW_ISO, NOW_ISO);
+
+  const freshRecommend = await loadFreshRecommend("audit-r4-fallback-cooldown");
+  const store = new Map();
+  let syncConfigReads = 0;
+  const bucket = {
+    async get(key) {
+      if (String(key) === "meta/sync_config.json") syncConfigReads++;
+      if (String(key).startsWith("html/")) {
+        // 读正文期间另一条链路把反代打进冷却：模拟网络失败触发的进程内冷却
+        const originalFetch = globalThis.fetch;
+        globalThis.fetch = async () => { throw new Error("proxy down"); };
+        try {
+          await freshRecommend.runFallbackOpenAiChat(
+            { DB: d1, BUCKET: { async get() { return null; }, async put() {}, async delete() {} } },
+            [{ role: "user", content: "warm" }],
+            1,
+            { allowLocalLoopback: true }
+          );
+        } finally {
+          globalThis.fetch = originalFetch;
+        }
+      }
+      if (!store.has(key)) return null;
+      const val = store.get(key);
+      return { text: async () => val, httpEtag: `"${key}"` };
+    },
+    async put(key, val) { store.set(key, String(val)); return { httpEtag: `"${key}"` }; },
+    async delete(key) { store.delete(key); }
+  };
+
+  let limitCalls = 0;
+  let fetchCalls = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { fetchCalls++; throw new Error("should not fetch"); };
+  try {
+    const res = await runWithDb(d1, () =>
+      freshRecommend.assessContentWithWorkersAI(
+        { DB: d1, BUCKET: bucket },
+        pk,
+        { allowLocalLoopback: true, consumeRateLimit: () => { limitCalls++; return true; } }
+      )
+    );
+    assert.equal(res.ok, true, "冷却期必须降级为规则兜底而不是报错");
+    assert.equal(res.ai.model, "rule-fallback");
+    assert.equal(res.ai.fallbackError, "fallback-cooldown", "必须透出 fallback-cooldown");
+    assert.equal(limitCalls, 0, "读正文期间已进入冷却时不得扣限流");
+    assert.equal(fetchCalls, 0, "冷却期不得发起远端 fetch");
+    assert.equal(syncConfigReads, 1, `配置只能读 1 次（实际 ${syncConfigReads}）`);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
 

@@ -1807,7 +1807,7 @@ export async function getActiveWriteToken(c: any): Promise<string> {
  * - 依次接受 API_SECRET / 写入口令（D1 在线设置 > COOKIE_WRITE_TOKEN > API_SECRET）；
  * - 连 API_SECRET 都没配的空环境或 D1 不可用且无 env 兜底时直接拒绝，绝不默认放行。
  */
-export async function authorizeWrite(c: any): Promise<{ ok: boolean }> {
+export async function authorizeWrite(c: any): Promise<{ ok: boolean; storageError?: boolean }> {
   const apiSecret = c.env.API_SECRET;
   const auth = c.req.header("authorization") || "";
 
@@ -1822,7 +1822,9 @@ export async function authorizeWrite(c: any): Promise<{ ok: boolean }> {
   try {
     writeToken = await getActiveWriteToken(c);
   } catch {
-    return { ok: false };
+    // 首次授权读取就失败了：调用方必须能区分「存储故障（503）」与「口令不对（401）」。
+    // 不能再靠第二次读取去推断，否则第二次恰好成功就会把存储故障误报成 401。
+    return { ok: false, storageError: true };
   }
   if (!writeToken) return { ok: false };
 

@@ -68,9 +68,11 @@ export const IngestCommentSchema = z.object({
   time: z.string().optional().default(""),
   location: z.string().optional().default(""),
   likes: z.number().int().nonnegative().optional().default(0),
-  isAuthor: z.boolean().optional().default(false),
-  isTop: z.boolean().optional().default(false),
-  isFeatured: z.boolean().optional().default(false)
+  // 不给默认值：弱数据源常省略这三个徽标，默认 false 会在更新路径把库里已有的
+  // 答主/置顶/精选标记冲成 0。省略 = 保留库内现值，显式 false 才清除。
+  isAuthor: z.boolean().optional(),
+  isTop: z.boolean().optional(),
+  isFeatured: z.boolean().optional()
 });
 
 export const IngestCommentsSchema = z.object({

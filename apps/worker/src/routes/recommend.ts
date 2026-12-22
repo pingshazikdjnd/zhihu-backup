@@ -6,7 +6,7 @@ import {
   getSimilarContents
 } from "../services/recommend.js";
 import type { FollowingEvalItem, FollowingSensitivity } from "../services/recommend.js";
-import { authorizeWrite, getActiveWriteToken, isLocalDevRequest, isOriginAllowed } from "./auth.js";
+import { authorizeWrite, isLocalDevRequest, isOriginAllowed } from "./auth.js";
 import type { Bindings } from "../types.js";
 
 export const recommendRoutes = new Hono<{ Bindings: Bindings }>();
@@ -43,10 +43,11 @@ recommendRoutes.post("/ai-assess", async c => {
     return c.json({ error: "Forbidden origin" }, 403);
   }
   // 2) 统一复用 authorizeWrite（fail-closed：D1 异常返回 503，不回退 COOKIE_WRITE_TOKEN，空口令不按 Origin 放行）
-  if (!(await authorizeWrite(c)).ok) {
-    try {
-      await getActiveWriteToken(c);
-    } catch {
+  //    首次授权读取失败的原因由 authorizeWrite 自己带出来（storageError），
+  //    不再用第二次读取去推断——第二次恰好成功会把存储故障误报成 401。
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    if (authRes.storageError) {
       return c.json({ error: "Auth storage unavailable" }, 503);
     }
     return c.json({ error: "Unauthorized", needToken: true }, 401);

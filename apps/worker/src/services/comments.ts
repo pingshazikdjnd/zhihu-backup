@@ -139,6 +139,10 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
     }
 
     if (exists.comment_hash !== hash || exists.is_deleted === 1) {
+      // 入参省略徽标字段时保留库内已有值：不能把「没传」当成 false 冲掉已有的答主/置顶/精选标记
+      const updateIsAuthor = c.isAuthor !== undefined ? (c.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
+      const updateIsTop = c.isTop !== undefined ? (c.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
+      const updateIsFeatured = c.isFeatured !== undefined ? (c.isFeatured ? 1 : 0) : Number(exists.is_featured ?? 0);
       stmts.push(db.prepare(`
         UPDATE comments
         SET parent_comment_id = ?,
@@ -162,9 +166,9 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
         c.time,
         c.location,
         c.likes,
-        c.isAuthor ? 1 : 0,
-        c.isTop ? 1 : 0,
-        c.isFeatured ? 1 : 0,
+        updateIsAuthor,
+        updateIsTop,
+        updateIsFeatured,
         hash,
         now,
         c.id
@@ -188,9 +192,10 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
     // 旧行 time_text/location 可能是 NULL，本次抓取缺失时是空串：二者视为相同，
     // 否则每次同步都会因 NULL !== "" 再发一条刷新 UPDATE。
     const nextAuthor = c.author || "";
-    const nextIsAuthor = c.isAuthor ? 1 : 0;
-    const nextIsTop = c.isTop ? 1 : 0;
-    const nextIsFeatured = c.isFeatured ? 1 : 0;
+    // 入参省略徽标字段时保留库内已有值；显式传 false 仍允许清除为 0
+    const nextIsAuthor = c.isAuthor !== undefined ? (c.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
+    const nextIsTop = c.isTop !== undefined ? (c.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
+    const nextIsFeatured = c.isFeatured !== undefined ? (c.isFeatured ? 1 : 0) : Number(exists.is_featured ?? 0);
     const needsRefresh =
       isAvatarUrlChanged(exists.author_avatar, c.authorAvatar) ||
       (exists.time_text || "") !== (c.time || "") ||
@@ -1497,8 +1502,9 @@ async function replaceCommentsByRootInner(
  */
 export const MAX_ROOT_COMMENT_OFFSET = 100_000;
 export const MAX_MULTI_SOURCE_MERGE_ROWS = 1_000;
-// 多源归并单轮 keyset 批大小（offset+limit 超过 MAX_MULTI_SOURCE_MERGE_ROWS 后按批推进）
-const MULTI_SOURCE_BATCH_ROWS = 500;
+// 多源归并单轮 keyset 批大小（offset+limit 超过 MAX_MULTI_SOURCE_MERGE_ROWS 后按批推进）。
+// 1000 行/批：双源有界扫描覆盖约 40,000 条交错根，浅页首轮仍只拉 offset+limit+1 不增加开销。
+const MULTI_SOURCE_BATCH_ROWS = 1000;
 // Workers 免费版单请求 50 子请求上限：归并最多用 40 个，留出 hydrateMainRootPreviews 等余量
 const MULTI_SOURCE_MAX_SUBREQUESTS = 40;
 
@@ -1636,7 +1642,7 @@ export async function listRootCommentsPage(
   contentPk: string,
   opts: { limit?: number; offset?: number; liveOnly?: boolean } = {},
   bucket?: any
-): Promise<{ data: RootCommentRow[]; hasMore: boolean }> {
+): Promise<{ data: RootCommentRow[]; hasMore: boolean; degraded?: boolean }> {
   // 上限 50：D1 单条 SQL 最多 100 个绑定参数，历史预览兜底查询要为每个根绑定
   // 一个 id（50 个根 = 50 参数，加外层查询参数仍在 100 以内），留足安全余量；
   // 前端每页只取 20，完全兼容。
@@ -1765,20 +1771,51 @@ export async function listRootCommentsPage(
       if (watermark === null || compareRootSortKeys(s.cursor, watermark) > 0) watermark = s.cursor;
     }
 
-    const merged = new Map<string, RootMergeEntry>();
+    // 第一步：按 id 在「各源当前已加载的全部行」里择优，不做任何水位过滤。
+    // 水位只保证排序键覆盖，不保证同 id 的更优副本已经加载——若先按水位过滤，
+    // 排序键更低但更新鲜的副本会被直接丢掉，旧副本被永久当成权威副本输出。
+    const bestById = new Map<string, RootMergeEntry>();
+    const copyCountById = new Map<string, number>();
     for (const s of sources) {
       for (const row of s.buffer) {
         if (!row?.id) continue;
-        if (watermark !== null && compareRootSortKeys(rootSortKeyOf(row), watermark) < 0) continue;
         const candidate: RootMergeEntry = {
           row,
           isMain: s.isMain,
           isActiveSource: s.isActiveSource,
           sourceIndex: s.index
         };
-        const prev = merged.get(row.id);
-        if (!prev || pickPreferredRootRow(prev, candidate)) merged.set(row.id, candidate);
+        copyCountById.set(row.id, (copyCountById.get(row.id) ?? 0) + 1);
+        const prev = bestById.get(row.id);
+        if (!prev || pickPreferredRootRow(prev, candidate)) bestById.set(row.id, candidate);
       }
+    }
+
+    // 第二步：最优副本排序键 < 水位，说明它可能还有更优副本停在尚未加载的窗口里。
+    // 这时既不能输出旧副本，也不能把该 id 计入 emittedIds（否则后续窗口里加载到的
+    // 更优副本会被当成重复丢弃）；把各源 buffer 里已被击败的旧副本清掉，
+    // 让该 id 在水位推进到位后凭最优副本自然输出。
+    const deferredIds = new Set<string>();
+    if (watermark !== null) {
+      for (const [id, entry] of bestById) {
+        if (compareRootSortKeys(rootSortKeyOf(entry.row), watermark) >= 0) continue;
+        if ((copyCountById.get(id) ?? 0) <= 1) continue;
+        deferredIds.add(id);
+      }
+      if (deferredIds.size > 0) {
+        for (const s of sources) {
+          if (s.buffer.length === 0) continue;
+          s.buffer = s.buffer.filter(r => !deferredIds.has(r.id));
+        }
+        for (const id of deferredIds) bestById.delete(id);
+      }
+    }
+
+    // 第三步：只有最优副本本身已过水位的条目才参与全局排序与分页
+    const merged = new Map<string, RootMergeEntry>();
+    for (const [id, entry] of bestById) {
+      if (watermark !== null && compareRootSortKeys(rootSortKeyOf(entry.row), watermark) < 0) continue;
+      merged.set(id, entry);
     }
 
     const sorted = Array.from(merged.values()).sort((a, b) => compareRootComments(a.row, b.row));
@@ -1811,16 +1848,21 @@ export async function listRootCommentsPage(
     if (sources.every(s => s.exhausted)) break;
   }
 
-  // 只要还在支持的 offset 范围内，剩余唯一行 / 扫描护栏未耗尽 / 任意外库故障
-  // 都必须让调用方继续翻页重试，不能把临时故障报成「已经到底」。
-  const hasMore =
-    offset + limit < MAX_ROOT_COMMENT_OFFSET && (leftoverExists || scanGuardHit || anyRemoteFailed);
+  // 只要还在支持的 offset 范围内，剩余唯一行 / 任意外库故障都必须让调用方继续翻页重试，
+  // 不能把临时故障报成「已经到底」。
+  // 但扫描护栏触发且当前页为空时不能再报 hasMore=true：调用方按 offset + data.length
+  // 推进，data.length === 0 会让 offset 原地踏步、反复空点同一页。
+  const withinRange = offset + limit < MAX_ROOT_COMMENT_OFFSET;
+  const scanGuardCanContinue = scanGuardHit && pageEntries.length > 0;
+  const hasMore = withinRange && (leftoverExists || scanGuardCanContinue || anyRemoteFailed);
 
   const mainRowsInPage = pageEntries.filter(e => e.isMain).map(e => e.row);
   const hydratedMain = await hydrateMainRootPreviews(database, mainRowsInPage);
   const hydratedById = new Map(hydratedMain.map(r => [r.id, r]));
   const data = pageEntries.map(e => (e.isMain ? (hydratedById.get(e.row.id) ?? e.row) : e.row));
-  return { data, hasMore };
+  // 外库故障时仍返回主库可用行（高可用优先：单外库宕机不能拖垮主库历史评论可读性），
+  // 但用 degraded 显式暴露降级状态，供调用方提示重试。
+  return anyRemoteFailed ? { data, hasMore, degraded: true } : { data, hasMore };
 }
 
 type RootMergeEntry = {
