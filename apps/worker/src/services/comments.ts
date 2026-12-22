@@ -1537,6 +1537,64 @@ const ROOT_KEYSET_PREDICATE_SQL = ` AND (
       OR (COALESCE(c.is_top, 0) = ? AND COALESCE(c.likes, 0) = ? AND c.id < ?)
     )`;
 
+// ---------------------------------------------------------------------------
+// 多源续扫游标：{ v: 1, after: RootSortKey, skip: number } 的 Base64URL JSON。
+// 纯后端闭环、不依赖外部库；畸形输入一律安全返回 null，绝不抛错。
+// ---------------------------------------------------------------------------
+const ROOT_CURSOR_MAX_LENGTH = 512;
+const ROOT_CURSOR_MAX_ID_LENGTH = 128;
+
+export type RootCommentCursor = { v: 1; after: RootSortKey; skip: number };
+
+export function encodeRootCommentCursor(payload: RootCommentCursor): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/**
+ * 严格校验：长度上限、Base64URL 字符集、v === 1、isTop 有限整数、likes 有限非负整数、
+ * id 非空且不超过 128 字符、skip 为 [0, MAX_ROOT_COMMENT_OFFSET] 内的非负整数。
+ * 任何不符都返回 null（调用方回退到普通 offset 分页）。
+ */
+export function decodeRootCommentCursor(raw?: string): RootCommentCursor | null {
+  try {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > ROOT_CURSOR_MAX_LENGTH) return null;
+    if (!/^[A-Za-z0-9_-]+$/.test(trimmed)) return null;
+    const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+    const padding = (4 - (normalized.length % 4)) % 4;
+    const binary = atob(normalized + "=".repeat(padding));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    if (!parsed || typeof parsed !== "object") return null;
+    if (parsed.v !== 1) return null;
+    const after = parsed.after;
+    if (!after || typeof after !== "object") return null;
+    const isTop = Number(after.isTop);
+    const likes = Number(after.likes);
+    const id = after.id;
+    const skip = Number(parsed.skip);
+    if (!Number.isFinite(isTop) || !Number.isInteger(isTop)) return null;
+    if (!Number.isFinite(likes) || !Number.isInteger(likes) || likes < 0) return null;
+    if (typeof id !== "string" || id.length === 0 || id.length > ROOT_CURSOR_MAX_ID_LENGTH) return null;
+    if (
+      !Number.isFinite(skip) ||
+      !Number.isInteger(skip) ||
+      skip < 0 ||
+      skip > MAX_ROOT_COMMENT_OFFSET
+    ) {
+      return null;
+    }
+    return { v: 1, after: { isTop, likes, id }, skip };
+  } catch {
+    return null;
+  }
+}
+
 /** 与 SQL `ORDER BY c.is_top DESC, c.likes DESC, c.id DESC` 严格一致的根评论比较器 */
 export function compareRootComments(a: RootCommentRow, b: RootCommentRow): number {
   const topDiff = Number(b.is_top ?? 0) - Number(a.is_top ?? 0);
@@ -1640,18 +1698,21 @@ async function hydrateMainRootPreviews(
 export async function listRootCommentsPage(
   database: D1Database,
   contentPk: string,
-  opts: { limit?: number; offset?: number; liveOnly?: boolean } = {},
+  opts: { limit?: number; offset?: number; liveOnly?: boolean; cursor?: string } = {},
   bucket?: any
-): Promise<{ data: RootCommentRow[]; hasMore: boolean; degraded?: boolean }> {
+): Promise<{ data: RootCommentRow[]; hasMore: boolean; degraded?: boolean; nextCursor?: string }> {
   // 上限 50：D1 单条 SQL 最多 100 个绑定参数，历史预览兜底查询要为每个根绑定
   // 一个 id（50 个根 = 50 参数，加外层查询参数仍在 100 以内），留足安全余量；
   // 前端每页只取 20，完全兼容。
   const limit = clampInt(opts.limit, 20, 1, 50);
+  // 续扫游标（可选）：解析成功时忽略 offset，从 after 排序键之后继续。
+  // 畸形游标一律回退到普通 offset 分页，绝不抛错。
+  const parsedCursor = decodeRootCommentCursor(opts.cursor);
   const rawOffset = Number(opts.offset ?? 0);
-  if (Number.isFinite(rawOffset) && Math.trunc(rawOffset) > MAX_ROOT_COMMENT_OFFSET) {
+  if (!parsedCursor && Number.isFinite(rawOffset) && Math.trunc(rawOffset) > MAX_ROOT_COMMENT_OFFSET) {
     return { data: [], hasMore: false };
   }
-  const offset = clampInt(opts.offset, 0, 0, MAX_ROOT_COMMENT_OFFSET);
+  const offset = parsedCursor ? parsedCursor.skip : clampInt(opts.offset, 0, 0, MAX_ROOT_COMMENT_OFFSET);
   const liveOnly = Boolean(opts.liveOnly);
 
   const offloadTargets = bucket ? await listReadableCommentOffloadTargets(bucket).catch(() => []) : [];
@@ -1708,6 +1769,13 @@ export async function listRootCommentsPage(
   let anyRemoteFailed = false;
   let leftoverExists = false;
   let scanGuardHit = false;
+  // 本轮推进到的最新有效安全水位：扫描护栏中途截断时据此产出可续扫游标
+  let lastWatermark: RootSortKey | null = null;
+
+  if (parsedCursor) {
+    // 续扫：所有源从 after 排序键之后继续，skipRemaining 用游标里的 skip。
+    for (const s of sources) s.cursor = parsedCursor.after;
+  }
 
   // offset+limit 未超多源前缀上限时首轮直接拉 offset+limit+1（与旧实现同为 1 轮并行查询）；
   // 更深的翻页按 MULTI_SOURCE_BATCH_ROWS 分批 keyset 推进。
@@ -1726,9 +1794,12 @@ export async function listRootCommentsPage(
     // 单源直跳：只剩唯一未枯竭源、其余源均已枯竭且 buffer 已清空，且已消费的行
     // 全部来自该源本身（其他源一行都没输出过）时，该源被跳过的区间里不可能出现
     // 跨源重复 id，此时 cursor + OFFSET 才是精确的，可以直接跳过而不必逐批推进。
+    // 带游标续扫时必须禁用：本次调用尚未消费任何行，但此前调用可能已经从其他源输出过
+    // 同 id 的副本，被跳过的区间里就可能混有跨源重复 id，OFFSET 直跳不再精确。
     let jumpOffset = 0;
     const only = pending.length === 1 ? pending[0] : null;
     if (
+      !parsedCursor &&
       only &&
       skipRemaining > only.buffer.length &&
       sources.every(s => s === only || (s.exhausted && s.buffer.length === 0)) &&
@@ -1770,6 +1841,7 @@ export async function listRootCommentsPage(
       if (s.exhausted || s.cursor === null) continue;
       if (watermark === null || compareRootSortKeys(s.cursor, watermark) > 0) watermark = s.cursor;
     }
+    if (watermark !== null) lastWatermark = watermark;
 
     // 第一步：按 id 在「各源当前已加载的全部行」里择优，不做任何水位过滤。
     // 水位只保证排序键覆盖，不保证同 id 的更优副本已经加载——若先按水位过滤，
@@ -1850,10 +1922,27 @@ export async function listRootCommentsPage(
 
   // 只要还在支持的 offset 范围内，剩余唯一行 / 任意外库故障都必须让调用方继续翻页重试，
   // 不能把临时故障报成「已经到底」。
-  // 但扫描护栏触发且当前页为空时不能再报 hasMore=true：调用方按 offset + data.length
-  // 推进，data.length === 0 会让 offset 原地踏步、反复空点同一页。
-  const withinRange = offset + limit < MAX_ROOT_COMMENT_OFFSET;
-  const scanGuardCanContinue = scanGuardHit && pageEntries.length > 0;
+  // 带有效游标续扫时不再受 offset+limit 上限提前阻断（深度由游标里的 skip 上限保护）；
+  // 无游标时保持原有 MAX_ROOT_COMMENT_OFFSET 上限不变。
+  const withinRange = parsedCursor ? true : offset + limit < MAX_ROOT_COMMENT_OFFSET;
+
+  // 续扫游标：让扫描护栏中途截断的调用方能真正推进到深页，而不是停在原地空点。
+  // - 本页有内容且后面还有行：从本页最后一条继续。
+  // - 本页为空但护栏截断时：从本轮推进到的最新安全水位继续，并带上剩余待跳过的条数。
+  let nextCursor: string | undefined;
+  if (pageEntries.length > 0 && (leftoverExists || scanGuardHit || anyRemoteFailed)) {
+    nextCursor = encodeRootCommentCursor({
+      v: 1,
+      after: rootSortKeyOf(pageEntries[pageEntries.length - 1].row),
+      skip: 0
+    });
+  } else if (pageEntries.length === 0 && scanGuardHit && lastWatermark !== null) {
+    nextCursor = encodeRootCommentCursor({ v: 1, after: lastWatermark, skip: skipRemaining });
+  }
+
+  // 护栏截断且已推进水位、产出了可续扫游标时仍报 hasMore=true；
+  // 只有「没推进任何进度且页为空」才不报，避免调用方按 offset + data.length 原地踏步。
+  const scanGuardCanContinue = scanGuardHit && (pageEntries.length > 0 || Boolean(nextCursor));
   const hasMore = withinRange && (leftoverExists || scanGuardCanContinue || anyRemoteFailed);
 
   const mainRowsInPage = pageEntries.filter(e => e.isMain).map(e => e.row);
@@ -1862,7 +1951,13 @@ export async function listRootCommentsPage(
   const data = pageEntries.map(e => (e.isMain ? (hydratedById.get(e.row.id) ?? e.row) : e.row));
   // 外库故障时仍返回主库可用行（高可用优先：单外库宕机不能拖垮主库历史评论可读性），
   // 但用 degraded 显式暴露降级状态，供调用方提示重试。
-  return anyRemoteFailed ? { data, hasMore, degraded: true } : { data, hasMore };
+  const result: { data: RootCommentRow[]; hasMore: boolean; degraded?: boolean; nextCursor?: string } = {
+    data,
+    hasMore
+  };
+  if (anyRemoteFailed) result.degraded = true;
+  if (nextCursor) result.nextCursor = nextCursor;
+  return result;
 }
 
 type RootMergeEntry = {

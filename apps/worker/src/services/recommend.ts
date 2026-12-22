@@ -113,25 +113,36 @@ async function ensureAiBudgetState(env: Bindings): Promise<AiBudgetState> {
 }
 
 async function flushAiBudget(env: Bindings, state: AiBudgetState, force = false): Promise<void> {
-  if (!env.BUCKET || state.pendingCalls === 0) return;
+  if (!env.BUCKET) return;
+
+  // 同 isolate 单飞：已有 flush 在途时直接返回，绝不 await 别的请求的 Promise
+  // （Cloudflare Workers 不允许跨请求共享 I/O Promise）。
+  // 这一段必须排在 pendingCalls === 0 之前：在途 flush 可能已经把 pending 全部认领走
+  // （pendingCalls 暂时为 0），此时到来的 force 请求若先被 pendingCalls 判断挡掉就彻底丢了——
+  // 在途 CAS 全部失败退回 pending 后，其他 isolate 会一直读到过期的 R2 用量。
+  if (state.flushing) {
+    if (force && (state.pendingCalls > 0 || state.inFlightCalls > 0)) {
+      state.forceFlushPending = true;
+    }
+    return;
+  }
+  if (state.pendingCalls === 0) {
+    state.forceFlushPending = false;
+    return;
+  }
+  const effectiveForce = force || state.forceFlushPending;
   const now = Date.now();
   if (
-    !force &&
+    !effectiveForce &&
     state.pendingCalls < AI_BUDGET_FLUSH_EVERY_CALLS &&
     now - state.lastFlushAt < AI_BUDGET_FLUSH_INTERVAL_MS
   ) {
     return;
   }
 
-  // 同 isolate 单飞：已有 flush 在途时直接返回，绝不 await 别的请求的 Promise
-  // （Cloudflare Workers 不允许跨请求共享 I/O Promise）。被跳过的 pending 仍留在
-  // state 里，本 isolate 的 used 已包含它，只是对其他 isolate 的可见性延后。
-  if (state.flushing) {
-    if (force) state.forceFlushPending = true;
-    return;
-  }
   state.flushing = true;
   const objectKey = `${AI_BUDGET_OBJECT_PREFIX}${state.day}.json`;
+  let committedAny = false;
 
   try {
     // 单次进入最多 6 个 attempt（每批 CAS 冲突最多重试 3 次）。
@@ -218,6 +229,7 @@ async function flushAiBudget(env: Bindings, state: AiBudgetState, force = false)
       // 所以这里不需要再加 inFlightNeurons（否则已落盘的在途增量会被重复计入 used）。
       state.used = Math.max(state.used, nextTotal + state.pendingNeurons);
       state.lastFlushAt = Date.now();
+      committedAny = true;
 
       // 落盘期间新积累的 pending 顺手再刷一次：force 被跳过时必须补，
       // 否则「预算耗尽强制落盘」会被同 isolate 的在途 flush 吞掉。
@@ -228,10 +240,20 @@ async function flushAiBudget(env: Bindings, state: AiBudgetState, force = false)
       }
       return;
     }
-    // 所有 attempt 都失败：保留 state.pendingCalls / state.pendingNeurons，绝不零基数覆写
+    // 所有 attempt 都失败：保留 state.pendingCalls / state.pendingNeurons，绝不零基数覆写。
+    // 若本轮是被 force（或此前在途期间攒下的 force）驱动的，退回的 pending 必须立刻补刷，
+    // 因此在 finally 里保留 forceFlushPending = true，让下一次进入立即执行。
   } finally {
     state.flushing = false;
-    state.forceFlushPending = false;
+    if (committedAny && state.pendingCalls === 0) {
+      state.forceFlushPending = false;
+    } else if (state.pendingCalls > 0 && (effectiveForce || state.forceFlushPending)) {
+      // 仍有待刷的强推（含 CAS 全部失败退回的 pending）：保留 force，
+      // 让下一次进入 flushAiBudget 立即补刷，而不是等下一次普通调用凑够阈值。
+      state.forceFlushPending = true;
+    } else {
+      state.forceFlushPending = false;
+    }
   }
 }
 

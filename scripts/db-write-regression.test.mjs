@@ -15251,6 +15251,253 @@ test("[AUDIT-R4-7][P1] Fallback 在 getBodySnippet() 期间进入冷却时不扣
   }
 });
 
+// ---------- 第三轮 review（cubic-dev-ai x4）修复点回归 ----------
+
+/** 首次 prepare().first() 抛错、之后全部恢复正常的 D1 替身：用来验证「首次读失败不得被二次读覆盖」 */
+function makeFlakyD1() {
+  let calls = 0;
+  return {
+    get calls() { return calls; },
+    prepare() {
+      const stmt = {
+        bind: () => stmt,
+        first: async () => {
+          calls++;
+          if (calls === 1) throw new Error("D1 transient failure");
+          return null;
+        },
+        get: async () => {
+          calls++;
+          if (calls === 1) throw new Error("D1 transient failure");
+          return null;
+        },
+        all: async () => ({ results: [] }),
+        run: async () => ({ success: true })
+      };
+      return stmt;
+    },
+    batch: async () => []
+  };
+}
+
+test("[AUDIT-R5-1][P1] auth 写路由（denyWrite）与 following 写路由：首次 D1 读报错、二次读恢复时仍返回 503", async () => {
+  const auth = workerModules.auth;
+  const followingRoute = await loadTs(
+    path.join(workerSrc, "routes", "following.ts"),
+    new Map([["hono", honoMockUrl]])
+  );
+
+  const origin = "https://zhihu-backup.pages.dev";
+  const headers = { origin, authorization: "Bearer whatever" };
+
+  // 1) auth 写路由：authorizeWrite 首次读取抛错 → storageError → denyWrite 必须直接 503，
+  //    不能再靠 denyWrite 里的第二次读取把存储故障误报成 401。
+  for (const [method, routePath, body] of [
+    ["POST", "/zhihu-cookie", { cookie: "z_c0=abc" }],
+    ["POST", "/verify-token", { token: "x" }],
+    ["POST", "/zhihu-cookie/clear", {}]
+  ]) {
+    const flaky = makeFlakyD1();
+    const res = await runWithDb(flaky, () =>
+      auth.authRoutes.__call(method, routePath, { url: `https://zhihu-backup.pages.dev/api/auth${routePath}`, headers, body }, { ALLOWED_ORIGIN: origin })
+    );
+    assert.equal(res.status, 503, `${routePath} 首次鉴权读取失败必须 503（实际 ${res.status}）`);
+    assert.equal(res.body.error, "Auth storage unavailable", `${routePath} 必须返回 Auth storage unavailable`);
+  }
+
+  // 2) following 写路由：同样必须 503 而不是 401
+  const flakyFollowing = makeFlakyD1();
+  const followingRes = await runWithDb(flakyFollowing, () =>
+    followingRoute.followingRoutes.__call("POST", "/users/:token/mode", {
+      url: "https://zhihu-backup.pages.dev/api/following/users/someone/mode",
+      headers,
+      params: { token: "someone" },
+      body: { syncMode: "full" }
+    }, { ALLOWED_ORIGIN: origin })
+  );
+  assert.equal(followingRes.status, 503, `following 写路由首次鉴权读取失败必须 503（实际 ${followingRes.status}）`);
+  assert.equal(followingRes.body.error, "Auth storage unavailable");
+});
+
+test("[AUDIT-R5-2][P0] 扫描护栏空页返回 hasMore:true + nextCursor，携带游标可续扫到深页且无漏无重；畸形游标不抛 500", async () => {
+  const pk = "answer:audit-r5-cursor";
+  const remote = new Database(":memory:");
+  ensureRemoteRootTable(remote);
+
+  const h = makeMultiSourcePagingHarness(pk, [
+    { id: "cursor-ext", endpointUrl: "https://cursor-ext.example.com", sqlite: remote }
+  ]);
+
+  // 主库 26000 条（点赞递减），外库 1 条排在最末：双源 maxRounds=20 × 1000 行/轮 ≈ 20000 行扫描上限
+  const mainRows = [];
+  for (let i = 1; i <= 26000; i++) {
+    mainRows.push({ id: `m-${String(i).padStart(5, "0")}`, likes: 200000 - i });
+  }
+  insertRootRows(h.sqlite, pk, mainRows);
+  insertRootRows(remote, pk, [{ id: "ext-last", likes: 1 }]);
+
+  try {
+    // offset=25000 远超单次有界扫描能力：必然护栏截断且当前页为空
+    const first = await runWithDb(h.d1, () =>
+      commentsModule.listRootCommentsPage(h.d1, pk, { limit: 20, offset: 25000 }, h.bucket)
+    );
+    assert.equal(first.data.length, 0, "护栏截断时当前页为空");
+    assert.equal(first.hasMore, true, "空页 + 已推进水位必须仍报 hasMore:true（否则深页永久不可达）");
+    assert.ok(first.nextCursor, "护栏截断且已推进水位时必须产出可续扫 nextCursor");
+
+    // 携带游标续扫：必须真正推进并完整拿到目标深页
+    const second = await runWithDb(h.d1, () =>
+      commentsModule.listRootCommentsPage(h.d1, pk, { limit: 20, offset: 25000, cursor: first.nextCursor }, h.bucket)
+    );
+    assert.deepEqual(
+      second.data.map(r => r.id),
+      Array.from({ length: 20 }, (_, i) => `m-${String(25001 + i).padStart(5, "0")}`),
+      "续扫必须精确拿到全局第 25001..25020 条，无漏无重"
+    );
+    assert.equal(new Set(second.data.map(r => r.id)).size, 20, "续扫页内不得重复");
+
+    // 路由层：/api/contents/:pk/root-comments?cursor=... 同样可续扫
+    const routeRes = await runWithDb(h.d1, () =>
+      contentsRouteModule.contentRoutes.__call("GET", "/:pk/root-comments", {
+        params: { pk },
+        url: `http://127.0.0.1/api/contents/${encodeURIComponent(pk)}/root-comments?limit=20&offset=25000&cursor=${encodeURIComponent(first.nextCursor)}`
+      }, { DB: h.d1, BUCKET: h.bucket })
+    );
+    assert.equal(routeRes.status, 200);
+    assert.deepEqual(
+      routeRes.body.data.map(r => r.id),
+      second.data.map(r => r.id),
+      "路由层携带 cursor 续扫结果必须与 service 一致"
+    );
+
+    // 畸形游标：安全回退到普通 offset 分页，绝不抛 500
+    for (const bad of ["!!!not-base64!!!", "x".repeat(2000), "", "eyJ2IjoyfQ", "eyJ2IjoxLCJhZnRlciI6e30sInNraXAiOjF9"]) {
+      const res = await runWithDb(h.d1, () =>
+        contentsRouteModule.contentRoutes.__call("GET", "/:pk/root-comments", {
+          params: { pk },
+          url: `http://127.0.0.1/api/contents/${encodeURIComponent(pk)}/root-comments?limit=20&offset=0&cursor=${encodeURIComponent(bad)}`
+        }, { DB: h.d1, BUCKET: h.bucket })
+      );
+      assert.equal(res.status, 200, `畸形游标 ${JSON.stringify(bad.slice(0, 20))} 不得抛 500`);
+      assert.ok(Array.isArray(res.body.data), "畸形游标必须安全回退为普通分页");
+    }
+  } finally {
+    h.restore();
+  }
+});
+
+test("[AUDIT-R5-3][P1] GET /api/contents/:pk/root-comments 外库故障时返回 degraded:true，外库正常时不带 degraded", async () => {
+  const pk = "answer:audit-r5-degraded";
+  const remote = new Database(":memory:");
+  ensureRemoteRootTable(remote);
+
+  const h = makeMultiSourcePagingHarness(pk, [
+    { id: "degraded-ext", endpointUrl: "https://degraded-ext.example.com", sqlite: remote }
+  ]);
+  insertRootRows(h.sqlite, pk, [{ id: "main-1", likes: 10 }]);
+  insertRootRows(remote, pk, [{ id: "ext-1", likes: 5 }]);
+
+  const callRoute = () =>
+    runWithDb(h.d1, () =>
+      contentsRouteModule.contentRoutes.__call("GET", "/:pk/root-comments", {
+        params: { pk },
+        url: `http://127.0.0.1/api/contents/${encodeURIComponent(pk)}/root-comments?limit=20&offset=0`
+      }, { DB: h.d1, BUCKET: h.bucket })
+    );
+
+  try {
+    // 1) 外库故障：必须透出 degraded + hasMore
+    h.failEndpoints.add("https://degraded-ext.example.com");
+    const degradedRes = await callRoute();
+    assert.equal(degradedRes.status, 200);
+    assert.equal(degradedRes.body.degraded, true, "外库故障时响应必须包含 degraded:true");
+    assert.equal(degradedRes.body.hasMore, true, "外库故障时必须 hasMore:true 让调用方重试");
+    assert.ok(degradedRes.body.data.some(r => r.id === "main-1"), "主库可用行必须照常返回");
+
+    // 2) 外库正常：不污染旧字段
+    h.failEndpoints.clear();
+    const healthyRes = await callRoute();
+    assert.equal(healthyRes.status, 200);
+    assert.equal(healthyRes.body.degraded, undefined, "外库正常时不得出现 degraded 字段");
+    assert.equal(healthyRes.body.nextCursor, undefined, "无续扫需求时不得出现 nextCursor 字段");
+  } finally {
+    h.restore();
+  }
+});
+
+test("[AUDIT-R5-4][P1] flushAiBudget 在途已认领 pendingCalls===0 时收到 force=true 且 CAS 全失败后，forceFlushPending 保留并由下一次普通预留立即补刷", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const freshRecommend = await loadFreshRecommend("audit-r5-force-preserved");
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("ai_daily_neuron_budget", "100", NOW_ISO);
+
+  const day = new Date().toISOString().slice(0, 10);
+  const budgetKey = `meta/ai-budget/${day}.json`;
+  let storedUsed = 0;
+  let etag = null;
+  let etagSeq = 0;
+  let failPuts = true;
+  let putAttempts = 0;
+  let releasePut;
+  const putGate = new Promise(resolve => { releasePut = resolve; });
+  let enterPut;
+  const putEntered = new Promise(resolve => { enterPut = resolve; });
+
+  const bucket = {
+    async get(key) {
+      if (key !== budgetKey || etag === null) return null;
+      return {
+        httpEtag: etag,
+        etag,
+        async text() { return JSON.stringify({ day, used: storedUsed, budget: 100 }); }
+      };
+    },
+    async put(key, value, opts) {
+      putAttempts++;
+      if (putAttempts === 1) {
+        enterPut();
+        await putGate;
+      }
+      if (failPuts) return null; // ETag 冲突：在途 CAS 全部失败
+      const onlyIf = opts?.onlyIf;
+      if (onlyIf?.etagMatches && onlyIf.etagMatches !== etag) return null;
+      if (onlyIf?.etagDoesNotMatch === "*" && etag !== null) return null;
+      storedUsed = JSON.parse(String(value)).used;
+      etag = `"e${++etagSeq}"`;
+      return { httpEtag: etag };
+    },
+    async delete() {}
+  };
+  const env = { DB: d1, BUCKET: bucket };
+
+  // 1) 一次成功预留（不触发落盘：未达 3 次阈值）
+  assert.equal(await runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 60)), true);
+  assert.equal(putAttempts, 0, "未达阈值前不得写 R2");
+
+  // 2) 第二次预留超预算 → 强制落盘，卡在 put 上（此时 pendingCalls 已被认领为 0）
+  const inFlight = runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 60));
+  await putEntered;
+
+  // 3) 在途期间再收到一次 force=true：pendingCalls===0 但 inFlightCalls>0，必须记住这次强推
+  assert.equal(await runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 60)), false);
+
+  // 4) 放行后 CAS 全部失败：退回 pending，且 forceFlushPending 必须保留
+  releasePut();
+  assert.equal(await inFlight, false, "超预算预留必须返回 false");
+  assert.equal(storedUsed, 0, "CAS 全部失败时不得写入任何用量");
+
+  // 5) 下一次普通预留（pendingCalls=2，未达 3 次阈值）必须立即强制补刷落盘
+  failPuts = false;
+  const attemptsBefore = putAttempts;
+  assert.equal(
+    await runWithDb(d1, () => freshRecommend.reserveAiBudget(env, 40)),
+    true,
+    "60 + 40 <= 100 预算内必须仍可预留"
+  );
+  assert.ok(putAttempts > attemptsBefore, "保留的 forceFlushPending 必须让本次普通预留立即落盘");
+  assert.equal(storedUsed, 100, `落盘值必须正好是 60 + 40 = 100（实际 ${storedUsed}）`);
+});
+
 test("[AUDIT-R3-3][P1-1] 旧子评论查询走 parent_comment_id IN (?) 且 listComments 强制 LIMIT 上限", async () => {
   const { d1, sqlite } = createMemoryDb();
   const bucket = makeE2eR2();

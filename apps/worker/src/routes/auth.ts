@@ -1837,8 +1837,18 @@ export const NO_WRITE_TOKEN_HINT =
 /**
  * 写鉴权失败的统一响应：纯本地空环境（D1 / COOKIE_WRITE_TOKEN / API_SECRET 都没配）时
  * 给出「先去设置页初始化操作密码」的可操作提示，而不是含糊的「密码错误」。
+ *
+ * 传入 authRes 时优先按首次授权读取的失败原因判定：storageError 直接 503，
+ * 不再靠第二次读取推断（首次失败、二次成功时旧实现会把存储故障误报成 401）。
  */
-async function denyWrite(c: any, fallback: string) {
+async function denyWrite(
+  c: any,
+  fallback: string,
+  authRes?: { ok: boolean; storageError?: boolean }
+) {
+  if (authRes?.storageError) {
+    return c.json({ error: "Auth storage unavailable" }, 503);
+  }
   try {
     const token = await getActiveWriteToken(c);
     return c.json({ error: token ? fallback : NO_WRITE_TOKEN_HINT, needToken: true }, 401);
@@ -1851,8 +1861,9 @@ async function denyWrite(c: any, fallback: string) {
  * 保存 cookie。
  */
 authRoutes.post("/zhihu-cookie", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "密码错误或未填写操作密码");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "密码错误或未填写操作密码", authRes);
   }
 
   const body = await c.req.json().catch(() => null) as { cookieString?: unknown } | null;
@@ -2103,8 +2114,9 @@ authRoutes.get("/zhihu-status", async c => {
  * 验证管理员操作密码是否有效（只读校验，不写入也不返回任何密钥）
  */
 authRoutes.post("/verify-token", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "操作密码错误，请重新核对");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "操作密码错误，请重新核对", authRes);
   }
   return c.json({ ok: true });
 });
@@ -2120,8 +2132,9 @@ authRoutes.get("/settings", async c => {
 });
 
 authRoutes.post("/settings", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
   }
   const body = await c.req.json().catch(() => null) as SyncConfigPatch | null;
   if (!body || typeof body !== "object") {
@@ -2184,8 +2197,9 @@ authRoutes.post("/settings", async c => {
  * 清除 D1 里存的 cookie（env 里的不受影响）。
  */
 authRoutes.post("/zhihu-cookie/clear", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "密码错误或未填写操作密码");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "密码错误或未填写操作密码", authRes);
   }
   await db.prepare(`DELETE FROM app_settings WHERE key = ?`).run(COOKIE_KEY);
   return c.json({ ok: true });
@@ -2203,8 +2217,9 @@ authRoutes.get("/external-targets", async c => {
  * 新增或编辑外部存储目标
  */
 authRoutes.post("/external-targets", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
   }
 
   const body = await c.req.json().catch(() => null) as Partial<ExternalStorageTarget> | null;
@@ -2354,8 +2369,9 @@ authRoutes.post("/external-targets", async c => {
  * 删除外部存储目标
  */
 authRoutes.post("/external-targets/delete", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
   }
 
   const body = await c.req.json().catch(() => null) as { id?: string } | null;
@@ -2390,8 +2406,9 @@ authRoutes.post("/external-targets/delete", async c => {
  * 真实连通性探测
  */
 authRoutes.post("/external-targets/test", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
   }
 
   const body = await c.req.json().catch(() => null) as {
