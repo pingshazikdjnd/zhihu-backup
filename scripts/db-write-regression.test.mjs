@@ -451,7 +451,12 @@ test("两层评论 replaceCommentsByRoot：子评论落 R2、带预览，完全�
     }]
   };
 
-  const first = await commentsModule.replaceCommentsByRoot(payload, { DB: d1, BUCKET: bucket });
+  // 必须提供 D1 上下文：外部目标配置读取要求 D1 与 R2 双源都成功才写缓存，
+  // 缺上下文时 D1 读取恒失败 → 不写缓存 → 每次调用都会多一次 R2 配置读，
+  // 这里的「重复同步 0 次 R2 读取」断言就会被配置读污染。
+  const first = await runWithDb(d1, () =>
+    commentsModule.replaceCommentsByRoot(payload, { DB: d1, BUCKET: bucket })
+  );
   assert.deepEqual(first, { added: 1, updated: 0, deleted: 0, r2Puts: 1, threadUpserts: 1 });
   assert.equal(d1.writes.filter(w => /comment_versions/i.test(w.sql)).length, 0);
 
@@ -464,7 +469,9 @@ test("两层评论 replaceCommentsByRoot：子评论落 R2、带预览，完全�
   r2Gets = 0;
   r2Puts = 0;
 
-  const second = await commentsModule.replaceCommentsByRoot(payload, { DB: d1, BUCKET: bucket });
+  const second = await runWithDb(d1, () =>
+    commentsModule.replaceCommentsByRoot(payload, { DB: d1, BUCKET: bucket })
+  );
   assert.deepEqual(second, { added: 0, updated: 0, deleted: 0, r2Puts: 0, threadUpserts: 0 });
   assert.equal(d1.writes.length, 0, "重复同步不得产生任何 D1 写入");
   assert.equal(r2Gets, 0, "重复同步不得产生任何 R2 读取");
@@ -16018,6 +16025,137 @@ test("[AUDIT-R7-3][P1] 游标跨源点查期间远端抛错：必须降级且不
     auth.invalidateExternalTargetsCache();
     auth.invalidateMainCommentCountCache();
     auth.resetRemoteSchemaCache();
+  }
+});
+
+// ---------- 第六轮 review（cubic-dev-ai x1）修复点回归 ----------
+
+test("[AUDIT-R8-1][P1] 单边读失败不毒化缓存：仅 D1 存有外部目标、R2 无该配置对象", async () => {
+  const auth = workerModules.auth;
+  const target = makeTursoTarget("r8-d1-only", "https://r8-d1-only.example.com");
+
+  let d1Throws = true;
+  const d1Row = { value: JSON.stringify([target]), updated_at: NOW_ISO };
+  const contextD1 = {
+    prepare() {
+      const stmt = {
+        bind: () => stmt,
+        get: async () => {
+          if (d1Throws) throw new Error("D1 unavailable");
+          return d1Row;
+        },
+        first: async () => {
+          if (d1Throws) throw new Error("D1 unavailable");
+          return d1Row;
+        },
+        all: async () => ({ results: [] }),
+        run: async () => ({ success: true })
+      };
+      return stmt;
+    },
+    batch: async () => []
+  };
+
+  // R2 里没有该配置对象：get 正常返回 null（不是读取失败）
+  const bucket = {
+    async head() { return null; },
+    async get() { return null; },
+    async put() { return { httpEtag: '"x"' }; },
+    async delete() {}
+  };
+
+  try {
+    auth.invalidateExternalTargetsCache();
+
+    // 1) D1 抛错 + R2 正常返回 null：本次请求仍走单边降级语义（不标记 failed）
+    const failedOnce = await runWithDb(contextD1, () =>
+      auth.listReadableCommentOffloadTargetsWithStatus(bucket)
+    );
+    assert.equal(failedOnce.failed, false, "单边失败时不应误报整体失败");
+    assert.equal(failedOnce.targets.length, 0, "本次请求确实读不到任何目标");
+
+    // 2) 恢复 D1 后【不调用 invalidateExternalTargetsCache()】立即再请求：
+    //    必须立刻读到 D1 里的外部目标，证明单边失败时的空快照没有毒化 60 秒缓存
+    d1Throws = false;
+    const recovered = await runWithDb(contextD1, () =>
+      auth.listReadableCommentOffloadTargetsWithStatus(bucket)
+    );
+    assert.equal(recovered.failed, false);
+    assert.deepEqual(
+      recovered.targets.map(t => t.id),
+      ["r8-d1-only"],
+      "恢复后必须立刻读到 D1 中的外部目标（缓存不得被单边失败的空快照毒化）"
+    );
+
+    // getExternalTargetsRaw 走同一条读取路径，同样必须立刻恢复
+    const raw = await runWithDb(contextD1, () => auth.getExternalTargetsRaw(bucket));
+    assert.deepEqual(raw.map(t => t.id), ["r8-d1-only"], "getExternalTargetsRaw 也必须立刻恢复");
+  } finally {
+    auth.invalidateExternalTargetsCache();
+    auth.invalidateMainCommentCountCache();
+  }
+});
+
+test("[AUDIT-R8-2][P1] 单边读失败不毒化缓存：仅 R2 存有外部目标、D1 无记录（满额降级只写 R2）", async () => {
+  const auth = workerModules.auth;
+  const target = makeTursoTarget("r8-r2-only", "https://r8-r2-only.example.com");
+
+  // D1 无该记录：get 正常返回 null（不是读取失败）
+  const contextD1 = {
+    prepare() {
+      const stmt = {
+        bind: () => stmt,
+        get: async () => null,
+        first: async () => null,
+        all: async () => ({ results: [] }),
+        run: async () => ({ success: true })
+      };
+      return stmt;
+    },
+    batch: async () => []
+  };
+
+  let r2Throws = true;
+  const store = new Map([[auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([target])]]);
+  const bucket = {
+    async head(key) { return store.has(key) ? { key, httpEtag: `"${key}"` } : null; },
+    async get(key) {
+      if (r2Throws) throw new Error("R2 unavailable");
+      if (!store.has(key)) return null;
+      const val = store.get(key);
+      return { text: async () => val, httpEtag: `"${key}"` };
+    },
+    async put(key, val) { store.set(key, String(val)); return { httpEtag: `"${key}"` }; },
+    async delete(key) { store.delete(key); }
+  };
+
+  try {
+    auth.invalidateExternalTargetsCache();
+
+    // 1) R2 抛错 + D1 正常返回空：本次请求读不到任何目标
+    const failedOnce = await runWithDb(contextD1, () =>
+      auth.listReadableCommentOffloadTargetsWithStatus(bucket)
+    );
+    assert.equal(failedOnce.failed, false, "单边失败时不应误报整体失败");
+    assert.equal(failedOnce.targets.length, 0, "本次请求确实读不到任何目标");
+
+    // 2) 恢复 R2 后【不调用 invalidateExternalTargetsCache()】立即再请求
+    r2Throws = false;
+    const recovered = await runWithDb(contextD1, () =>
+      auth.listReadableCommentOffloadTargetsWithStatus(bucket)
+    );
+    assert.equal(recovered.failed, false);
+    assert.deepEqual(
+      recovered.targets.map(t => t.id),
+      ["r8-r2-only"],
+      "恢复后必须立刻读到 R2 中的外部目标（缓存不得被单边失败的空快照毒化）"
+    );
+
+    const raw = await runWithDb(contextD1, () => auth.getExternalTargetsRaw(bucket));
+    assert.deepEqual(raw.map(t => t.id), ["r8-r2-only"], "getExternalTargetsRaw 也必须立刻恢复");
+  } finally {
+    auth.invalidateExternalTargetsCache();
+    auth.invalidateMainCommentCountCache();
   }
 });
 

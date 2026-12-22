@@ -303,11 +303,16 @@ async function readExternalTargetsWithVersion(
     if (cleaned.length >= 10) break;
   }
 
-  // D1 与 R2 同时读取失败时不能把空列表缓存整个 TTL：那会毒化后续正常请求，
-  // 让「本来能读到外部目标」的配置在缓存期内一直表现为「没有外部库」。
+  // allReadsFailed 只用于「本次请求该返回什么」：双源全失败时返回空列表，
+  // 单边失败时仍返回可读那一边的结果（listReadableCommentOffloadTargetsWithStatus
+  // 依此判断是否降级），这部分行为保持不变。
   const allReadsFailed = Boolean(d1ReadErr) && (!bucket || Boolean(r2ReadErr));
+  // 写缓存必须更严格：只有参与读取的配置源（D1 与 R2）全部成功才更新 cachedExternalTargets。
+  // 任何单边读取失败都不写缓存——否则「D1 瞬时失败 + R2 无该配置对象」（或反过来）
+  // 会把空快照 / 残缺降级快照毒化整整 60 秒 TTL，把唯一存在的外部目标藏起来。
+  const anyReadFailed = Boolean(d1ReadErr) || Boolean(r2ReadErr);
   const configVersion = computeExternalTargetsVersion(cleaned, d1UpdatedAt, r2Etag);
-  if (!allReadsFailed) {
+  if (!anyReadFailed) {
     cachedExternalTargets = {
       at: Date.now(),
       list: cloneTargets(cleaned),
