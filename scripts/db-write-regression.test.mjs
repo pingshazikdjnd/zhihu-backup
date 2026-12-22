@@ -15498,6 +15498,277 @@ test("[AUDIT-R5-4][P1] flushAiBudget 在途已认领 pendingCalls===0 时收到 
   assert.equal(storedUsed, 100, `落盘值必须正好是 60 + 40 = 100（实际 ${storedUsed}）`);
 });
 
+// ---------- 第四轮 review（cubic-dev-ai x2 + 顺手修的多轮丢行）回归 ----------
+
+/** 按行指定 last_seen_at 的根评论插入（跨源同 id 需要区分新旧副本） */
+function insertRootRowsWithTs(sqlite, pk, rows) {
+  const ins = sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, is_top, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+    VALUES (?, ?, NULL, 'U', 'body', ?, 0, ?, ?, ?, 0, 0)
+  `);
+  sqlite.exec("BEGIN");
+  for (const row of rows) ins.run(row.id, pk, row.likes, `h-${row.id}`, row.ts, row.ts);
+  sqlite.exec("COMMIT");
+}
+
+test("[AUDIT-R6-1][P0] 无外部库场景携带有效 cursor 续翻主 D1：按 after keyset 严格继续，不重复首页并持续产出合法 nextCursor", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  auth.invalidateMainCommentCountCache();
+
+  const { d1, sqlite } = createMemoryDb();
+  const pk = "answer:audit-r6-maincursor";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'audit-r6-maincursor', 'T', 'https://zhihu.com/mc', 'A', '<p>x</p>', 'x', 'x', 'h-mc', 0, ?, ?)
+  `).run(pk, NOW_ISO, NOW_ISO);
+
+  const rows = [];
+  for (let i = 1; i <= 100; i++) rows.push({ id: `m-${String(i).padStart(3, "0")}`, likes: 1000 - i });
+  insertRootRows(sqlite, pk, rows);
+
+  // 无外部库：bucket 里没有任何外部目标配置
+  const bucket = makeE2eR2();
+
+  try {
+    const first = await runWithDb(d1, () =>
+      commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset: 0 }, bucket)
+    );
+    assert.deepEqual(
+      first.data.map(r => r.id),
+      Array.from({ length: 20 }, (_, i) => `m-${String(i + 1).padStart(3, "0")}`),
+      "首页必须是全局前 20 条"
+    );
+    assert.equal(first.nextCursor, undefined, "无游标请求保持原有返回字段不变");
+
+    // 用首页末行的排序键构造续扫游标（等价于多源路径签发的 nextCursor）
+    const lastRow = first.data[first.data.length - 1];
+    const cursor = commentsModule.encodeRootCommentCursor({
+      v: 1,
+      after: { isTop: Number(lastRow.is_top ?? 0), likes: Number(lastRow.likes ?? 0), id: lastRow.id },
+      skip: 0
+    });
+
+    const collected = [...first.data.map(r => r.id)];
+    let next = cursor;
+    let pages = 1;
+    while (next) {
+      const page = await runWithDb(d1, () =>
+        commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset: 0, cursor: next }, bucket)
+      );
+      pages++;
+      for (const r of page.data) collected.push(r.id);
+      if (!page.hasMore) {
+        assert.equal(page.nextCursor, undefined, "没有后续时不得签发 nextCursor");
+        break;
+      }
+      assert.ok(page.nextCursor, "有后续时必须持续产出合法 nextCursor");
+      assert.ok(
+        commentsModule.decodeRootCommentCursor(page.nextCursor),
+        "签发的 nextCursor 必须能被严格解析回来"
+      );
+      next = page.nextCursor;
+      if (pages > 20) break;
+    }
+
+    assert.equal(new Set(collected).size, collected.length, "续扫全程不得重复返回任何根评论");
+    assert.equal(collected.length, 100, "必须完整覆盖主库 100 条");
+    assert.deepEqual(
+      collected,
+      Array.from({ length: 100 }, (_, i) => `m-${String(i + 1).padStart(3, "0")}`),
+      "带游标续扫必须严格按 after keyset 继续，不得退回 OFFSET 0 重复首页"
+    );
+  } finally {
+    auth.invalidateExternalTargetsCache();
+    auth.invalidateMainCommentCountCache();
+  }
+});
+
+test("[AUDIT-R6-2][P0] 目标发现异常时携带有效 cursor：仍遵守 after 边界不退回 OFFSET 0，返回 degraded:true / hasMore:true / nextCursor:undefined", async () => {
+  const { d1, sqlite } = createMemoryDb();
+  const pk = "answer:audit-r6-discovery";
+  sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, excerpt, content_hash, is_deleted, first_seen_at, last_seen_at)
+    VALUES (?, 'answer', 'audit-r6-discovery', 'T', 'https://zhihu.com/d1', 'A', '<p>x</p>', 'x', 'x', 'h-d1', 0, ?, ?)
+  `).run(pk, NOW_ISO, NOW_ISO);
+
+  const rows = [];
+  for (let i = 1; i <= 100; i++) rows.push({ id: `m-${String(i).padStart(3, "0")}`, likes: 1000 - i });
+  insertRootRows(sqlite, pk, rows);
+
+  // 注入「目标发现直接抛错」的 auth 桩：让 comments.ts 的 .catch 真正触发 targetDiscoveryFailed
+  const authStubUrl = toDataUrl(`
+export async function ensureRemoteCommentSchema() {}
+export async function executeRemoteSql() { throw new Error("not used in this test"); }
+export async function executeRemoteSqlBatch() { throw new Error("not used in this test"); }
+export async function listReadableCommentOffloadTargets() { throw new Error("target discovery failed"); }
+export async function resolveActiveOffloadTarget() { return null; }
+`);
+  const isolatedCache = new Map([[path.join(workerSrc, "routes", "auth.ts"), authStubUrl]]);
+  const commentsWithFailingDiscovery = await loadTs(
+    path.join(workerSrc, "services", "comments.ts"),
+    new Map([["hono", honoMockUrl]]),
+    isolatedCache
+  );
+
+  const bucket = makeE2eR2();
+  const first = await runWithDb(d1, () =>
+    commentsWithFailingDiscovery.listRootCommentsPage(d1, pk, { limit: 20, offset: 0 }, bucket)
+  );
+  assert.equal(first.degraded, true, "目标发现失败必须标记 degraded");
+  assert.equal(first.hasMore, true, "目标发现失败必须 hasMore:true 让调用方重试");
+  assert.equal(first.nextCursor, undefined, "降级时绝不能签发可能已错位的 nextCursor");
+  assert.deepEqual(
+    first.data.map(r => r.id),
+    Array.from({ length: 20 }, (_, i) => `m-${String(i + 1).padStart(3, "0")}`),
+    "首页仍是全局前 20 条"
+  );
+
+  // 携带有效游标续扫：必须遵守 after 边界，绝不能退回 OFFSET 0 重复首页
+  const lastRow = first.data[first.data.length - 1];
+  const cursor = commentsWithFailingDiscovery.encodeRootCommentCursor({
+    v: 1,
+    after: { isTop: Number(lastRow.is_top ?? 0), likes: Number(lastRow.likes ?? 0), id: lastRow.id },
+    skip: 0
+  });
+  const second = await runWithDb(d1, () =>
+    commentsWithFailingDiscovery.listRootCommentsPage(d1, pk, { limit: 20, offset: 0, cursor }, bucket)
+  );
+  assert.deepEqual(
+    second.data.map(r => r.id),
+    Array.from({ length: 20 }, (_, i) => `m-${String(i + 21).padStart(3, "0")}`),
+    "带游标续扫必须从 after 之后继续，不得退回 OFFSET 0"
+  );
+  assert.equal(second.degraded, true, "目标发现失败时续扫同样必须标记 degraded");
+  assert.equal(second.hasMore, true, "降级时必须 hasMore:true");
+  assert.equal(second.nextCursor, undefined, "降级时绝不能签发 nextCursor");
+});
+
+test("[AUDIT-R6-3][P1] 多源外库故障：非空降级页与护栏空页均返回 degraded/hasMore 且无 nextCursor；恢复后重试原 offset 可完整找回高赞外库根", async () => {
+  // --- 形态 A：非空降级页 + 外库恢复后重试原 offset ---
+  const pkA = "answer:audit-r6-degraded-page";
+  const remoteA = new Database(":memory:");
+  ensureRemoteRootTable(remoteA);
+  const hA = makeMultiSourcePagingHarness(pkA, [
+    { id: "r6-a-ext", endpointUrl: "https://r6-a-ext.example.com", sqlite: remoteA }
+  ]);
+  const mainRowsA = [];
+  for (let i = 1; i <= 30; i++) mainRowsA.push({ id: `m-${String(i).padStart(3, "0")}`, likes: 100 - i });
+  const remoteRowsA = [];
+  for (let i = 1; i <= 10; i++) remoteRowsA.push({ id: `x-${String(i).padStart(3, "0")}`, likes: 200 - i });
+  insertRootRows(hA.sqlite, pkA, mainRowsA);
+  insertRootRows(remoteA, pkA, remoteRowsA);
+
+  try {
+    hA.failEndpoints.add("https://r6-a-ext.example.com");
+    const degraded = await runWithDb(hA.d1, () =>
+      commentsModule.listRootCommentsPage(hA.d1, pkA, { limit: 20, offset: 0 }, hA.bucket)
+    );
+    assert.ok(degraded.data.length > 0, "外库故障时主库可用行必须照常返回（非空降级页）");
+    assert.equal(degraded.degraded, true, "外库故障必须标记 degraded");
+    assert.equal(degraded.hasMore, true, "外库故障必须 hasMore:true");
+    assert.equal(degraded.nextCursor, undefined, "降级页绝不能签发 nextCursor");
+
+    // 外库恢复后重试「原 offset」：必须完整找回排序在前的高赞外库根
+    hA.failEndpoints.clear();
+    const recovered = await runWithDb(hA.d1, () =>
+      commentsModule.listRootCommentsPage(hA.d1, pkA, { limit: 20, offset: 0 }, hA.bucket)
+    );
+    assert.equal(recovered.degraded, undefined, "恢复后不应再标记 degraded");
+    for (const row of remoteRowsA.slice(0, 10)) {
+      assert.ok(
+        recovered.data.some(r => r.id === row.id),
+        `外库恢复后重试原 offset 必须找回高赞外库根 ${row.id}`
+      );
+    }
+    assert.equal(recovered.data[0].id, "x-001", "恢复后首位必须是外库最高赞根");
+  } finally {
+    hA.restore();
+  }
+
+  // --- 形态 B：触发 scanGuardHit 的空降级页 ---
+  // 必须有两个外库：故障的那个让 anyRemoteFailed 成立，健康的那个留一行在 buffer 里
+  // 挡住「单源直跳」（否则主库会直接 OFFSET 跳到深页，护栏根本不会触发）。
+  const pkB = "answer:audit-r6-degraded-guard";
+  const remoteB1 = new Database(":memory:");
+  const remoteB2 = new Database(":memory:");
+  ensureRemoteRootTable(remoteB1);
+  ensureRemoteRootTable(remoteB2);
+  const hB = makeMultiSourcePagingHarness(pkB, [
+    { id: "r6-b-fail", endpointUrl: "https://r6-b-fail.example.com", sqlite: remoteB1 },
+    { id: "r6-b-ok", endpointUrl: "https://r6-b-ok.example.com", sqlite: remoteB2 }
+  ]);
+  const mainRowsB = [];
+  for (let i = 1; i <= 26000; i++) mainRowsB.push({ id: `m-${String(i).padStart(5, "0")}`, likes: 200000 - i });
+  insertRootRows(hB.sqlite, pkB, mainRowsB);
+  insertRootRows(remoteB2, pkB, [{ id: "ext-ok-last", likes: 1 }]);
+
+  try {
+    hB.failEndpoints.add("https://r6-b-fail.example.com");
+    const guardPage = await runWithDb(hB.d1, () =>
+      commentsModule.listRootCommentsPage(hB.d1, pkB, { limit: 20, offset: 25000 }, hB.bucket)
+    );
+    assert.equal(guardPage.data.length, 0, "护栏截断且外库故障时当前页为空");
+    assert.equal(guardPage.degraded, true, "空降级页必须标记 degraded");
+    assert.equal(guardPage.hasMore, true, "空降级页必须 hasMore:true 让调用方重试原 offset");
+    assert.equal(guardPage.nextCursor, undefined, "空降级页绝不能签发 nextCursor");
+  } finally {
+    hB.restore();
+  }
+});
+
+test("[AUDIT-R6-4][P0] 多轮归并：获胜新副本不得被 deferredWinners 误删，A(0) 最终精确出现 1 次且无旧 A(100)", async () => {
+  const pk = "answer:audit-r6-deferred";
+  const remote = new Database(":memory:");
+  ensureRemoteRootTable(remote);
+  const h = makeMultiSourcePagingHarness(pk, [
+    { id: "r6-d-ext", endpointUrl: "https://r6-d-ext.example.com", sqlite: remote }
+  ]);
+
+  const OLD_TS = "2024-01-01T00:00:00.000Z";
+  const NEW_TS = "2024-06-01T00:00:00.000Z";
+
+  // 主库 3000 条 + 旧高赞 A(100)：A 落在第 3 轮批次内，且该轮主库尚未耗尽（水位非空）
+  const mainRows = [];
+  for (let i = 1; i <= 3000; i++) {
+    mainRows.push({ id: `m-${String(i).padStart(4, "0")}`, likes: 3001 - i, ts: OLD_TS });
+  }
+  mainRows.push({ id: "A", likes: 100, ts: OLD_TS });
+  // 外库首轮即耗尽，只含更新但更低赞的 A(0)
+  const remoteRows = [{ id: "A", likes: 0, ts: NEW_TS }];
+
+  insertRootRowsWithTs(h.sqlite, pk, mainRows);
+  insertRootRowsWithTs(remote, pk, remoteRows);
+
+  try {
+    const collected = [];
+    let offset = 0;
+    for (let guard = 0; guard < 200; guard++) {
+      const page = await runWithDb(h.d1, () =>
+        commentsModule.listRootCommentsPage(h.d1, pk, { limit: 50, offset }, h.bucket)
+      );
+      for (const r of page.data) collected.push({ id: r.id, likes: r.likes });
+      if (!page.hasMore) break;
+      offset += 50;
+    }
+
+    const ids = collected.map(r => r.id);
+    assert.equal(new Set(ids).size, ids.length, "全量翻页不得重复返回任何根评论");
+    assert.equal(ids.length, 3001, `必须完整返回 3001 个唯一根（实际 ${ids.length}）`);
+    for (let i = 1; i <= 3000; i++) {
+      assert.ok(ids.includes(`m-${String(i).padStart(4, "0")}`), `主库 m-${i} 必须可达`);
+    }
+
+    const aRows = collected.filter(r => r.id === "A");
+    assert.equal(aRows.length, 1, `A 必须精确出现 1 次（实际 ${aRows.length} 次）`);
+    assert.equal(aRows[0].likes, 0, "A 必须以外库更新但低赞的副本 A(0) 输出");
+    assert.ok(!collected.some(r => r.id === "A" && r.likes === 100), "旧的 A(100) 绝不能被输出");
+    assert.equal(ids[ids.length - 1], "A", "A(0) 排序键最低，必须排在最后");
+  } finally {
+    h.restore();
+  }
+});
+
 test("[AUDIT-R3-3][P1-1] 旧子评论查询走 parent_comment_id IN (?) 且 listComments 强制 LIMIT 上限", async () => {
   const { d1, sqlite } = createMemoryDb();
   const bucket = makeE2eR2();

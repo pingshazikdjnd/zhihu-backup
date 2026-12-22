@@ -1715,18 +1715,61 @@ export async function listRootCommentsPage(
   const offset = parsedCursor ? parsedCursor.skip : clampInt(opts.offset, 0, 0, MAX_ROOT_COMMENT_OFFSET);
   const liveOnly = Boolean(opts.liveOnly);
 
-  const offloadTargets = bucket ? await listReadableCommentOffloadTargets(bucket).catch(() => []) : [];
+  // 外部目标发现失败不能静默吞成「没有外部库」：那会让带游标的续扫退回 OFFSET 0，
+  // 重复吐出首页并可能永久遮蔽后面的评论。必须记下来并按降级处理。
+  let targetDiscoveryFailed = false;
+  const offloadTargets = bucket
+    ? await listReadableCommentOffloadTargets(bucket).catch(() => {
+        targetDiscoveryFailed = true;
+        return [];
+      })
+    : [];
 
-  // 1) 无外部扩容库：纯主 D1 原生 LIMIT/OFFSET，零额外开销
+  // 1) 无外部扩容库：纯主 D1 原生 LIMIT/OFFSET，零额外开销。
+  //    带有效游标时必须保留 after 的 keyset 边界，否则续扫会从 OFFSET 0 重新开始。
   if (offloadTargets.length === 0) {
-    const result = await database
-      .prepare(buildMainRootMergeSql(liveOnly, false))
-      .bind(contentPk, limit + 1, offset)
-      .all<RootCommentRow>();
+    const result = parsedCursor
+      ? await database
+          .prepare(buildMainRootMergeSql(liveOnly, true))
+          .bind(
+            contentPk,
+            parsedCursor.after.isTop,
+            parsedCursor.after.isTop,
+            parsedCursor.after.likes,
+            parsedCursor.after.isTop,
+            parsedCursor.after.likes,
+            parsedCursor.after.id,
+            limit + 1,
+            offset
+          )
+          .all<RootCommentRow>()
+      : await database
+          .prepare(buildMainRootMergeSql(liveOnly, false))
+          .bind(contentPk, limit + 1, offset)
+          .all<RootCommentRow>();
     const rawRows = result.results ?? [];
-    const hasMore = rawRows.length > limit && offset + limit < MAX_ROOT_COMMENT_OFFSET;
+    const withinRange = parsedCursor ? true : offset + limit < MAX_ROOT_COMMENT_OFFSET;
+    const hasMore = withinRange && (rawRows.length > limit || targetDiscoveryFailed);
     const rows = rawRows.length > limit ? rawRows.slice(0, limit) : rawRows;
-    return { data: await hydrateMainRootPreviews(database, rows), hasMore };
+    const data = await hydrateMainRootPreviews(database, rows);
+    // 目标发现失败时按降级处理：调用方应重试同一游标，而不是拿一个可能已错位的续扫游标继续。
+    if (targetDiscoveryFailed) {
+      return { data, hasMore, degraded: true };
+    }
+    // 无游标请求保持原有返回字段不变（既有单库测试断言精确字段）；
+    // 只有携带游标续扫时才签发下一个游标。
+    if (parsedCursor && hasMore && rows.length > 0) {
+      return {
+        data,
+        hasMore,
+        nextCursor: encodeRootCommentCursor({
+          v: 1,
+          after: rootSortKeyOf(rows[rows.length - 1]),
+          skip: 0
+        })
+      };
+    }
+    return { data, hasMore };
   }
 
   // 2) 主库与可读外部库共存：统一的有界 K-way keyset 归并。
@@ -1867,19 +1910,26 @@ export async function listRootCommentsPage(
     // 这时既不能输出旧副本，也不能把该 id 计入 emittedIds（否则后续窗口里加载到的
     // 更优副本会被当成重复丢弃）；把各源 buffer 里已被击败的旧副本清掉，
     // 让该 id 在水位推进到位后凭最优副本自然输出。
-    const deferredIds = new Set<string>();
+    //
+    // 关键：只清「落败的旧副本」，获胜副本必须留在它所属源的 buffer 里。
+    // 旧实现按 id 整批过滤，会连获胜副本一起删掉——多轮归并里该 id 就此彻底消失（丢行）。
+    const deferredWinners = new Map<string, number>();
     if (watermark !== null) {
       for (const [id, entry] of bestById) {
         if (compareRootSortKeys(rootSortKeyOf(entry.row), watermark) >= 0) continue;
         if ((copyCountById.get(id) ?? 0) <= 1) continue;
-        deferredIds.add(id);
+        deferredWinners.set(id, entry.sourceIndex);
       }
-      if (deferredIds.size > 0) {
+      if (deferredWinners.size > 0) {
         for (const s of sources) {
           if (s.buffer.length === 0) continue;
-          s.buffer = s.buffer.filter(r => !deferredIds.has(r.id));
+          s.buffer = s.buffer.filter(r => {
+            const winnerIdx = deferredWinners.get(r.id);
+            // 未延迟的 id 原样保留；延迟的 id 只清掉非获胜源的落败副本
+            return winnerIdx === undefined || winnerIdx === s.index;
+          });
         }
-        for (const id of deferredIds) bestById.delete(id);
+        for (const id of deferredWinners.keys()) bestById.delete(id);
       }
     }
 
@@ -1929,14 +1979,16 @@ export async function listRootCommentsPage(
   // 续扫游标：让扫描护栏中途截断的调用方能真正推进到深页，而不是停在原地空点。
   // - 本页有内容且后面还有行：从本页最后一条继续。
   // - 本页为空但护栏截断时：从本轮推进到的最新安全水位继续，并带上剩余待跳过的条数。
+  // 任意外库故障时绝不签发游标：恢复后的源里可能有排序在本页边界之前的行，
+  // 重放这个游标会把它们永久过滤掉。调用方应重试原 offset（或上一合法游标）直到所有源恢复。
   let nextCursor: string | undefined;
-  if (pageEntries.length > 0 && (leftoverExists || scanGuardHit || anyRemoteFailed)) {
+  if (!anyRemoteFailed && pageEntries.length > 0 && (leftoverExists || scanGuardHit)) {
     nextCursor = encodeRootCommentCursor({
       v: 1,
       after: rootSortKeyOf(pageEntries[pageEntries.length - 1].row),
       skip: 0
     });
-  } else if (pageEntries.length === 0 && scanGuardHit && lastWatermark !== null) {
+  } else if (!anyRemoteFailed && pageEntries.length === 0 && scanGuardHit && lastWatermark !== null) {
     nextCursor = encodeRootCommentCursor({ v: 1, after: lastWatermark, skip: skipRemaining });
   }
 
