@@ -1,5 +1,12 @@
 # worker
 
+## 0.1.4
+
+### Patch Changes
+
+- fix(security,worker): resolve round 2 auth, following CAS, and pagination audit findings (#11)
+- shared@0.1.4
+
 ## 0.1.3
 
 ### Patch Changes
