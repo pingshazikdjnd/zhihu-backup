@@ -40,7 +40,7 @@ import {
 import { acquireSyncLock, releaseSyncLock, renewSyncLockThrottled } from "./sync.js";
 import { requireSecret } from "../middleware/require-secret.js";
 import { db, dbContext } from "../db.js";
-import { resolveEdgeCacheOrigins } from "../utils/r2-cache.js";
+import { purgeR2EdgeCache, resolveEdgeCacheOrigins } from "../utils/r2-cache.js";
 import { isValidZhihuCursorUrl, normalizeFallbackZc0Cookie } from "../utils/zhihu.js";
 import type { Bindings } from "../types.js";
 
@@ -425,11 +425,20 @@ ingestRoutes.post("/content", async c => {
         httpMetadata: { contentType },
         customMetadata: { pk, kind }
       });
+      // 写入/覆盖后必须立刻失效两层缓存：详情读取按 content_hash 走 1 年 immutable 缓存，
+      // 只写 R2 不 purge 会让「已读到的空正文/旧正文」继续被返回，修复脚本等于白跑。
+      const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+      await purgeR2EdgeCache(key, { cacheOrigins });
       return true;
     };
 
     if (storedHtml && !htmlOffloadedTo) {
-      await putIfAbsent(`html/${pk}/${targetHash}`, storedHtml, "text/html; charset=utf-8", "html");
+      const wroteHtml = await putIfAbsent(`html/${pk}/${targetHash}`, storedHtml, "text/html; charset=utf-8", "html");
+      if (wroteHtml) {
+        // 历史旧 key（无 hash）也可能被详情页回落读取：同一篇正文覆盖后一并失效
+        const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+        await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins });
+      }
     }
     if (mdToStore) {
       await putIfAbsent(`md/${pk}/${targetHash}`, mdToStore, "text/plain; charset=utf-8", "md");

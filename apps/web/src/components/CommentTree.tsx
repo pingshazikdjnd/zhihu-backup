@@ -238,7 +238,8 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
       const res = await fetchChildComments(contentPk, reqCommentId);
       if (!aliveRef.current || reqSeq !== loadSeqRef.current || reqCommentId !== loadedCommentIdRef.current) return;
       setChildren(res.data || []);
-      loadedRef.current = true;
+      // 降级结果（R2/外部库读取失败、只有 D1 历史行）不锁死重试：下次展开仍会重新拉取
+      if (!res.degraded) loadedRef.current = true;
     } catch (e: any) {
       if (!aliveRef.current || reqSeq !== loadSeqRef.current || reqCommentId !== loadedCommentIdRef.current) return;
       setLoadError(e?.message || "加载回复失败");

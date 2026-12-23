@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { getContentDetail, listContents } from "../services/contents.js";
 import {
-  getChildComments,
+  getChildCommentsDetailed,
   probeIncompleteLiveRoot,
   listComments,
   listRootCommentsPage,
@@ -83,8 +83,14 @@ contentRoutes.get("/:pk", async c => {
 
     if (c.env.BUCKET) {
       // 带 content_hash 的正文对象不可变：边缘缓存一年（immutable）
+      // validateForCache：0 字节空正文不得进 1 年 immutable 缓存，否则修复脚本重写后
+      // 详情页仍会一直返回缓存里的空正文
       const hashedHtml = hash
-        ? await getR2TextWithEdgeCache(c.env.BUCKET, `html/${pk}/${hash}`, { immutable: true, cacheOrigin })
+        ? await getR2TextWithEdgeCache(c.env.BUCKET, `html/${pk}/${hash}`, {
+            immutable: true,
+            cacheOrigin,
+            validateForCache: text => text.length > 0
+          })
         : null;
       if (hashedHtml !== null) {
         detail.content.content_html = hashedHtml;
@@ -105,7 +111,11 @@ contentRoutes.get("/:pk", async c => {
 
     // 外部扩容库仍未命中时再回落主 R2 旧 key html/{pk}（兼容历史未加 hash 数据）
     if (!htmlFound && c.env.BUCKET) {
-      const legacyHtml = await getR2TextWithEdgeCache(c.env.BUCKET, `html/${pk}`, { ttlSeconds: 3600, cacheOrigin });
+      const legacyHtml = await getR2TextWithEdgeCache(c.env.BUCKET, `html/${pk}`, {
+        ttlSeconds: 3600,
+        cacheOrigin,
+        validateForCache: text => text.length > 0
+      });
       if (legacyHtml !== null) {
         detail.content.content_html = legacyHtml;
         htmlFound = true;
@@ -193,12 +203,18 @@ contentRoutes.get("/:pk/comments/:rootId/children", async c => {
     const rootId = c.req.param("rootId");
     const cacheOrigin = resolveEdgeCacheOrigin(c.req.url, c.env.ALLOWED_ORIGIN);
     try {
-      const children = await getChildComments(c.env.BUCKET, rootId, c.env.DB, { cacheOrigin });
+      const result = await getChildCommentsDetailed(c.env.BUCKET, rootId, c.env.DB, { cacheOrigin });
+      if (result.degraded) {
+        // R2/外部库读取失败、只靠主 D1 历史行兜底：降级结果不完整，绝不能进边缘缓存，
+        // 否则陈旧/缺失的回复会在 stale 窗口内继续对外服务
+        c.header("Cache-Control", "no-store");
+        return c.json({ data: result.data, degraded: true });
+      }
       // 楼中楼的更新由 /ingest/comments-by-root 写 R2 后立即 purge 边缘缓存；
       // 这里 30s 的短缓存只吸收「展开/收起」抖动与并发重复点击。
       // 必须等读取成功后再设置缓存头：瞬时故障绝不能被缓存进边缘。
       c.header("Cache-Control", "public, max-age=30, stale-while-revalidate=300");
-      return c.json({ data: children });
+      return c.json({ data: result.data });
     } catch {
       // R2/外部库读取失败且 D1 无历史行：返回可重试的 503，
       // 既不缓存故障结果，也不让前端把降级空数组当成「已加载」

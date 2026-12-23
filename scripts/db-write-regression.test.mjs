@@ -16647,10 +16647,20 @@ test("[R5D] ingest /content：forceRewriteBody 强制重写，0 字节空对象�
 
   const runPut = async ({ forceRewriteBody, head }) => {
     const puts = [];
+    const purges = [];
+    const originArgs = [];
     let headCalls = 0;
     const ctx = vm.createContext({
       forceRewriteBody,
       pk: "answer:1",
+      c: { req: { url: "https://app.example/api/ingest/content" }, env: { ALLOWED_ORIGIN: "https://app.example" } },
+      resolveEdgeCacheOrigins: (reqUrl, allowedOrigin) => {
+        originArgs.push([reqUrl, allowedOrigin]);
+        return [allowedOrigin, new URL(reqUrl).origin];
+      },
+      purgeR2EdgeCache: async (key, opts) => {
+        purges.push({ key, opts });
+      },
       bucket: {
         head: async () => {
           headCalls++;
@@ -16663,27 +16673,40 @@ test("[R5D] ingest /content：forceRewriteBody 强制重写，0 字节空对象�
     });
     vm.runInContext(`${fnSrc}\nglobalThis.__put = putIfAbsent;`, ctx);
     const result = await ctx.__put("html/answer:1/h", "<p>x</p>", "text/html; charset=utf-8", "html");
-    return { result, puts, headCalls };
+    return { result, puts, headCalls, purges, originArgs };
   };
 
-  // 强制重写：不得 head 探测，必须覆盖写入
+  // 强制重写：不得 head 探测，必须覆盖写入，并在写入后立刻失效两层缓存
   const forced = await runPut({ forceRewriteBody: true, head: { size: 12 } });
   assert.equal(forced.headCalls, 0, "forceRewriteBody 必须跳过 head 探测");
   assert.equal(forced.result, true);
   assert.equal(forced.puts.length, 1);
+  assert.equal(forced.purges.length, 1, "写入成功后必须立刻 purge 该 key 的边缘/内存缓存");
+  assert.equal(forced.purges[0].key, "html/answer:1/h");
+  assert.deepEqual(forced.purges[0].opts.cacheOrigins, ["https://app.example", "https://app.example"]);
+  assert.deepEqual(forced.originArgs[0], ["https://app.example/api/ingest/content", "https://app.example"]);
 
-  // 非强制 + 0 字节空对象：必须重写（否则损坏 blob 永远修不回来）
+  // 非强制 + 0 字节空对象：必须重写（否则损坏 blob 永远修不回来），同样要 purge
   const emptyObj = await runPut({ forceRewriteBody: false, head: { size: 0 } });
   assert.equal(emptyObj.result, true, "0 字节空对象不得挡住重写");
   assert.equal(emptyObj.puts.length, 1);
+  assert.equal(emptyObj.purges.length, 1, "覆盖 0 字节空对象后必须 purge");
 
-  // 非强制 + 已有非空对象：保持跳过
+  // 非强制 + 已有非空对象：保持跳过（不写也不 purge）
   const existing = await runPut({ forceRewriteBody: false, head: { size: 12 } });
   assert.equal(existing.result, false);
   assert.equal(existing.puts.length, 0);
+  assert.equal(existing.purges.length, 0, "未写入时不得 purge");
 
   // 4) 修复脚本 Task 1 必须带 forceRewriteBody
   assert.match(gapRepairSrc, /postWorker\("\/ingest\/content", \{ \.\.\.payload, forceRewriteBody: true \}, secret\)/);
+
+  // 5) 写入 html/{pk}/{hash} 时必须顺手失效历史旧 key html/{pk}
+  assert.match(
+    ingestSrc,
+    /const wroteHtml = await putIfAbsent\(`html\/\$\{pk\}\/\$\{targetHash\}`[\s\S]{0,320}purgeR2EdgeCache\(`html\/\$\{pk\}`, \{ cacheOrigins \}\);/,
+    "覆盖正文后必须一并失效历史旧 key 的缓存"
+  );
 });
 
 test("[R5D] getChildComments：R2 读取失败且 D1 无历史行时抛可重试错误，路由返回 503 且不缓存", async () => {
@@ -16711,15 +16734,298 @@ test("[R5D] getChildComments：R2 读取失败且 D1 无历史行时抛可重试
   const empty = await runWithDb(d1, () => commentsModule.getChildComments(missingBucket, "r1", d1));
   assert.deepEqual(empty, [], "确认没有子评论时仍必须返回空数组");
 
-  // 3) 路由：读取成功后才设置缓存头；失败返回 503 + no-store
+  // 3) 路由：降级结果必须 no-store + degraded 标记；非降级读取成功后才设置缓存头；失败返回 503 + no-store
   const contentsRouteSrc = readFileSync(path.join(workerSrc, "routes", "contents.ts"), "utf8").replace(/\r\n/g, "\n");
+  const commentsSrc = readFileSync(path.join(workerSrc, "services", "comments.ts"), "utf8").replace(/\r\n/g, "\n");
   assert.match(
     contentsRouteSrc,
-    /const children = await getChildComments\([\s\S]{0,240}c\.header\("Cache-Control", "public, max-age=30, stale-while-revalidate=300"\);[\s\S]{0,140}return c\.json\(\{ data: children \}\);/,
-    "必须先读取成功再设置缓存头"
+    /const result = await getChildCommentsDetailed\([\s\S]{0,300}if \(result\.degraded\) \{[\s\S]{0,400}c\.header\("Cache-Control", "no-store"\);[\s\S]{0,200}return c\.json\(\{ data: result\.data, degraded: true \}\);/,
+    "降级结果必须 no-store 且带 degraded 标记"
+  );
+  assert.match(
+    contentsRouteSrc,
+    /c\.header\("Cache-Control", "public, max-age=30, stale-while-revalidate=300"\);[\s\S]{0,160}return c\.json\(\{ data: result\.data \}\);/,
+    "非降级结果必须先读成功再设置缓存头"
   );
   assert.match(
     contentsRouteSrc,
     /catch \{[\s\S]{0,360}c\.header\("Cache-Control", "no-store"\);[\s\S]{0,180}return c\.json\(\{ error: "child_comments_storage_unavailable" \}, 503\);/
   );
+
+  // 4) 兼容签名：getChildComments 仍返回数组；detailed 版本才带 degraded
+  assert.match(
+    commentsSrc,
+    /export async function getChildComments\([\s\S]{0,320}return \(await getChildCommentsDetailed\(bucket, rootId, database, opts\)\)\.data;/,
+    "getChildComments 必须保持原有签名并委托给 detailed 版本"
+  );
+  assert.match(
+    commentsSrc,
+    /export async function getChildCommentsDetailed\([\s\S]{0,260}Promise<\{ data: ChildCommentRecord\[\]; degraded: boolean \}>/,
+    "detailed 版本必须返回 { data, degraded }"
+  );
+  assert.match(
+    commentsSrc,
+    /if \(rows\.length > 0\) return \{ data: rows\.map\(mapStoredChildRow\), degraded: r2ReadFailed \};/,
+    "D1 历史行兜底必须按 r2ReadFailed 标记 degraded"
+  );
+  // 5) 外部库扁平行读取失败必须在「长度判定之前」计入失败标记
+  assert.match(
+    commentsSrc,
+    /const rowRes = await readRemoteChildRows\(target, rootId\);\s*\n\s*\/\/[^\n]*\n\s*if \(rowRes\.status === "error"\) r2ReadFailed = true;\s*\n\s*if \(rowRes\.children\.length > 0\) return \{ data: rowRes\.children, degraded: false \};/,
+    "readRemoteChildRows 的失败状态必须在长度判定之前计入 r2ReadFailed"
+  );
+});
+
+// ---------------------------------------------------------------------------
+// [R5E] 第三轮复审：读侧不缓存 0 字节正文 + 写侧 purge；楼中楼降级标记
+// ---------------------------------------------------------------------------
+test("[R5E] readRemoteChildRows：读取失败必须返回 status=error，成功返回 status=ok", async () => {
+  const commentsSrc = readFileSync(path.join(workerSrc, "services", "comments.ts"), "utf8").replace(/\r\n/g, "\n");
+  const header = /async function readRemoteChildRows\(/.exec(commentsSrc);
+  assert.ok(header, "源码中缺少 readRemoteChildRows");
+  // 返回类型注解里带 { status; children }，必须跳过它再找函数体左括号
+  const sigEnd = commentsSrc.indexOf("> {", header.index);
+  assert.ok(sigEnd > 0, "readRemoteChildRows 缺少函数体");
+  const braceStart = commentsSrc.indexOf("{", sigEnd);
+  let depth = 0;
+  let end = -1;
+  for (let i = braceStart; i < commentsSrc.length; i++) {
+    if (commentsSrc[i] === "{") depth++;
+    else if (commentsSrc[i] === "}") {
+      depth--;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+  assert.ok(end > 0, "readRemoteChildRows 未闭合");
+  const fnSrc = ts.transpileModule(`${commentsSrc.slice(header.index, end + 1)};`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+  }).outputText;
+
+  const run = async executeRemoteSql => {
+    const ctx = vm.createContext({
+      executeRemoteSql,
+      mapRemoteChildRow: row => ({ id: row.id, content_md: row.content_md }),
+      console: { warn() {} }
+    });
+    vm.runInContext(`${fnSrc}\nglobalThis.__rows = readRemoteChildRows;`, ctx);
+    return ctx.__rows({ name: "ext" }, "r1");
+  };
+
+  const failed = await run(async () => {
+    throw new Error("remote boom");
+  });
+  // 跨 vm realm 的数组原型不同，不能用 deepEqual 比较，逐项断言
+  assert.equal(failed.status, "error", "外部库扁平行读取失败必须返回 status=error（不得静默当成空结果）");
+  assert.equal(failed.children.length, 0);
+
+  const ok = await run(async () => ({ rows: [{ id: "c1", content_md: "hello" }] }));
+  assert.equal(ok.status, "ok");
+  assert.equal(ok.children.length, 1);
+  assert.equal(ok.children[0].id, "c1");
+  assert.equal(ok.children[0].content_md, "hello");
+});
+
+test("[R5E] 楼中楼：R2 失败 + D1 历史行返回 degraded，路由 no-store；前端不锁死重试", async () => {
+  const { sqlite, d1 } = createMemoryDb();
+  seedContent(sqlite);
+  insertLegacyChild(sqlite, { id: "c-legacy-1", rootId: "r1", content: "legacy reply" });
+  workerModules.auth.invalidateExternalTargetsCache();
+
+  const failingBucket = {
+    async get() {
+      throw new Error("r2 read boom");
+    }
+  };
+
+  // 1) service 层：degraded=true + 仍返回 D1 历史行
+  const detailed = await runWithDb(d1, () => commentsModule.getChildCommentsDetailed(failingBucket, "r1", d1));
+  assert.equal(detailed.degraded, true, "R2 读取失败仅靠 D1 兜底时必须标记 degraded");
+  assert.deepEqual(detailed.data.map(child => child.id), ["c-legacy-1"]);
+
+  // 2) 兼容签名：getChildComments 仍返回数组
+  const legacy = await runWithDb(d1, () => commentsModule.getChildComments(failingBucket, "r1", d1));
+  assert.deepEqual(legacy.map(child => child.id), ["c-legacy-1"]);
+
+  // 3) 路由：degraded 必须 no-store 且带标记，绝不能进边缘缓存
+  const sharedIndexUrl = await moduleUrlFor(sharedIndexPath);
+  const contentsRoutes = await loadTs(
+    path.join(workerSrc, "routes", "contents.ts"),
+    new Map([["hono", honoMockUrl], ["shared", sharedIndexUrl]])
+  );
+  const degradedRes = await runWithDb(d1, () =>
+    contentsRoutes.contentRoutes.__call(
+      "GET",
+      "/:pk/comments/:rootId/children",
+      {
+        params: { pk: CONTENT_PK, rootId: "r1" },
+        url: "https://app.example/api/contents/x/comments/r1/children"
+      },
+      { DB: d1, BUCKET: failingBucket, ALLOWED_ORIGIN: "https://app.example" }
+    )
+  );
+  assert.equal(degradedRes.status, 200);
+  assert.equal(degradedRes.headers["cache-control"], "no-store", "降级结果绝不能被边缘缓存");
+  assert.equal(degradedRes.body.degraded, true);
+  assert.deepEqual(degradedRes.body.data.map(child => child.id), ["c-legacy-1"]);
+
+  // 4) 前端：degraded 结果不置 loadedRef.current，下次展开仍会重试
+  const apiSrc = readFileSync(path.join(repoRoot, "apps", "web", "src", "lib", "api.ts"), "utf8").replace(/\r\n/g, "\n");
+  const treeSrc = readFileSync(path.join(repoRoot, "apps", "web", "src", "components", "CommentTree.tsx"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(apiSrc, /return api<\{ data: any\[\]; degraded\?: boolean \}>/);
+  assert.match(treeSrc, /if \(!res\.degraded\) loadedRef\.current = true;/);
+  assert.doesNotMatch(
+    treeSrc.split("\n").filter(l => !/^\s*(\/\/|\*)/.test(l)).join("\n"),
+    /^\s*loadedRef\.current = true;\s*$/m,
+    "不得无条件置 loadedRef.current = true（注释里的说明不算）"
+  );
+});
+
+test("[R5E] 详情读侧不缓存 0 字节正文；forceRewriteBody 覆盖后写侧 purge，详情立即拿到新正文", async () => {
+  const sharedIndexUrl = await moduleUrlFor(sharedIndexPath);
+  const r2Cache = await loadTs(path.join(workerSrc, "utils", "r2-cache.ts"));
+  const ingest = await loadTs(
+    path.join(workerSrc, "routes", "ingest.ts"),
+    new Map([["hono", honoMockUrl], ["shared", sharedIndexUrl]])
+  );
+  const contentsRoutes = await loadTs(
+    path.join(workerSrc, "routes", "contents.ts"),
+    new Map([["hono", honoMockUrl], ["shared", sharedIndexUrl]])
+  );
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  auth.invalidateMainCommentCountCache();
+  auth.resetRemoteSchemaCache();
+
+  // 内存版 caches.default（与 Workers Cache API 同形）
+  const edgeStore = new Map();
+  const originalCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match(url) {
+        const hit = edgeStore.get(String(url));
+        return hit === undefined ? undefined : new Response(hit);
+      },
+      async put(url, response) {
+        edgeStore.set(String(url), await response.text());
+      },
+      async delete(url) {
+        edgeStore.delete(String(url));
+      }
+    }
+  };
+
+  const { sqlite, d1 } = createMemoryDb();
+  const PK = "answer:r5e-empty";
+  const store = new Map();
+  const stats = { gets: 0, puts: 0 };
+  const bucket = {
+    async head(key) {
+      const value = store.get(key);
+      return value === undefined ? null : { size: value.length };
+    },
+    async get(key) {
+      stats.gets++;
+      const value = store.get(key);
+      return value === undefined ? null : { async text() { return value; } };
+    },
+    async put(key, value) {
+      stats.puts++;
+      store.set(key, String(value));
+    },
+    async delete(key) {
+      store.delete(key);
+    }
+  };
+  const env = { DB: d1, BUCKET: bucket, API_SECRET: "r5e-secret", ALLOWED_ORIGIN: "https://app.example" };
+  const waitUntil = [];
+  const executionCtx = { waitUntil: p => waitUntil.push(p) };
+  const ingestUrl = "https://app.example/api/ingest/content";
+  const detailUrl = `https://app.example/api/contents/${encodeURIComponent(PK)}`;
+  const body = {
+    sourceType: "answer",
+    sourceId: "r5e-empty",
+    title: "T",
+    sourceUrl: "https://www.zhihu.com/question/1/answer/r5e-empty",
+    contentHtml: "<p>real body</p>"
+  };
+
+  try {
+    // 1) 正常入库：写入 html/{pk}/{hash}
+    const first = await runWithDb(d1, () =>
+      ingest.ingestRoutes.__call(
+        "POST",
+        "/content",
+        { headers: { authorization: "Bearer r5e-secret" }, url: ingestUrl, executionCtx, body },
+        env
+      )
+    );
+    assert.equal(first.status, 200);
+    const row = sqlite.prepare(`SELECT content_hash FROM contents WHERE pk = ?`).get(PK);
+    const htmlKey = `html/${PK}/${row.content_hash}`;
+    assert.equal(store.get(htmlKey), "<p>real body</p>");
+
+    // 2) 模拟 blob 损坏：同一个 key 变成 0 字节
+    store.set(htmlKey, "");
+    await r2Cache.purgeR2EdgeCache(htmlKey);
+
+    // 3) 详情读取：返回空正文，且 0 字节绝不能进内存/边缘缓存
+    const getsBefore = stats.gets;
+    const empty1 = await runWithDb(d1, () =>
+      contentsRoutes.contentRoutes.__call("GET", "/:pk", { params: { pk: PK }, url: detailUrl }, env)
+    );
+    assert.equal(empty1.body.content.content_html, "");
+    const empty2 = await runWithDb(d1, () =>
+      contentsRoutes.contentRoutes.__call("GET", "/:pk", { params: { pk: PK }, url: detailUrl }, env)
+    );
+    assert.equal(empty2.body.content.content_html, "");
+    assert.equal(stats.gets - getsBefore, 2, "0 字节正文不得被缓存：每次读取都必须回源 R2");
+    assert.equal(
+      edgeStore.has(`https://app.example/${encodeURIComponent(htmlKey)}`),
+      false,
+      "0 字节正文不得写进 1 年 immutable 边缘缓存"
+    );
+
+    // 4) 修复脚本强制覆盖同一 key：写侧必须 purge 正文 key 与历史旧 key
+    const legacyKey = `html/${PK}`;
+    edgeStore.set(`https://app.example/${encodeURIComponent(htmlKey)}`, "");
+    edgeStore.set(`https://app.example/${encodeURIComponent(legacyKey)}`, "<p>stale legacy</p>");
+    const repair = await runWithDb(d1, () =>
+      ingest.ingestRoutes.__call(
+        "POST",
+        "/content",
+        {
+          headers: { authorization: "Bearer r5e-secret" },
+          url: ingestUrl,
+          executionCtx,
+          body: { ...body, forceRewriteBody: true }
+        },
+        env
+      )
+    );
+    assert.equal(repair.status, 200);
+    assert.equal(store.get(htmlKey), "<p>real body</p>", "forceRewriteBody 必须覆盖损坏的 0 字节对象");
+    assert.equal(
+      edgeStore.has(`https://app.example/${encodeURIComponent(htmlKey)}`),
+      false,
+      "写入后必须 purge 正文 key 的边缘缓存"
+    );
+    assert.equal(
+      edgeStore.has(`https://app.example/${encodeURIComponent(legacyKey)}`),
+      false,
+      "写入后必须一并 purge 历史旧 key 的边缘缓存"
+    );
+
+    // 5) 再次读取详情：立即拿到新非空正文
+    const after = await runWithDb(d1, () =>
+      contentsRoutes.contentRoutes.__call("GET", "/:pk", { params: { pk: PK }, url: detailUrl }, env)
+    );
+    assert.equal(after.body.content.content_html, "<p>real body</p>", "修复后详情必须立即拿到新正文");
+  } finally {
+    if (originalCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = originalCaches;
+    await Promise.allSettled(waitUntil);
+  }
 });

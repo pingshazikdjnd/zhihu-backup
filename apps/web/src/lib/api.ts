@@ -208,7 +208,7 @@ export async function fetchRootComments(
 }
 
 export async function fetchChildComments(contentPk: string, rootId: string) {
-  return api<{ data: any[] }>(
+  return api<{ data: any[]; degraded?: boolean }>(
     `/api/contents/${encodeURIComponent(contentPk)}/comments/${encodeURIComponent(rootId)}/children`
   );
 }

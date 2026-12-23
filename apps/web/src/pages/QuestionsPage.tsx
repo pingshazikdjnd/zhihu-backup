@@ -80,11 +80,8 @@ function QuestionList() {
   const fetchPage = async (p: number, queryStr = activeQ) => {
     const seq = ++reqIdRef.current;
     const committedQ = queryStr.trim();
-    if (p === 1) {
-      // 发起第 1 页前复位分页耗尽标记：刷新/搜索/清除搜索都必须重新允许「加载更多」
-      setHasMore(true);
-      questionsStore.hasMore = true;
-    }
+    // 分页耗尽标记只在请求成功后更新：请求前提前复位会让「刷新/搜索失败」时
+    // 旧列表重新冒出「加载更多」，点下去只会请求没有数据的下一页
     setIsLoading(true);
     setError("");
     try {

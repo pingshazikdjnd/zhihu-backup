@@ -28,6 +28,7 @@ FAIL=0
 COOKIE_BACKED_UP=0
 BACKUP_STARTED=0
 COOKIE_WRITTEN=0
+RESTORE_FAILED=0
 LOCK_OWNED=0
 CLEANED_UP=0
 
@@ -40,6 +41,14 @@ d1_exec() {
   (
     cd "$REPO_ROOT/apps/worker" || exit 1
     pnpm exec wrangler d1 execute zhihu-backup --local --yes --command "$1" >/dev/null 2>&1
+  )
+}
+
+# 只读探测：需要看查询结果时用（输出留在 stdout，供 case 匹配哨兵字符串）
+d1_query() {
+  (
+    cd "$REPO_ROOT/apps/worker" || exit 1
+    pnpm exec wrangler d1 execute zhihu-backup --local --yes --command "$1" 2>/dev/null
   )
 }
 
@@ -88,7 +97,8 @@ cleanup() {
   fi
 
   # 第 9 节若覆盖过真实 cookie，用测试前备份恢复原行；
-  # 只要开始过备份，退出时必须删除临时表（它可能含真实 cookie）。
+  # 只要开始过备份，退出时必须删除临时表（它可能含真实 cookie）——
+  # 但恢复失败时绝不能删：这张表可能是原真实 cookie 的唯一副本。
   if [ "$BACKUP_STARTED" = "1" ]; then
     if [ "$COOKIE_BACKED_UP" = "1" ] && [ "$COOKIE_WRITTEN" = "1" ]; then
       if d1_exec "
@@ -97,12 +107,21 @@ cleanup() {
       "; then
         echo "（已恢复测试前的真实知乎 cookie 备份）"
       else
-        echo "（恢复真实知乎 cookie 备份失败：请手动检查 app_settings 的 zhihu_cookie）"
+        RESTORE_FAILED=1
+        FAIL=$((FAIL + 1))
+        echo "（恢复真实知乎 cookie 备份失败：已保留 _smoke_app_settings_backup，本轮冒烟按失败处理）"
+        echo "        手工恢复：INSERT OR REPLACE INTO app_settings (key, value, updated_at) SELECT key, value, updated_at FROM _smoke_app_settings_backup WHERE key = 'zhihu_cookie';"
+        echo "        确认恢复后再删除备份表：DROP TABLE IF EXISTS _smoke_app_settings_backup;"
       fi
     fi
-    if has_wrangler; then
+    # 仅在「无需恢复」或「恢复成功」时才允许删除备份表
+    if [ "$RESTORE_FAILED" = "0" ] && has_wrangler; then
       d1_exec "DROP TABLE IF EXISTS _smoke_app_settings_backup;" || true
     fi
+  fi
+  # 恢复失败必须让整轮冒烟以非零码退出（EXIT trap 里也要保留非零退出码）
+  if [ "$RESTORE_FAILED" = "1" ]; then
+    exit 1
   fi
 }
 
@@ -264,7 +283,24 @@ HAS_DB_COOKIE=0
 case "$STATUS_BEFORE" in
   *'"source":"db"'*) HAS_DB_COOKIE=1 ;;
 esac
+ALLOW_COOKIE_WRITE=1
+PENDING_BACKUP=0
 if has_wrangler; then
+  # 上一次运行恢复失败时会保留 _smoke_app_settings_backup：先探测是否仍有未恢复的
+  # zhihu_cookie 备份，绝不能清空它（清空后原真实 cookie 就再也找不回来了）。
+  # 表不存在时查询直接失败，按「没有未恢复备份」处理。
+  PENDING_OUT=$(d1_query "SELECT 'SMOKE_PENDING_BACKUP' AS marker FROM _smoke_app_settings_backup WHERE key = 'zhihu_cookie' LIMIT 1;" || true)
+  case "$PENDING_OUT" in
+    *SMOKE_PENDING_BACKUP*) PENDING_BACKUP=1 ;;
+  esac
+fi
+
+if [ "$PENDING_BACKUP" = "1" ]; then
+  ALLOW_COOKIE_WRITE=0
+  echo "  SKIP  检测到上次未恢复的 zhihu_cookie 备份（_smoke_app_settings_backup），跳过覆盖式 cookie 写入测试"
+  echo "        手工恢复：INSERT OR REPLACE INTO app_settings (key, value, updated_at) SELECT key, value, updated_at FROM _smoke_app_settings_backup WHERE key = 'zhihu_cookie';"
+  echo "        确认恢复后再删除备份表：DROP TABLE IF EXISTS _smoke_app_settings_backup;"
+elif has_wrangler; then
   # 先标记“备份已开始”：即使 d1_exec 中途被打断，退出时也必须 DROP 临时备份表
   BACKUP_STARTED=1
   if d1_exec "
@@ -280,8 +316,7 @@ if has_wrangler; then
 fi
 
 # 已有真实 DB cookie 又备份不了时，跳过会覆盖它的成功写入用例（拒绝类用例仍照跑）
-ALLOW_COOKIE_WRITE=1
-if [ "$HAS_DB_COOKIE" = "1" ] && [ "$COOKIE_BACKED_UP" != "1" ]; then
+if [ "$ALLOW_COOKIE_WRITE" = "1" ] && [ "$HAS_DB_COOKIE" = "1" ] && [ "$COOKIE_BACKED_UP" != "1" ]; then
   ALLOW_COOKIE_WRITE=0
   echo "  SKIP  本地库已有真实知乎 cookie 且无法用 wrangler 备份，跳过覆盖式 cookie 写入测试"
 fi

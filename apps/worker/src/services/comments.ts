@@ -3854,6 +3854,20 @@ export async function getChildComments(
   database?: D1Database,
   opts?: { cacheOrigin?: string }
 ): Promise<ChildCommentRecord[]> {
+  // 保持原有签名与返回类型，兼容所有既有调用方与测试
+  return (await getChildCommentsDetailed(bucket, rootId, database, opts)).data;
+}
+
+/**
+ * 与 getChildComments 同源，但额外返回 degraded：
+ * R2/外部库读取失败、仅靠主 D1 历史行兜底时为 true，调用方据此禁止把结果写进边缘缓存。
+ */
+export async function getChildCommentsDetailed(
+  bucket: R2Bucket | undefined,
+  rootId: string,
+  database?: D1Database,
+  opts?: { cacheOrigin?: string }
+): Promise<{ data: ChildCommentRecord[]; degraded: boolean }> {
   // R2 / 外部库读取失败（而非「确认没有」）必须与「空线程」区分：
   // 全部读取路径都失败且 D1 回退为空时返回可重试错误，避免前端把降级空结果缓存成已加载。
   let r2ReadFailed = false;
@@ -3863,12 +3877,14 @@ export async function getChildComments(
       const blob = await readRemoteChildBlob(target, rootId);
       // 外部库 complete=true 是权威快照：即使 children 为空也直接返回 []，绝不回退主 R2 / D1 复活未归档旧行
       if (blob.status === "ok" && (blob.complete || blob.children.length > 0)) {
-        return blob.children;
+        return { data: blob.children, degraded: false };
       }
       if (blob.status === "error") r2ReadFailed = true;
       // blob 缺失、读取失败或是不完整空快照时，回查外部库扁平子评论行兼容历史写入
-      const rowChildren = await readRemoteChildRows(target, rootId);
-      if (rowChildren.length > 0) return rowChildren;
+      const rowRes = await readRemoteChildRows(target, rootId);
+      // 外部库扁平行读取失败同样必须计入失败标记，否则「读失败 + 空结果」会被当成确认没有
+      if (rowRes.status === "error") r2ReadFailed = true;
+      if (rowRes.children.length > 0) return { data: rowRes.children, degraded: false };
     }
 
     let threadHash = "";
@@ -3889,17 +3905,20 @@ export async function getChildComments(
     });
     if (stored.status === "ok" && (stored.complete || stored.children.length > 0)) {
       // 历史 R2 对象可能只有 img 没有 img_url：两个字段都补齐，前端读任一都能取到图
-      return stored.children.map(child => ({
-        ...child,
-        img_url: child.img_url || child.img || ""
-      }));
+      return {
+        data: stored.children.map(child => ({
+          ...child,
+          img_url: child.img_url || child.img || ""
+        })),
+        degraded: false
+      };
     }
     if (stored.status === "error") r2ReadFailed = true;
   }
 
   if (!database) {
     if (r2ReadFailed) throw new Error("child_comments_storage_unavailable");
-    return [];
+    return { data: [], degraded: false };
   }
 
   const result = await database.prepare(`
@@ -3924,11 +3943,11 @@ export async function getChildComments(
   }>();
 
   const rows = result.results ?? [];
-  // D1 有历史行：仍按降级返回（含已软删归档）
-  if (rows.length > 0) return rows.map(mapStoredChildRow);
+  // D1 有历史行：仍按降级返回（含已软删归档），并标记 degraded 让调用方禁止缓存
+  if (rows.length > 0) return { data: rows.map(mapStoredChildRow), degraded: r2ReadFailed };
   // D1 回退为空且 R2/外部库读取失败：不能伪装成「确认没有子评论」
   if (r2ReadFailed) throw new Error("child_comments_storage_unavailable");
-  return [];
+  return { data: [], degraded: false };
 }
 
 /** 外部库 child_comment_blobs.payload_json → StoredChildThread（与 R2 对象同构，保留 complete 权威标记） */
@@ -3965,7 +3984,7 @@ async function readRemoteChildBlob(
 async function readRemoteChildRows(
   target: ExternalStorageTarget,
   rootId: string
-): Promise<ChildCommentRecord[]> {
+): Promise<{ status: "ok" | "error"; children: ChildCommentRecord[] }> {
   try {
     const result = await executeRemoteSql(target, `
       SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
@@ -3974,10 +3993,10 @@ async function readRemoteChildRows(
       WHERE parent_comment_id = ?
       ORDER BY first_seen_at ASC
     `, [rootId]);
-    return result.rows.map(mapRemoteChildRow);
+    return { status: "ok", children: result.rows.map(mapRemoteChildRow) };
   } catch (err) {
     console.warn(`[comments] 外部扩容库读取子评论行失败 (${target.name}):`, err);
-    return [];
+    return { status: "error", children: [] };
   }
 }
 

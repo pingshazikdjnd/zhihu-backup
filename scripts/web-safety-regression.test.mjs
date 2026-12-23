@@ -1966,11 +1966,27 @@ test("[AUDIT-R5D] QuestionsPage 分页耗尽按原始响应判定；deploy.yml �
   assert.match(storeSrc, /hasMore: true,/);
   assert.match(storeSrc, /questionsStore\.hasMore = true;/);
   assert.match(questionsSrc, /const \[hasMore, setHasMore\] = useState\(questionsStore\.hasMore\);/);
-  assert.match(
+  // 分页耗尽标记只能在请求成功后更新：请求前提前复位会让「刷新/搜索失败」时
+  // 旧列表重新冒出「加载更多」，点下去只会请求没有数据的下一页
+  assert.doesNotMatch(
     questionsSrc,
     /if \(p === 1\) \{[\s\S]{0,220}setHasMore\(true\);[\s\S]{0,80}questionsStore\.hasMore = true;/,
-    "刷新/搜索/清除搜索发起第 1 页前必须复位 hasMore"
+    "不得在请求成功前重置 hasMore"
   );
+  const questionsCode = questionsSrc
+    .split("\n")
+    .filter(l => !/^\s*(\/\/|\*)/.test(l))
+    .join("\n");
+  assert.equal(
+    (questionsCode.match(/setHasMore\(true\)/g) || []).length,
+    0,
+    "请求前不得再出现 setHasMore(true)（注释里的说明不算）"
+  );
+  // 唯一的写入点必须在成功分支里（nextHasMore 之后、catch 之前）
+  const nextIdx = questionsCode.indexOf("const nextHasMore =");
+  const setIdx = questionsCode.indexOf("setHasMore(nextHasMore);");
+  const catchIdx = questionsCode.indexOf("} catch (e: any) {");
+  assert.ok(nextIdx > 0 && setIdx > nextIdx && catchIdx > setIdx, "hasMore 只能在请求成功后更新");
   assert.match(questionsSrc, /\{!isLoading && rows\.length > 0 && hasMore && \(/);
   const stalePaginationLines = questionsSrc
     .split("\n")
@@ -1990,13 +2006,30 @@ test("[AUDIT-R5D] QuestionsPage 分页耗尽按原始响应判定；deploy.yml �
   assert.equal(evalHasMore({ res: { data: new Array(10).fill({}), total: 200 }, p: 1 }), false, "不足 50 条即视为耗尽");
   assert.equal(evalHasMore({ res: { data: new Array(50).fill({}) }, p: 1 }), true, "无 total 时按满页继续");
 
-  // 2) deploy.yml：Pages Hook 固定构建默认分支，历史 tag 必须跳过
+  // 2) deploy.yml：Pages Hook 固定构建默认分支，历史 tag 必须跳过；读不到默认分支 SHA 时 fail-closed
   const deployYmlSrc = read(".github/workflows/deploy.yml");
   assert.match(deployYmlSrc, /DEFAULT_BRANCH: \$\{\{ github\.event\.repository\.default_branch \}\}/);
+  assert.match(
+    deployYmlSrc,
+    /name: Trigger Cloudflare Pages deploy hook\s*\n\s*shell: bash/,
+    "该步骤必须显式指定 shell: bash"
+  );
   const runBlock = extractYamlRunBlock(deployYmlSrc, "Trigger Cloudflare Pages deploy hook");
   assert.match(runBlock, /TARGET_SHA="\$\(git rev-parse HEAD\)"/);
-  assert.match(runBlock, /DEFAULT_SHA="\$\(git ls-remote origin "refs\/heads\/\$\{DEFAULT_BRANCH\}" \| awk '\{print \$1\}'\)"/);
-  assert.match(runBlock, /if \[ -n "\$DEFAULT_SHA" \] && \[ "\$TARGET_SHA" != "\$DEFAULT_SHA" \]; then/);
+  assert.match(
+    runBlock,
+    /if ! DEFAULT_OUTPUT="\$\(git ls-remote origin "refs\/heads\/\$\{DEFAULT_BRANCH\}"\)"; then/,
+    "必须先保存 ls-remote 输出并检查其退出状态"
+  );
+  assert.match(runBlock, /DEFAULT_SHA="\$\(printf '%s\\n' "\$DEFAULT_OUTPUT" \| awk 'NR==1 \{print \$1\}'\)"/);
+  assert.match(runBlock, /if \[ -z "\$DEFAULT_SHA" \]; then/);
+  assert.match(runBlock, /if \[ "\$TARGET_SHA" != "\$DEFAULT_SHA" \]; then/);
+  assert.doesNotMatch(runBlock, /if \[ -n "\$DEFAULT_SHA" \] &&/, "不得保留 fail-open 的旧写法");
+
+  // 文档必须说明：跳过 Hook 只阻止触发新构建，不会切换当前线上 Pages
+  const releasingSrc = read("docs/RELEASING.md");
+  assert.match(releasingSrc, /不会切换当前线上 Pages/);
+  assert.match(releasingSrc, /手动执行 \*\*Rollback\*\*/);
 
   const osMod = await import("node:os");
   const cpMod = await import("node:child_process");
@@ -2013,7 +2046,11 @@ test("[AUDIT-R5D] QuestionsPage 分页耗尽按原始响应判定；deploy.yml �
       [
         "#!/usr/bin/env bash",
         'if [ "$1" = "rev-parse" ]; then echo "$FAKE_TARGET_SHA"; exit 0; fi',
-        'if [ "$1" = "ls-remote" ]; then echo "$FAKE_DEFAULT_SHA  refs/heads/main"; exit 0; fi',
+        'if [ "$1" = "ls-remote" ]; then',
+        '  if [ -n "$FAKE_LS_REMOTE_FAIL" ]; then echo "fatal: could not read from remote repository" >&2; exit 128; fi',
+        '  if [ -n "$FAKE_LS_REMOTE_EMPTY" ]; then exit 0; fi',
+        '  echo "$FAKE_DEFAULT_SHA  refs/heads/main"; exit 0;',
+        "fi",
         "exit 0"
       ].join("\n"),
       { encoding: "utf8", mode: 0o755 }
@@ -2039,11 +2076,11 @@ test("[AUDIT-R5D] QuestionsPage 分页耗尽按原始响应判定；deploy.yml �
     });
     if ((probe.stdout || "").trim() !== "probe-sha") return;
 
-    const runStep = (targetSha, defaultSha) => {
+    const runStep = (targetSha, defaultSha, extraEnv = {}) => {
       fs.writeFileSync(curlLog, "", "utf8");
       const r = cpMod.spawnSync("bash", [stepPath], {
         encoding: "utf8",
-        env: { ...env, FAKE_TARGET_SHA: targetSha, FAKE_DEFAULT_SHA: defaultSha }
+        env: { ...env, FAKE_TARGET_SHA: targetSha, FAKE_DEFAULT_SHA: defaultSha, ...extraEnv }
       });
       return {
         status: r.status,
@@ -2055,8 +2092,21 @@ test("[AUDIT-R5D] QuestionsPage 分页耗尽按原始响应判定；deploy.yml �
     const mismatch = runStep("aaaa111", "bbbb222");
     assert.equal(mismatch.status, 0, "不一致时必须 exit 0，不阻塞发版");
     assert.match(mismatch.stdout, /::warning::目标 tag 指向的提交与默认分支最新提交不一致/);
+    assert.match(mismatch.stdout, /不会切换当前线上 Pages/);
     assert.match(mismatch.stdout, /Rollback/);
     assert.equal(mismatch.curlCalls, "", "不一致时绝不得触发固定分支 Hook");
+
+    // fail-closed：ls-remote 失败（网络/鉴权抖动）时同样跳过，绝不能触发默认分支构建
+    const lsRemoteFailed = runStep("aaaa111", "bbbb222", { FAKE_LS_REMOTE_FAIL: "1" });
+    assert.equal(lsRemoteFailed.status, 0, "读不到默认分支时必须 exit 0，不阻塞发版");
+    assert.match(lsRemoteFailed.stdout, /::warning::无法读取默认分支最新提交/);
+    assert.equal(lsRemoteFailed.curlCalls, "", "ls-remote 失败时绝不得触发固定分支 Hook");
+
+    // fail-closed：ls-remote 成功但没有任何匹配 ref（空输出）时同样跳过
+    const lsRemoteEmpty = runStep("aaaa111", "bbbb222", { FAKE_LS_REMOTE_EMPTY: "1" });
+    assert.equal(lsRemoteEmpty.status, 0);
+    assert.match(lsRemoteEmpty.stdout, /::warning::无法解析默认分支最新提交/);
+    assert.equal(lsRemoteEmpty.curlCalls, "", "解析不出默认分支 SHA 时绝不得触发固定分支 Hook");
 
     const same = runStep("bbbb222", "bbbb222");
     assert.equal(same.status, 0);

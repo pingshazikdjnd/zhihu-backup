@@ -100,6 +100,7 @@ jobs:
         run: pnpm --filter worker run deploy
 
       - name: Trigger Cloudflare Pages deploy hook
+        shell: bash
         env:
           CF_PAGES_DEPLOY_HOOK: ${{ secrets.CF_PAGES_DEPLOY_HOOK }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -110,10 +111,19 @@ jobs:
           fi
           # 该 Hook 固定构建默认分支、不使用 runner 的 checkout：手动部署落后于默认分支的
           # 历史 tag 时触发它会得到「旧 Worker + 新前端」的版本错配，因此先比对提交。
+          # fail-closed：读不到/解析不出默认分支 SHA 时同样跳过，绝不在无法确认一致时触发 Hook。
           TARGET_SHA="$(git rev-parse HEAD)"
-          DEFAULT_SHA="$(git ls-remote origin "refs/heads/${DEFAULT_BRANCH}" | awk '{print $1}')"
-          if [ -n "$DEFAULT_SHA" ] && [ "$TARGET_SHA" != "$DEFAULT_SHA" ]; then
-            echo "::warning::目标 tag 指向的提交与默认分支最新提交不一致；CF_PAGES_DEPLOY_HOOK 固定构建默认分支，已跳过触发以避免前后端版本错配。如需回滚旧版本前端，请在 Cloudflare Pages 控制台对对应历史部署执行 Rollback。"
+          if ! DEFAULT_OUTPUT="$(git ls-remote origin "refs/heads/${DEFAULT_BRANCH}")"; then
+            echo "::warning::无法读取默认分支最新提交；为避免误触发默认分支新构建，已跳过 CF_PAGES_DEPLOY_HOOK。请核对当前 Cloudflare Pages 版本，必要时在控制台手动 Rollback。"
+            exit 0
+          fi
+          DEFAULT_SHA="$(printf '%s\n' "$DEFAULT_OUTPUT" | awk 'NR==1 {print $1}')"
+          if [ -z "$DEFAULT_SHA" ]; then
+            echo "::warning::无法解析默认分支最新提交；为避免误触发默认分支新构建，已跳过 CF_PAGES_DEPLOY_HOOK。请核对当前 Cloudflare Pages 版本，必要时在控制台手动 Rollback。"
+            exit 0
+          fi
+          if [ "$TARGET_SHA" != "$DEFAULT_SHA" ]; then
+            echo "::warning::目标 tag 指向的提交与默认分支最新提交不一致；已跳过固定构建默认分支的 CF_PAGES_DEPLOY_HOOK。注意：跳过 Hook 仅阻止触发新构建，不会切换当前线上 Pages，请核对当前前端版本并在必要时于 Cloudflare Pages 控制台手动执行 Rollback。"
             exit 0
           fi
           curl -fsS -X POST "$CF_PAGES_DEPLOY_HOOK"

@@ -2174,6 +2174,10 @@ test("[M1] crawler 中止停写、排空在途写入后再放锁，并在途挂�
       let syncLockSkippedOnAbort = false;
       let lastUncertainIngestWriteAt = 0;
       const UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS = 60_000;
+      const markUncertainIngestWrite = () => {
+        lastUncertainIngestWriteAt = Date.now();
+        if (abortRequested) syncLockSkippedOnAbort = true;
+      };
     `;
     vm.runInContext(
       `${patchedPrefix}\n${fnCode}\nglobalThis.__stop = stopWorkAndReleaseSyncLock;\nglobalThis.__post = post;\nglobalThis.__postRoots = postCommentsByRoot;\nglobalThis.__getStats = () => stats;\nglobalThis.__getAbortReq = () => abortRequested;\nglobalThis.__getSkipped = () => syncLockSkippedOnAbort;\nglobalThis.__activeBrowsers = activeBrowsers;\nglobalThis.__pendingLaunches = pendingBrowserLaunches;`,
@@ -3739,6 +3743,10 @@ test("[AUDIT-R4-2] apify-crawler schema 密文标识、日志脱敏、post() 409
      let syncLockSkippedOnAbort = false;
      let lastUncertainIngestWriteAt = 0;
      const UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS = 60_000;
+     const markUncertainIngestWrite = () => {
+       lastUncertainIngestWriteAt = Date.now();
+       if (abortRequested) syncLockSkippedOnAbort = true;
+     };
      ${postBlock}
      globalThis.__sanitize = sanitizeErrorForLog;
      globalThis.__post = post;
@@ -5167,11 +5175,27 @@ test("[AUDIT-R5D] main.ts：超时/中止的 /ingest 写入不得提前释放云
     2,
     "releaseSyncLockBeforeExit 与 stopWorkAndReleaseSyncLock 两处都必须检查保护窗口"
   );
-  // 两处 catch（fetch 与响应体读取）都要记录不确定写入
+  // 请求发出后的任何失败都必须记为不确定写入：fetch catch 与 res.json() catch 无条件标记，
+  // 非 2xx 只在 5xx 或已中止时标记（明确的 4xx 已被服务端拒绝）
+  assert.match(
+    crawlerSrc,
+    /const markUncertainIngestWrite = \(\) => \{\s*lastUncertainIngestWriteAt = Date\.now\(\);\s*if \(abortRequested\) syncLockSkippedOnAbort = true;\s*\};/,
+    "必须封装 markUncertainIngestWrite helper"
+  );
   assert.equal(
-    (crawlerSrc.match(/if \(isIngestWrite && \(reqSignal\.aborted \|\| e\?\.name === "TimeoutError" \|\| e\?\.name === "AbortError"\)\) \{/g) || []).length,
+    (crawlerSrc.match(/if \(isIngestWrite\) markUncertainIngestWrite\(\);/g) || []).length,
     2,
-    "fetch catch 与 res.json() catch 都必须记录不确定写入"
+    "fetch catch 与 res.json() catch 都必须无条件记录不确定写入"
+  );
+  assert.match(
+    crawlerSrc,
+    /if \(isIngestWrite && \(reqSignal\.aborted \|\| res\.status >= 500\)\) \{\s*markUncertainIngestWrite\(\);\s*\}/,
+    "非 2xx 只在 5xx 或已中止时记为不确定写入"
+  );
+  assert.match(
+    crawlerSrc,
+    /if \(isIngestWrite && res\.status === 409\) \{[\s\S]{0,200}syncLockSkippedOnAbort = true;/,
+    "409 失锁仍维持原有保锁语义"
   );
   // 保持 L339 字面形态（现有回归测试依赖）
   assert.match(crawlerSrc, /AbortSignal\.any\(\[ingestAbortController\.signal,\s*AbortSignal\.timeout\(30_000\)\]\)/);
@@ -5237,12 +5261,13 @@ test("[AUDIT-R5D] main.ts：超时/中止的 /ingest 写入不得提前释放云
   const clean = await runRelease(0);
   assert.equal(clean.fetchCalls, 1, "无不确定写入时必须正常释放");
 
-  // 4) 行为：post 的超时/中止失败必须记录不确定写入，普通网络错误不得误记
+  // 4) 行为：请求发出后的任何失败（传输层断连/超时/中止、5xx、响应体读取失败）都必须记录不确定写入；
+  //    明确的 4xx 与非 /ingest 路径不得误记
   const postBlock = [
     extractFunction(crawlerJs, "sanitizeErrorForLog"),
     "async " + extractFunction(crawlerJs, "post")
   ].join("\n");
-  const runPost = async fetchImpl => {
+  const runPost = async (fetchImpl, path = "/ingest/content") => {
     const ctx = vm.createContext({
       AbortController,
       AbortSignal,
@@ -5271,6 +5296,10 @@ test("[AUDIT-R5D] main.ts：超时/中止的 /ingest 写入不得提前释放云
        let syncLockSkippedOnAbort = false;
        let lastUncertainIngestWriteAt = 0;
        const UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS = 60_000;
+       const markUncertainIngestWrite = () => {
+         lastUncertainIngestWriteAt = Date.now();
+         if (abortRequested) syncLockSkippedOnAbort = true;
+       };
        const syncOwnerId = "owner-r5d";
        ${postBlock}
        globalThis.__post = post;
@@ -5279,7 +5308,7 @@ test("[AUDIT-R5D] main.ts：超时/中止的 /ingest 写入不得提前释放云
     );
     let thrown = null;
     try {
-      await ctx.__post("/ingest/content", { pk: "answer:1" });
+      await ctx.__post(path, { pk: "answer:1" });
     } catch (e) {
       thrown = e;
     }
@@ -5296,7 +5325,130 @@ test("[AUDIT-R5D] main.ts：超时/中止的 /ingest 写入不得提前释放云
     throw new Error("ECONNRESET");
   });
   assert.ok(netErrRes.thrown);
-  assert.equal(netErrRes.uncertainAt, 0, "普通网络错误不得误记为不确定写入");
+  assert.ok(netErrRes.uncertainAt > 0, "传输层断连同样无法确认服务端是否已提交，必须记为不确定写入");
+
+  const server5xx = await runPost(async () => ({
+    ok: false,
+    status: 502,
+    body: { cancel: async () => {} },
+    text: async () => "bad gateway"
+  }));
+  assert.ok(server5xx.thrown);
+  assert.ok(server5xx.uncertainAt > 0, "5xx 必须记为不确定写入");
+
+  const client4xx = await runPost(async () => ({
+    ok: false,
+    status: 400,
+    body: { cancel: async () => {} },
+    text: async () => "bad request"
+  }));
+  assert.ok(client4xx.thrown);
+  assert.equal(client4xx.uncertainAt, 0, "明确的 4xx 已被服务端拒绝，不得误记");
+
+  const jsonFail = await runPost(async () => ({
+    ok: true,
+    status: 200,
+    body: { cancel: async () => {} },
+    json: async () => {
+      throw new Error("Unexpected end of JSON input");
+    }
+  }));
+  assert.ok(jsonFail.thrown);
+  assert.ok(jsonFail.uncertainAt > 0, "已拿到 2xx 后读/解响应体失败必须记为不确定写入");
+
+  const nonIngest = await runPost(async () => {
+    throw new Error("ECONNRESET");
+  }, "/api/auth/zhihu-status");
+  assert.ok(nonIngest.thrown);
+  assert.equal(nonIngest.uncertainAt, 0, "非 /ingest 路径不得误记为不确定写入");
+});
+
+test("[AUDIT-R5E] main.ts：非中止终态保留云锁时统一以 131 退出，父进程据此跳过释放", async () => {
+  const crawlerSrc = readScript("apps/apify-crawler/src/main.ts").replace(/\r\n/g, "\n");
+
+  // 1) helper：清理信号监听后以 131 退出，且透传终态消息
+  assert.match(
+    crawlerSrc,
+    /async function exitRetainingSyncLock\(statusMessage\?: string\): Promise<void> \{\s*process\.off\("SIGINT", handleCrawlerSignal\);\s*process\.off\("SIGTERM", handleCrawlerSignal\);\s*await Actor\.exit\(\{ exitCode: 131, \.\.\.\(statusMessage \? \{ statusMessage \} : \{\}\) \}\);\s*process\.exit\(131\);\s*\}/
+  );
+
+  // 2) 异常/零入库/正常终态：释放后必须按最终标记决定是否 131
+  assert.equal(
+    (crawlerSrc.match(/if \(syncLockSkippedOnAbort\) \{\s*await exitRetainingSyncLock\(/g) || []).length,
+    5,
+    "crawler_error / auth / ingest / zhihu / 正常终态五条路径都必须检查最终保锁标记"
+  );
+  for (const marker of [
+    "await exitRetainingSyncLock(`crawler_error: ${errMsg}`);",
+    "await exitRetainingSyncLock(authFailMsg);",
+    "await exitRetainingSyncLock(ingestFailMsg);",
+    "await exitRetainingSyncLock(zhihuFailMsg);",
+    "await exitRetainingSyncLock(finalStatusMessage);"
+  ]) {
+    assert.ok(crawlerSrc.includes(marker), `缺少终态保锁退出：${marker}`);
+  }
+
+  // 3) 断路器分支：必须先释放再算退出码（释放检查可能把保锁标记置真）
+  //    终态分支在文件末尾，用 lastIndexOf 定位（前面的 scraper 里也有同名判断）
+  const circuitIdx = crawlerSrc.lastIndexOf("if (stats.circuitBroken) {");
+  const circuitBlock = crawlerSrc.slice(circuitIdx, circuitIdx + 1600);
+  const releaseIdx = circuitBlock.indexOf("await releaseSyncLockBeforeExit(");
+  const exitCodeIdx = circuitBlock.indexOf("const exitCode = syncLockSkippedOnAbort ? 131 : 2;");
+  assert.ok(releaseIdx > 0 && exitCodeIdx > releaseIdx, "断路器分支必须先释放云锁再计算退出码");
+  assert.match(circuitBlock, /const willRetainLock =[\s\S]{0,200}lastUncertainIngestWriteAt > 0/);
+
+  // 4) 父进程：local-sync.mjs 只识别 131 / SIGKILL 保留云锁
+  const localSyncSrc = readScript("scripts/local-sync.mjs");
+  assert.match(localSyncSrc, /const CRAWLER_LOCK_RETAINED_EXIT_CODE = 131;/);
+  assert.match(
+    localSyncSrc,
+    /if \(c === CRAWLER_LOCK_RETAINED_EXIT_CODE \|\| sig === "SIGKILL"\) \{\s*retainCloudLockOnExit = true;\s*\}/
+  );
+
+  // 5) 行为：exitRetainingSyncLock 真实执行
+  const { createRequire } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const crawlerRequire = createRequire(path.join(ROOT, "apps", "apify-crawler", "package.json"));
+  const tsMod = await import(pathToFileURL(crawlerRequire.resolve("typescript")).href);
+  const ts = tsMod.default ?? tsMod;
+  const crawlerJs = ts.transpileModule(crawlerSrc, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+  }).outputText;
+  const fnCode = "async " + extractFunction(crawlerJs, "exitRetainingSyncLock");
+
+  const runExit = async statusMessage => {
+    const offs = [];
+    let actorOpts = null;
+    let exitCode = null;
+    const ctx = vm.createContext({
+      process: {
+        off: (sig, fn) => offs.push(sig),
+        exit: code => {
+          exitCode = code;
+        }
+      },
+      handleCrawlerSignal: () => {},
+      Actor: {
+        exit: async opts => {
+          actorOpts = opts;
+        }
+      }
+    });
+    vm.runInContext(`${fnCode}\nglobalThis.__exit = exitRetainingSyncLock;`, ctx);
+    await ctx.__exit(statusMessage);
+    return { offs, actorOpts, exitCode };
+  };
+
+  const withMsg = await runExit("partial_risk_controlled: ...");
+  assert.deepEqual(withMsg.offs, ["SIGINT", "SIGTERM"], "退出前必须清理信号监听");
+  assert.equal(withMsg.actorOpts.exitCode, 131);
+  assert.equal(withMsg.actorOpts.statusMessage, "partial_risk_controlled: ...");
+  assert.equal(withMsg.exitCode, 131);
+
+  const noMsg = await runExit(undefined);
+  assert.equal(noMsg.actorOpts.exitCode, 131);
+  assert.equal("statusMessage" in noMsg.actorOpts, false, "无终态消息时不得传 statusMessage");
+  assert.equal(noMsg.exitCode, 131);
 });
 
 test("[AUDIT-R5D] repair-local-images：信号终止的子进程不得计为写入成功；重试前检查停止；提前返回保留信号退出码", async () => {
@@ -5374,4 +5526,95 @@ test("[AUDIT-R5D] smoke-test.sh：覆盖写请求前登记 COOKIE_WRITTEN=1，�
     "不得仅依赖响应里的 ok:true"
   );
   assert.match(smokeSrc, /\[ "\$COOKIE_BACKED_UP" = "1" \] && \[ "\$COOKIE_WRITTEN" = "1" \]/);
+});
+
+test("[AUDIT-R5E] smoke-test.sh：恢复失败保留备份表且整体非零退出；上次未恢复备份不得清空", async () => {
+  const smokeSrc = readScript("scripts/smoke-test.sh");
+
+  // 1) 静态：恢复失败标记、DROP 前置条件、非零退出
+  assert.match(smokeSrc, /^RESTORE_FAILED=0$/m);
+  assert.match(
+    smokeSrc,
+    /if \[ "\$RESTORE_FAILED" = "0" \] && has_wrangler; then\s*\n\s*d1_exec "DROP TABLE IF EXISTS _smoke_app_settings_backup;" \|\| true/,
+    "只有无需恢复或恢复成功时才允许删除备份表"
+  );
+  assert.match(smokeSrc, /if \[ "\$RESTORE_FAILED" = "1" \]; then\s*\n\s*exit 1\s*\n\s*fi/);
+  assert.match(
+    smokeSrc,
+    /RESTORE_FAILED=1\s*\n\s*FAIL=\$\(\(FAIL \+ 1\)\)/,
+    "恢复失败必须计入 FAIL"
+  );
+  assert.match(smokeSrc, /已保留 _smoke_app_settings_backup/);
+
+  // 2) 静态：检测到上次未恢复备份时不得清空备份表，且必须跳过覆盖式写入
+  assert.match(smokeSrc, /PENDING_BACKUP=0/);
+  assert.match(
+    smokeSrc,
+    /SELECT 'SMOKE_PENDING_BACKUP' AS marker FROM _smoke_app_settings_backup WHERE key = 'zhihu_cookie' LIMIT 1;/
+  );
+  const pendingIdx = smokeSrc.indexOf('if [ "$PENDING_BACKUP" = "1" ]; then');
+  const elifIdx = smokeSrc.indexOf("elif has_wrangler; then", pendingIdx);
+  assert.ok(pendingIdx > 0 && elifIdx > pendingIdx, "必须有「未恢复备份」分支");
+  const pendingBranch = smokeSrc.slice(pendingIdx, elifIdx);
+  assert.match(pendingBranch, /ALLOW_COOKIE_WRITE=0/, "未恢复备份时必须跳过覆盖式 cookie 写入");
+  assert.ok(
+    !/DELETE FROM _smoke_app_settings_backup/.test(pendingBranch),
+    "检测到未恢复备份时绝不得清空备份表"
+  );
+  assert.match(pendingBranch, /INSERT OR REPLACE INTO app_settings/);
+
+  // 3) 行为：真实执行 cleanup()，验证恢复失败时零 DROP 且整体非零退出
+  const cpMod = await import("node:child_process");
+  const osMod = await import("node:os");
+  if (cpMod.spawnSync("bash", ["-c", "exit 0"], { encoding: "utf8" }).status !== 0) return;
+
+  const start = smokeSrc.indexOf("cleanup() {");
+  const end = smokeSrc.indexOf("\n}\n", start);
+  assert.ok(start >= 0 && end > start, "源码中缺少 cleanup()");
+  const cleanupSrc = smokeSrc.slice(start, end + 3);
+
+  const tmpDir = fs.mkdtempSync(path.join(osMod.tmpdir(), "smoke-cleanup-"));
+  try {
+    const logPath = path.join(tmpDir, "d1.log").replace(/\\/g, "/");
+    const scriptPath = path.join(tmpDir, "run.sh");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        "#!/usr/bin/env bash",
+        `LOG="${logPath}"`,
+        "has_wrangler() { return 0; }",
+        'd1_exec() { printf "%s\\n" "$1" >> "$LOG"; case "$1" in *"INSERT OR REPLACE"*) return "${FAIL_RESTORE:-0}";; esac; return 0; }',
+        "CLEANED_UP=0; BACKUP_STARTED=1; COOKIE_BACKED_UP=1; COOKIE_WRITTEN=1; RESTORE_FAILED=0; FAIL=0; LOCK_OWNED=0",
+        'PK="answer:smoke"; COLL_ID="smoke"; SMOKE_COOKIE="z_c0=smoke"; SMOKE_OWNER_1="owner"; BASE_URL="http://127.0.0.1:8788"',
+        "json=(); auth=()",
+        cleanupSrc,
+        "( cleanup )",
+        'echo "EXIT=$?"'
+      ].join("\n"),
+      "utf8"
+    );
+
+    const runCleanup = failRestore => {
+      fs.writeFileSync(logPath, "", "utf8");
+      const r = cpMod.spawnSync("bash", [scriptPath], {
+        encoding: "utf8",
+        env: { ...process.env, FAIL_RESTORE: failRestore ? "1" : "0" }
+      });
+      return { stdout: r.stdout || "", log: fs.readFileSync(logPath, "utf8") };
+    };
+
+    const failed = runCleanup(true);
+    assert.match(failed.log, /INSERT OR REPLACE INTO app_settings/, "必须先尝试恢复");
+    assert.doesNotMatch(failed.log, /DROP TABLE/, "恢复失败时严禁删除备份表");
+    assert.match(failed.stdout, /已保留 _smoke_app_settings_backup/);
+    assert.match(failed.stdout, /手工恢复：INSERT OR REPLACE INTO app_settings/);
+    assert.match(failed.stdout, /EXIT=1/, "恢复失败必须让整轮冒烟以非零码退出");
+
+    const restored = runCleanup(false);
+    assert.match(restored.log, /INSERT OR REPLACE INTO app_settings/);
+    assert.match(restored.log, /DROP TABLE IF EXISTS _smoke_app_settings_backup;/, "恢复成功后必须删除备份表");
+    assert.match(restored.stdout, /EXIT=0/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -50,6 +50,12 @@ let syncLockReleasePromise: Promise<void> | null = null;
 // 已接受的写入仍可能落库。保护窗口内一律保留云锁，交由 15 分钟租约自然过期。
 let lastUncertainIngestWriteAt = 0;
 const UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS = 60_000;
+// 请求发出后只要失败就无法确认服务端是否已提交（传输层断连/超时/中止、5xx、响应体读取失败）：
+// 一律记为不确定写入；已在中止流程中则直接保留云锁。
+const markUncertainIngestWrite = () => {
+  lastUncertainIngestWriteAt = Date.now();
+  if (abortRequested) syncLockSkippedOnAbort = true;
+};
 async function releaseSyncLockBeforeExit(opts?: { status?: "success" | "error"; message?: string }): Promise<void> {
   if (!syncOwnerId || syncLockSkippedOnAbort) return;
   if (lastUncertainIngestWriteAt > 0 && Date.now() - lastUncertainIngestWriteAt < UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS) {
@@ -217,6 +223,15 @@ async function handleAbortExitBeforeExit(): Promise<void> {
     await Actor.exit({ exitCode: syncLockSkippedOnAbort ? 131 : 0 });
     process.exit(syncLockSkippedOnAbort ? 131 : 0);
   }
+}
+// 非中止终态在释放检查后仍保留云锁（409 失锁或 60 秒不确定写入保护窗口）时统一以 131 退出：
+// 父进程 local-sync.mjs 只识别 131 与 SIGKILL，据此跳过 releaseCloudLock()，
+// 否则保护窗口内云锁会被立刻释放，新同步可能与仍在落库的写入重叠。
+async function exitRetainingSyncLock(statusMessage?: string): Promise<void> {
+  process.off("SIGINT", handleCrawlerSignal);
+  process.off("SIGTERM", handleCrawlerSignal);
+  await Actor.exit({ exitCode: 131, ...(statusMessage ? { statusMessage } : {}) });
+  process.exit(131);
 }
 const cfg = {
   commentsMyAnswers: syncConfig?.commentsMyAnswers || "full",
@@ -390,12 +405,9 @@ async function post(path: string, body: unknown, opts?: { countStats?: boolean }
         signal: reqSignal
       });
     } catch (e: any) {
-      // 超时/中止无法确认服务端写入是否已提交：Worker 写入路径不读客户端取消信号，
-      // 已接受的写入仍可能落库，必须记录不确定写入时间以保留云锁。
-      if (isIngestWrite && (reqSignal.aborted || e?.name === "TimeoutError" || e?.name === "AbortError")) {
-        lastUncertainIngestWriteAt = Date.now();
-        if (abortRequested) syncLockSkippedOnAbort = true;
-      }
+      // 请求已发出后的任何传输层失败都无法确认服务端写入是否已提交：Worker 写入路径不读
+      // 客户端取消信号，已接受的写入仍可能落库，必须记录不确定写入时间以保留云锁。
+      if (isIngestWrite) markUncertainIngestWrite();
       if (countStats && !abortRequested) {
         stats.failed++;
         stats.consecutiveFailures++;
@@ -415,6 +427,11 @@ async function post(path: string, body: unknown, opts?: { countStats?: boolean }
         }
         throw new Error(sanitizeErrorForLog(`sync_lock_lost: ${path} -> 409 ${errText}`));
       }
+      // 5xx 或读取错误体时已中止：服务端可能已接受写入后才失败/断连，同样无法确认是否落库；
+      // 明确的 4xx（400/401/403 等）已被服务端拒绝，不记为不确定写入。
+      if (isIngestWrite && (reqSignal.aborted || res.status >= 500)) {
+        markUncertainIngestWrite();
+      }
       if (countStats && !abortRequested) {
         stats.failed++;
         stats.consecutiveFailures++;
@@ -427,11 +444,8 @@ async function post(path: string, body: unknown, opts?: { countStats?: boolean }
     try {
       json = await readWithSignal(res.json(), cancelResBody);
     } catch (e: any) {
-      // 响应体读取被超时/中止打断同样无法确认写入结果
-      if (isIngestWrite && (reqSignal.aborted || e?.name === "TimeoutError" || e?.name === "AbortError")) {
-        lastUncertainIngestWriteAt = Date.now();
-        if (abortRequested) syncLockSkippedOnAbort = true;
-      }
+      // 已拿到 2xx 后读取/解析响应体失败同样无法确认写入结果
+      if (isIngestWrite) markUncertainIngestWrite();
       if (countStats && !abortRequested) {
         stats.failed++;
         stats.consecutiveFailures++;
@@ -3766,6 +3780,11 @@ try {
   const errMsg = sanitizeErrorForLog(e);
   log.error(errMsg);
   await releaseSyncLockBeforeExit({ status: "error", message: `crawler_error: ${errMsg}` });
+  // 释放检查可能因 60 秒不确定写入保护窗口改为保留云锁：必须以 131 退出，
+  // 否则父进程 local-sync.mjs 会立刻释放云锁，保护窗口失效。
+  if (syncLockSkippedOnAbort) {
+    await exitRetainingSyncLock(`crawler_error: ${errMsg}`);
+  }
   await Actor.fail(`crawler_error: ${errMsg}`);
   process.exit(1);
 }
@@ -3781,12 +3800,17 @@ if (abortRequested) {
 }
 
 if (stats.circuitBroken) {
-  const exitCode = syncLockSkippedOnAbort ? 131 : 2;
-  const circuitMsg = syncLockSkippedOnAbort
-    ? `本轮因同步锁被抢占或失锁（HTTP 409）立即中止写入（已保存 ${savedForTerminal} 条数据），保留云端锁状态并退出 (${exitCode})`
+  // 先释放（或按保护窗口保留）云锁，再按最终标记决定退出码：释放检查可能把
+  // syncLockSkippedOnAbort 置真，此时必须以 131 退出，否则父进程会立刻释放云锁。
+  const willRetainLock =
+    syncLockSkippedOnAbort ||
+    (lastUncertainIngestWriteAt > 0 && Date.now() - lastUncertainIngestWriteAt < UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS);
+  const circuitMsg = willRetainLock
+    ? `本轮因同步锁被抢占或失锁（HTTP 409）或存在未确认写入而保留云端锁（已保存 ${savedForTerminal} 条数据），退出 (131)`
     : `本轮触发连续失败断路器暂停（已保存 ${savedForTerminal} 条数据，失败 ${stats.failed} 次），断点已保留供下次继续`;
   log.warning(circuitMsg);
   await releaseSyncLockBeforeExit({ status: "error", message: `circuit_broken: ${circuitMsg}` });
+  const exitCode = syncLockSkippedOnAbort ? 131 : 2;
   await Actor.exit({ exitCode });
   process.exit(exitCode);
 }
@@ -3796,6 +3820,9 @@ if ((stats.authRejected > 0 || stats.riskEmpty > 0 || stats.riskExhausted) && sa
     `zhihu_auth_failed: 被知乎 401/403 拒绝 ${stats.authRejected} 次、疑似风控空页 ${stats.riskEmpty} 次、` +
     `风控暂停重试耗尽 ${stats.riskExhausted ? "是" : "否"}（cookie 可能已失效或被风控），本轮零数据入库`;
   await releaseSyncLockBeforeExit({ status: "error", message: authFailMsg });
+  if (syncLockSkippedOnAbort) {
+    await exitRetainingSyncLock(authFailMsg);
+  }
   await Actor.fail(authFailMsg);
   process.exit(1);
 }
@@ -3803,12 +3830,18 @@ if (savedForTerminal === 0 && stats.failed > 0) {
   // failed 只统计 Worker 入库失败；知乎侧 429/5xx 已独立计入 zhihuRejected
   const ingestFailMsg = `ingest_failed: Worker 回传 ${stats.failed} 次全部失败（检查 API_SECRET / WORKER_URL），本轮零数据入库`;
   await releaseSyncLockBeforeExit({ status: "error", message: ingestFailMsg });
+  if (syncLockSkippedOnAbort) {
+    await exitRetainingSyncLock(ingestFailMsg);
+  }
   await Actor.fail(ingestFailMsg);
   process.exit(1);
 }
 if (savedForTerminal === 0 && stats.zhihuRejected > 0) {
   const zhihuFailMsg = `zhihu_request_failed: 知乎侧请求失败 ${stats.zhihuRejected} 次（429/5xx/非 JSON/网络错误），本轮零数据入库`;
   await releaseSyncLockBeforeExit({ status: "error", message: zhihuFailMsg });
+  if (syncLockSkippedOnAbort) {
+    await exitRetainingSyncLock(zhihuFailMsg);
+  }
   await Actor.fail(zhihuFailMsg);
   process.exit(1);
 }
@@ -3844,6 +3877,11 @@ if (stats.failed > 0 || stats.zhihuRejected > 0 || stats.riskExhausted || stats.
 await releaseSyncLockBeforeExit({ status: "success", message: finalStatusMessage });
 process.off("SIGINT", handleCrawlerSignal);
 process.off("SIGTERM", handleCrawlerSignal);
+// 正常终态同样可能落在 60 秒不确定写入保护窗口内：此时必须以 131 退出，
+// 否则父进程 local-sync.mjs 会立刻释放云锁，与仍在落库的写入重叠。
+if (syncLockSkippedOnAbort) {
+  await exitRetainingSyncLock(finalStatusMessage);
+}
 if (finalStatusMessage) {
   await Actor.exit({ statusMessage: finalStatusMessage });
 } else {
