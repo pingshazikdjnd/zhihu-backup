@@ -192,10 +192,19 @@ contentRoutes.get("/:pk/comments/:rootId/children", async c => {
   return localDevContext.run(isLocalDevRequest(c), async () => {
     const rootId = c.req.param("rootId");
     const cacheOrigin = resolveEdgeCacheOrigin(c.req.url, c.env.ALLOWED_ORIGIN);
-    // 楼中楼的更新由 /ingest/comments-by-root 写 R2 后立即 purge 边缘缓存；
-    // 这里 30s 的短缓存只吸收「展开/收起」抖动与并发重复点击。
-    c.header("Cache-Control", "public, max-age=30, stale-while-revalidate=300");
-    return c.json({ data: await getChildComments(c.env.BUCKET, rootId, c.env.DB, { cacheOrigin }) });
+    try {
+      const children = await getChildComments(c.env.BUCKET, rootId, c.env.DB, { cacheOrigin });
+      // 楼中楼的更新由 /ingest/comments-by-root 写 R2 后立即 purge 边缘缓存；
+      // 这里 30s 的短缓存只吸收「展开/收起」抖动与并发重复点击。
+      // 必须等读取成功后再设置缓存头：瞬时故障绝不能被缓存进边缘。
+      c.header("Cache-Control", "public, max-age=30, stale-while-revalidate=300");
+      return c.json({ data: children });
+    } catch {
+      // R2/外部库读取失败且 D1 无历史行：返回可重试的 503，
+      // 既不缓存故障结果，也不让前端把降级空数组当成「已加载」
+      c.header("Cache-Control", "no-store");
+      return c.json({ error: "child_comments_storage_unavailable" }, 503);
+    }
   });
 });
 

@@ -217,6 +217,9 @@ async function runMain() {
   fs.rmSync(INPUT_JSON_PATH, { force: true });
 
   let activeChild = null;
+  // 当前在途子进程类型：tsc 编译 / crawler 爬虫 / proxy 代理自重启。
+  // Windows 保留云锁策略只针对爬虫：编译进程及时关闭后应正常释放云端锁。
+  let activeChildKind = null;
   let signalHandled = false;
   let forceKilledChild = false;
   retainCloudLockOnExit = false;
@@ -264,7 +267,7 @@ async function runMain() {
             } catch { /* ignore */ }
           }
           if (!sent) {
-            if (process.platform === "win32") {
+            if (process.platform === "win32" && activeChildKind === "crawler") {
               forceKilledChild = true;
               retainCloudLockOnExit = true;
             }
@@ -346,11 +349,13 @@ async function runMain() {
             }
           );
           activeChild = child;
+          activeChildKind = "proxy";
           let childSettled = false;
           child.once("error", err => {
             if (childSettled) return;
             childSettled = true;
             activeChild = null;
+            activeChildKind = null;
             console.error(`❌ 代理引导子进程启动失败: ${err?.message || err}`);
             resolve(1);
           });
@@ -358,6 +363,7 @@ async function runMain() {
             if (childSettled) return;
             childSettled = true;
             activeChild = null;
+            activeChildKind = null;
             if (exitCode === CRAWLER_LOCK_RETAINED_EXIT_CODE || sig === "SIGKILL") {
               retainCloudLockOnExit = true;
             }
@@ -575,11 +581,13 @@ async function runMain() {
         const buildCode = await new Promise(resolve => {
           const p = spawn(process.execPath, [tscBin], { cwd: CRAWLER_DIR, stdio: "inherit" });
           activeChild = p;
+          activeChildKind = "tsc";
           let buildSettled = false;
           p.once("error", err => {
             if (buildSettled) return;
             buildSettled = true;
             activeChild = null;
+            activeChildKind = null;
             console.error(`❌ 启动 tsc 编译进程失败: ${err?.message || err}`);
             resolve(1);
           });
@@ -587,6 +595,7 @@ async function runMain() {
             if (buildSettled) return;
             buildSettled = true;
             activeChild = null;
+            activeChildKind = null;
             resolve(c !== null ? c : (sig ? 130 : 1));
           });
         });
@@ -627,11 +636,13 @@ async function runMain() {
           env: crawlerEnv
         });
         activeChild = runProc;
+        activeChildKind = "crawler";
         let runSettled = false;
         runProc.once("error", err => {
           if (runSettled) return;
           runSettled = true;
           activeChild = null;
+          activeChildKind = null;
           console.error(`❌ 启动爬虫进程失败: ${err?.message || err}`);
           resolve(1);
         });
@@ -639,6 +650,7 @@ async function runMain() {
           if (runSettled) return;
           runSettled = true;
           activeChild = null;
+          activeChildKind = null;
           if (c === CRAWLER_LOCK_RETAINED_EXIT_CODE || sig === "SIGKILL") {
             retainCloudLockOnExit = true;
           }

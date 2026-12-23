@@ -51,6 +51,7 @@ function QuestionList() {
   const [rows, setRows] = useState<QuestionRow[]>(questionsStore.list);
   const [page, setPage] = useState(questionsStore.page);
   const [total, setTotal] = useState<number | null>(questionsStore.total);
+  const [hasMore, setHasMore] = useState(questionsStore.hasMore);
   const [qInput, setQInput] = useState(questionsStore.q);
   const [activeQ, setActiveQ] = useState(questionsStore.q);
   const [isLoading, setIsLoading] = useState(false);
@@ -79,6 +80,11 @@ function QuestionList() {
   const fetchPage = async (p: number, queryStr = activeQ) => {
     const seq = ++reqIdRef.current;
     const committedQ = queryStr.trim();
+    if (p === 1) {
+      // 发起第 1 页前复位分页耗尽标记：刷新/搜索/清除搜索都必须重新允许「加载更多」
+      setHasMore(true);
+      questionsStore.hasMore = true;
+    }
     setIsLoading(true);
     setError("");
     try {
@@ -104,6 +110,12 @@ function QuestionList() {
         setTotal(res.total);
         questionsStore.total = res.total;
       }
+      // 分页是否耗尽按响应原始条数 + total 判定，不能看去重后的列表长度：
+      // 同步后旧问题可能前移，第二页只返回第一页已有的问题，去重后长度不变但 total 更大，
+      // 继续按 rows.length < total 判断会无限请求空页
+      const nextHasMore = res.data.length >= 50 && (typeof res.total !== "number" || p * 50 < res.total);
+      setHasMore(nextHasMore);
+      questionsStore.hasMore = nextHasMore;
     } catch (e: any) {
       if (!aliveRef.current || seq !== reqIdRef.current) return;
       setError(e?.message || "问题列表加载失败");
@@ -212,7 +224,7 @@ function QuestionList() {
             {activeQ ? `未找到包含「${activeQ}」的问题` : "还没有可整理的内容——先让同步抓一轮赞同和收藏"}
           </p>
         )}
-        {!isLoading && rows.length > 0 && total !== null && rows.length < total && (
+        {!isLoading && rows.length > 0 && hasMore && (
           <button
             className="btn-primary"
             style={{ display: "block", margin: "10px auto" }}

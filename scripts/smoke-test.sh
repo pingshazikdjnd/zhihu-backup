@@ -79,7 +79,9 @@ cleanup() {
       *)
         echo "（释放测试同步锁接口未成功，尝试 SQL 精确兜底）"
         if has_wrangler; then
-          d1_exec "DELETE FROM app_settings WHERE key = 'sync_lock' AND value = '$SMOKE_OWNER_1';" || true
+          # sync_lock 的 value 是含 ownerId 的 JSON（apps/worker/src/routes/sync.ts），
+          # 必须按 json_extract 精确匹配，裸值比较会删零行导致测试租约残留到过期
+          d1_exec "DELETE FROM app_settings WHERE key = 'sync_lock' AND json_valid(value) = 1 AND json_extract(value, '\$.ownerId') = '$SMOKE_OWNER_1';" || true
         fi
         ;;
     esac
@@ -289,11 +291,12 @@ C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/auth/zhihu-coo
   -H "origin: http://127.0.0.1:5173" -d "{\"cookieString\":\"$SMOKE_COOKIE\"}")
 expect_eq "无 Bearer 仅 Origin 被拒 401" "$C" "401"
 if [ "$ALLOW_COOKIE_WRITE" = "1" ]; then
+  # 必须在发请求之前登记恢复责任：Worker 可能已提交覆盖但响应在返回前断开/被信号打断，
+  # 若依赖响应里的 "ok":true 才置位，cleanup 会跳过恢复并丢掉原真实 cookie
+  COOKIE_WRITTEN=1
   R=$(curl -s -X POST "$BASE_URL/api/auth/zhihu-cookie" "${json[@]}" "${auth[@]}" \
     -d "{\"cookieString\":\"$SMOKE_COOKIE\"}")
   expect_contains "带 Bearer 保存 cookie 成功" "$R" '"ok":true'
-  # 只有确实覆盖写入成功才需要恢复原 cookie
-  case "$R" in *'"ok":true'*) COOKIE_WRITTEN=1 ;; esac
   R=$(curl -s "$BASE_URL/api/auth/zhihu-status")
   expect_contains "状态 hasCookie:true" "$R" '"hasCookie":true'
   expect_contains "来源为 db" "$R" '"source":"db"'

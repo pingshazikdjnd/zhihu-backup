@@ -135,6 +135,8 @@ export const questionsStore = {
   list: [] as any[],
   page: 1,
   total: null as number | null,
+  // 分页是否耗尽：必须按响应原始条数/total 判定，不能看去重后的列表长度
+  hasMore: true,
   q: "",
   scrollPosition: 0,
   fetchedAt: 0,
@@ -223,6 +225,7 @@ export function clearAllStores(): void {
   questionsStore.list = [];
   questionsStore.page = 1;
   questionsStore.total = null;
+  questionsStore.hasMore = true;
   questionsStore.q = "";
   questionsStore.scrollPosition = 0;
   questionsStore.fetchedAt = 0;

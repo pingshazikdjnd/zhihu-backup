@@ -1333,10 +1333,11 @@ if (shouldWipe) {
   saveProgress(true);
 
   // A1. 确保线上 schema 已到最新迁移
-  console.log("  A1. wrangler d1 migrations apply --remote --yes ...");
+  // wrangler 3.x 的 d1 migrations apply 不支持 --yes（严格参数解析会直接拒绝），该版本非交互环境默认确认迁移
+  console.log("  A1. wrangler d1 migrations apply --remote ...");
   const mig = await withRetry(
     async () => {
-      const r = await runWrangler(["d1", "migrations", "apply", DB_NAME, "--remote", "--yes"], {
+      const r = await runWrangler(["d1", "migrations", "apply", DB_NAME, "--remote"], {
         timeoutMs: 10 * 60 * 1000
       });
       if (r.code !== 0) throw new Error(`wrangler 退出码 ${r.code}：${(r.stderr || r.stdout).slice(-800)}`);

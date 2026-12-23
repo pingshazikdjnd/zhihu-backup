@@ -16605,3 +16605,121 @@ test("[AUDIT-R5][P1-1] 1200 条大收藏夹 getCollectionDetail 分页、总数�
   assert.equal(voteSorted.hasMore, true);
   assert.equal(voteSorted.items[0].source_id, "1199", "未移除条目按赞数降序排在最前，已移除条目沉底");
 });
+
+// ---------------------------------------------------------------------------
+// [R5D] CodeRabbit 复审：forceRewriteBody 强制重写 + 楼中楼读取失败必须可重试
+// ---------------------------------------------------------------------------
+test("[R5D] ingest /content：forceRewriteBody 强制重写，0 字节空对象不得挡住重写", async () => {
+  const schemasSrc = readFileSync(path.join(repoRoot, "packages", "shared", "src", "schemas.ts"), "utf8").replace(/\r\n/g, "\n");
+  const ingestSrc = readFileSync(path.join(workerSrc, "routes", "ingest.ts"), "utf8").replace(/\r\n/g, "\n");
+  const gapRepairSrc = readFileSync(path.join(repoRoot, "scripts", "repair-upvotes-and-gaps.mjs"), "utf8").replace(/\r\n/g, "\n");
+
+  // 1) schema 声明可选布尔字段
+  assert.match(schemasSrc, /forceRewriteBody:\s*z\.boolean\(\)\.optional\(\)/);
+
+  // 2) 路由：强制重写时跳过 offload 复用与 head 探测；非强制路径也防 0 字节空对象
+  assert.match(ingestSrc, /const forceRewriteBody = parsed\.data\.forceRewriteBody === true;/);
+  assert.match(ingestSrc, /const alreadyOffloaded = !forceRewriteBody && isSameContentHash/);
+  assert.match(ingestSrc, /const existing = forceRewriteBody \? null : await bucket\.head\(key\)\.catch\(\(\) => null\);/);
+  assert.match(ingestSrc, /if \(existing && existing\.size > 0\) return false;/);
+
+  // 3) 真实执行 putIfAbsent 语义（从源码按大括号配平提取）
+  const header = /const putIfAbsent = async \(/.exec(ingestSrc);
+  assert.ok(header, "源码中缺少 putIfAbsent");
+  const braceStart = ingestSrc.indexOf("{", header.index + header[0].length);
+  let depth = 0;
+  let end = -1;
+  for (let i = braceStart; i < ingestSrc.length; i++) {
+    if (ingestSrc[i] === "{") depth++;
+    else if (ingestSrc[i] === "}") {
+      depth--;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+  assert.ok(end > 0, "putIfAbsent 未闭合");
+  // 源码是 TS（带参数类型注解），先 transpile 再进 vm 执行
+  const fnSrc = ts.transpileModule(`${ingestSrc.slice(header.index, end + 1)};`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+  }).outputText;
+
+  const runPut = async ({ forceRewriteBody, head }) => {
+    const puts = [];
+    let headCalls = 0;
+    const ctx = vm.createContext({
+      forceRewriteBody,
+      pk: "answer:1",
+      bucket: {
+        head: async () => {
+          headCalls++;
+          return head;
+        },
+        put: async (key, body, meta) => {
+          puts.push({ key, body, meta });
+        }
+      }
+    });
+    vm.runInContext(`${fnSrc}\nglobalThis.__put = putIfAbsent;`, ctx);
+    const result = await ctx.__put("html/answer:1/h", "<p>x</p>", "text/html; charset=utf-8", "html");
+    return { result, puts, headCalls };
+  };
+
+  // 强制重写：不得 head 探测，必须覆盖写入
+  const forced = await runPut({ forceRewriteBody: true, head: { size: 12 } });
+  assert.equal(forced.headCalls, 0, "forceRewriteBody 必须跳过 head 探测");
+  assert.equal(forced.result, true);
+  assert.equal(forced.puts.length, 1);
+
+  // 非强制 + 0 字节空对象：必须重写（否则损坏 blob 永远修不回来）
+  const emptyObj = await runPut({ forceRewriteBody: false, head: { size: 0 } });
+  assert.equal(emptyObj.result, true, "0 字节空对象不得挡住重写");
+  assert.equal(emptyObj.puts.length, 1);
+
+  // 非强制 + 已有非空对象：保持跳过
+  const existing = await runPut({ forceRewriteBody: false, head: { size: 12 } });
+  assert.equal(existing.result, false);
+  assert.equal(existing.puts.length, 0);
+
+  // 4) 修复脚本 Task 1 必须带 forceRewriteBody
+  assert.match(gapRepairSrc, /postWorker\("\/ingest\/content", \{ \.\.\.payload, forceRewriteBody: true \}, secret\)/);
+});
+
+test("[R5D] getChildComments：R2 读取失败且 D1 无历史行时抛可重试错误，路由返回 503 且不缓存", async () => {
+  const { d1 } = createMemoryDb();
+  workerModules.auth.invalidateExternalTargetsCache();
+
+  // 1) R2 读取失败 + D1 无历史行：必须抛错，不能返回成功空数组
+  const failingBucket = {
+    async get() {
+      throw new Error("r2 read boom");
+    }
+  };
+  await assert.rejects(
+    () => runWithDb(d1, () => commentsModule.getChildComments(failingBucket, "r1", d1)),
+    /child_comments_storage_unavailable/,
+    "读取失败且无 D1 回退时不得伪装成空线程"
+  );
+
+  // 2) R2 确认没有（missing）+ D1 无历史行：仍必须正常返回空数组
+  const missingBucket = {
+    async get() {
+      return null;
+    }
+  };
+  const empty = await runWithDb(d1, () => commentsModule.getChildComments(missingBucket, "r1", d1));
+  assert.deepEqual(empty, [], "确认没有子评论时仍必须返回空数组");
+
+  // 3) 路由：读取成功后才设置缓存头；失败返回 503 + no-store
+  const contentsRouteSrc = readFileSync(path.join(workerSrc, "routes", "contents.ts"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(
+    contentsRouteSrc,
+    /const children = await getChildComments\([\s\S]{0,240}c\.header\("Cache-Control", "public, max-age=30, stale-while-revalidate=300"\);[\s\S]{0,140}return c\.json\(\{ data: children \}\);/,
+    "必须先读取成功再设置缓存头"
+  );
+  assert.match(
+    contentsRouteSrc,
+    /catch \{[\s\S]{0,360}c\.header\("Cache-Control", "no-store"\);[\s\S]{0,180}return c\.json\(\{ error: "child_comments_storage_unavailable" \}, 503\);/
+  );
+});

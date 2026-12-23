@@ -561,11 +561,23 @@ function runChild(command, args, { cwd, env, silent = false, maxCapture = 256 * 
     });
     child.on("error", (err) => {
       if (activeChild === child) activeChild = null;
-      resolve({ code: 1, stdout, stderr: stderr + String(err?.message || err) });
+      resolve({ code: 1, signal: null, stdout, stderr: stderr + String(err?.message || err) });
     });
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       if (activeChild === child) activeChild = null;
-      resolve({ code: code ?? 0, stdout, stderr });
+      // 被信号终止时 code 为 null：绝不能按 code ?? 0 当成写入成功，
+      // 否则停止流程会把未完成的分块计为已提交
+      const exitCode =
+        code !== null && code !== undefined
+          ? code
+          : signal === "SIGTERM"
+            ? 143
+            : signal === "SIGKILL"
+              ? 137
+              : signal
+                ? 130
+                : 1;
+      resolve({ code: exitCode, signal: signal || null, stdout, stderr });
     });
     try {
       child.stdin.write("y\n");
@@ -836,12 +848,19 @@ async function insertImageTasks(tasks, tempDir) {
       fs.writeFileSync(sqlPath, sql, { encoding: "utf8", mode: 0o600 });
       // silent：SQL 文件里有带签名的图片外链，wrangler 输出不回显到控制台
       for (let attempt = 0; ; attempt++) {
+        // 每次重试启动前都要检查停止状态：退避等待期间收到信号时 activeChild 已为空，
+        // 不检查就会在等待结束后再拉起一个写本地 D1 的子进程
+        if (stopRequested) {
+          log("[signal] 已请求停止，中止重试入队");
+          break outer;
+        }
         const result = await runChild(
           process.execPath,
           [bin, "d1", "execute", DB_NAME, "--local", "--yes", `--file=${sqlPath}`],
           { cwd: WORKER_DIR, silent: true }
         );
-        if (result.code === 0) break;
+        // 只有正常退出码 0（且非信号终止）才算写入成功
+        if (result.code === 0 && !result.signal) break;
         if (stopRequested) {
           log("[signal] 已请求停止，中止在途写入");
           break outer;
@@ -1079,6 +1098,8 @@ async function main() {
     } else {
       log("[enqueue] 没有需要新入队的图片任务");
     }
+    // 入队期间收到信号：直接返回走 finally，不再继续消费（信号退出码由 finally 保留）
+    if (stopRequested) return;
 
     if (opts.imageScanOnly) {
       log("[scan-only] 已入队，未调用 /ingest/image-batch");
@@ -1095,10 +1116,10 @@ async function main() {
     if (process.platform !== "win32") process.off("SIGHUP", onSignal);
     if (r2) r2.close();
     cleanupTempDir();
-  }
-  // 走完 finally（r2.close() / 卸载监听 / 清理临时目录）后再按信号退出码退出
-  if (signalExitCode) {
-    process.exitCode = signalExitCode;
+    // 资源清理结束后再按信号退出码退出：--image-scan-only / --dry-run 或信号提前 return 都必须保留
+    if (signalExitCode) {
+      process.exitCode = signalExitCode;
+    }
   }
 }
 

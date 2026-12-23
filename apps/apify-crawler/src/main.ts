@@ -46,8 +46,19 @@ const syncOwnerId = String(input.syncOwnerId || process.env.SYNC_OWNER_ID || "")
 // 只发一次释放请求并等待在途请求完成再退出。
 let syncLockSkippedOnAbort = false;
 let syncLockReleasePromise: Promise<void> | null = null;
+// 超时/中止导致无法确认服务端写入是否已提交：Worker 写入路径不读客户端取消信号，
+// 已接受的写入仍可能落库。保护窗口内一律保留云锁，交由 15 分钟租约自然过期。
+let lastUncertainIngestWriteAt = 0;
+const UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS = 60_000;
 async function releaseSyncLockBeforeExit(opts?: { status?: "success" | "error"; message?: string }): Promise<void> {
   if (!syncOwnerId || syncLockSkippedOnAbort) return;
+  if (lastUncertainIngestWriteAt > 0 && Date.now() - lastUncertainIngestWriteAt < UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS) {
+    syncLockSkippedOnAbort = true;
+    console.warn(
+      "⚠️ 最近 60 秒内存在超时/中止的 /ingest 写入，无法确认服务端是否已提交，跳过提前释放云端锁（交由 15 分钟租约过期）"
+    );
+    return;
+  }
   if (!syncLockReleasePromise) {
     syncLockReleasePromise = (async () => {
       const base = apiUrl.endsWith("/") ? apiUrl.slice(0, -1) : apiUrl;
@@ -154,9 +165,17 @@ async function stopWorkAndReleaseSyncLock(): Promise<void> {
         ingestAbortController.abort();
         await waitForInFlightIngestWrites(INGEST_ABORT_CANCEL_GRACE_MS);
       }
-      if (!forcedAbort && inFlightIngestWrites.size === 0) {
+      // 超时/中止的写入无法确认服务端是否已提交：保护窗口内一律保留云锁，
+      // 否则新同步可能与仍在落库的旧写入重叠
+      if (lastUncertainIngestWriteAt > 0 && Date.now() - lastUncertainIngestWriteAt < UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS) {
+        syncLockSkippedOnAbort = true;
+        console.warn(
+          "⚠️ 最近 60 秒内存在超时/中止的 /ingest 写入，无法确认服务端是否已提交，跳过提前释放云端锁（交由 15 分钟租约过期）"
+        );
+      }
+      if (!forcedAbort && inFlightIngestWrites.size === 0 && !syncLockSkippedOnAbort) {
         await releaseSyncLockBeforeExit({ status: "error", message: "sync aborted before completion" });
-      } else {
+      } else if (!syncLockSkippedOnAbort) {
         syncLockSkippedOnAbort = true;
         console.warn(
           `⚠️ 中止超时后已强制中止或仍有 ${inFlightIngestWrites.size} 个在途写入未确认结束，跳过提前释放云端锁（交由 15 分钟租约过期）`
@@ -371,6 +390,12 @@ async function post(path: string, body: unknown, opts?: { countStats?: boolean }
         signal: reqSignal
       });
     } catch (e: any) {
+      // 超时/中止无法确认服务端写入是否已提交：Worker 写入路径不读客户端取消信号，
+      // 已接受的写入仍可能落库，必须记录不确定写入时间以保留云锁。
+      if (isIngestWrite && (reqSignal.aborted || e?.name === "TimeoutError" || e?.name === "AbortError")) {
+        lastUncertainIngestWriteAt = Date.now();
+        if (abortRequested) syncLockSkippedOnAbort = true;
+      }
       if (countStats && !abortRequested) {
         stats.failed++;
         stats.consecutiveFailures++;
@@ -402,6 +427,11 @@ async function post(path: string, body: unknown, opts?: { countStats?: boolean }
     try {
       json = await readWithSignal(res.json(), cancelResBody);
     } catch (e: any) {
+      // 响应体读取被超时/中止打断同样无法确认写入结果
+      if (isIngestWrite && (reqSignal.aborted || e?.name === "TimeoutError" || e?.name === "AbortError")) {
+        lastUncertainIngestWriteAt = Date.now();
+        if (abortRequested) syncLockSkippedOnAbort = true;
+      }
       if (countStats && !abortRequested) {
         stats.failed++;
         stats.consecutiveFailures++;
@@ -1976,6 +2006,9 @@ export async function syncHotCommentsForContent(
               chIsEnd = chJson.paging?.is_end === true;
               if (!chIsEnd) cIncomplete = true;
               if (!chIsEnd) childFailed = true;
+              // 楼中楼返回 {} / 空页且未 is_end：必须传播到 cFailed，
+              // 否则 fellBackToScore 快路径会把本篇误判成 "ok"，补采脚本不再处理
+              if (!chIsEnd) cFailed = true;
               break;
             }
             chPages++;
@@ -2011,6 +2044,8 @@ export async function syncHotCommentsForContent(
           // 严格翻到 paging.is_end === true 且无闭评/中途异常才算子评论完整，否则不覆盖历史楼中楼
           childrenComplete = !chClosed && !childFailed && chIsEnd;
           childrenClosed = chClosed;
+          // 楼中楼失败必须传播到整篇失败：否则 score 回退快路径会把它洗白成 "ok"
+          if (childFailed) cFailed = true;
         }
         rootsBuffer.push(toRootCommentGroup(c, children, childrenComplete, childrenClosed));
         if (rootsBuffer.length >= 20) await flushRoots(false);

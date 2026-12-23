@@ -102,9 +102,18 @@ jobs:
       - name: Trigger Cloudflare Pages deploy hook
         env:
           CF_PAGES_DEPLOY_HOOK: ${{ secrets.CF_PAGES_DEPLOY_HOOK }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if [ -z "$CF_PAGES_DEPLOY_HOOK" ]; then
             echo "::notice::未配置 CF_PAGES_DEPLOY_HOOK，已跳过手动触发（Pages 仍通过 Git 集成自动部署）。"
+            exit 0
+          fi
+          # 该 Hook 固定构建默认分支、不使用 runner 的 checkout：手动部署落后于默认分支的
+          # 历史 tag 时触发它会得到「旧 Worker + 新前端」的版本错配，因此先比对提交。
+          TARGET_SHA="$(git rev-parse HEAD)"
+          DEFAULT_SHA="$(git ls-remote origin "refs/heads/${DEFAULT_BRANCH}" | awk '{print $1}')"
+          if [ -n "$DEFAULT_SHA" ] && [ "$TARGET_SHA" != "$DEFAULT_SHA" ]; then
+            echo "::warning::目标 tag 指向的提交与默认分支最新提交不一致；CF_PAGES_DEPLOY_HOOK 固定构建默认分支，已跳过触发以避免前后端版本错配。如需回滚旧版本前端，请在 Cloudflare Pages 控制台对对应历史部署执行 Rollback。"
             exit 0
           fi
           curl -fsS -X POST "$CF_PAGES_DEPLOY_HOOK"

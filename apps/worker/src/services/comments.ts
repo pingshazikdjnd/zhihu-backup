@@ -3854,6 +3854,9 @@ export async function getChildComments(
   database?: D1Database,
   opts?: { cacheOrigin?: string }
 ): Promise<ChildCommentRecord[]> {
+  // R2 / 外部库读取失败（而非「确认没有」）必须与「空线程」区分：
+  // 全部读取路径都失败且 D1 回退为空时返回可重试错误，避免前端把降级空结果缓存成已加载。
+  let r2ReadFailed = false;
   if (bucket) {
     const offloadTargets = await listReadableCommentOffloadTargets(bucket).catch(() => []);
     for (const target of offloadTargets) {
@@ -3862,6 +3865,7 @@ export async function getChildComments(
       if (blob.status === "ok" && (blob.complete || blob.children.length > 0)) {
         return blob.children;
       }
+      if (blob.status === "error") r2ReadFailed = true;
       // blob 缺失、读取失败或是不完整空快照时，回查外部库扁平子评论行兼容历史写入
       const rowChildren = await readRemoteChildRows(target, rootId);
       if (rowChildren.length > 0) return rowChildren;
@@ -3890,9 +3894,13 @@ export async function getChildComments(
         img_url: child.img_url || child.img || ""
       }));
     }
+    if (stored.status === "error") r2ReadFailed = true;
   }
 
-  if (!database) return [];
+  if (!database) {
+    if (r2ReadFailed) throw new Error("child_comments_storage_unavailable");
+    return [];
+  }
 
   const result = await database.prepare(`
     SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
@@ -3915,7 +3923,12 @@ export async function getChildComments(
     is_deleted: number;
   }>();
 
-  return (result.results ?? []).map(mapStoredChildRow);
+  const rows = result.results ?? [];
+  // D1 有历史行：仍按降级返回（含已软删归档）
+  if (rows.length > 0) return rows.map(mapStoredChildRow);
+  // D1 回退为空且 R2/外部库读取失败：不能伪装成「确认没有子评论」
+  if (r2ReadFailed) throw new Error("child_comments_storage_unavailable");
+  return [];
 }
 
 /** 外部库 child_comment_blobs.payload_json → StoredChildThread（与 R2 对象同构，保留 complete 权威标记） */

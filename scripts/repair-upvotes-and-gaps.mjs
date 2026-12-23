@@ -618,7 +618,9 @@ async function main() {
         continue;
       }
       const payload = buildContentPayloadFromDetail(row.source_type, row.source_id, detail);
-      await postWorker("/ingest/content", payload, secret);
+      // 候选包含「对象记录仍在但 blob 丢失/为空」：远端正文未变时必须强制重写，
+      // 否则 putIfAbsent 命中已有（空）对象会静默跳过，误记为已补回
+      await postWorker("/ingest/content", { ...payload, forceRewriteBody: true }, secret);
       ok += 1;
       progress.repairedHtmlPks.push(row.pk);
       saveProgress(progress);

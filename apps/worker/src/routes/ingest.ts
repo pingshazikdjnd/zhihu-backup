@@ -380,6 +380,9 @@ ingestRoutes.post("/content", async c => {
     ? await prepareContentImages(htmlToStore)
     : { html: htmlToStore, tasks: [] as PreparedImageTask[] };
   const storedHtml = prepared.html;
+  // 修复损坏 blob 用：远端正文未变但本地 R2 对象丢失/为空时，必须强制重写正文，
+  // 不能复用 offload 副本，也不能因 putIfAbsent 命中已有对象而跳过
+  const forceRewriteBody = parsed.data.forceRewriteBody === true;
 
   // 先落内容寻址存储（html/{pk}/{hash} 与 md/{pk}/{hash}），再切 D1 指针，
   // 避免 R2 写入失败时 D1 已更新 content_hash 留下悬空快照与虚假变更事件。
@@ -398,7 +401,7 @@ ingestRoutes.post("/content", async c => {
       const contentOffload = await resolveActiveOffloadTarget(c.env.BUCKET, "contents", targetPolicy).catch(() => null);
       if (contentOffload) {
         try {
-          const alreadyOffloaded = isSameContentHash
+          const alreadyOffloaded = !forceRewriteBody && isSameContentHash
             ? await hasOffloadedContentHtml(contentOffload, pk, targetHash, targetPolicy).catch(() => false)
             : false;
           if (!alreadyOffloaded) {
@@ -415,8 +418,9 @@ ingestRoutes.post("/content", async c => {
     }
 
     const putIfAbsent = async (key: string, body: string, contentType: string, kind: string) => {
-      const existing = await bucket.head(key).catch(() => null);
-      if (existing) return false;
+      // 强制重写：跳过 head 探测直接覆盖；非强制路径也要防 0 字节空对象挡住重写
+      const existing = forceRewriteBody ? null : await bucket.head(key).catch(() => null);
+      if (existing && existing.size > 0) return false;
       await bucket.put(key, body, {
         httpMetadata: { contentType },
         customMetadata: { pk, kind }

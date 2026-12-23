@@ -1586,8 +1586,10 @@ test("[AUDIT-R5] 前端契约、CommentTree 防环与双控、AuthPage 轮询竞
   let clearedStores = 0;
   let hiddenFlag = false;
   let resolveSlowPoll;
+  let resolveHangStatus;
   let rejectStatusPoll = false;
   let apiMode = "normal";
+  const apiCalls = { status: 0, targets: 0 };
   let curHookState = 0;
   let curHookRef = 0;
   let effectsRan = false;
@@ -1633,6 +1635,14 @@ test("[AUDIT-R5] 前端契约、CommentTree 防环与双控、AuthPage 轮询竞
       if (cleanup) effectCleanups.push(cleanup);
     },
     api: async url => {
+      if (url === "/api/auth/zhihu-status") apiCalls.status++;
+      if (url === "/api/auth/external-targets") apiCalls.targets++;
+      if (url === "/api/auth/zhihu-status" && apiMode === "hang-status") {
+        return new Promise(r => { resolveHangStatus = r; });
+      }
+      if (url === "/api/auth/external-targets" && apiMode === "hang-targets") {
+        return new Promise(() => {});
+      }
       if (url === "/api/auth/external-targets" && apiMode === "slow-poll") {
         return new Promise(r => { resolveSlowPoll = r; });
       }
@@ -1653,7 +1663,7 @@ test("[AUDIT-R5] 前端契约、CommentTree 防环与双控、AuthPage 轮询竞
   };
   const authCtx = vm.createContext(authSandbox);
   vm.runInContext(
-    `${authHelpers}\nfunction runAuth() { ${authLogic} return { load, loadTargets, saveTarget, clearSavedToken, setTargetName, setTargetEndpoint, setNeedToken, getState: () => ({ status, targets }) }; }\nglobalThis.__runAuth = runAuth;`,
+    `${authHelpers}\nfunction runAuth() { ${authLogic} return { load, loadTargets, saveTarget, clearSavedToken, setTargetName, setTargetEndpoint, setNeedToken, getState: () => ({ status, targets, loadingTargets }) }; }\nglobalThis.__runAuth = runAuth;`,
     authCtx
   );
   const renderAuth = () => {
@@ -1699,6 +1709,44 @@ test("[AUDIT-R5] 前端契约、CommentTree 防环与双控、AuthPage 轮询竞
 
   renderAuth().clearSavedToken();
   assert.equal(clearedStores, 1, "clearSavedToken 必须清空内存 store");
+
+  // 4b) 轮询防重入：慢网（单次 > 8s）下仍在执行的读取不得被新一轮轮询作废
+  apiMode = "hang-status";
+  rejectStatusPoll = false;
+  renderAuth().load(false);
+  await flushMicrotasks();
+  const statusCallsWhileHanging = apiCalls.status;
+  intervals[0]();
+  await flushMicrotasks();
+  assert.equal(apiCalls.status, statusCallsWhileHanging, "仍在执行的 status 读取不得被轮询重复发起");
+  resolveHangStatus({
+    hasCookie: true,
+    hasZC0: true,
+    writeTokenRequired: false,
+    cookieCount: 9,
+    updatedAt: null,
+    ageHours: 1
+  });
+  await flushMicrotasks();
+  assert.equal(renderAuth().getState().status.cookieCount, 9, "慢网下成功响应不得被轮询作废");
+
+  // 4c) clearSavedToken 必须同步复位 in-flight 标记与加载态，否则页面停在「加载外部存储列表中…」
+  apiMode = "hang-targets";
+  const authForClear = renderAuth();
+  authForClear.loadTargets();
+  await flushMicrotasks();
+  assert.equal(renderAuth().getState().loadingTargets, true, "读取进行中应处于加载态");
+  const targetsCallsWhileHanging = apiCalls.targets;
+  intervals[0]();
+  await flushMicrotasks();
+  assert.equal(apiCalls.targets, targetsCallsWhileHanging, "仍在执行的 targets 读取不得被轮询重复发起");
+  authForClear.clearSavedToken();
+  assert.equal(renderAuth().getState().loadingTargets, false, "清除密码后必须清掉加载态");
+  apiMode = "normal";
+  const targetsBeforePoll = apiCalls.targets;
+  intervals[0]();
+  await flushMicrotasks();
+  assert.equal(apiCalls.targets, targetsBeforePoll + 1, "清除密码后轮询不得被永久跳过");
 
   // 5) sanitizeHtml：剥离未知 class 与 data:image/svg+xml，保留 https:// 与 /api/images/
   const sanitizeSrc = read("apps/web/src/lib/sanitize.ts");
@@ -1909,4 +1957,121 @@ test("[AUDIT-R5B] cubic 复审修复：store 纯数字键 FIFO / maxEntries=0、
   assert.match(modalSrc, /first\.focus\(\)/);
   assert.match(modalSrc, /previousFocusRef\.current = document\.activeElement/);
   assert.match(modalSrc, /prev\.focus\(\)/);
+});
+
+test("[AUDIT-R5D] QuestionsPage 分页耗尽按原始响应判定；deploy.yml 历史 tag 跳过固定分支 Pages Hook", async () => {
+  // 1) QuestionsPage：hasMore 独立保存，不能依赖去重后的列表长度
+  const questionsSrc = read("apps/web/src/pages/QuestionsPage.tsx");
+  const storeSrc = read("apps/web/src/lib/store.ts");
+  assert.match(storeSrc, /hasMore: true,/);
+  assert.match(storeSrc, /questionsStore\.hasMore = true;/);
+  assert.match(questionsSrc, /const \[hasMore, setHasMore\] = useState\(questionsStore\.hasMore\);/);
+  assert.match(
+    questionsSrc,
+    /if \(p === 1\) \{[\s\S]{0,220}setHasMore\(true\);[\s\S]{0,80}questionsStore\.hasMore = true;/,
+    "刷新/搜索/清除搜索发起第 1 页前必须复位 hasMore"
+  );
+  assert.match(questionsSrc, /\{!isLoading && rows\.length > 0 && hasMore && \(/);
+  const stalePaginationLines = questionsSrc
+    .split("\n")
+    .filter(l => /rows\.length < total/.test(l) && !/^\s*(\/\/|\*)/.test(l));
+  assert.equal(stalePaginationLines.length, 0, "不得再用去重后的长度判断分页（注释里的说明不算）");
+
+  // 直接执行源码里的耗尽判定表达式
+  const exprMatch = /const nextHasMore = ([^;]+);/.exec(questionsSrc);
+  assert.ok(exprMatch, "必须按响应原始条数 + total 判定分页耗尽");
+  const evalHasMore = o => vm.runInNewContext(`(${exprMatch[1]})`, o);
+  assert.equal(
+    evalHasMore({ res: { data: new Array(50).fill({}), total: 51 }, p: 2 }),
+    false,
+    "第二页只返回第一页已有的问题（去重后长度不变）时不得继续翻页"
+  );
+  assert.equal(evalHasMore({ res: { data: new Array(50).fill({}), total: 200 }, p: 2 }), true);
+  assert.equal(evalHasMore({ res: { data: new Array(10).fill({}), total: 200 }, p: 1 }), false, "不足 50 条即视为耗尽");
+  assert.equal(evalHasMore({ res: { data: new Array(50).fill({}) }, p: 1 }), true, "无 total 时按满页继续");
+
+  // 2) deploy.yml：Pages Hook 固定构建默认分支，历史 tag 必须跳过
+  const deployYmlSrc = read(".github/workflows/deploy.yml");
+  assert.match(deployYmlSrc, /DEFAULT_BRANCH: \$\{\{ github\.event\.repository\.default_branch \}\}/);
+  const runBlock = extractYamlRunBlock(deployYmlSrc, "Trigger Cloudflare Pages deploy hook");
+  assert.match(runBlock, /TARGET_SHA="\$\(git rev-parse HEAD\)"/);
+  assert.match(runBlock, /DEFAULT_SHA="\$\(git ls-remote origin "refs\/heads\/\$\{DEFAULT_BRANCH\}" \| awk '\{print \$1\}'\)"/);
+  assert.match(runBlock, /if \[ -n "\$DEFAULT_SHA" \] && \[ "\$TARGET_SHA" != "\$DEFAULT_SHA" \]; then/);
+
+  const osMod = await import("node:os");
+  const cpMod = await import("node:child_process");
+  const bashAvailable = cpMod.spawnSync("bash", ["-c", "exit 0"], { encoding: "utf8" }).status === 0;
+  if (!bashAvailable) return;
+
+  const tmpDir = fs.mkdtempSync(path.join(osMod.tmpdir(), "pages-hook-test-"));
+  try {
+    const binDir = path.join(tmpDir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const curlLog = path.join(tmpDir, "curl.log").replace(/\\/g, "/");
+    fs.writeFileSync(
+      path.join(binDir, "git"),
+      [
+        "#!/usr/bin/env bash",
+        'if [ "$1" = "rev-parse" ]; then echo "$FAKE_TARGET_SHA"; exit 0; fi',
+        'if [ "$1" = "ls-remote" ]; then echo "$FAKE_DEFAULT_SHA  refs/heads/main"; exit 0; fi',
+        "exit 0"
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o755 }
+    );
+    fs.writeFileSync(
+      path.join(binDir, "curl"),
+      ["#!/usr/bin/env bash", `echo "$@" >> "${curlLog}"`, "exit 0"].join("\n"),
+      { encoding: "utf8", mode: 0o755 }
+    );
+    const stepPath = path.join(tmpDir, "pages-hook.sh");
+    fs.writeFileSync(stepPath, runBlock, "utf8");
+
+    const env = {
+      ...process.env,
+      PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+      CF_PAGES_DEPLOY_HOOK: "https://pages.example/hook",
+      DEFAULT_BRANCH: "main"
+    };
+    // 替身是否生效（Windows 下 PATH 替身可能不可用）：不生效就跳过行为断言
+    const probe = cpMod.spawnSync("bash", ["-c", "git rev-parse HEAD"], {
+      encoding: "utf8",
+      env: { ...env, FAKE_TARGET_SHA: "probe-sha", FAKE_DEFAULT_SHA: "probe-sha" }
+    });
+    if ((probe.stdout || "").trim() !== "probe-sha") return;
+
+    const runStep = (targetSha, defaultSha) => {
+      fs.writeFileSync(curlLog, "", "utf8");
+      const r = cpMod.spawnSync("bash", [stepPath], {
+        encoding: "utf8",
+        env: { ...env, FAKE_TARGET_SHA: targetSha, FAKE_DEFAULT_SHA: defaultSha }
+      });
+      return {
+        status: r.status,
+        stdout: r.stdout || "",
+        curlCalls: fs.readFileSync(curlLog, "utf8").trim()
+      };
+    };
+
+    const mismatch = runStep("aaaa111", "bbbb222");
+    assert.equal(mismatch.status, 0, "不一致时必须 exit 0，不阻塞发版");
+    assert.match(mismatch.stdout, /::warning::目标 tag 指向的提交与默认分支最新提交不一致/);
+    assert.match(mismatch.stdout, /Rollback/);
+    assert.equal(mismatch.curlCalls, "", "不一致时绝不得触发固定分支 Hook");
+
+    const same = runStep("bbbb222", "bbbb222");
+    assert.equal(same.status, 0);
+    assert.match(same.curlCalls, /https:\/\/pages\.example\/hook/, "一致时照常触发 Hook");
+
+    // 未配置 Hook：仍只提示并跳过
+    fs.writeFileSync(curlLog, "", "utf8");
+    const noHook = cpMod.spawnSync("bash", [stepPath], {
+      encoding: "utf8",
+      env: { ...env, CF_PAGES_DEPLOY_HOOK: "", FAKE_TARGET_SHA: "aaaa111", FAKE_DEFAULT_SHA: "bbbb222" }
+    });
+    assert.equal(noHook.status, 0);
+    assert.match(noHook.stdout || "", /未配置 CF_PAGES_DEPLOY_HOOK/);
+    assert.equal(fs.readFileSync(curlLog, "utf8").trim(), "");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
