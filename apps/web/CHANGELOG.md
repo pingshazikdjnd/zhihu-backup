@@ -1,5 +1,11 @@
 # web
 
+## 0.1.5
+
+### Patch Changes
+
+- fix(worker,audit): resolve round 3 comment offload, AI budget/auth, and D1 indexing findings (#13)
+
 ## 0.1.4
 
 ### Patch Changes
