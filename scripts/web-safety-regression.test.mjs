@@ -2159,3 +2159,51 @@ test("[AUDIT-R5F] 详情正文读侧契约：两处读取都带 validateForCache
   // 3) 自愈不得靠轮换缓存键版本：那会让全球合法热正文的 1 年缓存冷启动失效
   assert.doesNotMatch(contentsSrc, /cacheVersion/, "详情正文读取不得引入 cacheVersion 轮换");
 });
+
+test("[AUDIT-R5G] CommentTree：degraded 非空楼中楼收起再展开必须重新发起请求", async () => {
+  const treeSrc = read("apps/web/src/components/CommentTree.tsx");
+  const apiSrc = read("apps/web/src/lib/api.ts");
+  const codeLines = treeSrc
+    .split("\n")
+    .filter(l => !/^\s*(\/\/|\*)/.test(l))
+    .join("\n");
+
+  // 1) 静态：防重条件只允许 loadedRef / inFlightRef，降级结果不得被 children.length 锁死
+  assert.match(codeLines, /if \(loadedRef\.current \|\| inFlightRef\.current\) return;/);
+  assert.equal(
+    (codeLines.match(/children\.length > 0/g) || []).length,
+    0,
+    "展开防重不得再依赖 children.length（降级非空结果必须可重试）"
+  );
+  assert.match(codeLines, /if \(!res\.degraded\) loadedRef\.current = true;/);
+  assert.equal(
+    (codeLines.match(/loadedRef\.current = true/g) || []).length,
+    1,
+    "只有非降级成功响应才能置 loadedRef.current = true"
+  );
+  assert.match(apiSrc, /return api<\{ data: any\[\]; degraded\?: boolean \}>/);
+
+  // 2) 行为：直接执行源码里的展开防重表达式
+  const guardMatch = /if \((loadedRef\.current \|\| inFlightRef\.current)\) return;/.exec(codeLines);
+  assert.ok(guardMatch, "必须能提取展开防重表达式");
+  const shouldSkipRefetch = state => vm.runInNewContext(`(${guardMatch[1]})`, state);
+
+  // 降级响应（degraded:true + 非空历史行）：loadedRef 保持 false，收起再展开必须重新请求
+  assert.equal(
+    shouldSkipRefetch({ loadedRef: { current: false }, inFlightRef: { current: false } }),
+    false,
+    "降级非空结果收起再展开必须重新发起请求"
+  );
+  // 非降级成功响应（含空楼中楼）：loadedRef=true，不再重复请求
+  assert.equal(
+    shouldSkipRefetch({ loadedRef: { current: true }, inFlightRef: { current: false } }),
+    true,
+    "已完整加载过（含空楼中楼）不得重复请求"
+  );
+  // 请求在途：不得重复请求
+  assert.equal(
+    shouldSkipRefetch({ loadedRef: { current: false }, inFlightRef: { current: true } }),
+    true,
+    "请求在途时不得重复请求"
+  );
+});

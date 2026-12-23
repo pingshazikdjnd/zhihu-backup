@@ -5372,14 +5372,15 @@ test("[AUDIT-R5E] main.ts：非中止终态保留云锁时统一以 131 退出�
     /async function exitRetainingSyncLock\(statusMessage\?: string\): Promise<void> \{\s*process\.off\("SIGINT", handleCrawlerSignal\);\s*process\.off\("SIGTERM", handleCrawlerSignal\);\s*await Actor\.exit\(\{ exitCode: 131, \.\.\.\(statusMessage \? \{ statusMessage \} : \{\}\) \}\);\s*process\.exit\(131\);\s*\}/
   );
 
-  // 2) 异常/零入库/正常终态：释放后必须按最终标记决定是否 131
+  // 2) 异常/断路器/零入库/正常终态：释放后必须按最终标记决定是否 131
   assert.equal(
     (crawlerSrc.match(/if \(syncLockSkippedOnAbort\) \{\s*await exitRetainingSyncLock\(/g) || []).length,
-    5,
-    "crawler_error / auth / ingest / zhihu / 正常终态五条路径都必须检查最终保锁标记"
+    6,
+    "crawler_error / 断路器 / auth / ingest / zhihu / 正常终态六条路径都必须检查最终保锁标记"
   );
   for (const marker of [
     "await exitRetainingSyncLock(`crawler_error: ${errMsg}`);",
+    "await exitRetainingSyncLock(circuitMsg);",
     "await exitRetainingSyncLock(authFailMsg);",
     "await exitRetainingSyncLock(ingestFailMsg);",
     "await exitRetainingSyncLock(zhihuFailMsg);",
@@ -5388,13 +5389,18 @@ test("[AUDIT-R5E] main.ts：非中止终态保留云锁时统一以 131 退出�
     assert.ok(crawlerSrc.includes(marker), `缺少终态保锁退出：${marker}`);
   }
 
-  // 3) 断路器分支：必须先释放再算退出码（释放检查可能把保锁标记置真）
+  // 3) 断路器分支：必须先释放，再按最终保锁标记决定是否走 exitRetainingSyncLock；
+  //    非保锁路径也必须清理信号监听后以原退出码 2 结束
   //    终态分支在文件末尾，用 lastIndexOf 定位（前面的 scraper 里也有同名判断）
   const circuitIdx = crawlerSrc.lastIndexOf("if (stats.circuitBroken) {");
   const circuitBlock = crawlerSrc.slice(circuitIdx, circuitIdx + 1600);
   const releaseIdx = circuitBlock.indexOf("await releaseSyncLockBeforeExit(");
-  const exitCodeIdx = circuitBlock.indexOf("const exitCode = syncLockSkippedOnAbort ? 131 : 2;");
-  assert.ok(releaseIdx > 0 && exitCodeIdx > releaseIdx, "断路器分支必须先释放云锁再计算退出码");
+  const retainIdx = circuitBlock.indexOf("await exitRetainingSyncLock(circuitMsg);");
+  const offIdx = circuitBlock.indexOf('process.off("SIGINT", handleCrawlerSignal);');
+  const exit2Idx = circuitBlock.indexOf("await Actor.exit({ exitCode: 2 });");
+  assert.ok(releaseIdx > 0 && retainIdx > releaseIdx, "断路器分支必须先释放云锁再判断保锁");
+  assert.ok(offIdx > retainIdx && exit2Idx > offIdx, "非保锁路径必须先清理信号监听再以退出码 2 结束");
+  assert.match(circuitBlock, /process\.exit\(2\);/);
   assert.match(circuitBlock, /const willRetainLock =[\s\S]{0,200}lastUncertainIngestWriteAt > 0/);
 
   // 4) 父进程：local-sync.mjs 只识别 131 / SIGKILL 保留云锁
@@ -5713,4 +5719,175 @@ test("[AUDIT-R5F] smoke-test.sh：备份表探测严格 fail-closed，探测失�
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("[AUDIT-R5G] main.ts：脱敏不吞 & 后续内容；runScraperBody 与 hot 对齐并传播楼中楼失败；断路器保锁走 exitRetainingSyncLock", async () => {
+  const crawlerSrc = readScript("apps/apify-crawler/src/main.ts").replace(/\r\n/g, "\n");
+  const { createRequire } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const crawlerRequire = createRequire(path.join(ROOT, "apps", "apify-crawler", "package.json"));
+  const tsMod = await import(pathToFileURL(crawlerRequire.resolve("typescript")).href);
+  const ts = tsMod.default ?? tsMod;
+  const crawlerJs = ts.transpileModule(crawlerSrc, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+  }).outputText;
+
+  // 1) 静态：脱敏正则必须把 & 视为分隔符；断路器保锁必须走 exitRetainingSyncLock
+  assert.match(
+    crawlerSrc,
+    /\.replace\(\/\\bz_c0=\[\^;&\\s"'\]\+\/gi, "z_c0=\[REDACTED\]"\)/,
+    "z_c0 脱敏必须在 & 处停止，不能吞掉后续 cookie 字段"
+  );
+  const circuitIdx = crawlerSrc.lastIndexOf("if (stats.circuitBroken) {");
+  const circuitBlock = crawlerSrc.slice(circuitIdx, circuitIdx + 1600);
+  assert.match(circuitBlock, /if \(syncLockSkippedOnAbort\) \{\s*await exitRetainingSyncLock\(circuitMsg\);\s*\}/);
+  assert.match(circuitBlock, /process\.off\("SIGINT", handleCrawlerSignal\);\s*\n\s*process\.off\("SIGTERM", handleCrawlerSignal\);\s*\n\s*await Actor\.exit\(\{ exitCode: 2 \}\);\s*\n\s*process\.exit\(2\);/);
+
+  // 2) 行为：sanitizeErrorForLog 不吞 & 后续内容
+  const sanitizeCtx = vm.createContext({ apiSecret: "", cookieString: "" });
+  vm.runInContext(
+    `${extractFunction(crawlerJs, "sanitizeErrorForLog")}\nglobalThis.__sanitize = sanitizeErrorForLog;`,
+    sanitizeCtx
+  );
+  const sanitized = sanitizeCtx.__sanitize("GET failed z_c0=abc123&d_c0=keepme; other=1");
+  assert.match(sanitized, /z_c0=\[REDACTED\]&d_c0=keepme/, "& 之后的字段必须保留");
+  assert.ok(!sanitized.includes("abc123"), "z_c0 的值必须被脱敏");
+  const sanitizedSemi = sanitizeCtx.__sanitize("raw=z_c0=cookie_val_abc; d_c0=other");
+  assert.ok(!sanitizedSemi.includes("cookie_val_abc"));
+
+  // 3) 行为：runScraperBody —— hot 模式不翻楼中楼且不误标 childrenComplete=true；楼中楼 {} 传播到 cFailed
+  const fnCode = [
+    extractFunction(crawlerJs, "resolveZhihuApiUrl"),
+    extractFunction(crawlerJs, "explicitCommentCount"),
+    extractFunction(crawlerJs, "pickCommentImageUrl"),
+    extractFunction(crawlerJs, "normalizeCommentImage"),
+    extractFunction(crawlerJs, "toChildComment"),
+    extractFunction(crawlerJs, "toRootCommentGroup"),
+    "async " + extractFunction(crawlerJs, "runScraperBody")
+  ].join("\n");
+
+  const makeStats = () => ({
+    saved: 0, failed: 0, authRejected: 0, riskEmpty: 0, zhihuRejected: 0,
+    riskFailStreak: 0, riskExhausted: false, riskPaused: false, riskPauseMs: 0,
+    consecutiveFailures: 0, circuitBroken: false, estimatedWrites: 0
+  });
+
+  let zhihuHandler;
+  let postRootCalls = [];
+  let incompleteSet = new Set();
+  let childCalls = [];
+  const sandbox = {
+    URL,
+    Set,
+    Map,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Math,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+    MAX_COMMENT_PAGES: 200,
+    ZHIHU_USERNAME: "tester",
+    isFast: false,
+    cfg: { commentsMyAnswers: "full", commentsCollections: "full", commentsUpvotes: "full", commentsFollowing: "full" },
+    stats: makeStats(),
+    get commentSyncIncomplete() { return incompleteSet; },
+    jitterSleep: async () => {},
+    createStealthContext: async () => ({ addCookies: async () => {} }),
+    getCookiesArray: () => [],
+    fetchAnswerTrueStats: async () => null,
+    resolveAnswerQuestionMeta: (q, id) => ({ sourceUrl: `https://www.zhihu.com/question/1/answer/${id}`, question: q }),
+    cleanHtml: s => String(s || ""),
+    toIsoOrNull: () => "2026-01-01T00:00:00.000Z",
+    sendContent: async () => ({ created: false, changed: false, prevCommentCount: 0 }),
+    shouldSyncCommentsDeep: async () => true,
+    sanitizeErrorForLog: e => String(e?.message || e),
+    zhihuJson: async (ctx, url, opts) => zhihuHandler(ctx, url, opts),
+    postCommentsByRoot: async (contentPk, roots, opts = {}) => {
+      postRootCalls.push({ contentPk, roots, opts });
+      return { batches: 1, roots: roots.length, children: 0, aborted: false };
+    }
+  };
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(`${fnCode}\nglobalThis.__run = runScraperBody;`, ctx);
+
+  const makeRoot = (id, childCount, inlineChildren) => ({
+    id,
+    content: `root ${id}`,
+    author: { name: "U", avatar_url: "" },
+    vote_count: 1,
+    child_comment_count: childCount,
+    child_comments: inlineChildren
+  });
+
+  const resetRun = mode => {
+    postRootCalls = [];
+    incompleteSet = new Set();
+    childCalls = [];
+    sandbox.stats = makeStats();
+    sandbox.cfg = { commentsMyAnswers: mode, commentsCollections: "full", commentsUpvotes: "full", commentsFollowing: "full" };
+  };
+
+  // 3a) hot 模式：内联子评论不足 child_comment_count 时也不得翻楼中楼，且绝不能误标 complete
+  resetRun("hot");
+  zhihuHandler = async (_c, url) => {
+    if (url.includes("/members/tester/answers")) {
+      return {
+        json: {
+          data: [{ id: "ans-hot", type: "answer", comment_count: 1, content: "<p>body</p>", question: { id: 1, title: "Q" } }],
+          paging: { is_end: true }
+        }
+      };
+    }
+    if (url.includes("/child_comments")) {
+      childCalls.push(url);
+      return { json: { data: [], paging: { is_end: true } } };
+    }
+    return {
+      json: {
+        data: [makeRoot("root-hot", 5, [{ id: "ch-inline", content: "inline", author: { name: "C" }, vote_count: 0 }])],
+        paging: { is_end: true }
+      }
+    };
+  };
+  await ctx.__run({});
+  assert.equal(childCalls.length, 0, "hot 模式绝不得翻楼中楼分页");
+  assert.equal(postRootCalls.length, 1);
+  assert.equal(postRootCalls[0].opts.partial, true, "hot 模式必须 partial:true");
+  assert.equal(
+    postRootCalls[0].roots[0].isChildrenComplete,
+    false,
+    "hot 模式不得因滞后 child_comment_count 误标 childrenComplete=true"
+  );
+
+  // 3b) full 模式：楼中楼返回 {} / 空页且未 is_end 必须传播到 cFailed（下一轮强制重抓）
+  resetRun("full");
+  zhihuHandler = async (_c, url) => {
+    if (url.includes("/members/tester/answers")) {
+      return {
+        json: {
+          data: [{ id: "ans-full", type: "answer", comment_count: 1, content: "<p>body</p>", question: { id: 1, title: "Q" } }],
+          paging: { is_end: true }
+        }
+      };
+    }
+    if (url.includes("/child_comments")) {
+      childCalls.push(url);
+      return { json: { data: [], paging: { is_end: false } } };
+    }
+    return { json: { data: [makeRoot("root-full", 5, [])], paging: { is_end: true } } };
+  };
+  await ctx.__run({});
+  assert.equal(childCalls.length, 1, "full 模式必须翻楼中楼补齐");
+  assert.equal(postRootCalls.length, 1);
+  assert.equal(postRootCalls[0].roots[0].isChildrenComplete, false, "楼中楼失败不得标 complete");
+  assert.equal(postRootCalls[0].opts.partial, true, "楼中楼失败必须 partial:true");
+  assert.equal(
+    incompleteSet.has("answer:ans-full"),
+    true,
+    "楼中楼 {} 未 is_end 必须传播到 cFailed，让下一轮强制重抓"
+  );
 });

@@ -314,7 +314,7 @@ function sanitizeErrorForLog(err: unknown): string {
   let redacted = raw
     .replace(/cookie:[^\r\n]*/gi, "cookie: [REDACTED]")
     .replace(/authorization:[^\r\n]*/gi, "authorization: [REDACTED]")
-    .replace(/\bz_c0=[^;\s"']+/gi, "z_c0=[REDACTED]")
+    .replace(/\bz_c0=[^;&\s"']+/gi, "z_c0=[REDACTED]")
     .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]");
   const secretVal = typeof apiSecret === "string" ? apiSecret.trim() : "";
   if (secretVal.length >= 4) {
@@ -1468,7 +1468,9 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
 
           let childrenComplete: boolean;
           let childrenClosed = false;
-          if (childCount > children.length) {
+          // 与 syncHotCommentsForContent 严格对齐：只有 full 模式才翻楼中楼，
+          // hot 模式绝不因滞后 child_comment_count 误标 childrenComplete=true
+          if (cfg.commentsMyAnswers === "full" && childCount > children.length) {
             let chOffset = 0;
             let chIsEnd = false;
             let chClosed = false;
@@ -1503,6 +1505,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
                   } else {
                     childFailed = true;
                     cIncomplete = true;
+                    cFailed = true;
                   }
                   break;
                 }
@@ -1522,8 +1525,10 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
             // 严格翻到 paging.is_end === true 且无闭评/报错才算子评论完整，绝不凭滞后 child_comment_count 提前截断
             childrenComplete = !chClosed && !childFailed && chIsEnd;
             childrenClosed = chClosed;
+            // 楼中楼失败必须传播到整篇失败，避免被 fellBackToScore 快路径洗白成 "ok"
+            if (childFailed) cFailed = true;
           } else {
-            childrenComplete = childCount === 0 || children.length >= childCount;
+            childrenComplete = childCount === 0 || (cfg.commentsMyAnswers === "full" && children.length >= childCount);
           }
 
           await enqueueRoot(toRootCommentGroup(c, children, childrenComplete, childrenClosed));
@@ -3810,9 +3815,15 @@ if (stats.circuitBroken) {
     : `本轮触发连续失败断路器暂停（已保存 ${savedForTerminal} 条数据，失败 ${stats.failed} 次），断点已保留供下次继续`;
   log.warning(circuitMsg);
   await releaseSyncLockBeforeExit({ status: "error", message: `circuit_broken: ${circuitMsg}` });
-  const exitCode = syncLockSkippedOnAbort ? 131 : 2;
-  await Actor.exit({ exitCode });
-  process.exit(exitCode);
+  // 释放检查可能把保锁标记置真：保留云锁时统一走 exitRetainingSyncLock（131 + 清理信号监听），
+  // 否则父进程 local-sync.mjs 会立刻释放云锁，与仍在落库的写入重叠
+  if (syncLockSkippedOnAbort) {
+    await exitRetainingSyncLock(circuitMsg);
+  }
+  process.off("SIGINT", handleCrawlerSignal);
+  process.off("SIGTERM", handleCrawlerSignal);
+  await Actor.exit({ exitCode: 2 });
+  process.exit(2);
 }
 
 if ((stats.authRejected > 0 || stats.riskEmpty > 0 || stats.riskExhausted) && savedForTerminal === 0) {

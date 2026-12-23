@@ -3872,7 +3872,14 @@ export async function getChildCommentsDetailed(
   // 全部读取路径都失败且 D1 回退为空时返回可重试错误，避免前端把降级空结果缓存成已加载。
   let r2ReadFailed = false;
   if (bucket) {
-    const offloadTargets = await listReadableCommentOffloadTargets(bucket).catch(() => []);
+    // 外部目标配置读取失败（单边/全部读失败）同样属于「读取失败」：否则会把空目标列表
+    // 当成「没有外部库」，直接回退主 R2/D1 并把降级结果缓存成权威数据
+    const offloadRes = await listReadableCommentOffloadTargetsWithStatus(bucket).catch(() => ({
+      targets: [] as ExternalStorageTarget[],
+      failed: true
+    }));
+    if (offloadRes.failed) r2ReadFailed = true;
+    const offloadTargets = offloadRes.targets;
     for (const target of offloadTargets) {
       const blob = await readRemoteChildBlob(target, rootId);
       // 外部库 complete=true 是权威快照：即使 children 为空也直接返回 []，绝不回退主 R2 / D1 复活未归档旧行
@@ -3884,7 +3891,8 @@ export async function getChildCommentsDetailed(
       const rowRes = await readRemoteChildRows(target, rootId);
       // 外部库扁平行读取失败同样必须计入失败标记，否则「读失败 + 空结果」会被当成确认没有
       if (rowRes.status === "error") r2ReadFailed = true;
-      if (rowRes.children.length > 0) return { data: rowRes.children, degraded: false };
+      // 故障后回退到的外部库旧扁平表同样不是权威快照，必须传出 degraded 禁缓存
+      if (rowRes.children.length > 0) return { data: rowRes.children, degraded: r2ReadFailed };
     }
 
     let threadHash = "";
@@ -3910,7 +3918,8 @@ export async function getChildCommentsDetailed(
           ...child,
           img_url: child.img_url || child.img || ""
         })),
-        degraded: false
+        // 外部库读取失败后回退到的主 R2 迁移前旧快照同样必须标 degraded 禁缓存
+        degraded: r2ReadFailed
       };
     }
     if (stored.status === "error") r2ReadFailed = true;
@@ -3943,7 +3952,8 @@ export async function getChildCommentsDetailed(
   }>();
 
   const rows = result.results ?? [];
-  // D1 有历史行：仍按降级返回（含已软删归档），并标记 degraded 让调用方禁止缓存
+  // D1 有历史行：仅当上层 R2/外部库发生过读取失败（r2ReadFailed=true）才标 degraded 禁缓存；
+  // 无故障的早期 D1 数据（R2 正常 missing）本身就是唯一完整权威数据，不应误标 degraded 造成无谓 no-store 与 D1 读放大
   if (rows.length > 0) return { data: rows.map(mapStoredChildRow), degraded: r2ReadFailed };
   // D1 回退为空且 R2/外部库读取失败：不能伪装成「确认没有子评论」
   if (r2ReadFailed) throw new Error("child_comments_storage_unavailable");

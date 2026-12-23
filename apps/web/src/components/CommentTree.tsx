@@ -264,8 +264,9 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
     setExpanded(true);
     // 每次展开都从首批条数开始
     setVisibleChildCount(INITIAL_CHILD_COUNT);
-    // 已经拉取过（含空楼中楼）或请求在途时不再重复请求
-    if (loadedRef.current || children.length > 0 || inFlightRef.current) return;
+    // 已经拉取过（含空楼中楼）或请求在途时不再重复请求；
+    // 降级返回的非空历史行不置 loadedRef，收起再展开必须能真正重试拉取完整楼中楼
+    if (loadedRef.current || inFlightRef.current) return;
 
     loadChildren();
   };

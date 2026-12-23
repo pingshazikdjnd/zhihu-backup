@@ -92,7 +92,9 @@ contentRoutes.get("/:pk", async c => {
             validateForCache: text => text.length > 0
           })
         : null;
-      if (hashedHtml !== null) {
+      // ingest 只写非空 HTML：0 字节损坏对象返回 "" 时不得置 htmlFound，
+      // 否则会阻断向外部扩容库 / 旧 key html/{pk} / md/ 的回退
+      if (hashedHtml) {
         detail.content.content_html = hashedHtml;
         htmlFound = true;
       }
@@ -116,7 +118,8 @@ contentRoutes.get("/:pk", async c => {
         cacheOrigin,
         validateForCache: text => text.length > 0
       });
-      if (legacyHtml !== null) {
+      // 同上：0 字节旧 key 对象不得阻断 md/ 回退
+      if (legacyHtml) {
         detail.content.content_html = legacyHtml;
         htmlFound = true;
       }

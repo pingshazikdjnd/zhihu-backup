@@ -16780,11 +16780,15 @@ test("[R5D] getChildComments：R2 读取失败且 D1 无历史行时抛可重试
     /if \(rows\.length > 0\) return \{ data: rows\.map\(mapStoredChildRow\), degraded: r2ReadFailed \};/,
     "D1 历史行兜底必须按 r2ReadFailed 标记 degraded"
   );
-  // 5) 外部库扁平行读取失败必须在「长度判定之前」计入失败标记
+  // 5) 外部库扁平行读取失败必须在「长度判定之前」计入失败标记，且回退结果必须标 degraded
+  const rowResIdx = commentsSrc.indexOf("const rowRes = await readRemoteChildRows(target, rootId);");
+  const statusIdx = commentsSrc.indexOf('if (rowRes.status === "error") r2ReadFailed = true;', rowResIdx);
+  const lenIdx = commentsSrc.indexOf("if (rowRes.children.length > 0) return", rowResIdx);
+  assert.ok(rowResIdx > 0 && statusIdx > rowResIdx && lenIdx > statusIdx, "失败状态必须在长度判定之前计入 r2ReadFailed");
   assert.match(
-    commentsSrc,
-    /const rowRes = await readRemoteChildRows\(target, rootId\);\s*\n\s*\/\/[^\n]*\n\s*if \(rowRes\.status === "error"\) r2ReadFailed = true;\s*\n\s*if \(rowRes\.children\.length > 0\) return \{ data: rowRes\.children, degraded: false \};/,
-    "readRemoteChildRows 的失败状态必须在长度判定之前计入 r2ReadFailed"
+    commentsSrc.slice(lenIdx, lenIdx + 160),
+    /if \(rowRes\.children\.length > 0\) return \{ data: rowRes\.children, degraded: r2ReadFailed \};/,
+    "故障后回退的外部库扁平表必须透传 degraded"
   );
 });
 
@@ -16933,6 +16937,8 @@ test("[R5E] 详情读侧不缓存 0 字节正文；forceRewriteBody 覆盖后写
   const PK = "answer:r5e-empty";
   const store = new Map();
   const stats = { gets: 0, puts: 0 };
+  // 按 key 统计回源次数：0 字节正文不得被缓存，每次读取都必须真的回源
+  const keyGets = new Map();
   const bucket = {
     async head(key) {
       const value = store.get(key);
@@ -16940,6 +16946,7 @@ test("[R5E] 详情读侧不缓存 0 字节正文；forceRewriteBody 覆盖后写
     },
     async get(key) {
       stats.gets++;
+      keyGets.set(key, (keyGets.get(key) || 0) + 1);
       const value = store.get(key);
       return value === undefined ? null : { async text() { return value; } };
     },
@@ -16983,8 +16990,8 @@ test("[R5E] 详情读侧不缓存 0 字节正文；forceRewriteBody 覆盖后写
     store.set(htmlKey, "");
     await r2Cache.purgeR2EdgeCache(htmlKey);
 
-    // 3) 详情读取：返回空正文，且 0 字节绝不能进内存/边缘缓存
-    const getsBefore = stats.gets;
+    // 3) 详情读取：0 字节正文不得置 htmlFound（继续回退旧 key / md），且绝不能进内存/边缘缓存
+    keyGets.clear();
     const empty1 = await runWithDb(d1, () =>
       contentsRoutes.contentRoutes.__call("GET", "/:pk", { params: { pk: PK }, url: detailUrl }, env)
     );
@@ -16993,7 +17000,11 @@ test("[R5E] 详情读侧不缓存 0 字节正文；forceRewriteBody 覆盖后写
       contentsRoutes.contentRoutes.__call("GET", "/:pk", { params: { pk: PK }, url: detailUrl }, env)
     );
     assert.equal(empty2.body.content.content_html, "");
-    assert.equal(stats.gets - getsBefore, 2, "0 字节正文不得被缓存：每次读取都必须回源 R2");
+    assert.equal(
+      keyGets.get(htmlKey) || 0,
+      2,
+      "0 字节正文不得被缓存：两次读取都必须回源 R2（按 key 计数，不受旧 key / md 回退读取影响）"
+    );
     assert.equal(
       edgeStore.has(`https://app.example/${encodeURIComponent(htmlKey)}`),
       false,
@@ -17160,4 +17171,245 @@ test("[R5F] r2-cache：内存/边缘命中同样校验 validateForCache，坏空
     if (originalCaches === undefined) delete globalThis.caches;
     else globalThis.caches = originalCaches;
   }
+});
+
+// ---------------------------------------------------------------------------
+// [R5G] 第五轮深审：degraded 标记补齐（配置读失败 / 外部库失败回退）+ 0 字节正文不阻断回退
+// ---------------------------------------------------------------------------
+test("[R5G] getChildCommentsDetailed：外部目标配置读取失败必须 degraded；无故障早期 D1 数据不标 degraded", async () => {
+  const { sqlite, d1 } = createMemoryDb();
+  seedContent(sqlite);
+  insertLegacyChild(sqlite, { id: "c-legacy-1", rootId: "r1", content: "legacy reply" });
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+
+  // 1) 外部目标配置读取失败（D1 + R2 双边都失败）：必须计入 r2ReadFailed → degraded
+  const failConfigD1 = {
+    prepare: sql => {
+      if (/FROM app_settings/i.test(sql)) throw new Error("d1 config read boom");
+      return d1.prepare(sql);
+    },
+    batch: stmts => d1.batch(stmts)
+  };
+  const failConfigBucket = {
+    async get(key) {
+      if (key === auth.R2_EXTERNAL_TARGETS_KEY) throw new Error("r2 config read boom");
+      return null;
+    }
+  };
+  const cfgFailed = await runWithDb(failConfigD1, () =>
+    commentsModule.getChildCommentsDetailed(failConfigBucket, "r1", failConfigD1)
+  );
+  assert.equal(cfgFailed.degraded, true, "外部目标配置读取失败必须标 degraded");
+  assert.deepEqual(cfgFailed.data.map(child => child.id), ["c-legacy-1"]);
+
+  // 2) 无存储故障：主 R2 missing + D1 历史行 = R2 架构前的早期权威数据，不标 degraded
+  auth.invalidateExternalTargetsCache();
+  const cleanBucket = {
+    async get() {
+      return null;
+    }
+  };
+  const clean = await runWithDb(d1, () => commentsModule.getChildCommentsDetailed(cleanBucket, "r1", d1));
+  assert.equal(clean.degraded, false, "无故障的早期 D1 数据属正常权威返回，不得误标 degraded");
+  assert.deepEqual(clean.data.map(child => child.id), ["c-legacy-1"]);
+
+  // 3) 源码：必须改用 WithStatus 版本并透传三处 degraded
+  const commentsSrc = readFileSync(path.join(workerSrc, "services", "comments.ts"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(
+    commentsSrc,
+    /const offloadRes = await listReadableCommentOffloadTargetsWithStatus\(bucket\)\.catch\(\(\) => \(\{\s*targets: \[\] as ExternalStorageTarget\[\],\s*failed: true\s*\}\)\);\s*\n\s*if \(offloadRes\.failed\) r2ReadFailed = true;/
+  );
+  assert.match(
+    commentsSrc,
+    /if \(rowRes\.children\.length > 0\) return \{ data: rowRes\.children, degraded: r2ReadFailed \};/,
+    "外部库失败后回退的外部扁平表必须标 degraded"
+  );
+  assert.match(
+    commentsSrc,
+    /degraded: r2ReadFailed\s*\n\s*\};\s*\n\s*\}\s*\n\s*if \(stored\.status === "error"\) r2ReadFailed = true;/,
+    "外部库失败后回退的主 R2 旧快照必须标 degraded"
+  );
+});
+
+test("[R5G] getChildCommentsDetailed：外部库 blob 失败回退外部扁平表 / 主 R2 旧快照必须 degraded", async () => {
+  const { sqlite, d1 } = createMemoryDb();
+  seedContent(sqlite);
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  auth.resetRemoteSchemaCache();
+
+  const targetConfig = {
+    id: "ext-r5g",
+    name: "Turso 扩容库",
+    provider: "turso",
+    enabled: true,
+    syncScopes: ["comments"],
+    storageRole: "offload",
+    overflowThresholdRows: 1500000,
+    endpointUrl: "https://ext-r5g.example.com",
+    authToken: "turso-unit-token",
+    createdAt: NOW_ISO,
+    updatedAt: NOW_ISO
+  };
+  const r2Store = new Map([[auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([targetConfig])]]);
+  const bucket = {
+    async get(key) {
+      const value = r2Store.get(key);
+      return value === undefined ? null : { async text() { return value; } };
+    },
+    async put(key, value) {
+      r2Store.set(key, String(value));
+    },
+    async head() {
+      return null;
+    },
+    async delete(key) {
+      r2Store.delete(key);
+    }
+  };
+
+  // 内存 SQLite 充当远程 Turso：表缺失时 prepare 抛错 = 外部库读取失败
+  const installRemote = remoteSqlite => {
+    globalThis.fetch = async (url, init = {}) => {
+      if (String(url) !== "https://ext-r5g.example.com/v2/pipeline") {
+        throw new Error(`unexpected fetch in r5g offload test: ${url}`);
+      }
+      const body = JSON.parse(String(init.body));
+      const results = [];
+      for (const request of body.requests) {
+        if (request.type === "close") {
+          results.push({ type: "ok", response: { type: "close" } });
+          continue;
+        }
+        const sql = request.stmt.sql;
+        const args = (request.stmt.args || []).map(arg => {
+          if (!arg || arg.type === "null") return null;
+          if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+          return String(arg.value);
+        });
+        const statement = remoteSqlite.prepare(sql);
+        if (statement.reader) {
+          const cols = statement.columns().map(column => ({ name: column.name }));
+          const rows = statement.all(...args).map(row => cols.map(column => tursoCell(row[column.name])));
+          results.push({
+            type: "ok",
+            response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } }
+          });
+        } else {
+          const info = statement.run(...args);
+          results.push({
+            type: "ok",
+            response: {
+              type: "execute",
+              result: { cols: [], rows: [], affected_row_count: info.changes, last_insert_rowid: null }
+            }
+          });
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+    };
+  };
+
+  const originalFetch = globalThis.fetch;
+  try {
+    // A) blob 查询失败（无 child_comment_blobs 表）→ 回退外部扁平行 → 必须 degraded
+    const remoteA = new Database(":memory:");
+    remoteA.exec(`
+      CREATE TABLE comments (
+        id TEXT PRIMARY KEY, content_pk TEXT, parent_comment_id TEXT, author_name TEXT, author_avatar TEXT,
+        be_replied TEXT, content_md TEXT, img_url TEXT, time_text TEXT, location TEXT, likes INTEGER,
+        is_author INTEGER, is_deleted INTEGER, first_seen_at TEXT
+      );
+    `);
+    remoteA.prepare(`
+      INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, img_url, time_text, location, likes, is_author, is_deleted, first_seen_at)
+      VALUES ('ext-ch-1', 'answer:1', 'r-ext', 'Ext', 'remote reply', '', '', '', 1, 0, 0, ?)
+    `).run(NOW_ISO);
+    installRemote(remoteA);
+
+    const fallbackRows = await runWithDb(d1, () =>
+      commentsModule.getChildCommentsDetailed(bucket, "r-ext", d1)
+    );
+    assert.equal(fallbackRows.degraded, true, "外部库 blob 读取失败后回退的扁平行必须标 degraded");
+    assert.deepEqual(fallbackRows.data.map(child => child.id), ["ext-ch-1"]);
+
+    // B) 外部库整体失败 → 回退主 R2 迁移前旧快照 → 必须 degraded
+    installRemote(new Database(":memory:"));
+    r2Store.set(
+      "childcomments/r-ext2.json",
+      JSON.stringify({ children: [{ id: "r2-ch-1", content_md: "old snapshot" }], complete: true })
+    );
+    const fallbackR2 = await runWithDb(d1, () =>
+      commentsModule.getChildCommentsDetailed(bucket, "r-ext2", d1)
+    );
+    assert.equal(fallbackR2.degraded, true, "外部库失败后回退的主 R2 旧快照必须标 degraded");
+    assert.deepEqual(fallbackR2.data.map(child => child.id), ["r2-ch-1"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    auth.invalidateExternalTargetsCache();
+  }
+});
+
+test("[R5G] contents.ts：0 字节 html/{pk}/{hash} 不得阻断旧 key / md 回退", async () => {
+  const sharedIndexUrl = await moduleUrlFor(sharedIndexPath);
+  const contentsRoutes = await loadTs(
+    path.join(workerSrc, "routes", "contents.ts"),
+    new Map([["hono", honoMockUrl], ["shared", sharedIndexUrl]])
+  );
+  workerModules.auth.invalidateExternalTargetsCache();
+
+  const { sqlite, d1 } = createMemoryDb();
+  const PK1 = "answer:r5g-legacy";
+  const PK2 = "answer:r5g-md";
+  seedContent(sqlite, PK1);
+  seedContent(sqlite, PK2);
+
+  const store = new Map([
+    [`html/${PK1}/h`, ""],
+    [`html/${PK1}`, "<p>legacy body</p>"],
+    [`html/${PK2}/h`, ""],
+    [`md/${PK2}/h`, "markdown body"]
+  ]);
+  const bucket = {
+    async head(key) {
+      const value = store.get(key);
+      return value === undefined ? null : { size: value.length };
+    },
+    async get(key) {
+      const value = store.get(key);
+      return value === undefined ? null : { async text() { return value; } };
+    },
+    async put() {},
+    async delete() {}
+  };
+  const env = { DB: d1, BUCKET: bucket, ALLOWED_ORIGIN: "https://app.example" };
+  const callDetail = pk =>
+    runWithDb(d1, () =>
+      contentsRoutes.contentRoutes.__call(
+        "GET",
+        "/:pk",
+        { params: { pk }, url: `https://app.example/api/contents/${encodeURIComponent(pk)}` },
+        env
+      )
+    );
+
+  // 1) 0 字节新 key 不得置 htmlFound：必须继续回退到历史旧 key html/{pk}
+  const legacyRes = await callDetail(PK1);
+  assert.equal(
+    legacyRes.body.content.content_html,
+    "<p>legacy body</p>",
+    "0 字节损坏正文不得阻断历史旧 key 回退"
+  );
+
+  // 2) 新旧 key 都拿不到有效 HTML：必须继续回退到 md/
+  const mdRes = await callDetail(PK2);
+  assert.equal(mdRes.body.content.content_md, "markdown body", "0 字节正文不得阻断 md 回退");
+
+  // 3) 源码：两处判定都必须是真值判断
+  const contentsSrc = readFileSync(path.join(workerSrc, "routes", "contents.ts"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(contentsSrc, /if \(hashedHtml\) \{/);
+  assert.match(contentsSrc, /if \(legacyHtml\) \{/);
+  assert.doesNotMatch(contentsSrc, /if \(hashedHtml !== null\)/);
+  assert.doesNotMatch(contentsSrc, /if \(legacyHtml !== null\)/);
 });
