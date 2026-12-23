@@ -1314,9 +1314,19 @@ test("[AUDIT-R5] CI/CD 发版阻断修复与 Node 22 / --yes 对齐", async () =
   assert.match(publishShSrc, /gh api -X DELETE "repos\/\{owner\}\/\{repo\}\/releases\/\$\{draft_id\}"/);
   assert.doesNotMatch(publishShSrc, /gh release delete/);
 
-  // 2) worker package.json 与 ci.yml 补齐 --yes，CI 统一 Node 22
-  assert.match(workerPkgJson.scripts.deploy, /wrangler d1 migrations apply zhihu-backup --remote --yes/);
-  assert.match(ciYmlSrc, /wrangler d1 migrations apply zhihu-backup --local --yes/);
+  // 2) CI 统一 Node 22；wrangler 3.x 的 d1 migrations apply 不支持 --yes（只有 d1 execute 支持），
+  //    带 --yes 会直接报 Unknown argument，导致 smoke job 与 worker deploy 脚本失败
+  assert.match(workerPkgJson.scripts.deploy, /wrangler d1 migrations apply zhihu-backup --remote && wrangler deploy/);
+  const ciRunLines = ciYmlSrc.split("\n").filter(l => /^\s*run:/.test(l));
+  assert.ok(
+    ciRunLines.some(l => /wrangler d1 migrations apply zhihu-backup --local\s*$/.test(l)),
+    "ci.yml 必须以不带 --yes 的方式应用本地迁移"
+  );
+  assert.ok(
+    !ciRunLines.some(l => /d1 migrations apply.*--yes/.test(l)),
+    "migrations apply 的 run 行不得带 --yes"
+  );
+  assert.doesNotMatch(workerPkgJson.scripts.deploy, /d1 migrations apply.*--yes/, "migrations apply 不得带 --yes");
   assert.doesNotMatch(ciYmlSrc, /node-version:\s*["']?20["']?/);
   const node22Matches = ciYmlSrc.match(/node-version:\s*["']?22["']?/g) || [];
   assert.equal(node22Matches.length, 2, "ci.yml 两个 job 都必须使用 Node 22");

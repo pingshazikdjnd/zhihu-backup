@@ -65,7 +65,8 @@ jobs:
 
       - name: Apply local D1 migrations
         working-directory: apps/worker
-        run: pnpm exec wrangler d1 migrations apply zhihu-backup --local --yes
+        # wrangler 3.x 的 d1 migrations apply 不支持 --yes（只有 d1 execute 支持），带上会直接报错
+        run: pnpm exec wrangler d1 migrations apply zhihu-backup --local
 
       - name: Start worker and smoke test
         run: |
