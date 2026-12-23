@@ -5550,10 +5550,10 @@ test("[AUDIT-R5E] smoke-test.sh：恢复失败保留备份表且整体非零退�
   assert.match(smokeSrc, /PENDING_BACKUP=0/);
   assert.match(
     smokeSrc,
-    /SELECT 'SMOKE_PENDING_BACKUP' AS marker FROM _smoke_app_settings_backup WHERE key = 'zhihu_cookie' LIMIT 1;/
+    /SELECT CASE WHEN EXISTS \(SELECT 1 FROM _smoke_app_settings_backup WHERE key = 'zhihu_cookie'\) THEN 'SMOKE_PENDING_BACKUP' ELSE 'SMOKE_BACKUP_EMPTY' END AS state;/
   );
   const pendingIdx = smokeSrc.indexOf('if [ "$PENDING_BACKUP" = "1" ]; then');
-  const elifIdx = smokeSrc.indexOf("elif has_wrangler; then", pendingIdx);
+  const elifIdx = smokeSrc.indexOf('elif has_wrangler && [ "$BACKUP_PROBE_OK" != "1" ]; then', pendingIdx);
   assert.ok(pendingIdx > 0 && elifIdx > pendingIdx, "必须有「未恢复备份」分支");
   const pendingBranch = smokeSrc.slice(pendingIdx, elifIdx);
   assert.match(pendingBranch, /ALLOW_COOKIE_WRITE=0/, "未恢复备份时必须跳过覆盖式 cookie 写入");
@@ -5614,6 +5614,102 @@ test("[AUDIT-R5E] smoke-test.sh：恢复失败保留备份表且整体非零退�
     assert.match(restored.log, /INSERT OR REPLACE INTO app_settings/);
     assert.match(restored.log, /DROP TABLE IF EXISTS _smoke_app_settings_backup;/, "恢复成功后必须删除备份表");
     assert.match(restored.stdout, /EXIT=0/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("[AUDIT-R5F] smoke-test.sh：备份表探测严格 fail-closed，探测失败绝不进入 DELETE FROM _smoke_app_settings_backup", async () => {
+  const smokeSrc = readScript("scripts/smoke-test.sh");
+
+  // 1) 静态：两步 sqlite_master 哨兵探测，探测命令不得用 || true 吞错
+  assert.match(smokeSrc, /BACKUP_PROBE_OK=0/);
+  assert.match(
+    smokeSrc,
+    /SELECT CASE WHEN EXISTS \(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_smoke_app_settings_backup'\) THEN 'SMOKE_TABLE_EXISTS' ELSE 'SMOKE_TABLE_ABSENT' END AS state;/
+  );
+  assert.doesNotMatch(smokeSrc, /d1_query "[^"]*"\s*\|\|\s*true/, "探测命令不得用 || true 吞掉失败");
+  assert.match(smokeSrc, /elif has_wrangler && \[ "\$BACKUP_PROBE_OK" != "1" \]; then/);
+  assert.match(smokeSrc, /elif has_wrangler && \[ "\$BACKUP_PROBE_OK" = "1" \] && \[ "\$PENDING_BACKUP" = "0" \]; then/);
+
+  // 2) 行为：真实执行第 9 节探测分支（d1_query / d1_exec 用替身）
+  const cpMod = await import("node:child_process");
+  const osMod = await import("node:os");
+  if (cpMod.spawnSync("bash", ["-c", "exit 0"], { encoding: "utf8" }).status !== 0) return;
+
+  const start = smokeSrc.indexOf("ALLOW_COOKIE_WRITE=1\nBACKUP_PROBE_OK=0");
+  const end = smokeSrc.indexOf("# 已有真实 DB cookie 又备份不了时", start);
+  assert.ok(start > 0 && end > start, "源码中缺少第 9 节探测分支");
+  const block = smokeSrc.slice(start, end);
+
+  const tmpDir = fs.mkdtempSync(path.join(osMod.tmpdir(), "smoke-probe-"));
+  try {
+    const logPath = path.join(tmpDir, "d1.log").replace(/\\/g, "/");
+    const scriptPath = path.join(tmpDir, "probe.sh");
+    fs.writeFileSync(
+      scriptPath,
+      [
+        "#!/usr/bin/env bash",
+        `LOG="${logPath}"`,
+        "has_wrangler() { return 0; }",
+        'd1_exec() { printf "%s\\n" "$1" >> "$LOG"; return 0; }',
+        `d1_query() {
+  case "$1" in
+    *sqlite_master*)
+      if [ "$PROBE_MODE" = "fail_first" ]; then echo "boom" >&2; return 1; fi
+      if [ "$PROBE_MODE" = "unknown_first" ]; then echo "totally unexpected"; return 0; fi
+      if [ "$PROBE_MODE" = "table_absent" ]; then echo "SMOKE_TABLE_ABSENT"; else echo "SMOKE_TABLE_EXISTS"; fi
+      return 0
+      ;;
+    *)
+      if [ "$PROBE_MODE" = "fail_second" ]; then echo "boom" >&2; return 1; fi
+      if [ "$PROBE_MODE" = "unknown_second" ]; then echo "totally unexpected"; return 0; fi
+      if [ "$PROBE_MODE" = "table_exists_pending" ]; then echo "SMOKE_PENDING_BACKUP"; else echo "SMOKE_BACKUP_EMPTY"; fi
+      return 0
+      ;;
+  esac
+}`,
+        "BACKUP_STARTED=0; COOKIE_BACKED_UP=0; HAS_DB_COOKIE=0",
+        block,
+        'echo "STATE ALLOW=$ALLOW_COOKIE_WRITE PENDING=$PENDING_BACKUP PROBE=$BACKUP_PROBE_OK STARTED=$BACKUP_STARTED BACKED=$COOKIE_BACKED_UP"'
+      ].join("\n"),
+      "utf8"
+    );
+
+    const run = mode => {
+      fs.writeFileSync(logPath, "", "utf8");
+      const r = cpMod.spawnSync("bash", [scriptPath], {
+        encoding: "utf8",
+        env: { ...process.env, PROBE_MODE: mode }
+      });
+      return { stdout: r.stdout || "", log: fs.readFileSync(logPath, "utf8") };
+    };
+
+    // 探测失败 / 输出无法识别：一律 fail-closed，绝不 CREATE/DELETE 备份表
+    for (const mode of ["fail_first", "fail_second", "unknown_first", "unknown_second"]) {
+      const r = run(mode);
+      assert.equal(r.log.trim(), "", `${mode}: 探测失败时绝不得执行任何 d1_exec（CREATE/DELETE）`);
+      assert.match(r.stdout, /ALLOW=0/, `${mode}: 必须跳过覆盖式 cookie 写入`);
+      assert.match(r.stdout, /STARTED=0/, `${mode}: 不得标记备份已开始`);
+      assert.match(r.stdout, /无法验证 _smoke_app_settings_backup 状态/);
+    }
+
+    // 存在未恢复备份：同样不得触碰备份表
+    const pending = run("table_exists_pending");
+    assert.equal(pending.log.trim(), "", "存在未恢复备份时绝不得 CREATE/DELETE 备份表");
+    assert.match(pending.stdout, /PENDING=1/);
+    assert.match(pending.stdout, /ALLOW=0/);
+    assert.match(pending.stdout, /检测到上次未恢复的 zhihu_cookie 备份/);
+
+    // 表不存在 / 备份表为空：才允许进入原备份流程
+    for (const mode of ["table_absent", "table_exists_empty"]) {
+      const r = run(mode);
+      assert.match(r.log, /CREATE TABLE IF NOT EXISTS _smoke_app_settings_backup/, `${mode}: 允许进入备份流程`);
+      assert.match(r.log, /DELETE FROM _smoke_app_settings_backup/);
+      assert.match(r.stdout, /PROBE=1/);
+      assert.match(r.stdout, /STARTED=1/);
+      assert.match(r.stdout, /ALLOW=1/);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

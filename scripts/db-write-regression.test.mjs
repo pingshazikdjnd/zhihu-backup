@@ -16645,7 +16645,7 @@ test("[R5D] ingest /content：forceRewriteBody 强制重写，0 字节空对象�
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
   }).outputText;
 
-  const runPut = async ({ forceRewriteBody, head }) => {
+  const runPut = async ({ forceRewriteBody, head, kind = "html", key = "html/answer:1/h" }) => {
     const puts = [];
     const purges = [];
     const originArgs = [];
@@ -16658,21 +16658,21 @@ test("[R5D] ingest /content：forceRewriteBody 强制重写，0 字节空对象�
         originArgs.push([reqUrl, allowedOrigin]);
         return [allowedOrigin, new URL(reqUrl).origin];
       },
-      purgeR2EdgeCache: async (key, opts) => {
-        purges.push({ key, opts });
+      purgeR2EdgeCache: async (purgeKey, opts) => {
+        purges.push({ key: purgeKey, opts });
       },
       bucket: {
         head: async () => {
           headCalls++;
           return head;
         },
-        put: async (key, body, meta) => {
-          puts.push({ key, body, meta });
+        put: async (putKey, body, meta) => {
+          puts.push({ key: putKey, body, meta });
         }
       }
     });
     vm.runInContext(`${fnSrc}\nglobalThis.__put = putIfAbsent;`, ctx);
-    const result = await ctx.__put("html/answer:1/h", "<p>x</p>", "text/html; charset=utf-8", "html");
+    const result = await ctx.__put(key, "<p>x</p>", "text/html; charset=utf-8", kind);
     return { result, puts, headCalls, purges, originArgs };
   };
 
@@ -16697,6 +16697,18 @@ test("[R5D] ingest /content：forceRewriteBody 强制重写，0 字节空对象�
   assert.equal(existing.result, false);
   assert.equal(existing.puts.length, 0);
   assert.equal(existing.purges.length, 0, "未写入时不得 purge");
+
+  // md/ 对象详情页直接走 bucket.get、从不进边缘缓存：写入后不得触发 purge
+  const mdWrite = await runPut({
+    forceRewriteBody: true,
+    head: { size: 12 },
+    kind: "md",
+    key: "md/answer:1/h"
+  });
+  assert.equal(mdWrite.result, true);
+  assert.equal(mdWrite.puts.length, 1, "md 必须照常写入");
+  assert.equal(mdWrite.purges.length, 0, "md 对象不得触发边缘缓存 purge");
+  assert.equal(mdWrite.originArgs.length, 0, "md 对象不得解析缓存 origin");
 
   // 4) 修复脚本 Task 1 必须带 forceRewriteBody
   assert.match(gapRepairSrc, /postWorker\("\/ingest\/content", \{ \.\.\.payload, forceRewriteBody: true \}, secret\)/);
@@ -17027,5 +17039,125 @@ test("[R5E] 详情读侧不缓存 0 字节正文；forceRewriteBody 覆盖后写
     if (originalCaches === undefined) delete globalThis.caches;
     else globalThis.caches = originalCaches;
     await Promise.allSettled(waitUntil);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// [R5F] 第四轮复审：缓存命中也要校验；md 对象不 purge；探测失败 fail-closed
+// ---------------------------------------------------------------------------
+test("[R5F] r2-cache：内存/边缘命中同样校验 validateForCache，坏空缓存自动驱逐并穿透回源", async () => {
+  const r2Cache = await loadTs(path.join(workerSrc, "utils", "r2-cache.ts"));
+
+  // 内存版 caches.default（与 Workers Cache API 同形，带 delete）
+  const edgeStore = new Map();
+  const deletes = [];
+  const originalCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match(url) {
+        const hit = edgeStore.get(String(url));
+        if (hit === undefined) return undefined;
+        return new Response(hit.body, {
+          headers: { "cache-control": hit.cacheControl, date: new Date().toUTCString() }
+        });
+      },
+      async put(url, response) {
+        edgeStore.set(String(url), {
+          body: await response.text(),
+          cacheControl: response.headers.get("cache-control")
+        });
+      },
+      async delete(url) {
+        deletes.push(String(url));
+        edgeStore.delete(String(url));
+      }
+    }
+  };
+
+  const makeBucket = store => {
+    const stats = { gets: 0 };
+    return {
+      stats,
+      bucket: {
+        async get(key) {
+          stats.gets++;
+          const value = store.get(key);
+          return value === undefined ? null : { async text() { return value; } };
+        },
+        async put() {},
+        async delete() {}
+      }
+    };
+  };
+  const validate = text => text.length > 0;
+  const edgeUrl = key => `https://r2-edge-cache.internal/${encodeURIComponent(key)}`;
+
+  const memKey = "html/answer:r5f-mem/h1";
+  const edgeKey = "html/answer:r5f-edge/h2";
+
+  try {
+    // A) 内存缓存命中但内容无效：必须驱逐并穿透回源
+    const memStore = new Map([[memKey, ""]]);
+    const memBucket = makeBucket(memStore);
+    // 先用无校验读取把 0 字节正文写进内存 + 边缘缓存（模拟修复前线上状态）
+    const seeded = await r2Cache.getR2TextWithEdgeCache(memBucket.bucket, memKey, { immutable: true });
+    assert.equal(seeded, "");
+    assert.equal(memBucket.stats.gets, 1);
+    assert.equal(edgeStore.has(edgeUrl(memKey)), true, "无校验读取会把空正文写进边缘缓存");
+
+    memStore.set(memKey, "<p>repaired</p>");
+    const healedMem = await r2Cache.getR2TextWithEdgeCache(memBucket.bucket, memKey, {
+      immutable: true,
+      validateForCache: validate
+    });
+    assert.equal(healedMem, "<p>repaired</p>", "内存命中的无效条目必须被驱逐并回源拿到新正文");
+    assert.equal(memBucket.stats.gets, 2, "必须穿透回源 R2");
+    assert.equal(edgeStore.get(edgeUrl(memKey)).body, "<p>repaired</p>", "边缘缓存必须被新正文覆盖");
+
+    // B) 边缘缓存命中但内容无效（另一个 isolate / 机房）：必须删除并回源
+    const edgeR2 = new Map([[edgeKey, ""]]);
+    const seeder = makeBucket(edgeR2);
+    await r2Cache.getR2TextWithEdgeCache(seeder.bucket, edgeKey, { immutable: true });
+    assert.equal(edgeStore.get(edgeUrl(edgeKey)).body, "");
+
+    edgeR2.set(edgeKey, "<p>edge repaired</p>");
+    const otherIsolate = makeBucket(edgeR2); // 新 bucket 实例：内存必然未命中，只能命中边缘
+    const healedEdge = await r2Cache.getR2TextWithEdgeCache(otherIsolate.bucket, edgeKey, {
+      immutable: true,
+      validateForCache: validate
+    });
+    assert.equal(healedEdge, "<p>edge repaired</p>", "边缘命中的无效条目必须删除并回源拿到新正文");
+    assert.equal(otherIsolate.stats.gets, 1, "必须穿透回源 R2");
+    assert.ok(deletes.includes(edgeUrl(edgeKey)), "无效的边缘条目必须被删除");
+    assert.equal(edgeStore.get(edgeUrl(edgeKey)).body, "<p>edge repaired</p>", "回源后必须重写边缘缓存");
+
+    // C) 合法内容仍然命中缓存，0 次 R2 Class B（不轮换缓存键，热正文缓存不失效）
+    const warm = makeBucket(new Map([[edgeKey, "<p>edge repaired</p>"]]));
+    const warmRead = await r2Cache.getR2TextWithEdgeCache(warm.bucket, edgeKey, {
+      immutable: true,
+      validateForCache: validate
+    });
+    assert.equal(warmRead, "<p>edge repaired</p>");
+    assert.equal(warm.stats.gets, 0, "合法内容必须继续命中缓存，0 次 R2 读取");
+
+    // D) 校验器抛错按「不可信」处理：同样驱逐并回源
+    const throwKey = "html/answer:r5f-throw/h3";
+    const throwStore = new Map([[throwKey, ""]]);
+    const throwBucket = makeBucket(throwStore);
+    await r2Cache.getR2TextWithEdgeCache(throwBucket.bucket, throwKey, { immutable: true });
+    throwStore.set(throwKey, "<p>throw repaired</p>");
+    const healedThrow = await r2Cache.getR2TextWithEdgeCache(throwBucket.bucket, throwKey, {
+      immutable: true,
+      validateForCache: () => {
+        throw new Error("validator boom");
+      }
+    });
+    assert.equal(healedThrow, "<p>throw repaired</p>", "校验器抛错必须按不可信处理并回源");
+  } finally {
+    await r2Cache.purgeR2EdgeCache(memKey);
+    await r2Cache.purgeR2EdgeCache(edgeKey);
+    await r2Cache.purgeR2EdgeCache("html/answer:r5f-throw/h3");
+    if (originalCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = originalCaches;
   }
 });

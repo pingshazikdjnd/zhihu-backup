@@ -425,10 +425,14 @@ ingestRoutes.post("/content", async c => {
         httpMetadata: { contentType },
         customMetadata: { pk, kind }
       });
-      // 写入/覆盖后必须立刻失效两层缓存：详情读取按 content_hash 走 1 年 immutable 缓存，
-      // 只写 R2 不 purge 会让「已读到的空正文/旧正文」继续被返回，修复脚本等于白跑。
-      const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
-      await purgeR2EdgeCache(key, { cacheOrigins });
+      // 只有 html 正文会进边缘缓存（详情页按 content_hash 走 1 年 immutable 缓存）：
+      // 写入/覆盖后必须立刻失效两层缓存，只写 R2 不 purge 会让「已读到的空正文/旧正文」
+      // 继续被返回，修复脚本等于白跑。md/ 对象详情页直接走 bucket.get、从不进边缘缓存，
+      // 不需要 purge，省掉每次带 Markdown 入库的额外子请求。
+      if (kind === "html") {
+        const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+        await purgeR2EdgeCache(key, { cacheOrigins });
+      }
       return true;
     };
 

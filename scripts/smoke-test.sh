@@ -284,15 +284,31 @@ case "$STATUS_BEFORE" in
   *'"source":"db"'*) HAS_DB_COOKIE=1 ;;
 esac
 ALLOW_COOKIE_WRITE=1
+BACKUP_PROBE_OK=0
 PENDING_BACKUP=0
 if has_wrangler; then
   # 上一次运行恢复失败时会保留 _smoke_app_settings_backup：先探测是否仍有未恢复的
   # zhihu_cookie 备份，绝不能清空它（清空后原真实 cookie 就再也找不回来了）。
-  # 表不存在时查询直接失败，按「没有未恢复备份」处理。
-  PENDING_OUT=$(d1_query "SELECT 'SMOKE_PENDING_BACKUP' AS marker FROM _smoke_app_settings_backup WHERE key = 'zhihu_cookie' LIMIT 1;" || true)
-  case "$PENDING_OUT" in
-    *SMOKE_PENDING_BACKUP*) PENDING_BACKUP=1 ;;
-  esac
+  # 严格 fail-closed：探测本身失败（wrangler/D1 抖动）时绝不能当成「没有未恢复备份」，
+  # 否则后面的 DELETE FROM _smoke_app_settings_backup 会抹掉真实 cookie 的唯一副本。
+  # 第一步用 sqlite_master 判断备份表是否存在（表不存在时查询会直接报错，必须区分）。
+  TABLE_OUT=$(d1_query "SELECT CASE WHEN EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='_smoke_app_settings_backup') THEN 'SMOKE_TABLE_EXISTS' ELSE 'SMOKE_TABLE_ABSENT' END AS state;")
+  if [ $? -eq 0 ]; then
+    case "$TABLE_OUT" in
+      *SMOKE_TABLE_ABSENT*)
+        BACKUP_PROBE_OK=1
+        ;;
+      *SMOKE_TABLE_EXISTS*)
+        PENDING_OUT=$(d1_query "SELECT CASE WHEN EXISTS (SELECT 1 FROM _smoke_app_settings_backup WHERE key = 'zhihu_cookie') THEN 'SMOKE_PENDING_BACKUP' ELSE 'SMOKE_BACKUP_EMPTY' END AS state;")
+        if [ $? -eq 0 ]; then
+          case "$PENDING_OUT" in
+            *SMOKE_PENDING_BACKUP*) BACKUP_PROBE_OK=1; PENDING_BACKUP=1 ;;
+            *SMOKE_BACKUP_EMPTY*) BACKUP_PROBE_OK=1 ;;
+          esac
+        fi
+        ;;
+    esac
+  fi
 fi
 
 if [ "$PENDING_BACKUP" = "1" ]; then
@@ -300,7 +316,11 @@ if [ "$PENDING_BACKUP" = "1" ]; then
   echo "  SKIP  检测到上次未恢复的 zhihu_cookie 备份（_smoke_app_settings_backup），跳过覆盖式 cookie 写入测试"
   echo "        手工恢复：INSERT OR REPLACE INTO app_settings (key, value, updated_at) SELECT key, value, updated_at FROM _smoke_app_settings_backup WHERE key = 'zhihu_cookie';"
   echo "        确认恢复后再删除备份表：DROP TABLE IF EXISTS _smoke_app_settings_backup;"
-elif has_wrangler; then
+elif has_wrangler && [ "$BACKUP_PROBE_OK" != "1" ]; then
+  # 探测失败/输出无法识别：状态未知就绝不 CREATE/DELETE 备份表，避免误删未恢复的真实 cookie
+  ALLOW_COOKIE_WRITE=0
+  echo "  SKIP  无法验证 _smoke_app_settings_backup 状态（探测失败），为防误删可能存在的未恢复备份，已跳过覆盖式 cookie 写入测试"
+elif has_wrangler && [ "$BACKUP_PROBE_OK" = "1" ] && [ "$PENDING_BACKUP" = "0" ]; then
   # 先标记“备份已开始”：即使 d1_exec 中途被打断，退出时也必须 DROP 临时备份表
   BACKUP_STARTED=1
   if d1_exec "

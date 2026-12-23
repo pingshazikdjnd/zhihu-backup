@@ -2125,3 +2125,37 @@ test("[AUDIT-R5D] QuestionsPage 分页耗尽按原始响应判定；deploy.yml �
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("[AUDIT-R5F] 详情正文读侧契约：两处读取都带 validateForCache，缓存命中同样校验并自愈（不轮换缓存键）", async () => {
+  const contentsSrc = read("apps/worker/src/routes/contents.ts");
+  const cacheSrc = read("apps/worker/src/utils/r2-cache.ts");
+
+  // 1) 详情页两处正文读取都必须带 validateForCache：0 字节空正文不得进 1 年 immutable 缓存
+  assert.equal(
+    (contentsSrc.match(/validateForCache: text => text\.length > 0/g) || []).length,
+    2,
+    "带 hash 的新 key 与历史旧 key 读取都必须校验"
+  );
+
+  // 2) r2-cache：内存命中与边缘命中都必须校验，无效条目驱逐/删除后穿透回源
+  assert.match(cacheSrc, /async function isCacheTextValid\(/);
+  assert.match(
+    cacheSrc,
+    /const fromMemory = readMemory\(memKey, bucket\);\s*\n\s*if \(fromMemory !== null\) \{\s*\n\s*if \(await isCacheTextValid\(fromMemory, opts\.validateForCache\)\) return fromMemory;[\s\S]{0,220}evictMemory\(memKey\);\s*\n\s*\}/,
+    "内存命中的无效条目必须驱逐并继续回源"
+  );
+  assert.match(
+    cacheSrc,
+    /const text = await hit\.text\(\);\s*\n\s*if \(await isCacheTextValid\(text, opts\.validateForCache\)\) \{[\s\S]{0,340}return text;\s*\n\s*\}/,
+    "边缘命中的无效条目不得直接返回"
+  );
+  assert.match(cacheSrc, /await \(edge as any\)\.delete\?\.\(cacheUrl\)/, "无效的边缘条目必须被删除以自愈跨机房旧缓存");
+  assert.match(
+    cacheSrc,
+    /if \(!\(await isCacheTextValid\(text, opts\.validateForCache\)\)\) return text;/,
+    "回源路径必须复用同一个校验 helper"
+  );
+
+  // 3) 自愈不得靠轮换缓存键版本：那会让全球合法热正文的 1 年缓存冷启动失效
+  assert.doesNotMatch(contentsSrc, /cacheVersion/, "详情正文读取不得引入 cacheVersion 轮换");
+});
