@@ -5891,3 +5891,312 @@ test("[AUDIT-R5G] main.ts：脱敏不吞 & 后续内容；runScraperBody 与 hot
     "楼中楼 {} 未 is_end 必须传播到 cFailed，让下一轮强制重抓"
   );
 });
+
+test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed、导出信号清理、状态探测与锁前登记、脱敏与 tmpPath 清理", async () => {
+  const cpMod = await import("node:child_process");
+  const osMod = await import("node:os");
+
+  // ---------- 1) download-images-direct：扩展名回退必须过白名单 ----------
+  const dlSrc = readScript("scripts/download-images-direct.mjs");
+  const ctMatch = /const CONTENT_TYPE_BY_EXT = (\{[\s\S]*?\});/.exec(dlSrc);
+  const safeMatch = /const SAFE_INLINE_IMAGE_TYPES = new Set\(\[([\s\S]*?)\]\);/.exec(dlSrc);
+  assert.ok(ctMatch && safeMatch, "必须能提取 CONTENT_TYPE_BY_EXT / SAFE_INLINE_IMAGE_TYPES");
+  const dlCtx = vm.createContext({});
+  vm.runInContext(
+    `const CONTENT_TYPE_BY_EXT = ${ctMatch[1]};
+     const SAFE_INLINE_IMAGE_TYPES = new Set([${safeMatch[1]}]);
+     ${extractFunction(dlSrc, "normalizeStoredImageContentType")}
+     globalThis.__norm = normalizeStoredImageContentType;`,
+    dlCtx
+  );
+  assert.equal(dlCtx.__norm("text/html", "svg"), "application/octet-stream", "回退不得绕过白名单命中 image/svg+xml");
+  assert.equal(dlCtx.__norm("image/svg+xml", "svg"), "application/octet-stream", "SVG 绝不得被当作可内联类型");
+  assert.equal(dlCtx.__norm("", "svg"), "application/octet-stream");
+  assert.equal(dlCtx.__norm("", "png"), "image/png", "白名单内的扩展名回退仍要生效");
+  assert.equal(dlCtx.__norm("image/jpg", "svg"), "image/jpeg", "image/jpg 归一化仍要生效");
+  assert.equal(dlCtx.__norm("IMAGE/PNG; charset=utf-8", "svg"), "image/png");
+  assert.equal(dlCtx.__norm("", "unknown"), "application/octet-stream");
+
+  // ---------- 2) full-local-harvest：死亡 PID 的锁 fail-closed，绝不自动删锁 ----------
+  const harvest = readScript("scripts/full-local-harvest.mjs");
+  assert.doesNotMatch(
+    harvest,
+    /发现陈旧锁[\s\S]{0,200}fs\.rmSync\(LOCK_PATH/,
+    "不得保留「陈旧锁自动删除 + 重试」的 TOCTOU 逻辑"
+  );
+  const rawDetailIdx = harvest.indexOf('let rawDetail = String(result.stderr || "")');
+  assert.ok(rawDetailIdx > 0, "必须能找到 writeLocalD1State 的 stderr 脱敏链");
+  const rawDetailBlock = harvest.slice(rawDetailIdx, rawDetailIdx + 700);
+  assert.ok(
+    rawDetailBlock.includes('.replace(/cookie:[^\\r\\n]*/gi, "cookie: [REDACTED]")'),
+    "writeLocalD1State 必须补齐 cookie 脱敏"
+  );
+  assert.ok(
+    rawDetailBlock.includes('.replace(/authorization:[^\\r\\n]*/gi, "authorization: [REDACTED]")'),
+    "writeLocalD1State 必须补齐 authorization 脱敏"
+  );
+  assert.ok(
+    rawDetailBlock.includes('.replace(/\\bz_c0=[^;&\\s"\']+/gi, "z_c0=[REDACTED]")'),
+    "z_c0 脱敏必须在 & 处停止"
+  );
+
+  const lockDir = fs.mkdtempSync(path.join(osMod.tmpdir(), "zcode-harvest-stale-"));
+  const lockPath = path.join(lockDir, "full-harvest.lock");
+  const lockErrors = [];
+  const lockCtx = vm.createContext({
+    fs,
+    path,
+    LOGS_DIR: lockDir,
+    LOCK_PATH: lockPath,
+    process: {
+      pid: process.pid,
+      kill: () => {
+        const err = new Error("kill ESRCH");
+        err.code = "ESRCH";
+        throw err;
+      },
+      once: () => {}
+    },
+    console: { error: m => lockErrors.push(String(m)), warn: () => {}, log: () => {} }
+  });
+  vm.runInContext(
+    `let lockAcquired = false; let instanceLockToken = null; let retainLockOnExit = false;
+     ${extractFunction(harvest, "releaseInstanceLock")}
+     ${extractFunction(harvest, "acquireInstanceLock")}
+     globalThis.__acq = acquireInstanceLock;`,
+    lockCtx
+  );
+  try {
+    const staleContent = JSON.stringify({ pid: 424242, startedAt: "2026-01-01T00:00:00.000Z", token: "stale" });
+    fs.writeFileSync(lockPath, staleContent, "utf8");
+    assert.equal(lockCtx.__acq(), false, "死亡 PID 的锁必须拒绝启动（fail-closed）");
+    assert.equal(fs.readFileSync(lockPath, "utf8"), staleContent, "绝不得自动删除或改写陈旧锁");
+    assert.ok(
+      lockErrors.some(m => m.includes("424242") && m.includes("2026-01-01T00:00:00.000Z") && m.includes(lockPath)),
+      "必须打印旧 PID、启动时间与完整 LOCK_PATH"
+    );
+    assert.ok(lockErrors.some(m => m.includes("手动删除")), "必须提示确认后手动删除");
+  } finally {
+    fs.rmSync(lockDir, { recursive: true, force: true });
+  }
+
+  // ---------- 3) upload-to-cloudflare：--export-only 信号清理 ----------
+  const upload = readScript("scripts/upload-to-cloudflare.mjs");
+  assert.match(
+    upload,
+    /const onExportSignal = signal => \{[\s\S]{0,300}d1\.close\(\);[\s\S]{0,220}if \(r2\) r2\.close\(\);[\s\S]{0,220}cleanupExportArtifacts\(\);[\s\S]{0,160}process\.exit\(signal === "SIGINT" \? 130 : 143\);/,
+    "中断时必须关库 + 清理半截产物 + 以 130/143 退出"
+  );
+  assert.match(upload, /process\.once\("SIGINT", onExportSigint\);\s*\n\s*process\.once\("SIGTERM", onExportSigterm\);/);
+  assert.match(
+    upload,
+    /exportSucceeded = true;\s*\n\s*\/\/[^\n]*\n\s*process\.off\("SIGINT", onExportSigint\);\s*\n\s*process\.off\("SIGTERM", onExportSigterm\);/,
+    "导出成功后必须注销信号监听"
+  );
+  const sigStart = upload.indexOf("const onExportSignal = signal => {");
+  const sigEnd = upload.indexOf("\n  };", sigStart);
+  assert.ok(sigStart > 0 && sigEnd > sigStart, "必须能提取 onExportSignal");
+  const sigEvents = [];
+  const sigCtx = vm.createContext({
+    d1: { close: () => sigEvents.push("d1.close") },
+    r2: { close: () => sigEvents.push("r2.close") },
+    cleanupExportArtifacts: () => sigEvents.push("cleanup"),
+    process: { exit: code => sigEvents.push(`exit:${code}`) }
+  });
+  vm.runInContext(`${upload.slice(sigStart, sigEnd + 5)}\nglobalThis.__onSignal = onExportSignal;`, sigCtx);
+  sigCtx.__onSignal("SIGINT");
+  sigCtx.__onSignal("SIGTERM");
+  assert.deepEqual(sigEvents, [
+    "d1.close",
+    "r2.close",
+    "cleanup",
+    "exit:130",
+    "d1.close",
+    "r2.close",
+    "cleanup",
+    "exit:143"
+  ]);
+
+  // ---------- 4) smoke-test.sh：状态探测 fail-closed + acquire 前登记 LOCK_OWNED ----------
+  const smoke = readScript("scripts/smoke-test.sh");
+  assert.match(
+    smoke,
+    /STATUS_BEFORE=\$\(curl -s "\$BASE_URL\/api\/auth\/zhihu-status" "\$\{auth\[@\]\}" 2>\/dev\/null \|\| echo ""\)/,
+    "状态探测必须带鉴权头"
+  );
+  assert.match(
+    smoke,
+    /HAS_DB_COOKIE=1\s*\ncase "\$STATUS_BEFORE" in\s*\n\s*\*'"source":"db"'\*\) HAS_DB_COOKIE=1 ;;\s*\n\s*\*'"hasCookie":false'\*\|\*'"source":"env"'\*\|\*'"source":"none"'\*\) HAS_DB_COOKIE=0 ;;\s*\nesac/,
+    "默认必须 fail-closed，只有明确非 db 来源才置 0"
+  );
+  const smokeLines = smoke.split("\n");
+  const owner1Acquires = [];
+  for (let i = 0; i < smokeLines.length - 1; i++) {
+    if (/\/ingest\/sync-lock\/acquire/.test(smokeLines[i]) && /\$SMOKE_OWNER_1/.test(smokeLines[i + 1])) {
+      owner1Acquires.push(i);
+    }
+  }
+  assert.equal(owner1Acquires.length, 2, "第 12 节应有两处 owner-1 acquire");
+  for (const idx of owner1Acquires) {
+    assert.match(
+      smokeLines.slice(Math.max(0, idx - 3), idx).join("\n"),
+      /LOCK_OWNED=1/,
+      `acquire 请求之前必须登记 LOCK_OWNED=1（第 ${idx + 1} 行）`
+    );
+  }
+
+  if (cpMod.spawnSync("bash", ["-c", "exit 0"], { encoding: "utf8" }).status === 0) {
+    const probeStart = smoke.indexOf('STATUS_BEFORE=$(curl');
+    const probeEnd = smoke.indexOf("esac", probeStart) + 4;
+    assert.ok(probeStart > 0 && probeEnd > probeStart, "必须能提取状态探测分支");
+    const probeDir = fs.mkdtempSync(path.join(osMod.tmpdir(), "smoke-probe-status-"));
+    try {
+      const probeScript = path.join(probeDir, "probe.sh");
+      fs.writeFileSync(
+        probeScript,
+        [
+          "#!/usr/bin/env bash",
+          'BASE_URL="http://127.0.0.1:8788"',
+          'auth=(-H "authorization: Bearer test")',
+          'curl() { if [ -n "$CURL_FAIL" ]; then return 7; fi; printf "%s" "$CURL_OUT"; return 0; }',
+          smoke.slice(probeStart, probeEnd),
+          'echo "HAS=$HAS_DB_COOKIE"'
+        ].join("\n"),
+        "utf8"
+      );
+      const runProbe = (env = {}) =>
+        (cpMod.spawnSync("bash", [probeScript], { encoding: "utf8", env: { ...process.env, ...env } }).stdout || "");
+      assert.match(runProbe({ CURL_FAIL: "1" }), /HAS=1/, "探测失败必须 fail-closed（按有真实 cookie 处理）");
+      assert.match(runProbe({ CURL_OUT: "" }), /HAS=1/, "空响应必须 fail-closed");
+      assert.match(runProbe({ CURL_OUT: "totally unexpected" }), /HAS=1/, "无法识别的响应必须 fail-closed");
+      assert.match(runProbe({ CURL_OUT: '{"source":"db"}' }), /HAS=1/);
+      assert.match(runProbe({ CURL_OUT: '{"source":"env"}' }), /HAS=0/);
+      assert.match(runProbe({ CURL_OUT: '{"hasCookie":false}' }), /HAS=0/);
+      assert.match(runProbe({ CURL_OUT: '{"source":"none"}' }), /HAS=0/);
+    } finally {
+      fs.rmSync(probeDir, { recursive: true, force: true });
+    }
+  }
+
+  // ---------- 5) local-sync：& 脱敏 + INPUT.json 写前删旧、写后 chmod ----------
+  assert.match(
+    localSyncSrc,
+    /\.replace\(\/\\bz_c0=\[\^;&\\s"'\]\+\/gi, "z_c0=\[REDACTED\]"\)/,
+    "z_c0 脱敏必须在 & 处停止"
+  );
+  assert.match(
+    localSyncSrc,
+    /try \{ fs\.rmSync\(INPUT_JSON_PATH, \{ force: true \}\); \} catch \{ \/\* ignore \*\/ \}\s*\n\s*fs\.writeFileSync\(\s*\n\s*INPUT_JSON_PATH,/,
+    "写入前必须先删除旧文件（mode 只在新建时生效）"
+  );
+  assert.match(
+    localSyncSrc,
+    /\{ encoding: "utf8", mode: 0o600 \}\s*\n\s*\);\s*\n\s*\/\/[^\n]*\n\s*try \{ fs\.chmodSync\(INPUT_JSON_PATH, 0o600\); \} catch \{ \/\* ignore \*\/ \}/,
+    "写入后必须显式 chmod 0o600"
+  );
+
+  // ---------- 6) saveProgress：pid 临时名 + 5 次重试 + win32 降级 + 全出口清理 tmpPath ----------
+  const makeSaveHarness = (src, label) => {
+    const dir = fs.mkdtempSync(path.join(osMod.tmpdir(), `zcode-save-${label}-`));
+    const progressPath = path.join(dir, "progress.json");
+    const tmpName = `progress.json.tmp.${process.pid}`;
+    const code = [
+      extractFunction(src, "sleepSync"),
+      extractFunction(src, "saveProgress"),
+      "globalThis.__save = saveProgress;"
+    ].join("\n");
+    const run = ({ renameImpl, copyImpl, platform }) => {
+      const ctx = vm.createContext({
+        fs: {
+          mkdirSync: fs.mkdirSync.bind(fs),
+          writeFileSync: fs.writeFileSync.bind(fs),
+          renameSync: renameImpl,
+          copyFileSync: copyImpl ?? fs.copyFileSync.bind(fs),
+          rmSync: fs.rmSync.bind(fs)
+        },
+        path,
+        PROGRESS_PATH: progressPath,
+        process: { pid: process.pid, platform }
+      });
+      vm.runInContext(code, ctx);
+      let thrown = null;
+      try {
+        ctx.__save({ ok: true });
+      } catch (e) {
+        thrown = e;
+      }
+      return {
+        thrown,
+        files: fs.readdirSync(dir),
+        progressExists: fs.existsSync(progressPath)
+      };
+    };
+    return { dir, progressPath, tmpName, run };
+  };
+
+  const alwaysThrow = code => () => {
+    const err = new Error(`simulated ${code}`);
+    err.code = code;
+    throw err;
+  };
+
+  // 6a) run-comment-repair
+  const rcSrc = readScript("scripts/run-comment-repair.mjs");
+  assert.match(rcSrc, /const tmpPath = `\$\{PROGRESS_PATH\}\.tmp\.\$\{process\.pid\}`;/, "临时名必须带 pid");
+  const noTmpLeft = files => files.some(f => f.includes(".tmp.")) === false;
+  const rcHarness = makeSaveHarness(rcSrc, "rc");
+  try {
+    const ok = rcHarness.run({ renameImpl: fs.renameSync.bind(fs), platform: "linux" });
+    assert.equal(ok.thrown, null);
+    assert.equal(ok.progressExists, true, "正常路径必须原子写入");
+    assert.ok(noTmpLeft(ok.files), "正常路径不得残留临时文件");
+
+    const win32Fallback = rcHarness.run({
+      renameImpl: alwaysThrow("EPERM"),
+      platform: "win32"
+    });
+    assert.equal(win32Fallback.thrown, null, "win32 EPERM 必须降级拷贝覆盖");
+    assert.equal(win32Fallback.progressExists, true, "降级后断点不能丢");
+    assert.ok(noTmpLeft(win32Fallback.files), "降级路径必须清理临时文件");
+
+    const linuxFail = rcHarness.run({
+      renameImpl: alwaysThrow("EACCES"),
+      platform: "linux"
+    });
+    assert.ok(linuxFail.thrown, "非 win32 必须抛错");
+    assert.ok(noTmpLeft(linuxFail.files), "最终失败出口必须清理临时文件");
+
+    const copyAlsoFails = rcHarness.run({
+      renameImpl: alwaysThrow("EBUSY"),
+      copyImpl: alwaysThrow("EPERM"),
+      platform: "win32"
+    });
+    assert.ok(copyAlsoFails.thrown, "copyFileSync 也失败时必须抛错");
+    assert.ok(noTmpLeft(copyAlsoFails.files), "copy 失败时同样必须清理临时文件");
+  } finally {
+    fs.rmSync(rcHarness.dir, { recursive: true, force: true });
+  }
+
+  // 6b) repair-upvotes-and-gaps：最终失败出口同样清理 tmpPath
+  const gapSrc = readScript("scripts/repair-upvotes-and-gaps.mjs");
+  assert.match(gapSrc, /fs\.renameSync\(tmpPath, PROGRESS_PATH\)/, "必须保留原子 rename 语句");
+  const gapHarness = makeSaveHarness(gapSrc, "gap");
+  try {
+    const copyFails = gapHarness.run({
+      renameImpl: alwaysThrow("EPERM"),
+      copyImpl: alwaysThrow("EPERM"),
+      platform: "win32"
+    });
+    assert.ok(copyFails.thrown, "copyFileSync 抛错必须继续抛出");
+    assert.ok(noTmpLeft(copyFails.files), "copyFileSync 抛错时必须清理 tmpPath");
+
+    const finalThrow = gapHarness.run({
+      renameImpl: alwaysThrow("EACCES"),
+      platform: "linux"
+    });
+    assert.ok(finalThrow.thrown, "throw lastErr 之前必须先清理");
+    assert.ok(noTmpLeft(finalThrow.files), "throw lastErr 前必须清理 tmpPath");
+  } finally {
+    fs.rmSync(gapHarness.dir, { recursive: true, force: true });
+  }
+});

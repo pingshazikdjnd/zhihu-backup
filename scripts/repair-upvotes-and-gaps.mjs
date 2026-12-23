@@ -466,14 +466,23 @@ function saveProgress(progress) {
   }
   const code = lastErr?.code;
   if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
-    // 仍被占用：降级为拷贝覆盖，保证断点不丢
-    fs.copyFileSync(tmpPath, PROGRESS_PATH);
+    // 仍被占用：降级为拷贝覆盖，保证断点不丢；copyFileSync 抛错时也要清掉临时文件
     try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {
-      /* ignore */
+      fs.copyFileSync(tmpPath, PROGRESS_PATH);
+      return;
+    } finally {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        /* ignore */
+      }
     }
-    return;
+  }
+  // 最终失败出口同样清理已创建的 tmpPath，避免残留 .tmp.<pid>
+  try {
+    fs.rmSync(tmpPath, { force: true });
+  } catch {
+    /* ignore */
   }
   throw lastErr;
 }

@@ -744,7 +744,9 @@ async function writeLocalD1State(cookieString) {
     if (result.code !== 0) {
       // 只打印脱敏并限长的 stderr（不含 cookie/z_c0 与完整 SQL），便于定位 migrations 未执行等问题
       let rawDetail = String(result.stderr || "")
-        .replace(/\bz_c0=[^;\s"']+/gi, "z_c0=[REDACTED]")
+        .replace(/cookie:[^\r\n]*/gi, "cookie: [REDACTED]")
+        .replace(/authorization:[^\r\n]*/gi, "authorization: [REDACTED]")
+        .replace(/\bz_c0=[^;&\s"']+/gi, "z_c0=[REDACTED]")
         .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]");
       const cookieVal = typeof cookieString === "string" ? cookieString.trim() : "";
       if (cookieVal.length >= 4) {
@@ -1617,18 +1619,14 @@ function acquireInstanceLock() {
         return false;
       }
     }
-    console.warn(`⚠️ 发现陈旧锁（pid ${pid} 已不存在），清理后尝试原子抢锁 ${LOCK_PATH}`);
-    try { fs.rmSync(LOCK_PATH, { force: true }); } catch { /* ignore */ }
-    try {
-      tryPublish(token);
-      acquired = true;
-    } catch (retryErr) {
-      if (retryErr?.code === "EEXIST") {
-        console.error(`❌ 锁竞争失败（已有另一进程抢先创建 ${LOCK_PATH}），本次退出`);
-        return false;
-      }
-      throw retryErr;
-    }
+    // 与 local-sync / download-images-direct / run-comment-repair 统一为 fail-closed：
+    // 「PID 不存活」不等于「锁可删」（PID 可能已被其它进程复用，或旧进程仍在收尾），
+    // 自动 rmSync + 重试存在 TOCTOU 窗口，可能与刚启动的另一个全量进程并发抓取
+    console.error(
+      `❌ 锁 ${LOCK_PATH} 记录的进程已不存在（pid ${pid}，启动于 ${holder?.startedAt || "未知"}）。` +
+        `为避免并发抓取本次拒绝启动：请确认没有任何全量采集进程在运行后，手动删除 ${LOCK_PATH} 再重试`
+    );
+    return false;
   }
   if (!acquired) return false;
   instanceLockToken = token;

@@ -233,7 +233,10 @@ function normalizeStoredImageContentType(contentType, ext) {
   const base = String(contentType || "").split(";")[0].trim().toLowerCase();
   const mapped = base === "image/jpg" || base === "image/pjpeg" ? "image/jpeg" : base;
   if (SAFE_INLINE_IMAGE_TYPES.has(mapped)) return mapped;
-  return CONTENT_TYPE_BY_EXT[ext] ?? "application/octet-stream";
+  // 扩展名回退同样必须过白名单：CONTENT_TYPE_BY_EXT 含 image/svg+xml 等危险类型，
+  // 直接回退会绕过 SAFE_INLINE_IMAGE_TYPES 白名单，让 SVG 内联渲染（XSS 面）
+  const fallback = CONTENT_TYPE_BY_EXT[ext];
+  return fallback && SAFE_INLINE_IMAGE_TYPES.has(fallback) ? fallback : "application/octet-stream";
 }
 
 function applySizeVariant(url, quality) {

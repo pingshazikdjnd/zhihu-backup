@@ -379,7 +379,11 @@ test("RecommendPage：handleFindSimilar 有 catch/独立错误态/每 pk 序号"
   assert.match(recommendSrc, /catch \(err: any\) \{[\s\S]{0,200}setSimilarError/);
   assert.match(recommendSrc, /similarSeqRef\.current\[pk\] !== seq/);
   assert.match(recommendSrc, /prev === pk \? null : prev/, "finally 只能清当前 pk 的 loading");
-  assert.match(recommendSrc, /recommendStore\.similarCache = next/, "保留原有相似结果缓存行为");
+  assert.match(
+    recommendSrc,
+    /recommendStore\.similarCache\[pk\] = res\.data \|\| \[\];\s*\n\s*setSimilarMap\(prev => \(\{ \.\.\.prev, \[pk\]: res\.data \|\| \[\] \}\)\);/,
+    "store 写入必须在 updater 之外（updater 保持纯函数，StrictMode 双调用不重复写 store）"
+  );
   assert.match(recommendSrc, /similarError\[item\.pk\]/, "错误需要在页内可见");
 });
 
@@ -756,6 +760,8 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
   const aiLoadingSet = new Set();
   let aiResultsVal = {};
   const alertMsgs = [];
+  // 代次：assessContentRisk 开头捕获、写入/弹窗前复核；clearAllStores 后旧响应不得回灌
+  let recGeneration = 0;
   let apiHandler = async (p, opts) => {
     const headersObj = Object.fromEntries(new Headers(opts?.headers).entries());
     fetchCalls.push({ url: p, headers: headersObj });
@@ -767,7 +773,8 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
     requestWriteToken: async () => promptQueue.shift() ?? null,
     localStorage: lsMock,
     alert: msg => { alertMsgs.push(String(msg)); },
-    recommendStore: { aiCache: {} }
+    recommendStore: { aiCache: {} },
+    getStoreGeneration: () => recGeneration
   });
   vm.runInContext(
     `${aiAssessJs}\nglobalThis.__assessContentRisk = assessContentRisk;`,
@@ -2205,5 +2212,219 @@ test("[AUDIT-R5G] CommentTree：degraded 非空楼中楼收起再展开必须重
     shouldSkipRefetch({ loadedRef: { current: false }, inFlightRef: { current: true } }),
     true,
     "请求在途时不得重复请求"
+  );
+});
+
+test("[AUDIT-R5H] ai-assess 代次隔离 + store 写移出 updater；PasswordPromptModal 双击不串关；store setter 保引用；saveTarget 复位 loadingTargets", async () => {
+  const { createRequire } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const webRequire = createRequire(path.join(ROOT, "apps", "web", "package.json"));
+  const tsMod = await import(pathToFileURL(webRequire.resolve("typescript")).href);
+  const ts = tsMod.default ?? tsMod;
+  const transpile = src =>
+    ts.transpileModule(src, {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        jsx: ts.JsxEmit.ReactJSX
+      }
+    }).outputText;
+
+  // ---------- 1) ai-assess：代次隔离 + store 写移出 updater ----------
+  const aiAssessSrc = read("apps/web/src/lib/ai-assess.ts");
+  assert.match(aiAssessSrc, /import \{ getStoreGeneration, recommendStore \} from "\.\/store\.js";/);
+  assert.match(aiAssessSrc, /const gen = getStoreGeneration\(\);/);
+  assert.match(
+    aiAssessSrc,
+    /res = await callAssess\(trimmed\);\s*\n\s*if \(gen !== getStoreGeneration\(\)\) return;\s*\n\s*safeSetWriteToken\(trimmed\);/,
+    "写入本地口令前必须复核代次"
+  );
+  assert.match(
+    aiAssessSrc,
+    /recommendStore\.aiCache\[pk\] = res\.ai;\s*\n\s*setAiResults\(prev => \(\{ \.\.\.prev, \[pk\]: res\.ai \}\)\);/,
+    "store 写入必须在 updater 之外（updater 保持纯函数）"
+  );
+
+  const aiJs = transpile(aiAssessSrc)
+    .replace(/^\s*import\s+[^;]+;\s*$/gm, "")
+    .replace(/\bexport\s+/g, "");
+  const makeAiCtx = () => {
+    const state = { gen: 0, store: {}, alerts: [], ls: new Map(), setResultsCalls: [], loadingSet: new Set() };
+    const ctx = vm.createContext({
+      api: async () => {
+        if (state.apiBehavior === "401") throw new Error("401 Unauthorized");
+        return { ai: { model: "m", analysis: "ok" } };
+      },
+      requestWriteToken: async () => state.promptValue ?? null,
+      localStorage: { setItem: (k, v) => state.ls.set(k, v) },
+      alert: msg => state.alerts.push(String(msg)),
+      recommendStore: { aiCache: state.store },
+      getStoreGeneration: () => state.gen
+    });
+    vm.runInContext(`${aiJs}\nglobalThis.__assess = assessContentRisk;`, ctx);
+    return { ctx, state };
+  };
+
+  // 1a) 正常成功：store 写入 + 纯 updater（重复调用 updater 不得再写 store）
+  {
+    const { ctx, state } = makeAiCtx();
+    state.apiBehavior = "ok";
+    await ctx.__assess({
+      pk: "answer:1",
+      aiResults: {},
+      aiLoadingSetRef: { current: state.loadingSet },
+      setAiLoadingPks: () => {},
+      setAiResults: fn => state.setResultsCalls.push(fn)
+    });
+    assert.deepEqual(Object.keys(state.store), ["answer:1"], "成功响应必须写入 recommendStore.aiCache");
+    assert.equal(state.setResultsCalls.length, 1);
+    const updater = state.setResultsCalls[0];
+    assert.equal(typeof updater, "function");
+    // 纯函数：updater 不得触碰 store
+    delete state.store["answer:1"];
+    const first = updater({});
+    const second = updater({ other: 1 });
+    assert.deepEqual(Object.keys(state.store), [], "updater 必须是纯函数，不得再写 store");
+    assert.equal(first["answer:1"].model, "m");
+    assert.equal(second.other, 1);
+    assert.equal(state.alerts.length, 0);
+  }
+
+  // 1b) 请求在途时清除口令（代次自增）：不得写 store、不得 setAiResults、不得弹窗
+  {
+    const { ctx, state } = makeAiCtx();
+    state.apiBehavior = "ok";
+    state.gen = 0;
+    const pending = ctx.__assess({
+      pk: "answer:2",
+      aiResults: {},
+      aiLoadingSetRef: { current: state.loadingSet },
+      setAiLoadingPks: () => {},
+      setAiResults: fn => state.setResultsCalls.push(fn)
+    });
+    state.gen = 1; // clearAllStores()
+    await pending;
+    assert.deepEqual(Object.keys(state.store), [], "代次变化后旧响应不得回灌 store");
+    assert.equal(state.setResultsCalls.length, 0, "代次变化后不得再 setAiResults");
+    assert.equal(state.alerts.length, 0, "代次变化后不得弹窗");
+  }
+
+  // 1c) 401 → prompt → 重试成功，但重试期间代次变化：不得写入口令
+  {
+    const { ctx, state } = makeAiCtx();
+    state.apiBehavior = "401";
+    state.promptValue = "  rec-secret  ";
+    state.gen = 0;
+    const pending = ctx.__assess({
+      pk: "answer:3",
+      aiResults: {},
+      aiLoadingSetRef: { current: state.loadingSet },
+      setAiLoadingPks: () => {},
+      setAiResults: fn => state.setResultsCalls.push(fn)
+    });
+    // requestWriteToken 是 async：等一个微任务后再改代次，确保落在重试与写口令之间
+    await Promise.resolve();
+    state.gen = 1;
+    await pending;
+    assert.equal(state.ls.has("cookie_write_token"), false, "代次变化后不得写入本地口令");
+  }
+
+  // ---------- 2) PasswordPromptModal：双击/重复关闭不得串关队列下一任务 ----------
+  const modalSrc = read("apps/web/src/components/PasswordPromptModal.tsx");
+  assert.match(modalSrc, /const resolvedTasksRef = useRef<WeakSet<PromptTask>>\(new WeakSet\(\)\);/);
+  assert.match(modalSrc, /const closeTask = \(target: PromptTask \| null, result: string \| null\) => \{/);
+  assert.match(
+    modalSrc,
+    /if \(!target \|\| resolvedTasksRef\.current\.has\(target\)\) return;\s*\n\s*resolvedTasksRef\.current\.add\(target\);[\s\S]{0,200}target\.resolve\(result\);\s*\n\s*setQueue\(prev => prev\.filter\(item => item !== target\)\);/,
+    "resolve 必须在 setQueue 之外，且同一任务只允许 resolve 一次"
+  );
+  assert.match(
+    modalSrc,
+    /for \(const item of queueRef\.current\) \{\s*\n\s*if \(resolvedTasksRef\.current\.has\(item\)\) continue;\s*\n\s*resolvedTasksRef\.current\.add\(item\);\s*\n\s*item\.resolve\(null\);/,
+    "卸载清理必须跳过已 resolve 的任务"
+  );
+  const closeStart = modalSrc.indexOf("const closeTask = (target: PromptTask | null, result: string | null) => {");
+  const closeEnd = modalSrc.indexOf("\n  };", closeStart);
+  assert.ok(closeStart > 0 && closeEnd > closeStart, "必须能提取 closeTask");
+  const closeJs = transpile(modalSrc.slice(closeStart, closeEnd + 5));
+
+  {
+    const taskA = { message: "A", resolved: [], resolve: v => taskA.resolved.push(v) };
+    const taskB = { message: "B", resolved: [], resolve: v => taskB.resolved.push(v) };
+    let queue = [taskA, taskB];
+    const ctx = vm.createContext({
+      resolvedTasksRef: { current: new WeakSet() },
+      setQueue: fn => {
+        queue = fn(queue);
+      },
+      setValue: () => {}
+    });
+    vm.runInContext(`${closeJs}\nglobalThis.__closeTask = closeTask;`, ctx);
+    ctx.__closeTask(taskA, "secret");
+    // 双击：第二次调用必须完全无效（不得 resolve 两次，也不得把队列下一个任务关掉）
+    ctx.__closeTask(taskA, "secret");
+    ctx.__closeTask(taskA, null);
+    assert.deepEqual(taskA.resolved, ["secret"], "同一任务只允许 resolve 一次");
+    assert.equal(queue.length, 1);
+    assert.equal(queue[0], taskB, "绝不得串关队列里的下一个任务");
+    assert.deepEqual(taskB.resolved, [], "下一个任务不得被提前 resolve");
+  }
+
+  // ---------- 3) store.ts：setter 必须保持同一 Proxy 引用并走内置 FIFO ----------
+  const storeSrc = read("apps/web/src/lib/store.ts");
+  assert.match(
+    storeSrc,
+    /set aiCache\(val: Record<string, any>\) \{\s*\n\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*clearRecord\(_recommendAiCache\);/,
+    "setter 必须就地清空既有 Proxy，不得替换引用"
+  );
+  assert.match(storeSrc, /set similarCache\(val: Record<string, any\[\]>\) \{\s*\n\s*clearRecord\(_recommendSimilarCache\);/);
+  const aiSetterSrc = storeSrc
+    .slice(storeSrc.indexOf("set aiCache("), storeSrc.indexOf("get similarCache("))
+    .split("\n")
+    .filter(l => !/^\s*(\/\/|\*)/.test(l))
+    .join("\n");
+  const similarSetterSrc = storeSrc
+    .slice(storeSrc.indexOf("set similarCache("), storeSrc.indexOf("\n};", storeSrc.indexOf("set similarCache(")))
+    .split("\n")
+    .filter(l => !/^\s*(\/\/|\*)/.test(l))
+    .join("\n");
+  assert.doesNotMatch(aiSetterSrc, /_recommendAiCache = createBoundedCache/, "setter 不得替换 Proxy 引用");
+  assert.doesNotMatch(aiSetterSrc, /trimRecordFifo/, "setter 不得再走基于 Object.keys 的重排（注释里的说明不算）");
+  assert.doesNotMatch(similarSetterSrc, /_recommendSimilarCache = createBoundedCache/, "setter 不得替换 Proxy 引用");
+  assert.doesNotMatch(similarSetterSrc, /trimRecordFifo/, "setter 不得再走基于 Object.keys 的重排（注释里的说明不算）");
+
+  {
+    const storeJs = transpile(storeSrc).replace(/\bexport\s+/g, "");
+    const ctx = vm.createContext({});
+    vm.runInContext(`${storeJs}\nglobalThis.__store = { recommendStore, clearAllStores };`, ctx);
+    const aiRef = ctx.__store.recommendStore.aiCache;
+    const similarRef = ctx.__store.recommendStore.similarCache;
+
+    ctx.__store.recommendStore.aiCache = { "10": { a: 1 }, "9": { b: 2 }, "2": { c: 3 } };
+    assert.equal(ctx.__store.recommendStore.aiCache, aiRef, "setter 必须保持同一引用（持有旧引用的闭包仍可见）");
+    assert.equal(Object.keys(aiRef).length, 3);
+
+    // 逐键写入走 Proxy 内置 Set 的 FIFO：非数字键按插入顺序淘汰（不再被 Object.keys 重排）
+    const big = {};
+    for (let i = 0; i < 60; i++) big[`k${i}`] = i;
+    ctx.__store.recommendStore.similarCache = big;
+    assert.equal(ctx.__store.recommendStore.similarCache, similarRef, "similarCache 同样必须保引用");
+    const keys = Object.keys(similarRef);
+    assert.equal(keys.length, 50, "必须受 MAX_STORE_CACHE_ENTRIES 约束");
+    assert.equal(keys[0], "k10", "必须按插入顺序淘汰最早的 10 个键");
+    assert.equal(keys[49], "k59");
+
+    // clearAllStores 不得替换引用
+    ctx.__store.clearAllStores();
+    assert.equal(ctx.__store.recommendStore.aiCache, aiRef, "clearAllStores 不得替换 Proxy 引用");
+    assert.deepEqual(Object.keys(aiRef), []);
+  }
+
+  // ---------- 4) AuthPage：saveTarget 作废旧读取后必须同步复位 loadingTargets ----------
+  const authSrc = read("apps/web/src/pages/AuthPage.tsx");
+  assert.match(
+    authSrc,
+    /targetsInFlightRef\.current = false;\s*\n\s*\/\/[^\n]*\n\s*setLoadingTargets\(false\);\s*\n\s*setTargets\(res\.targets \|\| \[\]\);/,
+    "saveTarget 必须同步复位加载态，否则页面停在「加载外部存储列表中…」"
   );
 });

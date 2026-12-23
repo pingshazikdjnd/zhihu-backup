@@ -278,10 +278,13 @@ expect_contains "统计接口可用" "$R" '"total_contents"'
 echo "== 9. cookie 表单 =="
 # 本地开发库可能已经登录了真实知乎账号：先备份 app_settings 里的真实 cookie，
 # 结束时只删除本次写入的 smoke 假值并恢复备份，绝不误删真实登录态。
-STATUS_BEFORE=$(curl -s "$BASE_URL/api/auth/zhihu-status" 2>/dev/null || echo "")
-HAS_DB_COOKIE=0
+# 状态探测 fail-closed：请求失败或响应无法识别时一律按「库里有真实 cookie」处理，
+# 绝不因为探测失败就放心覆盖；只有明确拿到合法响应且来源不是 db 时才置 0
+STATUS_BEFORE=$(curl -s "$BASE_URL/api/auth/zhihu-status" "${auth[@]}" 2>/dev/null || echo "")
+HAS_DB_COOKIE=1
 case "$STATUS_BEFORE" in
   *'"source":"db"'*) HAS_DB_COOKIE=1 ;;
+  *'"hasCookie":false'*|*'"source":"env"'*|*'"source":"none"'*) HAS_DB_COOKIE=0 ;;
 esac
 ALLOW_COOKIE_WRITE=1
 BACKUP_PROBE_OK=0
@@ -397,11 +400,13 @@ expect_eq "sync-live 已移除 → 404" "$C" "404"
 
 echo "== 12. 分布式同步锁 =="
 # 与云端 cron / 本地脚本共用同一把租约锁：只有相同 ownerId 才能续租与释放
-# owner 每轮唯一，且只有本轮成功 acquire 过才在退出时释放（LOCK_OWNED 追踪）
+# owner 每轮唯一；LOCK_OWNED 必须在发 acquire 请求之前就登记：Worker 可能已拿到锁但响应在
+# 返回前断开/被信号打断，若依赖响应里的 ok:true 才置位，cleanup 会跳过释放并残留 15 分钟锁。
+# cleanup 严格按本轮唯一 $SMOKE_OWNER_1 校验所有权释放，拿不到锁时释放是幂等安全的。
+LOCK_OWNED=1
 R=$(curl -s -X POST "$BASE_URL/ingest/sync-lock/acquire" "${json[@]}" "${auth[@]}" \
   -d "{\"ownerId\":\"$SMOKE_OWNER_1\",\"source\":\"smoke-test\"}")
 expect_contains "owner-1 首次 acquire 成功" "$R" '"ok":true'
-case "$R" in *'"ok":true'*) LOCK_OWNED=1 ;; esac
 C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/ingest/sync-lock/acquire" "${json[@]}" "${auth[@]}" \
   -d "{\"ownerId\":\"$SMOKE_OWNER_2\",\"source\":\"smoke-test\"}")
 expect_eq "owner-2 抢锁被互斥 409" "$C" "409"
@@ -412,10 +417,10 @@ R=$(curl -s -X POST "$BASE_URL/ingest/sync-lock/release" "${json[@]}" "${auth[@]
   -d "{\"ownerId\":\"$SMOKE_OWNER_1\"}")
 expect_contains "正确 ownerId 释放成功" "$R" '"released":true'
 case "$R" in *'"released":true'*) LOCK_OWNED=0 ;; esac
+LOCK_OWNED=1
 R=$(curl -s -X POST "$BASE_URL/ingest/sync-lock/acquire" "${json[@]}" "${auth[@]}" \
   -d "{\"ownerId\":\"$SMOKE_OWNER_1\",\"source\":\"smoke-test\"}")
 expect_contains "释放后可再次 acquire" "$R" '"ok":true'
-case "$R" in *'"ok":true'*) LOCK_OWNED=1 ;; esac
 R=$(curl -s -X POST "$BASE_URL/ingest/sync-lock/release" "${json[@]}" "${auth[@]}" \
   -d "{\"ownerId\":\"$SMOKE_OWNER_1\"}")
 expect_contains "清理测试锁" "$R" '"released":true'

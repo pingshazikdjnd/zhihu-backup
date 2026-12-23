@@ -236,12 +236,44 @@ function loadProgress() {
   }
 }
 
+/** Windows 上文件被杀毒/索引短暂占用时 rename 会 EPERM/EACCES/EBUSY，同步阻塞等待 */
+function sleepSync(ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { /* 阻塞等待：saveProgress 是同步函数 */ }
+}
+
 function saveProgress(progress) {
   fs.mkdirSync(path.dirname(PROGRESS_PATH), { recursive: true });
   progress.updatedAt = new Date().toISOString();
-  const tmpPath = `${PROGRESS_PATH}.tmp`;
+  // 临时名带 pid：并发/重入时不会互相覆盖同一份 .tmp
+  const tmpPath = `${PROGRESS_PATH}.tmp.${process.pid}`;
   fs.writeFileSync(tmpPath, JSON.stringify(progress, null, 2), "utf8");
-  fs.renameSync(tmpPath, PROGRESS_PATH);
+  // 短重试（最多 5 次、间隔 50ms）：一次检查点写入被占用不应中止长时间修复任务
+  const maxAttempts = 5;
+  let lastErr = null;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(tmpPath, PROGRESS_PATH);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxAttempts) break;
+      sleepSync(50);
+    }
+  }
+  const code = lastErr?.code;
+  if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
+    // 仍被占用：降级为拷贝覆盖，保证断点不丢；无论成败都清掉临时文件
+    try {
+      fs.copyFileSync(tmpPath, PROGRESS_PATH);
+      return;
+    } finally {
+      try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    }
+  }
+  // 最终失败出口同样清理临时文件，避免残留 .tmp.<pid>
+  try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+  throw lastErr;
 }
 
 function isPortFree(port) {

@@ -18,6 +18,8 @@ export default function PasswordPromptModal() {
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const queueRef = useRef<PromptTask[]>([]);
   queueRef.current = queue;
+  // 每个任务只允许被 resolve 一次：双击/连按 Escape 时不得串关队列里的下一个任务
+  const resolvedTasksRef = useRef<WeakSet<PromptTask>>(new WeakSet());
 
   const current = queue[0] || null;
 
@@ -31,6 +33,8 @@ export default function PasswordPromptModal() {
     return () => {
       unregister();
       for (const item of queueRef.current) {
+        if (resolvedTasksRef.current.has(item)) continue;
+        resolvedTasksRef.current.add(item);
         item.resolve(null);
       }
     };
@@ -60,7 +64,7 @@ export default function PasswordPromptModal() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        closeCurrent(null);
+        closeTask(current, null);
         return;
       }
       if (e.key !== "Tab") return;
@@ -98,12 +102,12 @@ export default function PasswordPromptModal() {
     };
   }, [current]);
 
-  const closeCurrent = (result: string | null) => {
-    setQueue(prev => {
-      const [head, ...rest] = prev;
-      if (head) head.resolve(result);
-      return rest;
-    });
+  const closeTask = (target: PromptTask | null, result: string | null) => {
+    if (!target || resolvedTasksRef.current.has(target)) return;
+    resolvedTasksRef.current.add(target);
+    // resolve 与 setQueue 必须分开：updater 里做副作用会在 StrictMode 双调用时串关队列下一任务
+    target.resolve(result);
+    setQueue(prev => prev.filter(item => item !== target));
     setValue("");
   };
 
@@ -111,14 +115,14 @@ export default function PasswordPromptModal() {
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    closeCurrent(value);
+    closeTask(current, value);
   };
 
   return (
     <div
       role="presentation"
       onClick={e => {
-        if (e.target === e.currentTarget) closeCurrent(null);
+        if (e.target === e.currentTarget) closeTask(current, null);
       }}
       style={{
         position: "fixed",
@@ -174,7 +178,7 @@ export default function PasswordPromptModal() {
             <button
               type="button"
               className="btn-ghost"
-              onClick={() => closeCurrent(null)}
+              onClick={() => closeTask(current, null)}
               style={{ padding: "6px 14px", fontSize: 13 }}
             >
               取消

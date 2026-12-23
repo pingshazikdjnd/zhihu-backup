@@ -146,11 +146,9 @@ export default function RecommendPage() {
       if (similarSeqRef.current[pk] !== seq) return;
       // 清除口令（clearAllStores）之后，旧响应不得回灌 similarCache
       if (gen !== getStoreGeneration()) return;
-      setSimilarMap(prev => {
-        const next = { ...prev, [pk]: res.data || [] };
-        recommendStore.similarCache = next;
-        return next;
-      });
+      // store 写入必须在 updater 之外：updater 必须是纯函数（StrictMode 会双调用）
+      recommendStore.similarCache[pk] = res.data || [];
+      setSimilarMap(prev => ({ ...prev, [pk]: res.data || [] }));
     } catch (err: any) {
       if (similarSeqRef.current[pk] !== seq) return;
       setSimilarError(prev => ({ ...prev, [pk]: err?.message || "查找相似回答失败" }));

@@ -177,18 +177,25 @@ export const recommendStore = {
     return _recommendAiCache;
   },
   set aiCache(val: Record<string, any>) {
-    _recommendAiCache = createBoundedCache<any>();
+    // 就地清空 + 逐键写入既有 Proxy：保持同一引用（已持有旧引用的组件/闭包仍可见），
+    // 并走 Proxy 内置 Set 的 FIFO 淘汰，不再用基于 Object.keys() 的 trimRecordFifo
+    // （纯数字键会按数值序重排，误删最近写入的条目）
+    clearRecord(_recommendAiCache);
     if (val && typeof val === "object") {
-      Object.assign(_recommendAiCache, trimRecordFifo({ ...val }));
+      for (const [key, value] of Object.entries(val)) {
+        _recommendAiCache[key] = value;
+      }
     }
   },
   get similarCache(): Record<string, any[]> {
     return _recommendSimilarCache;
   },
   set similarCache(val: Record<string, any[]>) {
-    _recommendSimilarCache = createBoundedCache<any[]>();
+    clearRecord(_recommendSimilarCache);
     if (val && typeof val === "object") {
-      Object.assign(_recommendSimilarCache, trimRecordFifo({ ...val }));
+      for (const [key, value] of Object.entries(val)) {
+        _recommendSimilarCache[key] = value;
+      }
     }
   }
 };

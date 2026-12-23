@@ -629,6 +629,27 @@ if (opts.exportOnly) {
   const d1 = openReadonly(d1File.file);
   const r2 = r2File ? openReadonly(r2File.file) : null;
 
+  // Ctrl+C / SIGTERM 时 process.on("exit") 不会被触发（未注册信号监听时 Node 直接退出），
+  // 必须显式收尾：关库、清掉本轮半截产物，再以 130 / 143 退出，避免留下残缺 bundle
+  const onExportSignal = signal => {
+    try {
+      d1.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (r2) r2.close();
+    } catch {
+      /* ignore */
+    }
+    cleanupExportArtifacts();
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  };
+  const onExportSigint = () => onExportSignal("SIGINT");
+  const onExportSigterm = () => onExportSignal("SIGTERM");
+  process.once("SIGINT", onExportSigint);
+  process.once("SIGTERM", onExportSigterm);
+
   if (!r2) {
     // 缺本地 R2 时禁止生成空清单：后续 --execute-remote 会清空线上全部非保护对象，
     // 却不会上传任何替代对象。
@@ -890,6 +911,9 @@ if (opts.exportOnly) {
   atomicWrite(BUNDLE_META_PATH, JSON.stringify(meta, null, 2));
   // 整套 bundle（分片 SQL / 清空 SQL / R2 清单 / 元信息）已完整落盘，放行退出清理
   exportSucceeded = true;
+  // 导出已完成：注销信号监听，避免后续收尾阶段被 Ctrl+C 误清理已完整落盘的 bundle
+  process.off("SIGINT", onExportSigint);
+  process.off("SIGTERM", onExportSigterm);
 
   d1.close();
   if (r2) r2.close();

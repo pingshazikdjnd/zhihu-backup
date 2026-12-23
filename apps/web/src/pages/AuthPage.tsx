@@ -573,6 +573,8 @@ export default function AuthPage() {
       // 这里只作废旧读取、不再发起新读取：必须同步复位 in-flight 标记，
       // 否则被作废请求的 finally 不会清标记，后续轮询会被永久跳过
       targetsInFlightRef.current = false;
+      // 被作废请求的 finally 同样不会清加载态：必须同步复位，否则页面停在「加载外部存储列表中…」
+      setLoadingTargets(false);
       setTargets(res.targets || []);
       setTargetActionMsg({ type: "ok", text: "外部存储源保存成功！" });
       clearResetTimer();

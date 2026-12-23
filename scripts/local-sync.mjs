@@ -540,7 +540,7 @@ async function runMain() {
     const safeCursorLog = upvotesCursor
       ? String(upvotesCursor)
           .replace(/([?&]session=)[^&\s"']+/gi, "$1[REDACTED]")
-          .replace(/\bz_c0=[^;\s"']+/gi, "z_c0=[REDACTED]")
+          .replace(/\bz_c0=[^;&\s"']+/gi, "z_c0=[REDACTED]")
       : "";
     console.log(`✅ 账号: ${zhihuUsername}`);
     console.log(`✅ 模式: runType=${runType}, isFast=${isFast}`);
@@ -569,11 +569,15 @@ async function runMain() {
     // 内层 try/finally 覆盖所有出口（正常结束 / --dry-run / 编译失败 / 异常中断），
     // 保证运行结束后磁盘上不残留凭据。
     try {
+      // 先删旧文件再写：writeFileSync 的 mode 只在新建时生效，覆写既有文件不会收紧权限
+      try { fs.rmSync(INPUT_JSON_PATH, { force: true }); } catch { /* ignore */ }
       fs.writeFileSync(
         INPUT_JSON_PATH,
         JSON.stringify(inputPayload, null, 2),
         { encoding: "utf8", mode: 0o600 }
       );
+      // 明文凭据文件：写后再次显式收紧权限，绝不沿用旧文件的宽松 mode
+      try { fs.chmodSync(INPUT_JSON_PATH, 0o600); } catch { /* ignore */ }
 
       // 5. 编译 apps/apify-crawler 确保 dist/main.js 为最新代码
       const tscBin = path.join(CRAWLER_DIR, "node_modules", "typescript", "bin", "tsc");
