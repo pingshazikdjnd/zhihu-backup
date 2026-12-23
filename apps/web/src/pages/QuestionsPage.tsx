@@ -291,6 +291,8 @@ function QuestionDetail({ questionId }: { questionId: string }) {
       return (
         <div className="loading-state">
           <p style={{ marginBottom: 12 }}>{loadError}</p>
+          {/* 详情页 401 同样要给出私有读引导，让用户能跳到设置页验证 */}
+          <ReadAuthNotice error={loadError} />
           <button
             onClick={() => { setLoadError(""); setRetryKey(k => k + 1); }}
             style={{ padding: "8px 20px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}

@@ -657,15 +657,18 @@ async function main() {
     const FLUSH_BATCH_SIZE = 20;
 
     function flushPendingCommits() {
+      // 先复制再提交，成功后才清空：R2 事务抛错时待写项必须保留，
+      // 否则本批对象行会被丢弃而 D1 仍把它们核销成 done。
       if (pendingR2Commits.length > 0) {
-        const items = pendingR2Commits.splice(0, pendingR2Commits.length);
+        const items = pendingR2Commits.slice();
         const txR2 = r2.transaction((rows) => {
           for (const r of rows) stmtPutR2.run(r);
         });
         txR2(items);
+        pendingR2Commits.length = 0;
       }
       if (pendingD1Commits.length > 0) {
-        const items = pendingD1Commits.splice(0, pendingD1Commits.length);
+        const items = pendingD1Commits.slice();
         const txD1 = d1.transaction((ops) => {
           for (const op of ops) {
             for (const t of op.tasks) {
@@ -681,6 +684,7 @@ async function main() {
           }
         });
         txD1(items);
+        pendingD1Commits.length = 0;
       }
     }
 
@@ -769,10 +773,13 @@ async function main() {
         firstWorkerError = r.reason;
       }
     }
-    try {
-      flushPendingCommits();
-    } catch (flushErr) {
-      if (!firstWorkerError) firstWorkerError = flushErr;
+    // 有 worker 错误时不再收尾提交：R2 可能已失败，避免把未落盘对象的任务行标成 done。
+    if (!firstWorkerError) {
+      try {
+        flushPendingCommits();
+      } catch (flushErr) {
+        if (!firstWorkerError) firstWorkerError = flushErr;
+      }
     }
     if (firstWorkerError) {
       throw firstWorkerError;

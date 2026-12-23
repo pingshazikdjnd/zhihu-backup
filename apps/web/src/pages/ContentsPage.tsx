@@ -305,7 +305,8 @@ export default function ContentsPage() {
 
       setUpvotesData(prev => {
         if (!isCurrentRequest(seq, upvotesReqRef, "upvotes")) return prev;
-        return page === 1 ? res.data : [...prev, ...res.data];
+        // 渲染态与缓存同样去重：否则重叠分页会渲染出重复卡片
+        return page === 1 ? res.data : appendUniqueByKey(prev, res.data, x => x.pk);
       });
 
       setUpvotesPage(page);
@@ -551,6 +552,8 @@ export default function ContentsPage() {
           >
             点击重试
           </button>
+          {/* 搜索模式下的 401 同样要给出私有读引导 */}
+          <ReadAuthNotice error={searchError} />
         </div>
       )}
 

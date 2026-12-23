@@ -21,6 +21,29 @@ function read(relPath) {
   return fs.readFileSync(path.join(ROOT, relPath), "utf8").replace(/\r\n/g, "\n");
 }
 
+/** 抽取 workflow 中某个 step 的 `run: |` 块（按缩进还原成可执行脚本，供真实 bash 行为验证） */
+function extractYamlRunBlock(src, stepName) {
+  const stepIdx = src.indexOf(`name: ${stepName}`);
+  assert.ok(stepIdx >= 0, `workflow 中缺少步骤 ${stepName}`);
+  const runIdx = src.indexOf("run: |", stepIdx);
+  assert.ok(runIdx >= 0, `步骤 ${stepName} 缺少 run: | 块`);
+  const lineStart = src.lastIndexOf("\n", runIdx) + 1;
+  const lines = src.slice(lineStart).split("\n");
+  const keyIndent = lines[0].search(/\S/);
+  const body = [];
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) {
+      body.push("");
+      continue;
+    }
+    const indent = line.search(/\S/);
+    if (indent <= keyIndent) break;
+    body.push(line.slice(keyIndent + 2));
+  }
+  return body.join("\n");
+}
+
 /** 从 TS 源码中提取函数体（函数体本身必须是纯 JS，不含类型注解） */
 function extractFunctionBody(src, name) {
   const header = new RegExp(`function\\s+${name}\\s*\\(([^)]*)\\)`).exec(src);
@@ -1298,17 +1321,64 @@ test("[AUDIT-R5] CI/CD 发版阻断修复与 Node 22 / --yes 对齐", async () =
   const node22Matches = ciYmlSrc.match(/node-version:\s*["']?22["']?/g) || [];
   assert.equal(node22Matches.length, 2, "ci.yml 两个 job 都必须使用 Node 22");
 
-  // 3) deploy.yml 扩展 setup-node 条件至 APIFY_DEPLOY 并修复 workflow_dispatch ref 冲突
+  // 3) deploy.yml：手动触发仅限默认分支；tag 输入必须拒绝换行注入并通过严格单行版本校验
   assert.match(deployYmlSrc, /if:\s*steps\.cf-check\.outputs\.enabled == 'true' \|\| vars\.APIFY_DEPLOY == 'true'[\s\S]{0,80}actions\/setup-node@v4/);
-  assert.match(deployYmlSrc, /if:\s*startsWith\(github\.ref, 'refs\/tags\/v'\) \|\| github\.event_name == 'workflow_dispatch'/);
+  const tightenedIf =
+    "if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))";
+  assert.equal(
+    deployYmlSrc.split(tightenedIf).length - 1,
+    2,
+    "deploy 与 github-release 两个 job 的 if 都必须收紧为「v* tag 或默认分支手动触发」"
+  );
+  assert.doesNotMatch(
+    deployYmlSrc,
+    /if:\s*startsWith\(github\.ref, 'refs\/tags\/v'\) \|\| github\.event_name == 'workflow_dispatch'\s*$/m,
+    "不得保留「任意分支手动触发都能跑生产」的宽松条件"
+  );
   assert.match(deployYmlSrc, /inputs:\s*\n\s*tag:/);
+  assert.match(deployYmlSrc, /name: Resolve target release tag[\s\S]{0,120}shell: bash/);
+  assert.doesNotMatch(deployYmlSrc, /当前: \$TAG/, "错误提示不得回显原始 tag 输入");
 
-  // 4) sync-version.mjs 对缺少 apps/apify-crawler/package-lock.json 场景安全降级不崩溃
-  assert.match(syncVerSrc, /existsSync\(apifyLockPath\)/);
+  // 换行注入行为验证：抽出该 step 的 run 块，用真实 bash 跑合法/恶意输入
   const osMod = await import("node:os");
   const cpMod = await import("node:child_process");
   const tmpDir = fs.mkdtempSync(path.join(osMod.tmpdir(), "sync-ver-test-"));
   try {
+    const runBlock = extractYamlRunBlock(deployYmlSrc, "Resolve target release tag");
+    assert.match(runBlock, /TAG_RE=/, "必须用严格单行版本正则校验 tag");
+    const bashAvailable = cpMod.spawnSync("bash", ["-c", "exit 0"], { encoding: "utf8" }).status === 0;
+    if (bashAvailable) {
+      const stepPath = path.join(tmpDir, "resolve-tag.sh");
+      fs.writeFileSync(stepPath, runBlock, "utf8");
+      const outFile = path.join(tmpDir, "gh-output.txt");
+      const runStep = (tag, fullRef = "refs/heads/main", refName = "main") => {
+        fs.writeFileSync(outFile, "", "utf8");
+        const r = cpMod.spawnSync("bash", [stepPath], {
+          encoding: "utf8",
+          env: { ...process.env, INPUT_TAG: tag, REF_NAME: refName, FULL_REF: fullRef, GITHUB_OUTPUT: outFile }
+        });
+        return { status: r.status, output: fs.readFileSync(outFile, "utf8"), stderr: r.stderr || "" };
+      };
+      const lfInjected = runStep("v0.1.2\nref=refs/heads/evil");
+      assert.notEqual(lfInjected.status, 0, "含 LF 的 tag 必须被拒绝");
+      assert.equal(lfInjected.output, "", "被拒绝时不得向 GITHUB_OUTPUT 写入任何记录");
+      assert.doesNotMatch(lfInjected.stderr, /refs\/heads\/evil/, "错误提示不得回显注入内容");
+      const crInjected = runStep("v0.1.2\rref=refs/heads/evil");
+      assert.notEqual(crInjected.status, 0, "含 CR 的 tag 必须被拒绝");
+      assert.equal(crInjected.output, "");
+      assert.notEqual(runStep("main").status, 0, "非 v 开头语义化版本必须被拒绝");
+      assert.notEqual(runStep("v0.1.2 --inject").status, 0, "带空格/额外参数必须被拒绝");
+      const okTag = runStep("v0.1.2");
+      assert.equal(okTag.status, 0, `合法 tag 应通过: ${okTag.stderr}`);
+      assert.match(okTag.output, /tag=v0\.1\.2/);
+      assert.match(okTag.output, /ref=refs\/tags\/v0\.1\.2/);
+      const tagPush = runStep("", "refs/tags/v0.1.5", "v0.1.5");
+      assert.equal(tagPush.status, 0, "tag push 应沿用 ref_name");
+      assert.match(tagPush.output, /ref=refs\/tags\/v0\.1\.5/);
+    }
+
+    // 4) sync-version.mjs：缺少 apps/apify-crawler/package-lock.json 必须 fail-fast（Dockerfile 强依赖）
+    assert.doesNotMatch(syncVerSrc, /skipping lockfile version sync/);
     fs.mkdirSync(path.join(tmpDir, "apps", "worker"), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, "apps", "apify-crawler", ".actor"), { recursive: true });
     fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify({ name: "root", version: "0.0.1" }, null, 2));
@@ -1316,9 +1386,20 @@ test("[AUDIT-R5] CI/CD 发版阻断修复与 Node 22 / --yes 对齐", async () =
     fs.writeFileSync(path.join(tmpDir, "apps", "apify-crawler", ".actor", "actor.json"), JSON.stringify({ name: "a", version: "1.0" }, null, 2));
     const scriptCopy = path.join(tmpDir, "sync-version.mjs");
     fs.writeFileSync(scriptCopy, syncVerSrc, "utf8");
-    const run = cpMod.spawnSync(process.execPath, [scriptCopy], { cwd: tmpDir, encoding: "utf8" });
-    assert.equal(run.status, 0, `缺少 package-lock.json 时 sync-version 应正常退出: ${run.stderr}`);
-    assert.match(run.stderr, /skipping lockfile version sync/);
+    const missingLock = cpMod.spawnSync(process.execPath, [scriptCopy], { cwd: tmpDir, encoding: "utf8" });
+    assert.notEqual(missingLock.status, 0, "缺少 package-lock.json 时 sync-version 必须非零退出");
+    assert.match(missingLock.stderr, /package-lock\.json/);
+    assert.match(missingLock.stderr, /npm --prefix apps\/apify-crawler install --package-lock-only/);
+    // 补齐锁文件后应正常同步版本
+    fs.writeFileSync(
+      path.join(tmpDir, "apps", "apify-crawler", "package-lock.json"),
+      JSON.stringify({ name: "c", version: "0.0.1", packages: { "": { version: "0.0.1" } } }, null, 2)
+    );
+    const withLock = cpMod.spawnSync(process.execPath, [scriptCopy], { cwd: tmpDir, encoding: "utf8" });
+    assert.equal(withLock.status, 0, `补齐锁文件后应正常退出: ${withLock.stderr}`);
+    const syncedLock = JSON.parse(fs.readFileSync(path.join(tmpDir, "apps", "apify-crawler", "package-lock.json"), "utf8"));
+    assert.equal(syncedLock.version, "1.2.3");
+    assert.equal(syncedLock.packages[""].version, "1.2.3");
     assert.equal(JSON.parse(fs.readFileSync(path.join(tmpDir, "package.json"), "utf8")).version, "1.2.3");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1662,6 +1743,17 @@ test("[AUDIT-R5] 前端契约、CommentTree 防环与双控、AuthPage 轮询竞
   registeredHook(localImg);
   assert.equal(localImg.getAttribute("src"), "/api/images/abc.png");
 
+  // 协议相对地址（图片管线支持的既有形态）必须归一化为 https: 而不是被删掉
+  const protoRelImg = makeMockEl("IMG", { src: "//picx.zhimg.com/a" });
+  registeredHook(protoRelImg);
+  assert.equal(protoRelImg.getAttribute("src"), "https://picx.zhimg.com/a", "协议相对图片必须归一化为 https:");
+  const emptyProtoRel = makeMockEl("IMG", { src: "//" });
+  registeredHook(emptyProtoRel);
+  assert.equal(emptyProtoRel.getAttribute("src"), null, "空协议相对地址不得放行");
+  const slashProtoRel = makeMockEl("IMG", { src: "///evil.example.com/x.png" });
+  registeredHook(slashProtoRel);
+  assert.equal(slashProtoRel.getAttribute("src"), null, "三斜杠地址不得被归一化放行");
+
   // 6) 页面翻页去重 + 定时器清理 + Dashboard 401 私有读引导 + 掩码弹窗组件
   const collectionsPageSrc = read("apps/web/src/pages/CollectionsPage.tsx");
   const contentDetailSrc = read("apps/web/src/pages/ContentDetailPage.tsx");
@@ -1677,6 +1769,134 @@ test("[AUDIT-R5] 前端契约、CommentTree 防环与双控、AuthPage 轮询竞
   assert.match(contentsSrc, /clearTimeout\(scrollTimer\)/);
   assert.match(collectionsPageSrc, /clearTimeout\(scrollTimer\)/);
   assert.match(dashboardSrc, /isReadAuthError/);
-  assert.match(dashboardSrc, /to="\/settings"/);
+  assert.match(
+    dashboardSrc,
+    /<ReadAuthNotice error=\{isReadAuthError\(changesError\) \? changesError : statsError\} \/>/,
+    "Dashboard 必须复用共享 ReadAuthNotice 组件"
+  );
+  assert.doesNotMatch(dashboardSrc, /to="\/settings"/, "Dashboard 不得再内联私有读引导链接");
   assert.match(pwdModalSrc, /type="password"/);
+});
+
+test("[AUDIT-R5B] cubic 复审修复：store 纯数字键 FIFO / maxEntries=0、页面卸载与代次校验、焦点陷阱", async () => {
+  const { createRequire } = await import("node:module");
+  const webRequire = createRequire(path.join(ROOT, "apps", "web", "package.json"));
+  const tsMod = await import(pathToFileURL(webRequire.resolve("typescript")).href);
+  const ts = tsMod.default ?? tsMod;
+  const transpile = src =>
+    ts.transpileModule(src, {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        jsx: ts.JsxEmit.ReactJSX
+      }
+    }).outputText;
+
+  // 1) store.ts：纯数字键严格按插入顺序 FIFO；maxEntries<=0 不写入也不死循环；clearAllStores 递增代次
+  const storeSrc = read("apps/web/src/lib/store.ts");
+  const storeJs = transpile(storeSrc).replace(/\bexport\s+/g, "");
+  const storeSandbox = { Date, Set, Object, Array, Proxy, String };
+  const storeCtx = vm.createContext(storeSandbox);
+  vm.runInContext(
+    `${storeJs}\nglobalThis.__s = { createBoundedCache, trimRecordFifo, clearAllStores, getStoreGeneration };`,
+    storeCtx
+  );
+  const s = storeSandbox.__s;
+
+  const numeric = s.createBoundedCache(3);
+  numeric["10"] = "a";
+  numeric["2"] = "b";
+  numeric["30"] = "c";
+  numeric["4"] = "d"; // 必须淘汰最早插入的 "10"，而不是数值最小的 "2"
+  assert.equal(Object.keys(numeric).length, 3);
+  assert.equal("10" in numeric, false, "纯数字键必须按插入顺序淘汰最早的 10");
+  assert.equal(numeric["2"], "b");
+  assert.equal(numeric["30"], "c");
+  assert.equal(numeric["4"], "d");
+  // 覆盖写不得改变插入顺序
+  numeric["2"] = "b2";
+  numeric["5"] = "e"; // 淘汰最早插入的 "2"
+  assert.equal("2" in numeric, false, "覆盖写不得改变 FIFO 顺序");
+  assert.equal(numeric["30"], "c");
+  assert.equal(numeric["4"], "d");
+  assert.equal(numeric["5"], "e");
+  // 已删除的键不再占位，也不再被当作最旧项淘汰
+  const del = s.createBoundedCache(2);
+  del["1"] = 1;
+  del["2"] = 2;
+  delete del["1"];
+  del["3"] = 3;
+  assert.equal("1" in del, false);
+  assert.equal("2" in del, true, "已删除键不得再被当作最旧项淘汰");
+  assert.equal("3" in del, true);
+
+  const zero = s.createBoundedCache(0);
+  zero["x"] = 1; // 不得死循环
+  assert.equal(Object.keys(zero).length, 0, "maxEntries=0 不得写入");
+  const negative = s.createBoundedCache(-5);
+  negative["y"] = 1;
+  assert.equal(Object.keys(negative).length, 0, "maxEntries<0 不得写入");
+
+  const rec = { a: 1, b: 2 };
+  s.trimRecordFifo(rec, 0);
+  assert.equal(Object.keys(rec).length, 0, "trimRecordFifo maxEntries=0 必须清空");
+
+  const genBefore = s.getStoreGeneration();
+  s.clearAllStores();
+  assert.equal(s.getStoreGeneration(), genBefore + 1, "clearAllStores 必须递增代次");
+
+  // 2) 页面：卸载递增请求序号 + 写回共享 store 前核对代次
+  const followingSrc = read("apps/web/src/pages/FollowingPage.tsx");
+  const recommendSrc = read("apps/web/src/pages/RecommendPage.tsx");
+  const authSrc = read("apps/web/src/pages/AuthPage.tsx");
+  assert.match(followingSrc, /listReqRef\.current\+\+;/, "FollowingPage 列表卸载必须作废在途请求");
+  assert.match(followingSrc, /if \(gen !== getStoreGeneration\(\)\) return;/);
+  assert.equal(
+    (followingSrc.match(/const gen = getStoreGeneration\(\);/g) || []).length,
+    3,
+    "users/feed/详情三处请求都要记录 store 代次"
+  );
+  assert.match(recommendSrc, /reqIdRef\.current\+\+;/, "RecommendPage 卸载必须作废在途请求");
+  assert.match(recommendSrc, /similarSeqRef\.current\[pk\] \+= 1;/);
+  assert.match(recommendSrc, /if \(gen !== getStoreGeneration\(\)\) return;/);
+  assert.match(
+    authSrc,
+    /clearAllStores\(\);\s*\n\s*\/\/[^\n]*\n\s*statusReqSeqRef\.current\+\+;\s*\n\s*targetsReqSeqRef\.current\+\+;/,
+    "clearSavedToken 必须同步作废状态/目标在途请求"
+  );
+
+  // 3) 私有读引导：共享组件 role/aria-live + 各页补齐
+  const noticeSrc = read("apps/web/src/components/ReadAuthNotice.tsx");
+  assert.match(noticeSrc, /role="status"/);
+  assert.match(noticeSrc, /aria-live="polite"/);
+  const contentsPageSrc = read("apps/web/src/pages/ContentsPage.tsx");
+  assert.match(contentsPageSrc, /<ReadAuthNotice error=\{searchError\} \/>/, "搜索失败必须给出私有读引导");
+  assert.match(
+    contentsPageSrc,
+    /appendUniqueByKey\(prev, res\.data, x => x\.pk\)/,
+    "渲染态赞同列表必须与缓存同样去重"
+  );
+  const questionsPageSrc = read("apps/web/src/pages/QuestionsPage.tsx");
+  assert.match(questionsPageSrc, /<ReadAuthNotice error=\{loadError\} \/>/, "问题详情必须给出私有读引导");
+  const followingDetailSrc = followingSrc.slice(followingSrc.indexOf("function FollowedUserDetail"));
+  assert.match(followingDetailSrc, /<ReadAuthNotice error=\{loadError\} \/>/, "有缓存数据的 loadError 卡片必须给出私有读引导");
+
+  // 4) CollectionDetailPage：恢复标记必须位于 setTimeout 回调内且在 window.scrollTo 之前
+  const collectionSrc = read("apps/web/src/pages/CollectionDetailPage.tsx");
+  const timerIdx = collectionSrc.indexOf("scrollTimer = setTimeout(");
+  assert.ok(timerIdx >= 0, "必须用定时器恢复滚动位置");
+  const callbackSlice = collectionSrc.slice(timerIdx, timerIdx + 400);
+  const markIdx = callbackSlice.indexOf("restoredScrollRef.current = true;");
+  const scrollIdx = callbackSlice.indexOf("window.scrollTo");
+  assert.ok(markIdx > 0, "恢复标记必须位于 setTimeout 回调内");
+  assert.ok(markIdx < scrollIdx, "恢复标记必须在 window.scrollTo 之前");
+
+  // 5) PasswordPromptModal：Tab/Shift+Tab 焦点陷阱 + 关闭后归还焦点
+  const modalSrc = read("apps/web/src/components/PasswordPromptModal.tsx");
+  assert.match(modalSrc, /e\.key !== "Tab"/);
+  assert.match(modalSrc, /e\.shiftKey/);
+  assert.match(modalSrc, /last\.focus\(\)/);
+  assert.match(modalSrc, /first\.focus\(\)/);
+  assert.match(modalSrc, /previousFocusRef\.current = document\.activeElement/);
+  assert.match(modalSrc, /prev\.focus\(\)/);
 });

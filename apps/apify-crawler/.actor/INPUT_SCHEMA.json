@@ -71,6 +71,9 @@
         "repairTargets": {
             "title": "Repair Comment Targets",
             "type": "array",
+            "items": {
+                "type": "string"
+            },
             "description": "Content primary keys (e.g. answer:123, article:456) to re-crawl in repair-comments mode",
             "editor": "json"
         },

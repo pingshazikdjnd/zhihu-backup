@@ -420,7 +420,15 @@ function runCrawlerBatch(batchPks, { baseUrl, secret, username, cookie, onItemDo
     cookieString: cookie,
     repairTargets: batchPks
   };
+  // 旧 INPUT.json 可能是 0644：writeFileSync 的 mode 不会收紧已存在文件的权限，
+  // 必须先删掉再写，并在写后显式 chmod，避免 cookie / apiSecret 以宽权限残留。
+  try {
+    fs.rmSync(INPUT_JSON_PATH, { force: true });
+  } catch {}
   fs.writeFileSync(INPUT_JSON_PATH, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(INPUT_JSON_PATH, 0o600);
+  } catch {}
 
   return new Promise((resolve) => {
     const cleanupInput = () => {
@@ -790,14 +798,25 @@ async function main() {
 
       if (isAuthFailText(result.tail)) {
         const chk = await verifyCookieValid(creds.cookie);
-        if (chk.status === 401) {
+        // 三态判定：
+        // 1) 401 或 3xx（登录重定向）→ Cookie 已失效，保存断点并停机；
+        // 2) HTTP 200（chk.valid）→ 判定 Cookie 有效，按风控冷却处理；
+        // 3) 其余（网络异常 / 403 / 429 / 5xx）→ 探测受限，不得声称 Cookie 有效。
+        if (chk.status === 401 || (chk.status >= 300 && chk.status < 400)) {
           saveProgress(progress);
-          throw new Error("知乎 /api/v4/me 返回 401，Cookie 已失效，停止补采（已保存最新断点）");
+          throw new Error(
+            `知乎 /api/v4/me 返回 HTTP ${chk.status}（401 或登录重定向），Cookie 已失效，停止补采（已保存最新断点）`
+          );
         }
-        if (chk.networkError) {
+        if (chk.valid) {
+          log("[auth-check] 出现认证告警但 /api/v4/me 返回 HTTP 200，Cookie 仍有效，按风控冷却处理");
+        } else if (chk.networkError) {
           log("[auth-check] 出现认证告警但 /api/v4/me 探测网络异常，暂不判定 Cookie 有效，按风控冷却处理");
         } else {
-          log(`[auth-check] 出现认证告警但 /api/v4/me 返回 HTTP ${chk.status}，Cookie 仍有效，按风控冷却处理`);
+          log(
+            `[auth-check] 出现认证告警且 /api/v4/me 返回 HTTP ${chk.status}（探测受限/疑似风控），` +
+              `不判定 Cookie 有效，按风控冷却处理`
+          );
         }
       }
 

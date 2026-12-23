@@ -2438,6 +2438,8 @@ test("[M4] repair-local-images 在服务端钳制 limit=12 时连续消费 25 �
     const ctx = vm.createContext({
       opts: { imageBatchSize: 20, imageMaxBatches: 0 },
       IMAGE_BATCH_TIMEOUT_MS: 5000,
+      // 模块级信号状态：consumeImageBatches 循环会检查 stopRequested
+      stopRequested: false,
       log() {},
       localRequest: async (pathname, init) => {
         const res = await fetch(`http://127.0.0.1:${port}${pathname}`, init);
@@ -2977,6 +2979,7 @@ test("[AUDIT-10] repair-local-images 在 retry > 0 时短暂退避并继续消�
   const ctx = vm.createContext({
     opts: { imageBatchSize: 10, imageMaxBatches: 0 },
     IMAGE_BATCH_TIMEOUT_MS: 5000,
+    stopRequested: false,
     process: { env: { REPAIR_IMAGE_RETRY_BACKOFF_MS: "25" } },
     setTimeout: (fn, ms) => { delays.push(ms); return setTimeout(fn, ms); },
     log() {},
@@ -3002,6 +3005,7 @@ test("[AUDIT-10] repair-local-images 在 retry > 0 时短暂退避并继续消�
   const ctxB = vm.createContext({
     opts: { imageBatchSize: 10, imageMaxBatches: 2 },
     IMAGE_BATCH_TIMEOUT_MS: 5000,
+    stopRequested: false,
     process: { env: { REPAIR_IMAGE_RETRY_BACKOFF_MS: "   " } },
     setTimeout: (fn, ms) => { delaysB.push(ms); return setTimeout(fn, 0); },
     log() {},
@@ -4621,6 +4625,7 @@ test("[AUDIT-R4C-4] repair-local-images：首批全永久失败(404)继续消费
   const ctxA = vm.createContext({
     opts: { imageBatchSize: 6, imageMaxBatches: 0 },
     IMAGE_BATCH_TIMEOUT_MS: 5000,
+    stopRequested: false,
     process: { env: { REPAIR_IMAGE_RETRY_BACKOFF_MS: "0" } },
     setTimeout,
     log() {},
@@ -4640,6 +4645,7 @@ test("[AUDIT-R4C-4] repair-local-images：首批全永久失败(404)继续消费
   const ctxB = vm.createContext({
     opts: { imageBatchSize: 6, imageMaxBatches: 0 },
     IMAGE_BATCH_TIMEOUT_MS: 5000,
+    stopRequested: false,
     process: { env: { REPAIR_IMAGE_RETRY_BACKOFF_MS: "0" } },
     setTimeout,
     log() {},
@@ -4659,4 +4665,425 @@ test("[AUDIT-R4C-5] smoke-test.sh：d1_exec 含 --yes 且注册 trap cleanup EXI
   assert.match(smokeSrc, /cleanup\(\)\s*\{/);
   assert.match(smokeSrc, /trap cleanup EXIT/);
   assert.match(smokeSrc, /DROP TABLE IF EXISTS _smoke_app_settings_backup;/);
+});
+
+// ---------------------------------------------------------------------------
+// cubic 复审修复（R5C）：高危项回归
+// ---------------------------------------------------------------------------
+test("[AUDIT-R5C] main.ts：fellBackToScore 快路径不得洗白子评论撞页上限（L1933 红线不变）", () => {
+  const crawlerSrc = readScript("apps/apify-crawler/src/main.ts").replace(/\r\n/g, "\n");
+
+  // 红线：hot 模式不得因内联楼中楼齐全就标记 childrenComplete（防删归档）
+  assert.match(
+    crawlerSrc,
+    /let childrenComplete = childCount === 0 \|\| \(mode === "full" && children\.length >= childCount\);/,
+    "防删归档红线不得改动"
+  );
+  assert.match(crawlerSrc, /let childPageLimited = false;/);
+  assert.match(
+    crawlerSrc,
+    /if \(!chIsEnd && !chClosed && chPages >= MAX_COMMENT_PAGES\) \{\s*\n\s*cIncomplete = true;\s*\n\s*childPageLimited = true;/
+  );
+
+  // 直接执行源码里的快路径条件表达式
+  const fastPathLine = crawlerSrc
+    .split("\n")
+    .find(l => l.includes("if (fellBackToScore && cIsEnd && !cFailed && !childPageLimited) {"));
+  assert.ok(fastPathLine, "score 回退快路径必须排除子评论撞页上限");
+  const fastPathExpr = fastPathLine.slice(fastPathLine.indexOf("if (") + 4, fastPathLine.lastIndexOf(") {"));
+  const evalCond = o => vm.runInNewContext(`(${fastPathExpr})`, o);
+  assert.equal(
+    evalCond({ fellBackToScore: true, cIsEnd: true, cFailed: false, childPageLimited: true }),
+    false,
+    "子评论未抓全时不得返回 ok"
+  );
+  assert.equal(evalCond({ fellBackToScore: true, cIsEnd: true, cFailed: false, childPageLimited: false }), true);
+  assert.equal(evalCond({ fellBackToScore: true, cIsEnd: false, cFailed: false, childPageLimited: false }), false);
+  assert.equal(evalCond({ fellBackToScore: false, cIsEnd: true, cFailed: false, childPageLimited: false }), false);
+  assert.equal(evalCond({ fellBackToScore: true, cIsEnd: true, cFailed: true, childPageLimited: false }), false);
+});
+
+test("[AUDIT-R5C] download-images-direct：R2 事务失败不得丢待写项，也不得误标 D1 done", () => {
+  const dlDirectSrc = readScript("scripts/download-images-direct.mjs");
+
+  // 嵌套函数：按大括号配平提取真实实现
+  const header = /function\s+flushPendingCommits\s*\(/.exec(dlDirectSrc);
+  assert.ok(header, "源码中缺少 flushPendingCommits");
+  const braceStart = dlDirectSrc.indexOf("{", header.index + header[0].length);
+  let depth = 0;
+  let end = -1;
+  for (let i = braceStart; i < dlDirectSrc.length; i++) {
+    if (dlDirectSrc[i] === "{") depth++;
+    else if (dlDirectSrc[i] === "}") {
+      depth--;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+  assert.ok(end > 0, "flushPendingCommits 未闭合");
+  const fnSrc = dlDirectSrc.slice(header.index, end + 1);
+  assert.doesNotMatch(fnSrc, /splice\(/, "不得先 splice 再提交");
+
+  const makeCtx = ({ r2Throws }) => {
+    const r2Writes = [];
+    const d1Ops = [];
+    const ctx = vm.createContext({
+      pendingR2Commits: [{ key: "a" }, { key: "b" }],
+      pendingD1Commits: [{ ok: true, tasks: [{ id: 1, attempts: 0 }], now: "t" }],
+      MAX_IMAGE_TASK_ATTEMPTS: 3,
+      r2: {
+        transaction: fn => rows => {
+          if (r2Throws) throw new Error("R2 tx failed");
+          fn(rows);
+        }
+      },
+      d1: { transaction: fn => ops => fn(ops) },
+      stmtPutR2: { run: row => r2Writes.push(row.key) },
+      stmtMarkDone: { run: (attempts, now, id) => d1Ops.push(`done:${id}`) },
+      stmtMarkFailed: { run: (attempts, reason, now, id) => d1Ops.push(`failed:${id}`) },
+      stmtMarkRetry: { run: (attempts, reason, now, id) => d1Ops.push(`retry:${id}`) }
+    });
+    vm.runInContext(`${fnSrc}\nglobalThis.__flush = flushPendingCommits;`, ctx);
+    return { ctx, r2Writes, d1Ops };
+  };
+
+  // 1) R2 事务抛错：待写项必须保留，且不得执行任何 D1 核销
+  const failing = makeCtx({ r2Throws: true });
+  assert.throws(() => failing.ctx.__flush(), /R2 tx failed/);
+  assert.equal(failing.ctx.pendingR2Commits.length, 2, "R2 失败后待写项不得被清空");
+  assert.equal(failing.ctx.pendingD1Commits.length, 1, "R2 失败后 D1 待写项不得被清空");
+  assert.deepEqual(failing.d1Ops, [], "R2 失败时绝不得把任务行标成 done/retry/failed");
+
+  // 2) 正常路径：提交成功后清空
+  const ok = makeCtx({ r2Throws: false });
+  ok.ctx.__flush();
+  assert.deepEqual(ok.r2Writes, ["a", "b"]);
+  assert.deepEqual(ok.d1Ops, ["done:1"]);
+  assert.equal(ok.ctx.pendingR2Commits.length, 0);
+  assert.equal(ok.ctx.pendingD1Commits.length, 0);
+
+  // 3) 收尾 flush 只在无 worker 错误时执行
+  assert.match(
+    dlDirectSrc,
+    /if \(!firstWorkerError\) \{[\s\S]{0,160}flushPendingCommits\(\);/,
+    "有 worker 错误时不得再收尾提交"
+  );
+});
+
+test("[AUDIT-R5C] full-local-harvest：损坏/不可读锁一律视为持有绝不删锁；子进程未确认退出时保留锁", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-harvest-lock-"));
+  const lockPath = path.join(dir, "full-harvest.lock");
+  const acquireSrc = extractFunction(harvestSrc, "acquireInstanceLock");
+  const releaseSrc = extractFunction(harvestSrc, "releaseInstanceLock");
+  const stopSrc = extractFunction(harvestSrc, "stopActiveChild");
+  const handleSrc = extractFunction(harvestSrc, "handleHarvestSignal");
+  const makeLockCtx = exitHandlers =>
+    vm.createContext({
+      fs,
+      path,
+      LOGS_DIR: dir,
+      LOCK_PATH: lockPath,
+      process: {
+        pid: process.pid,
+        kill: (p, s) => process.kill(p, s),
+        once: (ev, fn) => {
+          if (ev === "exit") exitHandlers.push(fn);
+        }
+      },
+      console: { error: () => {}, warn: () => {}, log: () => {} }
+    });
+  const lockPreamble = `let lockAcquired = false; let instanceLockToken = null; let retainLockOnExit = false;\n${releaseSrc}\n${acquireSrc}\nglobalThis.__acq = acquireInstanceLock;\nglobalThis.__setRetain = v => { retainLockOnExit = v; };`;
+
+  try {
+    // 1) 损坏 / 无效 pid 的锁：一律拒绝启动，且锁文件原样保留
+    for (const corrupt of ['{"pid": 12', "not json at all", JSON.stringify({ pid: "abc" }), JSON.stringify({})]) {
+      fs.writeFileSync(lockPath, corrupt, "utf8");
+      const ctx = makeLockCtx([]);
+      vm.runInContext(lockPreamble, ctx);
+      assert.equal(ctx.__acq(), false, `无法确认持有者的锁必须拒绝启动: ${corrupt}`);
+      assert.equal(fs.readFileSync(lockPath, "utf8"), corrupt, "绝不得自动删除或改写无法确认持有者的锁");
+    }
+
+    // 2) 无锁时正常抢锁；退出钩子在 retainLockOnExit 时保留锁，否则释放自己的锁
+    fs.rmSync(lockPath, { force: true });
+    const exitHandlers = [];
+    const ctx2 = makeLockCtx(exitHandlers);
+    vm.runInContext(lockPreamble, ctx2);
+    assert.equal(ctx2.__acq(), true, "无锁时应成功抢锁");
+    const held = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    assert.equal(held.pid, process.pid);
+    assert.equal(exitHandlers.length, 1, "必须注册 exit 清理钩子");
+    ctx2.__setRetain(true);
+    exitHandlers[0]();
+    assert.equal(fs.existsSync(lockPath), true, "子进程未退出时退出钩子不得删锁");
+    ctx2.__setRetain(false);
+    exitHandlers[0]();
+    assert.equal(fs.existsSync(lockPath), false, "正常退出时必须释放自己的锁");
+
+    // 3) stopActiveChild：close 触发 → exited:true；强杀后仍未退出 → exited:false
+    const makeChild = () => {
+      const handlers = {};
+      return {
+        exitCode: null,
+        signalCode: null,
+        kills: [],
+        once(ev, cb) {
+          handlers[ev] = cb;
+        },
+        off(ev, cb) {
+          if (handlers[ev] === cb) delete handlers[ev];
+        },
+        kill(sig) {
+          this.kills.push(sig);
+        },
+        emitClose() {
+          this.exitCode = 0;
+          handlers.close?.(0, null);
+        }
+      };
+    };
+    const stopCtx = vm.createContext({ setTimeout, clearTimeout });
+    vm.runInContext(
+      `let activeChild = null;\n${stopSrc}\nglobalThis.__stop = stopActiveChild;\nglobalThis.__setChild = c => { activeChild = c; };`,
+      stopCtx
+    );
+    const closing = makeChild();
+    stopCtx.__setChild(closing);
+    const closePromise = stopCtx.__stop(1000, 20);
+    closing.emitClose();
+    const closedRes = await closePromise;
+    assert.equal(closedRes.exited, true, "close 触发必须返回 exited:true");
+
+    const stuck = makeChild();
+    stopCtx.__setChild(stuck);
+    const stuckRes = await stopCtx.__stop(10, 10);
+    assert.equal(stuckRes.exited, false, "强杀后仍未退出必须返回 exited:false");
+    assert.deepEqual(stuck.kills, ["SIGTERM", "SIGKILL"], "必须先 SIGTERM 再 SIGKILL");
+
+    // 4) handleHarvestSignal：子进程未确认退出时保留锁并告警
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "tok-h" }), "utf8");
+    const events = [];
+    const hCtx = vm.createContext({
+      fs,
+      setTimeout,
+      clearTimeout,
+      process: { pid: process.pid, exit: code => events.push(`exit:${code}`) },
+      INPUT_JSON_PATH: path.join(dir, "INPUT.json"),
+      LOCK_PATH: lockPath,
+      console: { warn: msg => events.push(`warn:${String(msg).includes("保留实例锁")}`) },
+      stopHeartbeat: () => events.push("stopHeartbeat")
+    });
+    vm.runInContext(
+      `let activeChild = null; let shuttingDown = false; let signalShutdownPromise = null;
+       let lockAcquired = true; let instanceLockToken = "tok-h"; let retainLockOnExit = false;
+       const stopActiveChild = async () => ({ exited: false });
+       ${handleSrc}
+       ${releaseSrc}
+       globalThis.__handleSig = handleHarvestSignal;`,
+      hCtx
+    );
+    await hCtx.__handleSig("SIGTERM");
+    assert.equal(fs.existsSync(lockPath), true, "子进程未确认退出时不得释放实例锁");
+    assert.ok(events.includes("warn:true"), "必须打印保留锁告警");
+    assert.ok(events.includes("exit:143"), "仍须按信号退出码退出");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[AUDIT-R5C] upload-to-cloudflare：单行超限清理旧 bundle / 无正文预览泄露 / 缺 R2 拒绝导出 / 空清单拒绝清空 R2", () => {
+  // 1) 错误信息只保留表名与字节数，不得把行内容写进终端与 CI 日志
+  assert.doesNotMatch(uploadSrc, /行预览/);
+  assert.doesNotMatch(uploadSrc, /rowSql\.slice\(/);
+  assert.match(
+    uploadSrc,
+    /`表 \$\{table\} 存在单行 INSERT 超过 D1 100 KB 上限的记录（\$\{singleRowBytes\} B > \$\{MAX_SINGLE_STATEMENT_HARD_BYTES\} B）`/
+  );
+
+  // 2) 失败清理 helper：真实删除清单 / 清空 SQL / 元信息 / 分片 SQL
+  const cleanupSrc = extractFunction(uploadSrc, "cleanupExportArtifacts");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-upload-cleanup-"));
+  try {
+    const chunkDir = path.join(dir, "d1-chunks");
+    fs.mkdirSync(chunkDir, { recursive: true });
+    const manifestPath = path.join(dir, "r2-manifest.jsonl");
+    const wipePath = path.join(dir, "0000_wipe_remote_tables.sql");
+    const metaPath = path.join(dir, "bundle-meta.json");
+    const chunkPath = path.join(chunkDir, "chunk-0001.sql");
+    for (const f of [manifestPath, wipePath, metaPath, chunkPath]) fs.writeFileSync(f, "x", "utf8");
+    const ctx = vm.createContext({
+      fs,
+      path,
+      MANIFEST_PATH: manifestPath,
+      WIPE_SQL_PATH: wipePath,
+      BUNDLE_META_PATH: metaPath,
+      CHUNK_DIR: chunkDir
+    });
+    vm.runInContext(`${cleanupSrc}\nglobalThis.__cleanup = cleanupExportArtifacts;`, ctx);
+    ctx.__cleanup();
+    assert.equal(fs.existsSync(manifestPath), false, "必须删除旧 R2 清单");
+    assert.equal(fs.existsSync(wipePath), false, "必须删除旧清空 SQL");
+    assert.equal(fs.existsSync(metaPath), false, "必须删除旧 bundle 元信息");
+    assert.equal(fs.existsSync(chunkPath), false, "必须删除半截分片 SQL");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3) --export-only 启动即清旧产物；任意失败路径清理；整套 bundle 写完才放行
+  assert.match(uploadSrc, /fs\.rmSync\(MANIFEST_PATH, \{ force: true \}\);/);
+  assert.match(uploadSrc, /fs\.rmSync\(WIPE_SQL_PATH, \{ force: true \}\);/);
+  assert.match(uploadSrc, /fs\.rmSync\(BUNDLE_META_PATH, \{ force: true \}\);/);
+  assert.match(uploadSrc, /process\.on\("exit", \(\) => \{\s*\n\s*if \(!exportSucceeded\) cleanupExportArtifacts\(\);/);
+  assert.match(
+    uploadSrc,
+    /atomicWrite\(BUNDLE_META_PATH, JSON\.stringify\(meta, null, 2\)\);\s*\n\s*\/\/[^\n]*\n\s*exportSucceeded = true;/
+  );
+  assert.match(uploadSrc, /\[FATAL\] 导出 D1 失败[\s\S]{0,200}cleanupExportArtifacts\(\);/);
+
+  // 4) 缺本地 R2：拒绝导出，禁止生成空 R2 清单
+  assert.match(uploadSrc, /if \(!r2\) \{[\s\S]{0,420}不能生成空 R2 清单[\s\S]{0,240}process\.exit\(1\);/);
+
+  // 5) 空清单禁止清空线上 R2
+  assert.match(uploadSrc, /if \(manifest\.length === 0 && !opts\.skipR2Wipe\) \{[\s\S]{0,320}throw new Error\(/);
+
+  // 6) dry-run 统计必须排除受保护对象（与 --export-only 清单口径一致）
+  const summaryCtx = vm.createContext({
+    R2_PRESERVED_EXACT_KEYS: extractConstArray(uploadSrc, "R2_PRESERVED_EXACT_KEYS"),
+    R2_PRESERVED_PREFIXES: extractConstArray(uploadSrc, "R2_PRESERVED_PREFIXES")
+  });
+  vm.runInContext(
+    [
+      extractFunction(uploadSrc, "safeAll"),
+      extractFunction(uploadSrc, "isPreservedRemoteR2Key"),
+      extractFunction(uploadSrc, "readR2Summary"),
+      "globalThis.__summary = readR2Summary;"
+    ].join("\n"),
+    summaryCtx
+  );
+  const summary = summaryCtx.__summary({
+    prepare: () => ({
+      all: () => [
+        { key: "html/answer:1/a", size: 10 },
+        { key: "meta/sync_config.json", size: 20 },
+        { key: "meta/ai-budget/2026-01", size: 30 },
+        { key: "img/1.png", size: 40 }
+      ]
+    })
+  });
+  assert.equal(summary.totalCount, 2, "受保护对象不得计入待上传数量");
+  assert.equal(summary.totalBytes, 50, "受保护对象不得计入待上传容量");
+  assert.equal(summary.skippedPreservedCount, 2);
+  assert.equal(summary.prefixes.meta, undefined, "受保护前缀不得出现在统计里");
+});
+
+test("[AUDIT-R5C] run-comment-repair：401/3xx 判定 Cookie 失效，探测受限不得声称有效，INPUT.json 权限收紧", () => {
+  const repairCommentsSrc = readScript("scripts/run-comment-repair.mjs");
+
+  // 1) 直接执行源码里的失效判定表达式
+  const invalidLine = repairCommentsSrc
+    .split("\n")
+    .find(l => l.includes("chk.status === 401") && l.includes("chk.status >= 300"));
+  assert.ok(invalidLine, "必须把 401 与 3xx 都判为 Cookie 失效");
+  const invalidExpr = invalidLine.slice(invalidLine.indexOf("if (") + 4, invalidLine.lastIndexOf(") {"));
+  const isInvalid = chk => vm.runInNewContext(`(${invalidExpr})`, { chk });
+  assert.equal(isInvalid({ status: 401 }), true);
+  assert.equal(isInvalid({ status: 302 }), true, "登录重定向必须判定失效");
+  assert.equal(isInvalid({ status: 303 }), true);
+  assert.equal(isInvalid({ status: 200 }), false);
+  assert.equal(isInvalid({ status: 403 }), false, "403 属探测受限，不得判定失效");
+  assert.equal(isInvalid({ status: 429 }), false);
+  assert.equal(isInvalid({ status: 0, networkError: true }), false);
+
+  // 2) “Cookie 仍有效” 全文件只能出现一次，且必须位于 chk.valid 分支
+  const blockStart = repairCommentsSrc.indexOf("if (isAuthFailText(result.tail))");
+  assert.ok(blockStart >= 0, "必须保留认证告警复核分支");
+  const block = repairCommentsSrc.slice(blockStart, blockStart + 1500);
+  assert.match(block, /Cookie 已失效/);
+  assert.match(block, /HTTP \$\{chk\.status\}/);
+  assert.match(block, /if \(chk\.valid\) \{[\s\S]{0,220}Cookie 仍有效/);
+  assert.match(block, /chk\.networkError[\s\S]{0,220}暂不判定 Cookie 有效/);
+  assert.match(block, /不判定 Cookie 有效/);
+  assert.equal((repairCommentsSrc.match(/Cookie 仍有效/g) || []).length, 1);
+  const validIdx = repairCommentsSrc.indexOf("Cookie 仍有效");
+  assert.match(repairCommentsSrc.slice(Math.max(0, validIdx - 240), validIdx), /if \(chk\.valid\) \{/);
+
+  // 3) INPUT.json：先删旧文件再写，写后显式 chmod 0600
+  assert.match(
+    repairCommentsSrc,
+    /fs\.rmSync\(INPUT_JSON_PATH, \{ force: true \}\);[\s\S]{0,240}mode: 0o600[\s\S]{0,180}fs\.chmodSync\(INPUT_JSON_PATH, 0o600\);/
+  );
+});
+
+test("[AUDIT-R5C] repair-upvotes-and-gaps / smoke-test.sh / repair-local-images / zhihu-fetch 复审修复", () => {
+  // 1) readWranglerVar：引号值与行尾 # 注释分开解析
+  const gapRepairSrc = readScript("scripts/repair-upvotes-and-gaps.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-gap-toml-"));
+  try {
+    const tomlPath = path.join(dir, "wrangler.toml");
+    fs.writeFileSync(
+      tomlPath,
+      [
+        'ZHIHU_USERNAME = "token" # comment',
+        "ZHIHU_COOKIE_STRING = 'ck' # another",
+        "ZHIHU_API_SECRET = bare # trailing",
+        'ZHIHU_OTHER = "has#hash" # c'
+      ].join("\n"),
+      "utf8"
+    );
+    const tomlCtx = vm.createContext({ fs });
+    vm.runInContext(
+      `${extractFunction(gapRepairSrc, "readWranglerVar")}\nglobalThis.__read = readWranglerVar;`,
+      tomlCtx
+    );
+    assert.equal(tomlCtx.__read(tomlPath, "ZHIHU_USERNAME"), "token", "行尾注释不得算进用户名");
+    assert.equal(tomlCtx.__read(tomlPath, "ZHIHU_COOKIE_STRING"), "ck");
+    assert.equal(tomlCtx.__read(tomlPath, "ZHIHU_API_SECRET"), "bare");
+    assert.equal(tomlCtx.__read(tomlPath, "ZHIHU_OTHER"), "has#hash", "引号内的 # 必须保留");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 2) saveProgress：保留原子 rename 语句 + 最多 5 次重试 + win32 降级拷贝
+  const saveSrc = extractFunction(gapRepairSrc, "saveProgress");
+  assert.match(saveSrc, /fs\.renameSync\(tmpPath, PROGRESS_PATH\)/, "必须保留原子 rename 语句");
+  assert.match(saveSrc, /const maxAttempts = 5;/);
+  assert.match(saveSrc, /sleepSync\(50\)/);
+  assert.match(saveSrc, /process\.platform === "win32"[\s\S]{0,200}fs\.copyFileSync\(tmpPath, PROGRESS_PATH\)/);
+  assert.match(gapRepairSrc, /function sleepSync\(ms\)/);
+
+  // 3) smoke-test.sh：每轮唯一哨兵 + 精确匹配清理 + 备份表必删
+  const smokeSrc = readScript("scripts/smoke-test.sh");
+  assert.match(smokeSrc, /SMOKE_COOKIE="z_c0=smoke-token-\$\{STAMP\}-\$\$; _xsrf=smoke"/);
+  assert.match(smokeSrc, /SMOKE_OWNER_1="smoke-owner-\$\{STAMP\}-\$\$-1"/);
+  assert.match(smokeSrc, /SMOKE_OWNER_2="smoke-owner-\$\{STAMP\}-\$\$-2"/);
+  assert.match(smokeSrc, /DELETE FROM app_settings WHERE key = 'zhihu_cookie' AND value = '\$SMOKE_COOKIE';/);
+  assert.match(smokeSrc, /DELETE FROM app_settings WHERE key = 'sync_lock' AND value = '\$SMOKE_OWNER_1';/);
+  assert.doesNotMatch(smokeSrc, /LIKE '%smoke-token%'/, "不得再按子串匹配清理 cookie");
+  assert.doesNotMatch(smokeSrc, /LIKE '%smoke-owner-%'/, "不得再按子串匹配清理同步锁");
+  assert.match(smokeSrc, /BACKUP_STARTED=1/);
+  assert.match(smokeSrc, /\[ "\$LOCK_OWNED" = "1" \]/);
+  assert.match(smokeSrc, /\[ "\$COOKIE_BACKED_UP" = "1" \] && \[ "\$COOKIE_WRITTEN" = "1" \]/);
+  assert.match(smokeSrc, /WHERE key = 'zhihu_cookie';/, "必须无条件备份已有 cookie");
+  assert.match(smokeSrc, /DROP TABLE IF EXISTS _smoke_app_settings_backup;/);
+
+  // 4) repair-local-images：信号不再同步 process.exit，循环检查 stopRequested，走完 finally 再按信号码退出
+  assert.doesNotMatch(repairImagesSrc, /process\.exit\(sig === "SIGTERM" \? 143/);
+  assert.match(repairImagesSrc, /void stopActiveChild\(\);/);
+  assert.match(repairImagesSrc, /process\.exitCode = signalExitCode;/);
+  assert.match(repairImagesSrc, /if \(stopRequested\) \{/);
+  assert.match(repairImagesSrc, /break outer;/);
+
+  // 5) zhihu-fetch safeText：z_c0 脱敏必须停在 ;/&/空白，保留 code=106 等诊断标记
+  const fetchSrc = readScript("apps/apify-crawler/src/zhihu-fetch.ts");
+  const reMatch = /(\/\\bz_c0=[^/]+\/gi)/.exec(fetchSrc);
+  assert.ok(reMatch, "必须存在 z_c0 脱敏正则");
+  const redactRe = vm.runInNewContext(reMatch[1]);
+  assert.equal(
+    "z_c0=abc&code=106".replace(redactRe, "z_c0=[REDACTED]"),
+    "z_c0=[REDACTED]&code=106",
+    "不得吞掉后续诊断参数"
+  );
+  assert.equal("z_c0=abc; _xsrf=x".replace(redactRe, "z_c0=[REDACTED]"), "z_c0=[REDACTED]; _xsrf=x");
 });

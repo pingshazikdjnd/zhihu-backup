@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { api, isReadAuthError } from "../lib/api.js";
 import { formatDateTimeZh } from "../lib/format.js";
 
@@ -40,15 +40,9 @@ export default function DashboardPage() {
       {(changesError || statsError) && (
         <div className="card" style={{ color: "#dc2626", fontSize: 14 }}>
           数据加载失败：{error}
-          {needReadAuth ? (
-            <div style={{ color: "var(--zhihu-meta)", fontSize: 12, marginTop: 6 }}>
-              当前站点已开启私有读保护，请前往{" "}
-              <Link to="/settings" style={{ color: "var(--zhihu-blue)", fontWeight: 600 }}>
-                设置页
-              </Link>{" "}
-              输入操作密码并点击「记住密码」后返回查看。
-            </div>
-          ) : (
+          {/* 私有读引导统一复用共享组件，避免各页文案/样式漂移 */}
+          <ReadAuthNotice error={isReadAuthError(changesError) ? changesError : statsError} />
+          {!needReadAuth && (
             <div style={{ color: "var(--zhihu-meta)", fontSize: 12, marginTop: 6 }}>
               常见原因是 Worker 未部署、D1 未初始化，或 CORS 里没放行当前域名。
             </div>

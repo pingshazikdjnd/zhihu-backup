@@ -494,6 +494,51 @@ function readImageTaskStatusCounts(db) {
 // ---------------------------------------------------------------------------
 // 子进程 / 本地 Worker 鉴权
 // ---------------------------------------------------------------------------
+// 收到信号时不能在 onSignal 里同步 process.exit()：那会跳过 main 的 finally
+// （r2.close() / 卸载信号监听 / 清理临时 SQL 目录），并让在途的 wrangler 子进程失管、
+// 在父进程退出后继续写本地 D1。这里改为记录停止意图 + 异步停子进程。
+let activeChild = null;
+let stopRequested = false;
+let signalExitCode = 0;
+
+function isChildExited(child) {
+  return !child || child.exitCode !== null || child.signalCode !== null;
+}
+
+/** 停止在途子进程：SIGTERM → 超时 SIGKILL → 等 close（再兜底一小段，避免关闭被挂死） */
+function stopActiveChild(timeoutMs = 5_000, forceKillWaitMs = 2_000) {
+  const child = activeChild;
+  if (isChildExited(child)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    let forceKillTimer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      child.off?.("close", finish);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (isChildExited(child)) {
+        finish();
+        return;
+      }
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      forceKillTimer = setTimeout(finish, forceKillWaitMs);
+      forceKillTimer.unref?.();
+    }, timeoutMs);
+    timer.unref?.();
+    child.once?.("close", finish);
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      finish();
+    }
+  });
+}
+
 function runChild(command, args, { cwd, env, silent = false, maxCapture = 256 * 1024 } = {}) {
   return new Promise((resolve) => {
     const child = spawn(command, args, {
@@ -501,6 +546,7 @@ function runChild(command, args, { cwd, env, silent = false, maxCapture = 256 * 
       env: { ...process.env, ...(env || {}) },
       stdio: ["pipe", "pipe", "pipe"]
     });
+    activeChild = child;
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => {
@@ -514,9 +560,11 @@ function runChild(command, args, { cwd, env, silent = false, maxCapture = 256 * 
       if (!silent) process.stderr.write(text);
     });
     child.on("error", (err) => {
+      if (activeChild === child) activeChild = null;
       resolve({ code: 1, stdout, stderr: stderr + String(err?.message || err) });
     });
     child.on("close", (code) => {
+      if (activeChild === child) activeChild = null;
       resolve({ code: code ?? 0, stdout, stderr });
     });
     try {
@@ -767,7 +815,11 @@ async function insertImageTasks(tasks, tempDir) {
   const now = new Date().toISOString();
   const maxBusyRetries = 3;
   let submitted = 0;
-  for (let i = 0; i < tasks.length; i += IMAGE_TASK_INSERT_CHUNK) {
+  outer: for (let i = 0; i < tasks.length; i += IMAGE_TASK_INSERT_CHUNK) {
+    if (stopRequested) {
+      log(`[signal] 已请求停止，中止入队（已提交 ${submitted}/${tasks.length}）`);
+      break;
+    }
     const chunk = tasks.slice(i, i + IMAGE_TASK_INSERT_CHUNK);
     const sqlPath = path.join(tempDir, `image-tasks-${Math.floor(i / IMAGE_TASK_INSERT_CHUNK) + 1}.sql`);
     // 与生产 enqueueImageTasks 的新插行完全一致：pending / attempts=0 / 同一时间戳
@@ -790,6 +842,10 @@ async function insertImageTasks(tasks, tempDir) {
           { cwd: WORKER_DIR, silent: true }
         );
         if (result.code === 0) break;
+        if (stopRequested) {
+          log("[signal] 已请求停止，中止在途写入");
+          break outer;
+        }
         const errText = `${result.stderr || ""}\n${result.stdout || ""}`;
         const isBusy = /SQLITE_BUSY|database is locked/i.test(errText);
         if (isBusy && attempt < maxBusyRetries) {
@@ -828,6 +884,10 @@ async function consumeImageBatches(secret) {
   let consecutiveZeroDone = 0;
 
   for (;;) {
+    if (stopRequested) {
+      log("[signal] 已请求停止，中止消费");
+      break;
+    }
     if (opts.imageMaxBatches > 0 && batches >= opts.imageMaxBatches) {
       log(`[consume] 已达到 --image-max-batches=${opts.imageMaxBatches}，停止消费`);
       break;
@@ -842,6 +902,10 @@ async function consumeImageBatches(secret) {
       secret.value,
       IMAGE_BATCH_TIMEOUT_MS
     );
+    if (stopRequested) {
+      log("[signal] 已请求停止，中止消费");
+      break;
+    }
     if (!res.ok) {
       const reason = json && typeof json.error === "string" ? `: ${json.error}` : "";
       throw new Error(`/ingest/image-batch 失败（HTTP ${res.status}）${reason}`);
@@ -978,9 +1042,13 @@ async function main() {
     }
   };
   const onSignal = (sig) => {
-    log(`[signal] 收到 ${sig}，正在清理临时 SQL 目录并退出...`);
-    cleanupTempDir();
-    process.exit(sig === "SIGTERM" ? 143 : sig === "SIGHUP" ? 129 : 130);
+    if (stopRequested) return;
+    stopRequested = true;
+    signalExitCode = sig === "SIGTERM" ? 143 : sig === "SIGHUP" ? 129 : 130;
+    log(`[signal] 收到 ${sig}，正在停止在途子进程并等待清理完成...`);
+    // 不在这里同步 process.exit()：必须让 main 走完 finally
+    // （r2.close() / 卸载信号监听 / cleanupTempDir()），并等在途 wrangler 子进程退出。
+    void stopActiveChild();
   };
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
@@ -1028,9 +1096,14 @@ async function main() {
     if (r2) r2.close();
     cleanupTempDir();
   }
+  // 走完 finally（r2.close() / 卸载监听 / 清理临时目录）后再按信号退出码退出
+  if (signalExitCode) {
+    process.exitCode = signalExitCode;
+  }
 }
 
 main().catch((err) => {
   console.error(`[fatal] 图片补采失败: ${err?.message || err}`);
-  process.exitCode = 1;
+  // 已收到信号时保持信号退出码（清理流程已完成），否则按失败退出
+  process.exitCode = signalExitCode || 1;
 });

@@ -120,10 +120,12 @@ function readWranglerVar(filePath, key) {
     if (eq <= 0) continue;
     const k = line.slice(0, eq).trim();
     if (k !== key) continue;
-    let val = line.slice(eq + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1).trim();
-    }
+    // 引号值与行尾 # 注释必须分开解析：
+    // ZHIHU_USERNAME = "token" # comment 不得把注释算进 API 路径里的用户名
+    const rawValue = line.slice(eq + 1).trim();
+    const match = rawValue.match(/^(?:"([^"]*)"|'([^']*)'|([^#\s]+))(?:\s*#.*)?$/);
+    if (!match) continue;
+    const val = (match[1] ?? match[2] ?? match[3] ?? "").trim();
     if (val) return val;
   }
   return "";
@@ -438,12 +440,42 @@ function loadProgress() {
   return { checkedTruncatedPks: [], repairedHtmlPks: [], updatedAt: null };
 }
 
+/** Windows 上文件被杀毒/索引短暂占用时 rename 会 EPERM/EACCES/EBUSY，同步阻塞等待 */
+function sleepSync(ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { /* 阻塞等待：saveProgress 是同步函数 */ }
+}
+
 function saveProgress(progress) {
   fs.mkdirSync(path.dirname(PROGRESS_PATH), { recursive: true });
   progress.updatedAt = new Date().toISOString();
   const tmpPath = `${PROGRESS_PATH}.tmp.${process.pid}`;
   fs.writeFileSync(tmpPath, JSON.stringify(progress, null, 2), "utf8");
-  fs.renameSync(tmpPath, PROGRESS_PATH);
+  // 短重试（最多 5 次、间隔 50ms）：一次检查点写入被占用不应中止长时间修复任务
+  const maxAttempts = 5;
+  let lastErr = null;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(tmpPath, PROGRESS_PATH);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxAttempts) break;
+      sleepSync(50);
+    }
+  }
+  const code = lastErr?.code;
+  if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
+    // 仍被占用：降级为拷贝覆盖，保证断点不丢
+    fs.copyFileSync(tmpPath, PROGRESS_PATH);
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  throw lastErr;
 }
 
 function scanCandidates(d1, r2, blobDir) {

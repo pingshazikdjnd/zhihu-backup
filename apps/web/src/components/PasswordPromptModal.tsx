@@ -13,6 +13,9 @@ export default function PasswordPromptModal() {
   const [queue, setQueue] = useState<PromptTask[]>([]);
   const [value, setValue] = useState("");
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  // 打开弹窗前记录原焦点，弹窗全部关闭后归还
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const queueRef = useRef<PromptTask[]>([]);
   queueRef.current = queue;
 
@@ -36,7 +39,21 @@ export default function PasswordPromptModal() {
   useEffect(() => {
     if (!current) {
       setValue("");
+      // 弹窗全部关闭：把焦点还给打开前的元素
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && typeof prev.focus === "function") {
+        try {
+          prev.focus();
+        } catch {
+          /* ignore */
+        }
+      }
       return;
+    }
+    // 打开前记录原焦点（队列里后续弹窗不覆盖最初的触发元素）
+    if (!previousFocusRef.current) {
+      previousFocusRef.current = document.activeElement as HTMLElement | null;
     }
     setValue("");
     const t = setTimeout(() => inputRef.current?.focus(), 0);
@@ -44,6 +61,34 @@ export default function PasswordPromptModal() {
       if (e.key === "Escape") {
         e.preventDefault();
         closeCurrent(null);
+        return;
+      }
+      if (e.key !== "Tab") return;
+      // 轻量焦点陷阱：aria-modal 声明了就必须把键盘焦点留在弹窗内，
+      // 否则 Shift+Tab 会跑到下层导航/搜索控件上。
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const focusables = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'input:not([disabled]), button:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+        )
+      );
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      const inside = !!active && dialog.contains(active);
+      if (e.shiftKey) {
+        if (!inside || active === first) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (!inside || active === last) {
+        e.preventDefault();
+        first.focus();
       }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -87,6 +132,7 @@ export default function PasswordPromptModal() {
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="password-prompt-title"

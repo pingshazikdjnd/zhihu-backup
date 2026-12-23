@@ -6,7 +6,7 @@ import { assessContentRisk, safeSetWriteToken } from "../lib/ai-assess.js";
 import { requestWriteToken } from "../lib/password-prompt.js";
 import { formatDateZh } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
-import { followingStore, isStoreFresh, recommendStore } from "../lib/store.js";
+import { followingStore, getStoreGeneration, isStoreFresh, recommendStore } from "../lib/store.js";
 
 const fmtNum = (n: any) => {
   const num = Number(n) || 0;
@@ -125,6 +125,8 @@ function FollowingHome() {
       clearTimeout(userSearchTimerRef.current);
       userSearchTimerRef.current = null;
     }
+    // 卸载时作废在途请求：旧回包不得再 setState 或写回共享 store
+    listReqRef.current++;
   }, []);
 
   useEffect(() => {
@@ -138,6 +140,7 @@ function FollowingHome() {
 
   const loadUsers = async (q = userQ, mode = modeFilter) => {
     const seq = ++listReqRef.current;
+    const gen = getStoreGeneration();
     setLoading(true);
     setError("");
     try {
@@ -146,6 +149,8 @@ function FollowingHome() {
       if (mode) qs.set("mode", mode);
       const res = await api<{ users: any[]; summary: any }>(`/api/following/users?${qs.toString()}`);
       if (seq !== listReqRef.current) return;
+      // 清除口令（clearAllStores）之后，旧响应不得把数据回灌进共享 store
+      if (gen !== getStoreGeneration()) return;
       setUsers(res.users || []);
       setSummary(res.summary || null);
       followingStore.users = res.users || [];
@@ -163,6 +168,7 @@ function FollowingHome() {
 
   const loadFeed = async (onlyRisk: boolean, page = 1) => {
     const seq = ++listReqRef.current;
+    const gen = getStoreGeneration();
     setLoading(true);
     setError("");
     try {
@@ -170,6 +176,8 @@ function FollowingHome() {
         `/api/following/feed?page=${page}${onlyRisk ? "&only_risk=1" : ""}`
       );
       if (seq !== listReqRef.current) return;
+      // 清除口令（clearAllStores）之后，旧响应不得把数据回灌进共享 store
+      if (gen !== getStoreGeneration()) return;
       const incoming = res.data || [];
       const prevList = page === 1 ? [] : (onlyRisk ? followingStore.riskFeed : followingStore.feed);
       const seen = new Set(prevList.map((item: any) => item.pk));
@@ -689,6 +697,7 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
 
   const loadDetail = async (riskOnly = onlyRisk, targetPage = 1) => {
     const seq = ++seqRef.current;
+    const gen = getStoreGeneration();
     const requestToken = urlToken;
     setLoading(true);
     setLoadError("");
@@ -697,6 +706,8 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
         `/api/following/users/${encodeURIComponent(requestToken)}?page=${targetPage}${riskOnly ? "&only_risk=1" : ""}`
       );
       if (seq !== seqRef.current || requestToken !== urlTokenRef.current) return;
+      // 清除口令（clearAllStores）之后，旧响应不得回灌 userDetailCache
+      if (gen !== getStoreGeneration()) return;
       // 网络错误走 catch；只有接口明确返回没有 user 时才提示未找到
       if (!res?.user) {
         delete followingStore.userDetailCache[requestToken];
@@ -813,6 +824,8 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
           <button type="button" className="btn-ghost" disabled={loading} onClick={() => loadDetail(onlyRisk)}>
             {loading ? "重试中…" : "重试"}
           </button>
+          {/* 已有缓存数据时受保护刷新返回 401，同样要给私有读引导 */}
+          <ReadAuthNotice error={loadError} />
         </div>
       )}
 

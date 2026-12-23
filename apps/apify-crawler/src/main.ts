@@ -1771,6 +1771,9 @@ export async function syncHotCommentsForContent(
   let cClosed = false;
   let cIsEnd = false;
   let fellBackToScore = false;
+  // 任一根评论的楼中楼撞到 MAX_COMMENT_PAGES 页上限：本次数据不完整，
+  // score 回退快路径不得把它洗白成 "ok"，必须保留补采标记。
+  let childPageLimited = false;
   let pagesFetched = 0;
 
   try {
@@ -1999,6 +2002,7 @@ export async function syncHotCommentsForContent(
           }
           if (!chIsEnd && !chClosed && chPages >= MAX_COMMENT_PAGES) {
             cIncomplete = true;
+            childPageLimited = true;
             console.warn(`⚠️ 评论 ${c.id} 楼中楼达到 ${MAX_COMMENT_PAGES} 页上限，本轮标记 partial`);
           }
           if (!chIsEnd && (stats.riskExhausted || stats.circuitBroken)) {
@@ -2073,7 +2077,7 @@ export async function syncHotCommentsForContent(
     return "closed";
   }
   if (mode === "full" && cIncomplete) {
-    if (fellBackToScore && cIsEnd && !cFailed) {
+    if (fellBackToScore && cIsEnd && !cFailed && !childPageLimited) {
       // order_by=ts 首页空页回退 order_by=score 且完整翻到 is_end 无失败：
       // 保持 partial: true 不做删除对账，但不再置 cFailed 或返回 "failed" 引发补采死循环
       commentSyncIncomplete.delete(contentPk);

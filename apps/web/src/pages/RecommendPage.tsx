@@ -4,7 +4,7 @@ import { api } from "../lib/api.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { assessContentRisk } from "../lib/ai-assess.js";
 import { formatDateZh } from "../lib/format.js";
-import { isStoreFresh, recommendStore } from "../lib/store.js";
+import { getStoreGeneration, isStoreFresh, recommendStore } from "../lib/store.js";
 
 const fmtNum = (n: any) => {
   const num = Number(n) || 0;
@@ -42,8 +42,17 @@ export default function RecommendPage() {
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
 
+  useEffect(() => () => {
+    // 卸载时作废在途请求：旧回包不得再 setState 或写回共享 store
+    reqIdRef.current++;
+    for (const pk of Object.keys(similarSeqRef.current)) {
+      similarSeqRef.current[pk] += 1;
+    }
+  }, []);
+
   const fetchRecommend = async (ch = channel, newSeed = Date.now()) => {
     const myReqId = ++reqIdRef.current;
+    const gen = getStoreGeneration();
     setLoading(true);
     setError("");
     try {
@@ -51,6 +60,8 @@ export default function RecommendPage() {
         `/api/recommend?channel=${ch}&seed=${newSeed}&limit=20`
       );
       if (myReqId !== reqIdRef.current) return;
+      // 清除口令（clearAllStores）之后，旧响应不得把数据回灌进共享 store
+      if (gen !== getStoreGeneration()) return;
       setItems(res.data || []);
       setStats(res.stats || null);
       recommendStore.channel = ch;
@@ -122,6 +133,7 @@ export default function RecommendPage() {
     }
     const seq = (similarSeqRef.current[pk] || 0) + 1;
     similarSeqRef.current[pk] = seq;
+    const gen = getStoreGeneration();
     setSimilarLoadingPk(pk);
     setSimilarError(prev => {
       if (!prev[pk]) return prev;
@@ -132,6 +144,8 @@ export default function RecommendPage() {
     try {
       const res = await api<{ data: any[] }>(`/api/recommend/similar/${encodeURIComponent(pk)}`);
       if (similarSeqRef.current[pk] !== seq) return;
+      // 清除口令（clearAllStores）之后，旧响应不得回灌 similarCache
+      if (gen !== getStoreGeneration()) return;
       setSimilarMap(prev => {
         const next = { ...prev, [pk]: res.data || [] };
         recommendStore.similarCache = next;

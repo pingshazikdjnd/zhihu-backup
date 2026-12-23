@@ -309,9 +309,11 @@ function CollectionDetail({ id }: { id: string }) {
   useEffect(() => {
     let scrollTimer: ReturnType<typeof setTimeout> | null = null;
     if (!restoredScrollRef.current && cached.scrollPosition > 0 && detail) {
-      restoredScrollRef.current = true;
       scrollTimer = setTimeout(() => {
         scrollTimer = null;
+        // 标记必须放在回调内：StrictMode 首轮 cleanup 会取消这个定时器，
+        // 若在外层置 true，第二轮 setup 就再也不会恢复缓存的滚动位置。
+        restoredScrollRef.current = true;
         window.scrollTo(0, cached.scrollPosition);
       }, 0);
     }

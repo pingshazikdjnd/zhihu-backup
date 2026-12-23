@@ -393,11 +393,19 @@ function readTableEstimates(db) {
 function readR2Summary(db) {
   const rows = safeAll(db, "SELECT key, size FROM _mf_objects");
   const summary = {
-    totalCount: rows.length,
+    totalCount: 0,
     totalBytes: 0,
-    prefixes: {}
+    prefixes: {},
+    skippedPreservedCount: 0
   };
   for (const row of rows) {
+    // 与 --export-only 清单口径一致：受保护的远端运行态对象不会被导出，
+    // 预检也不得把它们计入待上传数量/容量/耗时。
+    if (isPreservedRemoteR2Key(row.key)) {
+      summary.skippedPreservedCount += 1;
+      continue;
+    }
+    summary.totalCount += 1;
     summary.totalBytes += row.size;
     const prefix = String(row.key).split("/")[0] || "(none)";
     if (!summary.prefixes[prefix]) summary.prefixes[prefix] = { count: 0, bytes: 0 };
@@ -418,7 +426,7 @@ if (opts.dryRun) {
   const totalRows = tables.reduce((a, t) => a + t.rows, 0);
   const estimatedSqlBytes = tables.reduce((a, t) => a + t.estimatedSqlBytes, 0);
   const estimatedChunks = tables.reduce((a, t) => a + t.estimatedChunks, 0);
-  const r2Summary = r2 ? readR2Summary(r2) : { totalCount: 0, totalBytes: 0, prefixes: {} };
+  const r2Summary = r2 ? readR2Summary(r2) : { totalCount: 0, totalBytes: 0, prefixes: {}, skippedPreservedCount: 0 };
 
   const pageSize = d1.pragma("page_size", { simple: true }) || 0;
   const pageCount = d1.pragma("page_count", { simple: true }) || 0;
@@ -572,6 +580,30 @@ if (opts.dryRun) {
 // ---------------------------------------------------------------------------
 // 模式二：本地打包导出
 // ---------------------------------------------------------------------------
+/**
+ * 删除本轮 --export-only 生成的 bundle 产物（清单 / 清空 SQL / 元信息 / 分片 SQL）。
+ * 导出中途失败时调用：否则下一次 --execute-remote 会把本轮不完整的 D1 分片
+ * 与上一轮的 R2 清单 / 清空 SQL 混用。
+ */
+function cleanupExportArtifacts() {
+  for (const f of [MANIFEST_PATH, WIPE_SQL_PATH, BUNDLE_META_PATH]) {
+    try {
+      fs.rmSync(f, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    if (fs.existsSync(CHUNK_DIR)) {
+      for (const f of fs.readdirSync(CHUNK_DIR)) {
+        if (f.endsWith(".sql")) fs.rmSync(path.join(CHUNK_DIR, f), { force: true });
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 if (opts.exportOnly) {
   const startedAt = Date.now();
   fs.mkdirSync(BUNDLE_DIR, { recursive: true });
@@ -583,9 +615,33 @@ if (opts.exportOnly) {
   }
   fs.rmSync(PROGRESS_PATH, { force: true });
   fs.rmSync(R2_DONE_LOG, { force: true });
+  // 上一轮的清单 / 清空 SQL / 元信息同样必须先删：导出中途失败时不得残留旧产物
+  fs.rmSync(MANIFEST_PATH, { force: true });
+  fs.rmSync(WIPE_SQL_PATH, { force: true });
+  fs.rmSync(BUNDLE_META_PATH, { force: true });
+
+  // 任意失败路径（抛错 / process.exit）都清掉本轮半截产物；整套 bundle 写完才放行
+  let exportSucceeded = false;
+  process.on("exit", () => {
+    if (!exportSucceeded) cleanupExportArtifacts();
+  });
 
   const d1 = openReadonly(d1File.file);
   const r2 = r2File ? openReadonly(r2File.file) : null;
+
+  if (!r2) {
+    // 缺本地 R2 时禁止生成空清单：后续 --execute-remote 会清空线上全部非保护对象，
+    // 却不会上传任何替代对象。
+    cleanupExportArtifacts();
+    console.error("[FATAL] 找不到本地 R2 Miniflare SQLite：不能生成空 R2 清单。");
+    console.error(`        请确认本地 R2 状态目录存在后重试：${R2_STATE_DIR}`);
+    try {
+      d1.close();
+    } catch {
+      /* ignore */
+    }
+    process.exit(1);
+  }
 
   console.log("");
   console.log("=".repeat(74));
@@ -652,8 +708,9 @@ if (opts.exportOnly) {
         const rowSql = `(${valuesSql})`;
         const singleRowBytes = Buffer.byteLength(prefix) + Buffer.byteLength(rowSql) + 1;
         if (singleRowBytes > MAX_SINGLE_STATEMENT_HARD_BYTES) {
+          // 错误信息只保留表名与字节数：把行内容写进终端/CI 日志会泄露评论与正文。
           throw new Error(
-            `表 ${table} 存在单行 INSERT 超过 D1 100 KB 上限的记录（${singleRowBytes} B > ${MAX_SINGLE_STATEMENT_HARD_BYTES} B，行预览: ${rowSql.slice(0, 120)}...）`
+            `表 ${table} 存在单行 INSERT 超过 D1 100 KB 上限的记录（${singleRowBytes} B > ${MAX_SINGLE_STATEMENT_HARD_BYTES} B）`
           );
         }
         let pendingText = stmtText + (stmtRows ? ",\n  " : "") + rowSql;
@@ -720,6 +777,8 @@ if (opts.exportOnly) {
       /* ignore */
     }
     console.error(`[FATAL] 导出 D1 失败：${err?.message || err}`);
+    // 前序 chunk 已写出：必须清掉本轮半截产物，避免与下一次 --execute-remote 混用
+    cleanupExportArtifacts();
     d1.close();
     if (r2) r2.close();
     process.exit(1);
@@ -829,6 +888,8 @@ if (opts.exportOnly) {
     note: "R2 清单不复制 blob，直接指向本地 blobs/<blob_id>；上传前请确认后台扒取已完全结束"
   };
   atomicWrite(BUNDLE_META_PATH, JSON.stringify(meta, null, 2));
+  // 整套 bundle（分片 SQL / 清空 SQL / R2 清单 / 元信息）已完整落盘，放行退出清理
+  exportSucceeded = true;
 
   d1.close();
   if (r2) r2.close();
@@ -1287,6 +1348,13 @@ if (shouldWipe) {
 
   // A2. 清空线上 R2 旧对象
   if (!opts.skipR2Wipe) {
+    // 防呆：空清单意味着清空线上全部非保护对象后不会补任何替代对象，必须中止。
+    if (manifest.length === 0 && !opts.skipR2Wipe) {
+      throw new Error(
+        "R2 清单为空：清空线上 R2 后不会上传任何替代对象。请重新执行 --export-only 生成清单，" +
+          "或显式追加 --skip-r2-wipe。"
+      );
+    }
     if (!HAS_API) {
       throw new Error(
         "清空线上 R2 需要 CF_ACCOUNT_ID + CF_API_TOKEN：wrangler 3 没有 r2 object list，无法枚举旧对象。\n" +

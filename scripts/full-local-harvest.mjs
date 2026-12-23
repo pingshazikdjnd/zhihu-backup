@@ -499,37 +499,45 @@ let activeChild = null;
 let shuttingDown = false;
 let signalShutdownPromise = null;
 
+/**
+ * 停止当前子进程并等待其退出。
+ * 返回 { exited }：只有 close 触发或进程状态已确认结束时 exited 为 true；
+ * 强杀后再次核验仍未退出时返回 false，调用方必须保留实例锁。
+ */
 function stopActiveChild(timeoutMs = 5_000, forceKillWaitMs = 2_000) {
   const childToStop = activeChild;
   if (!childToStop || childToStop.exitCode !== null || childToStop.signalCode !== null) {
-    return Promise.resolve();
+    return Promise.resolve({ exited: true });
   }
   return new Promise(resolve => {
     let done = false;
     let forceKillTimer = null;
-    const finish = () => {
+    const isExited = () => childToStop.exitCode !== null || childToStop.signalCode !== null;
+    const finish = exited => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
-      childToStop.off?.("close", finish);
-      resolve();
+      childToStop.off?.("close", onClose);
+      resolve({ exited });
     };
+    const onClose = () => finish(true);
     const timer = setTimeout(() => {
-      if (childToStop.exitCode !== null || childToStop.signalCode !== null) {
-        finish();
+      if (isExited()) {
+        finish(true);
         return;
       }
       try { childToStop.kill("SIGKILL"); } catch { /* ignore */ }
-      forceKillTimer = setTimeout(finish, forceKillWaitMs);
+      // 强杀请求可能失败或子进程仍存活：超时后再次核验，如实返回 exited:false
+      forceKillTimer = setTimeout(() => finish(isExited()), forceKillWaitMs);
       forceKillTimer.unref?.();
     }, timeoutMs);
     timer.unref?.();
-    childToStop.once?.("close", finish);
+    childToStop.once?.("close", onClose);
     try {
       childToStop.kill("SIGTERM");
     } catch {
-      finish();
+      finish(isExited());
     }
   });
 }
@@ -1498,76 +1506,121 @@ function resetProgress(progress) {
 // ---------------------------------------------------------------------------
 let lockAcquired = false;
 let instanceLockToken = null;
+// 子进程未确认退出时置 true：process.exit() 的清理钩子必须保留实例锁，
+// 否则下一次全量会与仍在跑的 crawler 重叠。
+let retainLockOnExit = false;
 
 function handleHarvestSignal(sig) {
   if (signalShutdownPromise) return signalShutdownPromise;
   shuttingDown = true;
   signalShutdownPromise = (async () => {
+    // 保守默认：只有确认子进程已退出才允许放锁
+    let stopResult = { exited: false };
     try {
-      await stopActiveChild();
-    } catch { /* ignore */ }
+      stopResult = (await stopActiveChild()) || { exited: false };
+    } catch { /* 无法确认退出：按未退出处理，保留锁 */ }
     try {
       fs.rmSync(INPUT_JSON_PATH, { force: true });
     } catch { /* ignore */ }
     try {
       stopHeartbeat();
     } catch { /* ignore */ }
-    try {
-      releaseInstanceLock();
-    } catch { /* ignore */ }
+    if (!stopResult.exited) {
+      retainLockOnExit = true;
+      console.warn(
+        `⚠️ 子进程未确认退出：保留实例锁 ${LOCK_PATH}，` +
+          `请确认其结束后手动删除该锁再重试，避免两次全量重叠。`
+      );
+    } else {
+      try {
+        releaseInstanceLock();
+      } catch { /* ignore */ }
+    }
     process.exit(sig === "SIGINT" ? 130 : 143);
   })();
   return signalShutdownPromise;
 }
 
 /**
- * logs/full-harvest.lock 单实例原子锁（wx + token）：
- * - 锁不存在 → wx 原子创建，附带 pid + token；
- * - EEXIST 且 pid 仍存活或 EPERM → 打印信息并退出非零；
- * - pid 已不存在（ESRCH）或锁文件损坏 → 清理旧锁后重试 wx 一次（若仍 EEXIST 则安全放弃）。
+ * logs/full-harvest.lock 单实例原子锁（临时文件 + linkSync 原子发布 + token）：
+ * - 锁不存在 → 先把完整 JSON 写入同目录临时文件，再 linkSync 原子发布；
+ *   并发启动者要么看到完整锁，要么看不到锁，不会读到半截内容（平台不支持硬链接时降级 wx）；
+ * - EEXIST 且锁可读、pid 仍存活或状态无法确认 → 打印信息并退出非零；
+ * - EEXIST 但锁不可读 / JSON 解析失败 / pid 无效 → 一律视为有效持有锁拒绝启动，绝不自动删锁；
+ * - 唯一允许清理的路径：pid 确认已不存在（ESRCH）→ 删除陈旧锁后重试一次（仍 EEXIST 则安全放弃）。
  */
 function acquireInstanceLock() {
   fs.mkdirSync(LOGS_DIR, { recursive: true });
-  const tryWriteWx = token => {
-    fs.writeFileSync(
-      LOCK_PATH,
-      JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token }, null, 2),
-      { encoding: "utf8", flag: "wx" }
-    );
+  const lockJson = token =>
+    JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token }, null, 2);
+  const tmpPath = path.join(
+    LOGS_DIR,
+    `full-harvest.lock.tmp-${process.pid}-${Date.now().toString(36)}`
+  );
+  const tryPublish = token => {
+    fs.writeFileSync(tmpPath, lockJson(token), { encoding: "utf8" });
+    try {
+      fs.linkSync(tmpPath, LOCK_PATH);
+      return true;
+    } catch (err) {
+      if (err?.code === "EEXIST") throw err;
+      if (
+        err?.code === "ENOSYS" ||
+        err?.code === "ENOTSUP" ||
+        err?.code === "EOPNOTSUPP" ||
+        err?.code === "EPERM"
+      ) {
+        // 平台/文件系统不支持硬链接：降级为 wx 原子创建
+        // （半截内容风险由“不可读锁一律视为持有”兜底）
+        fs.writeFileSync(LOCK_PATH, lockJson(token), { encoding: "utf8", flag: "wx" });
+        return true;
+      }
+      throw err;
+    } finally {
+      try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    }
   };
   const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   let acquired = false;
   try {
-    tryWriteWx(token);
+    tryPublish(token);
     acquired = true;
   } catch (err) {
     if (err?.code !== "EEXIST") throw err;
     let holder = null;
+    let lockReadable = true;
     try {
       holder = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
-    } catch { /* 锁内容损坏按陈旧锁处理 */ }
+    } catch {
+      lockReadable = false; // 读不到或 JSON 不完整（可能是并发写入中）
+    }
     const pid = Number(holder?.pid);
-    if (Number.isInteger(pid) && pid > 0) {
-      try {
-        process.kill(pid, 0);
+    if (!lockReadable || !Number.isInteger(pid) || pid <= 0) {
+      console.error(
+        `❌ ${LOCK_PATH} 已存在但无法确认持有者（内容不可读或不完整）：按“锁仍被持有”处理，本次拒绝启动。` +
+          `确认没有其他全量进程后请手动删除该锁再重试`
+      );
+      return false;
+    }
+    try {
+      process.kill(pid, 0);
+      console.error(
+        `❌ 已有全量采集进程在运行（pid ${pid}，启动于 ${holder?.startedAt || "未知"}）。` +
+          `确认其已退出后可删除 ${LOCK_PATH} 再重试`
+      );
+      return false;
+    } catch (killErr) {
+      if (killErr?.code !== "ESRCH") {
         console.error(
-          `❌ 已有全量采集进程在运行（pid ${pid}，启动于 ${holder?.startedAt || "未知"}）。` +
-            `确认其已退出后可删除 ${LOCK_PATH} 再重试`
+          `❌ 无法确认锁持有进程（pid ${pid}）是否已退出（${killErr?.code || killErr?.message}），为避免并发抓取本次退出`
         );
         return false;
-      } catch (killErr) {
-        if (killErr?.code !== "ESRCH") {
-          console.error(
-            `❌ 无法确认锁持有进程（pid ${pid}）是否已退出（${killErr?.code || killErr?.message}），为避免并发抓取本次退出`
-          );
-          return false;
-        }
       }
     }
-    console.warn(`⚠️ 发现陈旧锁（pid ${pid || "未知"} 已不存在），清理后尝试原子抢锁 ${LOCK_PATH}`);
+    console.warn(`⚠️ 发现陈旧锁（pid ${pid} 已不存在），清理后尝试原子抢锁 ${LOCK_PATH}`);
     try { fs.rmSync(LOCK_PATH, { force: true }); } catch { /* ignore */ }
     try {
-      tryWriteWx(token);
+      tryPublish(token);
       acquired = true;
     } catch (retryErr) {
       if (retryErr?.code === "EEXIST") {
@@ -1581,7 +1634,9 @@ function acquireInstanceLock() {
   instanceLockToken = token;
   lockAcquired = true;
 
-  const cleanup = () => releaseInstanceLock();
+  const cleanup = () => {
+    if (!retainLockOnExit) releaseInstanceLock();
+  };
   process.once("exit", cleanup);
   for (const sig of ["SIGINT", "SIGTERM"]) {
     process.once(sig, () => {

@@ -286,6 +286,9 @@ export default function AuthPage() {
     safeRemoveStorage("cookie_write_token");
     safeRemoveStorage("zhihu_write_token");
     clearAllStores();
+    // 作废本页在途的状态/目标请求：清除口令后旧响应不得再回写
+    statusReqSeqRef.current++;
+    targetsReqSeqRef.current++;
     setToken("");
     setTokenMsg({ type: "ok", text: "已清除本浏览器保存的操作密码。" });
   };

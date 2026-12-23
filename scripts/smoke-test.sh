@@ -17,11 +17,18 @@ API_SECRET="${API_SECRET:-test-secret}"
 STAMP="$(date +%s)"
 PK="answer:smoke-$STAMP"
 COLL_ID="smoke-$STAMP"
+# 每轮唯一哨兵值：清理只按精确值匹配，绝不误删真实知乎 cookie 或他人持有的同步锁
+SMOKE_COOKIE="z_c0=smoke-token-${STAMP}-$$; _xsrf=smoke"
+SMOKE_OWNER_1="smoke-owner-${STAMP}-$$-1"
+SMOKE_OWNER_2="smoke-owner-${STAMP}-$$-2"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 PASS=0
 FAIL=0
 COOKIE_BACKED_UP=0
+BACKUP_STARTED=0
+COOKIE_WRITTEN=0
+LOCK_OWNED=0
 CLEANED_UP=0
 
 # 本地 D1 操作统一走 wrangler：清理测试数据、备份/恢复真实 cookie 都依赖它
@@ -51,26 +58,48 @@ cleanup() {
          DELETE FROM collection_items WHERE collection_id='$COLL_ID';
          DELETE FROM collections WHERE id='$COLL_ID';
          DELETE FROM change_events WHERE content_pk='$PK' OR entity_pk='$COLL_ID';
-         -- 只删本次冒烟写入的假值：绝不误删真实知乎 cookie 或他人持有的同步锁
-         DELETE FROM app_settings WHERE key = 'zhihu_cookie' AND value LIKE '%smoke-token%';
-         DELETE FROM app_settings WHERE key = 'sync_lock' AND value LIKE '%smoke-owner-%';
+         -- 只删本次冒烟写入的精确哨兵值：绝不误删真实知乎 cookie 或他人持有的同步锁
+         DELETE FROM app_settings WHERE key = 'zhihu_cookie' AND value = '$SMOKE_COOKIE';
     "; then
       echo "（测试数据已清理）"
     else
       echo "（清理失败：如果这是你的本地开发库，请手动删除 $PK 相关数据）"
     fi
+  fi
 
-    # 第 9 节若覆盖过真实 cookie，用测试前备份恢复原行并删掉临时表
-    if [ "$COOKIE_BACKED_UP" = "1" ]; then
+  # 本次成功 acquire 过同步锁才释放：优先走带 owner 校验的释放接口，
+  # SQL 兜底也只精确匹配本轮唯一 owner，绝不按子串删掉他人的租约。
+  if [ "$LOCK_OWNED" = "1" ]; then
+    LOCK_RELEASE_RES=$(curl -s -X POST "$BASE_URL/ingest/sync-lock/release" "${json[@]}" "${auth[@]}" \
+      -d "{\"ownerId\":\"$SMOKE_OWNER_1\"}")
+    case "$LOCK_RELEASE_RES" in
+      *'"released":true'*)
+        LOCK_OWNED=0
+        ;;
+      *)
+        echo "（释放测试同步锁接口未成功，尝试 SQL 精确兜底）"
+        if has_wrangler; then
+          d1_exec "DELETE FROM app_settings WHERE key = 'sync_lock' AND value = '$SMOKE_OWNER_1';" || true
+        fi
+        ;;
+    esac
+  fi
+
+  # 第 9 节若覆盖过真实 cookie，用测试前备份恢复原行；
+  # 只要开始过备份，退出时必须删除临时表（它可能含真实 cookie）。
+  if [ "$BACKUP_STARTED" = "1" ]; then
+    if [ "$COOKIE_BACKED_UP" = "1" ] && [ "$COOKIE_WRITTEN" = "1" ]; then
       if d1_exec "
            INSERT OR REPLACE INTO app_settings (key, value, updated_at)
              SELECT key, value, updated_at FROM _smoke_app_settings_backup WHERE key = 'zhihu_cookie';
-           DROP TABLE IF EXISTS _smoke_app_settings_backup;
       "; then
         echo "（已恢复测试前的真实知乎 cookie 备份）"
       else
         echo "（恢复真实知乎 cookie 备份失败：请手动检查 app_settings 的 zhihu_cookie）"
       fi
+    fi
+    if has_wrangler; then
+      d1_exec "DROP TABLE IF EXISTS _smoke_app_settings_backup;" || true
     fi
   fi
 }
@@ -234,12 +263,15 @@ case "$STATUS_BEFORE" in
   *'"source":"db"'*) HAS_DB_COOKIE=1 ;;
 esac
 if has_wrangler; then
+  # 先标记“备份已开始”：即使 d1_exec 中途被打断，退出时也必须 DROP 临时备份表
+  BACKUP_STARTED=1
   if d1_exec "
     CREATE TABLE IF NOT EXISTS _smoke_app_settings_backup (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
     DELETE FROM _smoke_app_settings_backup;
+    -- 无条件备份已有的 zhihu_cookie 行（不再用子串排除），避免真实登录态被误删
     INSERT INTO _smoke_app_settings_backup (key, value, updated_at)
       SELECT key, value, updated_at FROM app_settings
-      WHERE key = 'zhihu_cookie' AND value NOT LIKE '%smoke-token%';
+      WHERE key = 'zhihu_cookie';
   "; then
     COOKIE_BACKED_UP=1
   fi
@@ -254,12 +286,14 @@ fi
 
 # 写接口严格 fail-closed：无 Bearer 时哪怕带合法 Origin 也必须被拒绝（Origin-only 绕过已封堵）
 C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/auth/zhihu-cookie" "${json[@]}" \
-  -H "origin: http://127.0.0.1:5173" -d '{"cookieString":"z_c0=smoke-token; _xsrf=smoke"}')
+  -H "origin: http://127.0.0.1:5173" -d "{\"cookieString\":\"$SMOKE_COOKIE\"}")
 expect_eq "无 Bearer 仅 Origin 被拒 401" "$C" "401"
 if [ "$ALLOW_COOKIE_WRITE" = "1" ]; then
   R=$(curl -s -X POST "$BASE_URL/api/auth/zhihu-cookie" "${json[@]}" "${auth[@]}" \
-    -d '{"cookieString":"z_c0=smoke-token; _xsrf=smoke"}')
+    -d "{\"cookieString\":\"$SMOKE_COOKIE\"}")
   expect_contains "带 Bearer 保存 cookie 成功" "$R" '"ok":true'
+  # 只有确实覆盖写入成功才需要恢复原 cookie
+  case "$R" in *'"ok":true'*) COOKIE_WRITTEN=1 ;; esac
   R=$(curl -s "$BASE_URL/api/auth/zhihu-status")
   expect_contains "状态 hasCookie:true" "$R" '"hasCookie":true'
   expect_contains "来源为 db" "$R" '"source":"db"'
@@ -305,24 +339,29 @@ expect_eq "sync-live 已移除 → 404" "$C" "404"
 
 echo "== 12. 分布式同步锁 =="
 # 与云端 cron / 本地脚本共用同一把租约锁：只有相同 ownerId 才能续租与释放
+# owner 每轮唯一，且只有本轮成功 acquire 过才在退出时释放（LOCK_OWNED 追踪）
 R=$(curl -s -X POST "$BASE_URL/ingest/sync-lock/acquire" "${json[@]}" "${auth[@]}" \
-  -d '{"ownerId":"smoke-owner-1","source":"smoke-test"}')
+  -d "{\"ownerId\":\"$SMOKE_OWNER_1\",\"source\":\"smoke-test\"}")
 expect_contains "owner-1 首次 acquire 成功" "$R" '"ok":true'
+case "$R" in *'"ok":true'*) LOCK_OWNED=1 ;; esac
 C=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/ingest/sync-lock/acquire" "${json[@]}" "${auth[@]}" \
-  -d '{"ownerId":"smoke-owner-2","source":"smoke-test"}')
+  -d "{\"ownerId\":\"$SMOKE_OWNER_2\",\"source\":\"smoke-test\"}")
 expect_eq "owner-2 抢锁被互斥 409" "$C" "409"
 R=$(curl -s -X POST "$BASE_URL/ingest/sync-lock/release" "${json[@]}" "${auth[@]}" \
-  -d '{"ownerId":"smoke-owner-2"}')
+  -d "{\"ownerId\":\"$SMOKE_OWNER_2\"}")
 expect_contains "错误 ownerId 不释放" "$R" '"released":false'
 R=$(curl -s -X POST "$BASE_URL/ingest/sync-lock/release" "${json[@]}" "${auth[@]}" \
-  -d '{"ownerId":"smoke-owner-1"}')
+  -d "{\"ownerId\":\"$SMOKE_OWNER_1\"}")
 expect_contains "正确 ownerId 释放成功" "$R" '"released":true'
+case "$R" in *'"released":true'*) LOCK_OWNED=0 ;; esac
 R=$(curl -s -X POST "$BASE_URL/ingest/sync-lock/acquire" "${json[@]}" "${auth[@]}" \
-  -d '{"ownerId":"smoke-owner-1","source":"smoke-test"}')
+  -d "{\"ownerId\":\"$SMOKE_OWNER_1\",\"source\":\"smoke-test\"}")
 expect_contains "释放后可再次 acquire" "$R" '"ok":true'
+case "$R" in *'"ok":true'*) LOCK_OWNED=1 ;; esac
 R=$(curl -s -X POST "$BASE_URL/ingest/sync-lock/release" "${json[@]}" "${auth[@]}" \
-  -d '{"ownerId":"smoke-owner-1"}')
+  -d "{\"ownerId\":\"$SMOKE_OWNER_1\"}")
 expect_contains "清理测试锁" "$R" '"released":true'
+case "$R" in *'"released":true'*) LOCK_OWNED=0 ;; esac
 
 echo ""
 echo "==== PASS=$PASS  FAIL=$FAIL ===="

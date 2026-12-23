@@ -1,6 +1,14 @@
 export const STORE_TTL_MS = 3 * 60 * 1000;
 export const MAX_STORE_CACHE_ENTRIES = 50;
 
+// 每次 clearAllStores() 自增：在途页面请求写回共享 store 前必须核对代次，
+// 否则用户清除口令后，旧响应会立刻把数据重新灌回 store。
+let storeGeneration = 0;
+
+export function getStoreGeneration(): number {
+  return storeGeneration;
+}
+
 export function isStoreFresh(fetchedAt: number): boolean {
   return fetchedAt > 0 && Date.now() - fetchedAt < STORE_TTL_MS;
 }
@@ -30,9 +38,17 @@ export function trimRecordFifo<T>(
   record: Record<string, T>,
   maxEntries = MAX_STORE_CACHE_ENTRIES
 ): Record<string, T> {
+  const limit = Number.isFinite(maxEntries) ? Math.floor(maxEntries) : MAX_STORE_CACHE_ENTRIES;
   const keys = Object.keys(record);
-  if (keys.length <= maxEntries) return record;
-  const excess = keys.length - maxEntries;
+  if (limit <= 0) {
+    // 容量非正：一律清空，绝不进入「删到 <= limit」的循环
+    for (const k of keys) {
+      delete record[k];
+    }
+    return record;
+  }
+  if (keys.length <= limit) return record;
+  const excess = keys.length - limit;
   for (let i = 0; i < excess; i++) {
     delete record[keys[i]];
   }
@@ -40,16 +56,37 @@ export function trimRecordFifo<T>(
 }
 
 export function createBoundedCache<T>(maxEntries = MAX_STORE_CACHE_ENTRIES): Record<string, T> {
-  return new Proxy({} as Record<string, T>, {
-    set(target, prop, value) {
-      if (typeof prop === "string" && !Object.prototype.hasOwnProperty.call(target, prop)) {
-        const keys = Object.keys(target);
-        while (keys.length >= maxEntries) {
-          const oldest = keys.shift()!;
-          delete target[oldest];
-        }
+  const limit = Number.isFinite(maxEntries) ? Math.floor(maxEntries) : MAX_STORE_CACHE_ENTRIES;
+  const target = {} as Record<string, T>;
+  // Object.keys 对纯数字键（知乎 question/collection ID）按数值序排列，不是插入序：
+  // 必须用 Set 单独维护真实插入顺序，FIFO 淘汰才不会误删最近的滚动/详情缓存。
+  const order = new Set<string>();
+  return new Proxy(target, {
+    set(t, prop, value) {
+      if (typeof prop !== "string") {
+        (t as any)[prop] = value;
+        return true;
       }
-      (target as any)[prop] = value;
+      if (limit <= 0) {
+        // 容量非正：直接返回不写入（进入淘汰循环会死循环）
+        return true;
+      }
+      if (!Object.prototype.hasOwnProperty.call(t, prop)) {
+        while (order.size >= limit) {
+          const oldest = order.values().next().value as string;
+          order.delete(oldest);
+          delete t[oldest];
+        }
+        order.add(prop);
+      }
+      (t as any)[prop] = value;
+      return true;
+    },
+    deleteProperty(t, prop) {
+      if (typeof prop === "string") {
+        order.delete(prop);
+      }
+      delete (t as any)[prop];
       return true;
     }
   });
@@ -155,6 +192,9 @@ export const recommendStore = {
 };
 
 export function clearAllStores(): void {
+  // 代次自增：让所有在途请求的写回失效
+  storeGeneration += 1;
+
   contentsStore.answersData = [];
   contentsStore.upvotesData = [];
   contentsStore.answersPage = 1;

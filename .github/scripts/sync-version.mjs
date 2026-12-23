@@ -31,16 +31,20 @@ writeJsonPreservingEol("package.json", (pkg) => {
 });
 
 const apifyLockPath = "apps/apify-crawler/package-lock.json";
-if (existsSync(apifyLockPath)) {
-  writeJsonPreservingEol(apifyLockPath, (lock) => {
-    lock.version = version;
-    if (lock.packages && lock.packages[""]) {
-      lock.packages[""].version = version;
-    }
-  });
-} else {
-  console.warn(`Warning: ${apifyLockPath} not found, skipping lockfile version sync.`);
+if (!existsSync(apifyLockPath)) {
+  // 该锁文件受 Git 管控且 apps/apify-crawler/Dockerfile 构建强依赖：
+  // 静默跳过会产出版本 PR/tag 成功但 Actor 部署失败的组合，必须 fail-fast。
+  throw new Error(
+    `${apifyLockPath} 不存在：apps/apify-crawler/Dockerfile 构建强依赖该锁文件。` +
+      `请先运行 npm --prefix apps/apify-crawler install --package-lock-only 生成后重试。`,
+  );
 }
+writeJsonPreservingEol(apifyLockPath, (lock) => {
+  lock.version = version;
+  if (lock.packages && lock.packages[""]) {
+    lock.packages[""].version = version;
+  }
+});
 
 writeJsonPreservingEol("apps/apify-crawler/.actor/actor.json", (actor) => {
   const curMatch = String(actor.version ?? "").match(/^(\d+)\.(\d+)$/);

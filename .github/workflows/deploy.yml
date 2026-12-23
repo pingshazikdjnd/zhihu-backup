@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   deploy:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     name: Deploy to Production
     runs-on: ubuntu-latest
     outputs:
@@ -34,6 +34,7 @@ jobs:
     steps:
       - name: Resolve target release tag
         id: target
+        shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
@@ -47,13 +48,17 @@ jobs:
             echo "::error::手动触发 Deploy 请在分支/Tag 选择框切换至 v* tag，或填写 tag 参数（例如 v0.1.2）。"
             exit 1
           fi
-          case "$TAG" in
-            v*) ;;
-            *)
-              echo "::error::发布 tag 必须以 v 开头（当前: $TAG）。"
-              exit 1
-              ;;
-          esac
+          # 换行可向 $GITHUB_OUTPUT 注入额外记录，必须在任何写输出之前拒绝。
+          if [[ "$TAG" == *$'\n'* || "$TAG" == *$'\r'* ]]; then
+            echo "::error::发布 tag 含有换行字符，已拒绝。"
+            exit 1
+          fi
+          # 严格单行语义化版本校验；错误信息不回显原始输入，避免回显注入内容。
+          TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'
+          if [[ ! "$TAG" =~ $TAG_RE ]]; then
+            echo "::error::发布 tag 必须是以 v 开头的语义化版本（例如 v0.1.2），已拒绝。"
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
 
@@ -118,7 +123,7 @@ jobs:
           npx --yes apify-cli@1.14.0 push
 
   github-release:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     name: Publish GitHub Release
     needs: deploy
     runs-on: ubuntu-latest
