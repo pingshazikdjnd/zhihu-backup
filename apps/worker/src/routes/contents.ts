@@ -5,6 +5,7 @@ import {
   probeIncompleteLiveRoot,
   listComments,
   listRootCommentsPage,
+  MAX_LIST_COMMENTS_LIMIT,
   MAX_ROOT_COMMENT_OFFSET
 } from "../services/comments.js";
 import {
@@ -124,7 +125,9 @@ contentRoutes.get("/:pk", async c => {
 
 contentRoutes.get("/:pk/comments", async c => {
   const pk = c.req.param("pk");
-  return c.json({ data: await listComments(pk) });
+  const limit = parseInt(c.req.query("limit") || String(MAX_LIST_COMMENTS_LIMIT), 10);
+  const offset = parseInt(c.req.query("offset") || "0", 10);
+  return c.json({ data: await listComments(pk, { limit, offset }) });
 });
 
 // 根评论分页（热度序）。子评论按需从 R2 读取，不再随根列表一次性返回。
@@ -136,13 +139,23 @@ contentRoutes.get("/:pk/root-comments", async c => {
     const offset = parseInt(c.req.query("offset") || "0", 10);
     const liveOnlyParam = (c.req.query("live_only") || "").trim().toLowerCase();
     const liveOnly = liveOnlyParam === "1" || liveOnlyParam === "true";
-    const { data, hasMore } = await listRootCommentsPage(c.env.DB, pk, { limit, offset, liveOnly }, c.env.BUCKET);
+    // 续扫游标（可选）：扫描护栏中途截断时，调用方带上它才能真正推进到深页。
+    const cursor = (c.req.query("cursor") || "").trim() || undefined;
+    const { data, hasMore, degraded, nextCursor } = await listRootCommentsPage(
+      c.env.DB,
+      pk,
+      { limit, offset, liveOnly, cursor },
+      c.env.BUCKET
+    );
     const body: Record<string, unknown> = {
       data,
       hasMore,
       limit: Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 100) : 20,
       offset: Number.isFinite(offset) ? Math.min(Math.max(Math.trunc(offset), 0), MAX_ROOT_COMMENT_OFFSET) : 0
     };
+    // 正常未降级、无续扫需求时不污染旧字段
+    if (degraded) body.degraded = true;
+    if (nextCursor) body.nextCursor = nextCursor;
     // 爬虫只在 live_only 探测时需要知道「第 50 根之后是否还有待重试线程」。
     // 仅当未启用外部可读评论库时允许当前页已命中短路；存在外部分流库时必须直接走 probeIncompleteLiveRoot，
     // 避免主库残留的旧未完成分页行遮蔽外部实际写入库的已收敛状态。

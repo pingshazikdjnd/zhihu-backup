@@ -38,11 +38,18 @@ type AiBudgetState = {
   budget: number;
   used: number;
   pendingCalls: number;
+  pendingNeurons: number;
+  /** 已认领、正在落盘 CAS 中的增量：既不再算 pending（避免被重复写入），也还没落盘（不能丢） */
+  inFlightCalls: number;
+  inFlightNeurons: number;
+  /** 同 isolate 单飞标志：true = 已有 flush 在途，本次调用直接返回 */
+  flushing: boolean;
+  /** 在途 flush 期间收到的强制落盘请求：落盘成功后必须补刷一次 */
+  forceFlushPending: boolean;
   lastFlushAt: number;
 };
 
 let aiBudgetState: AiBudgetState | null = null;
-let aiBudgetLoading: Promise<AiBudgetState> | null = null;
 let aiBudgetSettingCache: { value: number; at: number } | null = null;
 
 function utcDayKey(now = Date.now()): string {
@@ -65,87 +72,229 @@ async function getDailyNeuronBudget(): Promise<number> {
   return budget;
 }
 
-// 每个 isolate 每天只从 R2 读一次已用量，之后纯内存累加
+// 每个 isolate 每天只从 R2 读一次已用量，之后纯内存累加。
+// 必须等 BUCKET.get 完成后再发布 aiBudgetState，也不跨请求共享 I/O Promise，
+// 防止并发请求读到 used=0 半成品或触发 Cloudflare 跨请求 I/O 取消。
 async function ensureAiBudgetState(env: Bindings): Promise<AiBudgetState> {
   const day = utcDayKey();
   if (aiBudgetState && aiBudgetState.day === day) return aiBudgetState;
-  // 同一 isolate 内并发首次调用共享同一次 R2 读取，避免各自建状态导致计数丢失
-  if (aiBudgetLoading) return aiBudgetLoading;
-  aiBudgetLoading = (async () => {
-    const state: AiBudgetState = {
-      day,
-      budget: await getDailyNeuronBudget(),
-      used: 0,
-      pendingCalls: 0,
-      lastFlushAt: Date.now()
-    };
-    aiBudgetState = state;
-    if (env.BUCKET) {
-      try {
-        const obj = await env.BUCKET.get(`${AI_BUDGET_OBJECT_PREFIX}${day}.json`);
-        if (obj) {
-          const parsed = JSON.parse(await obj.text());
-          const used = Number(parsed?.used);
-          if (Number.isFinite(used) && used > 0) state.used = used;
-        }
-      } catch { /* 读失败则从 0 起算 */ }
-    }
-    return state;
-  })();
-  try {
-    return await aiBudgetLoading;
-  } finally {
-    aiBudgetLoading = null;
+  const budget = await getDailyNeuronBudget();
+  let diskUsed = 0;
+  if (env.BUCKET) {
+    try {
+      const obj = await env.BUCKET.get(`${AI_BUDGET_OBJECT_PREFIX}${day}.json`);
+      if (obj) {
+        const parsed = JSON.parse(await obj.text());
+        const used = Number(parsed?.used);
+        if (Number.isFinite(used) && used > 0) diskUsed = used;
+      }
+    } catch { /* 读失败则从 0 起算 */ }
   }
+  if (aiBudgetState && aiBudgetState.day === day) {
+    if (diskUsed > aiBudgetState.used) {
+      aiBudgetState.used = diskUsed + aiBudgetState.pendingNeurons + aiBudgetState.inFlightNeurons;
+    }
+    return aiBudgetState;
+  }
+  const state: AiBudgetState = {
+    day,
+    budget,
+    used: diskUsed,
+    pendingCalls: 0,
+    pendingNeurons: 0,
+    inFlightCalls: 0,
+    inFlightNeurons: 0,
+    flushing: false,
+    forceFlushPending: false,
+    lastFlushAt: Date.now()
+  };
+  aiBudgetState = state;
+  return state;
 }
 
 async function flushAiBudget(env: Bindings, state: AiBudgetState, force = false): Promise<void> {
-  if (!env.BUCKET || state.pendingCalls === 0) return;
+  if (!env.BUCKET) return;
+
+  // 同 isolate 单飞：已有 flush 在途时直接返回，绝不 await 别的请求的 Promise
+  // （Cloudflare Workers 不允许跨请求共享 I/O Promise）。
+  // 这一段必须排在 pendingCalls === 0 之前：在途 flush 可能已经把 pending 全部认领走
+  // （pendingCalls 暂时为 0），此时到来的 force 请求若先被 pendingCalls 判断挡掉就彻底丢了——
+  // 在途 CAS 全部失败退回 pending 后，其他 isolate 会一直读到过期的 R2 用量。
+  if (state.flushing) {
+    if (force && (state.pendingCalls > 0 || state.inFlightCalls > 0)) {
+      state.forceFlushPending = true;
+    }
+    return;
+  }
+  if (state.pendingCalls === 0) {
+    state.forceFlushPending = false;
+    return;
+  }
+  const effectiveForce = force || state.forceFlushPending;
   const now = Date.now();
   if (
-    !force &&
+    !effectiveForce &&
     state.pendingCalls < AI_BUDGET_FLUSH_EVERY_CALLS &&
     now - state.lastFlushAt < AI_BUDGET_FLUSH_INTERVAL_MS
   ) {
     return;
   }
+
+  state.flushing = true;
   const objectKey = `${AI_BUDGET_OBJECT_PREFIX}${state.day}.json`;
-  // 多 isolate 并发时先读一次盘中值并取较大者，避免后写的 isolate 把总量覆盖变小
+  let committedAny = false;
+
   try {
-    const existing = await env.BUCKET.get(objectKey);
-    if (existing) {
-      const parsed = JSON.parse(await existing.text());
-      const diskUsed = Number(parsed?.used);
-      if (Number.isFinite(diskUsed) && diskUsed > state.used) state.used = diskUsed;
+    // 单次进入最多 6 个 attempt（每批 CAS 冲突最多重试 3 次）。
+    // 每一轮都重新读 R2（不跨请求共享 I/O Promise），
+    // 并在 await 之前同步原子认领当前未落盘增量：pending → inFlight。
+    // 旧实现把 pending 快照取在循环外，CAS 冲突重试时会复用同一批增量，
+    // 并发预留会被写两次，日用量被双倍扣减、额度提前耗尽。
+    const MAX_TOTAL_ATTEMPTS = 6;
+    const MAX_CAS_ATTEMPTS = 3;
+    let casAttempts = 0;
+    for (let attempt = 0; attempt < MAX_TOTAL_ATTEMPTS; attempt++) {
+      let diskUsed = 0;
+      let existing: R2ObjectBody | null = null;
+      let readOk = false;
+      try {
+        existing = await env.BUCKET.get(objectKey);
+        if (existing) {
+          const parsed = JSON.parse(await existing.text());
+          const raw = Number(parsed?.used);
+          if (Number.isFinite(raw) && raw > 0) diskUsed = raw;
+        }
+        readOk = true;
+      } catch {
+        // 读取失败（get / text() / JSON.parse 任一环节）：此时 existing 可能带着有效 ETag，
+        // 但 diskUsed 仍是 0。若继续写就会用零基数覆写历史用量（3000 会被写成 180）。
+        // 只有确认为「对象不存在」才允许零基数写入，读失败一律重试。
+        readOk = false;
+      }
+      if (!readOk) {
+        if (casAttempts >= MAX_CAS_ATTEMPTS) break;
+        casAttempts++;
+        continue;
+      }
+
+      // 同步原子认领：认领期间新增的预留进入新的 pending，不会被本轮重复写入
+      const claimedCalls = state.pendingCalls;
+      const claimedNeurons = state.pendingNeurons;
+      if (claimedCalls <= 0 && claimedNeurons <= 0) return;
+      state.pendingCalls = 0;
+      state.pendingNeurons = 0;
+      state.inFlightCalls += claimedCalls;
+      state.inFlightNeurons += claimedNeurons;
+
+      const nextTotal = diskUsed + claimedNeurons;
+      const payload = JSON.stringify({
+        day: state.day,
+        used: nextTotal,
+        budget: state.budget,
+        updated_at: new Date().toISOString()
+      });
+      const etag = existing ? ((existing as any).etag ?? (existing as any).httpEtag) : undefined;
+      const onlyIf: R2Conditional | undefined = existing
+        ? (typeof etag === "string" && etag ? { etagMatches: etag } : undefined)
+        : { etagDoesNotMatch: "*" };
+
+      let committed = false;
+      try {
+        const putRes = await env.BUCKET.put(objectKey, payload, {
+          httpMetadata: { contentType: "application/json; charset=utf-8" },
+          ...(onlyIf ? { onlyIf } : {})
+        });
+        // null = ETag 前置条件不成立（别的 isolate 抢先写了），本轮增量未落盘
+        if (!(putRes === null && onlyIf)) committed = true;
+      } catch {
+        // Precondition failed or R2 transient failure -> retry CAS up to 3 attempts
+      } finally {
+        // 无论成败都要把认领的增量从 inFlight 里摘掉，绝不能泄漏
+        state.inFlightCalls = Math.max(0, state.inFlightCalls - claimedCalls);
+        state.inFlightNeurons = Math.max(0, state.inFlightNeurons - claimedNeurons);
+        if (!committed) {
+          // 未落盘：退回 pending 交给下一轮重新认领，既不能丢也不能重复计入
+          state.pendingCalls += claimedCalls;
+          state.pendingNeurons += claimedNeurons;
+        }
+      }
+
+      if (!committed) {
+        if (casAttempts >= MAX_CAS_ATTEMPTS) break;
+        casAttempts++;
+        continue;
+      }
+
+      // 单飞保证同 isolate 最多 1 个 flush 在途，且本次 inFlightNeurons 已在 finally 清零，
+      // 所以这里不需要再加 inFlightNeurons（否则已落盘的在途增量会被重复计入 used）。
+      state.used = Math.max(state.used, nextTotal + state.pendingNeurons);
+      state.lastFlushAt = Date.now();
+      committedAny = true;
+
+      // 落盘期间新积累的 pending 顺手再刷一次：force 被跳过时必须补，
+      // 否则「预算耗尽强制落盘」会被同 isolate 的在途 flush 吞掉。
+      if (state.pendingCalls > 0 && (state.forceFlushPending || state.pendingCalls >= AI_BUDGET_FLUSH_EVERY_CALLS)) {
+        state.forceFlushPending = false;
+        casAttempts = 0;
+        continue;
+      }
+      return;
     }
-  } catch { /* 读失败按本地值写 */ }
-  const payload = JSON.stringify({
-    day: state.day,
-    used: state.used,
-    budget: state.budget,
-    updated_at: new Date(now).toISOString()
-  });
-  state.pendingCalls = 0;
-  state.lastFlushAt = now;
-  try {
-    await env.BUCKET.put(objectKey, payload, {
-      httpMetadata: { contentType: "application/json; charset=utf-8" }
-    });
-  } catch { /* 落盘失败只影响本 isolate 重启后的累计精度 */ }
+    // 所有 attempt 都失败：保留 state.pendingCalls / state.pendingNeurons，绝不零基数覆写。
+    // 若本轮是被 force（或此前在途期间攒下的 force）驱动的，退回的 pending 必须立刻补刷，
+    // 因此在 finally 里保留 forceFlushPending = true，让下一次进入立即执行。
+  } finally {
+    state.flushing = false;
+    if (committedAny && state.pendingCalls === 0) {
+      state.forceFlushPending = false;
+    } else if (state.pendingCalls > 0 && (effectiveForce || state.forceFlushPending)) {
+      // 仍有待刷的强推（含 CAS 全部失败退回的 pending）：保留 force，
+      // 让下一次进入 flushAiBudget 立即补刷，而不是等下一次普通调用凑够阈值。
+      state.forceFlushPending = true;
+    } else {
+      state.forceFlushPending = false;
+    }
+  }
 }
 
-// 预留预算：超额返回 false，调用方直接规则兜底、不调 AI
-async function reserveAiBudget(env: Bindings, estimatedNeurons: number): Promise<boolean> {
+export type AiBudgetReserveResult = "reserved" | "budget-exhausted" | "rate-limited";
+
+/**
+ * 预算预留 + 限流门禁的同步原子版本。
+ *
+ * 等待 ensureAiBudgetState 之后的所有判定与提交都在同一个无 await 的同步临界区内完成：
+ * 「预算够不够」「限流通不通」「提交预留」三步之间不再有让出点。
+ * 否则只剩最后 1 次额度时两个并发请求都能通过只读预算检查、各扣一次限流，
+ * 随后只有一个 reserve 成功——另一个白烧了一次速率额度。
+ *
+ * gate 失败时绝不改 state.used / pending*（保持「限流拒绝不预留预算」的既有行为）。
+ */
+async function reserveAiBudgetWithGate(
+  env: Bindings,
+  estimatedNeurons: number,
+  gate?: () => boolean
+): Promise<AiBudgetReserveResult> {
   const state = await ensureAiBudgetState(env);
+  // —— 以下为同步临界区，中间不得插入任何 await ——
   if (state.used + estimatedNeurons > state.budget) {
     // 只在确有未落盘调用时写一次，避免预算耗尽后每次请求都写 R2
     await flushAiBudget(env, state, true);
-    return false;
+    return "budget-exhausted";
+  }
+  if (gate && !gate()) {
+    return "rate-limited";
   }
   state.used += estimatedNeurons;
   state.pendingCalls++;
+  state.pendingNeurons += estimatedNeurons;
+  // —— 临界区结束 ——
   await flushAiBudget(env, state);
-  return true;
+  return "reserved";
+}
+
+// 预留预算：超额返回 false，调用方直接规则兜底、不调 AI
+export async function reserveAiBudget(env: Bindings, estimatedNeurons: number): Promise<boolean> {
+  return (await reserveAiBudgetWithGate(env, estimatedNeurons)) === "reserved";
 }
 
 async function isAiFailureFresh(env: Bindings, key: string): Promise<boolean> {
@@ -255,76 +404,157 @@ export type FallbackChatResult = {
   error?: string;
 };
 
+export type PreparedFallbackChat = { endpoint: string; model?: string; apiKey?: string };
+
 /**
- * OpenAI 兼容的替补引擎调用器：POST {baseUrl}/chat/completions。
- * 任何失败都返回 { ok:false } 而不是抛错——调用方最终一定会退回本地规则，绝不中断抓取。
+ * 反代调用前置校验：冷却期 / 配置读取 / SSRF 地址校验全部通过才返回 endpoint。
+ * 调用方据此判断「确实会发起一次远端调用」——只有这样才允许消耗限流配额并读取正文，
+ * 避免配置缺失或冷却期也白扣 AI 调用额度、白读一次 R2/外库。
+ *
+ * 返回值同时带上 model / apiKey：调用方把它透传给 runFallbackOpenAiChat 的 prepared，
+ * 避免在「扣限流」与「发起 fetch」之间再 await 一次配置读取（两次读取之间配置可能失效）。
  */
-export async function runFallbackOpenAiChat(
+export async function prepareFallbackOpenAiChat(
   env: Bindings,
-  messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
-  maxTokens: number,
   opts?: { allowLocalLoopback?: boolean }
-): Promise<FallbackChatResult> {
+): Promise<{ endpoint: string; model?: string; apiKey?: string; error?: string }> {
   if (Date.now() < fallbackAiCoolDownUntil) {
-    return { ok: false, text: "", model: "", error: "fallback-cooldown" };
+    return { endpoint: "", error: "fallback-cooldown" };
   }
   let cfg: Awaited<ReturnType<typeof getFallbackAiConfig>>;
   try {
     cfg = await getFallbackAiConfig(env);
   } catch {
-    return { ok: false, text: "", model: "", error: "fallback-config-error" };
+    return { endpoint: "", error: "fallback-config-error" };
   }
   const endpoint = resolveFallbackEndpoint(cfg.baseUrl, Boolean(opts?.allowLocalLoopback));
-  const model = cfg.model || "deepseek-v4.1-flash";
   if (!endpoint) {
-    return { ok: false, text: "", model: "", error: "fallback-not-configured" };
+    return { endpoint: "", error: "fallback-not-configured" };
+  }
+  return { endpoint, model: cfg.model || "deepseek-v4.1-flash", apiKey: cfg.apiKey };
+}
+
+/**
+ * OpenAI 兼容的替补引擎调用器：POST {baseUrl}/chat/completions。
+ * 任何失败都返回 { ok:false } 而不是抛错——调用方最终一定会退回本地规则，绝不中断抓取。
+ *
+ * 传入 opts.prepared 时直接复用预检结果，不再第二次 await getFallbackAiConfig：
+ * 冷却检查（同步）与 fetch 之间不再有让出点，调用方可以放心在紧邻的同步段里扣限流。
+ */
+export async function runFallbackOpenAiChat(
+  env: Bindings,
+  messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
+  maxTokens: number,
+  opts?: { allowLocalLoopback?: boolean; timeoutMs?: number; prepared?: PreparedFallbackChat }
+): Promise<FallbackChatResult> {
+  if (Date.now() < fallbackAiCoolDownUntil) {
+    return { ok: false, text: "", model: "", error: "fallback-cooldown" };
+  }
+  let endpoint: string;
+  let model: string;
+  let apiKey: string;
+  if (opts?.prepared) {
+    endpoint = opts.prepared.endpoint;
+    model = opts.prepared.model || "deepseek-v4.1-flash";
+    apiKey = opts.prepared.apiKey || "";
+    if (!endpoint) {
+      return { ok: false, text: "", model: "", error: "fallback-not-configured" };
+    }
+  } else {
+    let cfg: Awaited<ReturnType<typeof getFallbackAiConfig>>;
+    try {
+      cfg = await getFallbackAiConfig(env);
+    } catch {
+      return { ok: false, text: "", model: "", error: "fallback-config-error" };
+    }
+    endpoint = resolveFallbackEndpoint(cfg.baseUrl, Boolean(opts?.allowLocalLoopback));
+    model = cfg.model || "deepseek-v4.1-flash";
+    apiKey = cfg.apiKey;
+    if (!endpoint) {
+      return { ok: false, text: "", model: "", error: "fallback-not-configured" };
+    }
   }
   const headers: Record<string, string> = { "content-type": "application/json" };
   // 本地反代允许免 Key；配了 Key 就带上 Bearer
-  if (cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
+  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
 
-  // fetch 本身没有超时：反代挂死会拖住整个 /ingest 复核请求，这里 25s 硬中断
+  // fetch 响应头返回后 res.json() 仍可能挂死：把整个请求+响应体读取纳入同一硬超时，并在异常分支显式取消流
+  const timeoutMs =
+    typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : FALLBACK_AI_TIMEOUT_MS;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FALLBACK_AI_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res: Response;
   try {
-    res = await fetch(`${endpoint}/chat/completions`, {
-      method: "POST",
-      redirect: "manual",
-      headers,
-      body: JSON.stringify({
-        model,
-        messages,
-        max_tokens: maxTokens,
-        temperature: 0.2
-      }),
-      signal: controller.signal
-    });
-  } catch {
-    fallbackAiCoolDownUntil = Date.now() + FALLBACK_AI_FAIL_COOLDOWN_MS;
-    return { ok: false, text: "", model: "", error: "fallback-network-error" };
+    try {
+      res = await fetch(`${endpoint}/chat/completions`, {
+        method: "POST",
+        redirect: "manual",
+        headers,
+        body: JSON.stringify({
+          model,
+          messages,
+          max_tokens: maxTokens,
+          temperature: 0.2
+        }),
+        signal: controller.signal
+      });
+    } catch {
+      fallbackAiCoolDownUntil = Date.now() + FALLBACK_AI_FAIL_COOLDOWN_MS;
+      return { ok: false, text: "", model: "", error: "fallback-network-error" };
+    }
+    if (String(res.type) === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel?.().catch(() => {});
+      return { ok: false, text: "", model: "", error: "fallback-redirect-blocked" };
+    }
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      // 4xx（Key 错误/模型不存在）不冷却：用户修正配置后应立刻恢复；5xx 视为反代不可用
+      if (res.status >= 500) fallbackAiCoolDownUntil = Date.now() + FALLBACK_AI_FAIL_COOLDOWN_MS;
+      return { ok: false, text: "", model: "", error: `fallback-http-${res.status}` };
+    }
+    let json: any = null;
+    try {
+      if (controller.signal.aborted) {
+        throw new Error("fallback-timeout");
+      }
+      json = await new Promise<any>((resolve, reject) => {
+        const onAbort = () => {
+          reject(new Error("fallback-timeout"));
+        };
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        Promise.resolve()
+          .then(() => res.json())
+          .then(
+            val => {
+              controller.signal.removeEventListener("abort", onAbort);
+              resolve(val);
+            },
+            err => {
+              controller.signal.removeEventListener("abort", onAbort);
+              reject(err);
+            }
+          );
+      });
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.message === "fallback-timeout")) {
+        await res.body?.cancel?.().catch(() => {});
+        fallbackAiCoolDownUntil = Date.now() + FALLBACK_AI_FAIL_COOLDOWN_MS;
+        return { ok: false, text: "", model: "", error: "fallback-network-error" };
+      }
+      /* 非 JSON 响应按 fallback-empty-response 处理 */
+    }
+    const rawText =
+      typeof json?.choices?.[0]?.message?.content === "string" ? json.choices[0].message.content : "";
+    // 剥离 <think> 思考块，只留最终结论
+    const text = rawText.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+    if (!text) return { ok: false, text: "", model: "", error: "fallback-empty-response" };
+    fallbackAiCoolDownUntil = 0;
+    return { ok: true, text, model: `fallback:${model}` };
   } finally {
     clearTimeout(timer);
   }
-  if (String(res.type) === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
-    return { ok: false, text: "", model: "", error: "fallback-redirect-blocked" };
-  }
-  if (!res.ok) {
-    // 4xx（Key 错误/模型不存在）不冷却：用户修正配置后应立刻恢复；5xx 视为反代不可用
-    if (res.status >= 500) fallbackAiCoolDownUntil = Date.now() + FALLBACK_AI_FAIL_COOLDOWN_MS;
-    return { ok: false, text: "", model: "", error: `fallback-http-${res.status}` };
-  }
-  let json: any = null;
-  try {
-    json = await res.json();
-  } catch { /* 非 JSON 响应按失败处理 */ }
-  const rawText =
-    typeof json?.choices?.[0]?.message?.content === "string" ? json.choices[0].message.content : "";
-  // 剥离 <think> 思考块，只留最终结论
-  const text = rawText.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-  if (!text) return { ok: false, text: "", model: "", error: "fallback-empty-response" };
-  fallbackAiCoolDownUntil = 0;
-  return { ok: true, text, model: `fallback:${model}` };
 }
 
 // 推荐 feed 仅做 isolate 内存短缓存（不写 D1/R2）：同 channel+seed 60 秒内复用
@@ -351,7 +581,6 @@ type ScoredPool = {
   items: BaseScoredCandidate[];
 };
 let scoredPoolCache: ScoredPool | null = null;
-let scoredPoolLoading: Promise<ScoredPool> | null = null;
 
 /** 稳定伪随机扰动：同一 pk+seed 结果固定，不同 seed 打散；返回 [-0.5, 0.5) */
 function seededNoise(key: string, seed: number): number {
@@ -377,8 +606,20 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
       .map(u => u.name)
   );
 
-  // 拉取候选池（兼顾最新与高赞内容，单次查询 450 条在 D1 仅需几毫秒）
-  const candidates = await db.prepare(`
+  let ownerUsername = String(env.ZHIHU_USERNAME || "").trim();
+  if (!ownerUsername) {
+    try {
+      const row = await db.prepare(
+        `SELECT value FROM app_settings WHERE key = 'zhihu_username'`
+      ).get<{ value?: string }>();
+      ownerUsername = String(row?.value || "").trim();
+    } catch { /* 设置表不可用则视为未配置作者过滤 */ }
+  }
+
+  const authorFilterClause = ownerUsername
+    ? `AND (c.author_url_token IS NULL OR c.author_url_token != ?)`
+    : "";
+  const selectCandidateCols = `
     SELECT c.pk, c.source_type, c.source_id, c.title, c.question_id, c.question_title,
            c.source_url, c.author_name, c.author_url_token, c.author_avatar, c.author_headline,
            c.excerpt, c.voteup_count, MAX(c.comment_count, COALESCE(c.archived_comment_count, 0)) AS comment_count, c.comment_count AS live_comment_count, c.archived_comment_count, c.favorite_count, c.visit_count,
@@ -390,13 +631,48 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
     FROM contents c
     LEFT JOIN upvotes u ON u.content_pk = c.pk
     ${FAV_JOIN_SQL}
-    WHERE c.author_url_token IS NULL OR c.author_url_token != ?
-    ORDER BY
-      CASE WHEN c.is_deleted = 1 OR c.is_collapsed = 1 THEN 0 ELSE 1 END ASC,
-      c.voteup_count DESC,
-      c.last_seen_at DESC
-    LIMIT 450
-  `).all<any>(env.ZHIHU_USERNAME || "yang-xu-heng-94");
+  `;
+  const bindAuthor = (stmt: any) =>
+    ownerUsername ? stmt.all(ownerUsername) : stmt.all();
+
+  // 拆分「已删」「已折叠」「全站高赞」三条走索引查询（命中 idx_contents_deleted_collapsed_voteup / idx_contents_voteup_last_seen），
+  // 消除 CASE WHEN 全表排序，同时严格保持已删/折叠优先于全站高赞。
+  const [deletedRows, collapsedRows, topVoteRows] = await Promise.all([
+    bindAuthor(db.prepare(`
+      ${selectCandidateCols}
+      WHERE c.is_deleted = 1 ${authorFilterClause}
+      ORDER BY c.voteup_count DESC, c.last_seen_at DESC
+      LIMIT 450
+    `)),
+    bindAuthor(db.prepare(`
+      ${selectCandidateCols}
+      WHERE c.is_deleted = 0 AND c.is_collapsed = 1 ${authorFilterClause}
+      ORDER BY c.voteup_count DESC, c.last_seen_at DESC
+      LIMIT 450
+    `)),
+    bindAuthor(db.prepare(`
+      ${selectCandidateCols}
+      ${ownerUsername ? "WHERE c.author_url_token IS NULL OR c.author_url_token != ?" : ""}
+      ORDER BY c.voteup_count DESC, c.last_seen_at DESC
+      LIMIT 450
+    `))
+  ]) as [any[], any[], any[]];
+
+  const rescuedSorted = [...deletedRows, ...collapsedRows].sort((a, b) => {
+    const voteDiff = Number(b.voteup_count || 0) - Number(a.voteup_count || 0);
+    if (voteDiff !== 0) return voteDiff;
+    return String(b.last_seen_at || "").localeCompare(String(a.last_seen_at || ""));
+  });
+  const candidateMap = new Map<string, any>();
+  for (const r of rescuedSorted) {
+    if (candidateMap.size >= 450) break;
+    if (r?.pk && !candidateMap.has(r.pk)) candidateMap.set(r.pk, r);
+  }
+  for (const r of topVoteRows) {
+    if (candidateMap.size >= 450) break;
+    if (r?.pk && !candidateMap.has(r.pk)) candidateMap.set(r.pk, r);
+  }
+  const candidates = Array.from(candidateMap.values());
 
   // 统计作者在候选池与用户交互中的频次（识别偏爱答主）
   const authorFreq = new Map<string, number>();
@@ -465,18 +741,9 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
 
 async function getScoredPool(env: Bindings): Promise<ScoredPool> {
   if (scoredPoolCache && scoredPoolCache.expiresAt > Date.now()) return scoredPoolCache;
-  // 并发首次请求共享同一次候选池构建，避免同一时刻的多个「换一批」各自跑 450 行
-  if (scoredPoolLoading) return scoredPoolLoading;
-  scoredPoolLoading = (async () => {
-    const pool = await buildScoredPool(env);
-    scoredPoolCache = pool;
-    return pool;
-  })();
-  try {
-    return await scoredPoolLoading;
-  } finally {
-    scoredPoolLoading = null;
-  }
+  const pool = await buildScoredPool(env);
+  scoredPoolCache = pool;
+  return pool;
 }
 
 export async function getRecommendFeed(
@@ -684,7 +951,7 @@ export async function getSimilarContents(pk: string) {
 export async function assessContentWithWorkersAI(
   env: Bindings,
   pk: string,
-  opts?: { allowLocalLoopback?: boolean }
+  opts?: { allowLocalLoopback?: boolean; consumeRateLimit?: () => boolean }
 ) {
   const row = await db.prepare(`
     SELECT pk, source_type, source_id, title, question_title, author_name,
@@ -712,7 +979,8 @@ export async function assessContentWithWorkersAI(
   const liveComments = Number(row.live_comment_count ?? row.comment_count) || 0;
   const displayComments = Number(row.comment_count) || 0;
   const wipeTag = liveComments === 0 && displayComments > 0 ? ".wiped" : "";
-  const cacheKey = `meta/ai-risk/${pkSafe}.${contentDigest}.v2${wipeTag}.json`;
+  const statusTag = `${row.is_deleted ? ".del" : ""}${row.is_collapsed ? ".col" : ""}${row.is_labeled ? ".lbl" : ""}`;
+  const cacheKey = `meta/ai-risk/${pkSafe}.${contentDigest}.v2${wipeTag}${statusTag}.json`;
   const failKey = `${AI_FAIL_OBJECT_PREFIX}single-${pkSafe}.json`;
 
   // 1. 先查 R2 缓存（命中则 0 算力秒回）
@@ -770,9 +1038,9 @@ export async function assessContentWithWorkersAI(
 2. 【核心看点提炼】：一句话总结这篇回答写得最精彩、最有保存价值的核心论点；
 3. 【归档建议】：给出抢救备份级别建议。
 
-问题标题：${row.question_title || row.title}
-答主：${row.author_name || "匿名"}（${row.voteup_count} 赞同 / ${row.favorite_count} 收藏 / ${commentSummary}）
-原站状态：${row.is_deleted ? "已被删除" : row.is_collapsed ? "已被折叠" : "正常"}
+问题标题：${wrapUntrustedText(row.question_title || row.title || "", 300)}
+答主：${wrapUntrustedText(row.author_name || "匿名", 80)}（${row.voteup_count} 赞同 / ${row.favorite_count} 收藏 / ${commentSummary}）
+原站状态：${row.is_deleted ? "已被删除" : row.is_collapsed ? "已被折叠" : row.is_labeled ? "已被标注" : "正常"}
 正文摘录：${wrapUntrustedText(bodySnippet, 1200)}`;
 
   const ASSESS_SYSTEM_PROMPT =
@@ -781,68 +1049,105 @@ export async function assessContentWithWorkersAI(
   let aiText = "";
   let modelUsed = "rule-fallback";
 
+  // 限流只在真正要发起模型/远端调用前消耗：命中缓存、无效 pk、AI 未绑定、
+  // 冷却期、预算耗尽、规则兜底这些 0 算力路径一律不占额度。
+  // 幂等闭包：同一请求最多扣一次，Workers AI 失败转反代兜底时不会重复扣 2 次。
+  let rateLimitConsumed = false;
+  const consumeRateLimitOnce = (): boolean => {
+    if (rateLimitConsumed) return true;
+    if (opts?.consumeRateLimit && !opts.consumeRateLimit()) return false;
+    rateLimitConsumed = true;
+    return true;
+  };
+  const rateLimitedResult = () =>
+    ({ ok: false, rateLimited: true as const, error: "AI 评估请求过于频繁，请稍后再试" }) as const;
+
   // 2. 模型链冷却 / 每日预算 都是 0 算力判定，先于 R2 正文读取与模型调用
   if (env.AI) {
     if (await isAiFailureFresh(env, failKey)) {
       // 5 分钟冷却：上次模型链全部失败，交给下面的反代兜底，不重复烧 CF 配额
-    } else if (!(await reserveAiBudget(env, AI_EST_NEURONS_SINGLE))) {
-      modelUsed = "budget-exhausted";
     } else {
-      const prompt = buildAssessmentPrompt(await getBodySnippet());
-      const cfg = await getSyncConfig(env.BUCKET);
-      const models = buildAiModelChain(cfg.preferredAiModel);
-      for (const m of models) {
-        try {
-          const resp = await env.AI.run(m, {
-            messages: [
-              {
-                role: "system",
-                content: ASSESS_SYSTEM_PROMPT
-              },
-              { role: "user", content: prompt }
-            ],
-            max_tokens: 360
-          }) as any;
-          const rawText =
-            typeof resp?.response === "string"
-              ? resp.response
-              : typeof resp?.choices?.[0]?.message?.content === "string"
-              ? resp.choices[0].message.content
-              : "";
-          // 剥离可能的 <think>...</think> 思考块，只留最终精炼结论
-          const text = rawText.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-          if (text) {
-            aiText = text;
-            modelUsed = m;
-            break;
-          }
-        } catch {
-          // 尝试下一个免费模型
-        }
+      // 预算判定、限流判定与预留提交合并到同一个同步临界区（见 reserveAiBudgetWithGate）：
+      // 只剩 1 次额度时两个并发请求不会各自白扣一次限流。
+      const reserved = await reserveAiBudgetWithGate(env, AI_EST_NEURONS_SINGLE, consumeRateLimitOnce);
+      if (reserved === "rate-limited") {
+        return rateLimitedResult();
       }
-      // 全部模型失败：写 5 分钟冷却标记，避免重复点击继续跑整条链
-      if (!aiText) await markAiFailure(env, failKey, models);
+      if (reserved === "budget-exhausted") {
+        modelUsed = "budget-exhausted";
+      } else {
+        const prompt = buildAssessmentPrompt(await getBodySnippet());
+        const cfg = await getSyncConfig(env.BUCKET);
+        const models = buildAiModelChain(cfg.preferredAiModel);
+        for (const m of models) {
+          try {
+            const resp = await env.AI.run(m, {
+              messages: [
+                {
+                  role: "system",
+                  content: ASSESS_SYSTEM_PROMPT
+                },
+                { role: "user", content: prompt }
+              ],
+              max_tokens: 360
+            }) as any;
+            const rawText =
+              typeof resp?.response === "string"
+                ? resp.response
+                : typeof resp?.choices?.[0]?.message?.content === "string"
+                ? resp.choices[0].message.content
+                : "";
+            // 剥离可能的 <think>...</think> 思考块，只留最终精炼结论
+            const text = rawText.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+            if (text) {
+              aiText = text;
+              modelUsed = m;
+              break;
+            }
+          } catch {
+            // 尝试下一个免费模型
+          }
+        }
+        // 全部模型失败：写 5 分钟冷却标记，避免重复点击继续跑整条链
+        if (!aiText) await markAiFailure(env, failKey, models);
+      }
     }
   }
 
   // 3. 兜底：Workers AI 未绑定 / 每日额度耗尽 / 模型链全部失败 → 反代 DeepSeek（OpenAI 兼容）。
   //    成功则直接采用其结论并写入 R2 缓存，且完全不消耗 CF neurons 预算。
+  //    冷却期 / 未配置可调用 endpoint 时直接降级：不扣限流、不读正文。
   let fallbackError: string | undefined;
   if (!aiText) {
-    const fb = await runFallbackOpenAiChat(
-      env,
-      [
-        { role: "system", content: ASSESS_SYSTEM_PROMPT },
-        { role: "user", content: buildAssessmentPrompt(await getBodySnippet()) }
-      ],
-      360,
-      opts
-    );
-    if (fb.ok && fb.text) {
-      aiText = fb.text;
-      modelUsed = fb.model;
-    } else if (fb.error) {
-      fallbackError = fb.error;
+    const prepared = await prepareFallbackOpenAiChat(env, opts);
+    if (!prepared.endpoint) {
+      fallbackError = prepared.error;
+    } else {
+      // 先把正文读好：之后「冷却复检 → 扣限流 → 发起 fetch」之间不能再有 await，
+      // 否则另一请求可能在这期间置位 fallbackAiCoolDownUntil，导致额度已扣却不发请求。
+      const bodySnippet = await getBodySnippet();
+      // —— 以下为同步段，中间不得插入任何 await ——
+      if (Date.now() < fallbackAiCoolDownUntil) {
+        fallbackError = "fallback-cooldown";
+      } else if (!consumeRateLimitOnce()) {
+        return rateLimitedResult();
+      } else {
+        const fb = await runFallbackOpenAiChat(
+          env,
+          [
+            { role: "system", content: ASSESS_SYSTEM_PROMPT },
+            { role: "user", content: buildAssessmentPrompt(bodySnippet) }
+          ],
+          360,
+          { ...opts, prepared }
+        );
+        if (fb.ok && fb.text) {
+          aiText = fb.text;
+          modelUsed = fb.model;
+        } else if (fb.error) {
+          fallbackError = fb.error;
+        }
+      }
     }
   }
 
@@ -1039,45 +1344,53 @@ export async function evaluateFollowingWithAI(
   const misses: FollowingEvalItem[] = [];
   let cachedCount = 0;
 
-  // 1. 逐条查 R2 缓存：key = meta/ai-following/<sha256(sourceId|标题|摘要)>.json
+  // 1. 并发计算缓存键并读取 R2 缓存：key = meta/ai-following/<sha256(sourceId|标题|问题|摘要|处置状态|敏感度)>.json
   // 不含赞数：赞数波动不应导致同一篇内容被反复判定
-  for (const item of capped) {
-    const cacheSeed = `${item.sourceId}|${item.sourceType}|${item.title || ""}|${item.excerpt || ""}`;
-    let cacheKey = "";
-    try {
-      cacheKey = `meta/ai-following/${await sha256(cacheSeed)}.json`;
-    } catch { /* 哈希失败则跳过缓存 */ }
-    if (cacheKey) cacheKeyMap.set(item.sourceId, cacheKey);
-
-    let hit: (FollowingEvalResult & { cached: boolean }) | null = null;
-    if (env.BUCKET && cacheKey) {
+  const hashedKeys = await Promise.all(
+    capped.map(async item => {
+      const cacheSeed = `${item.sourceId}|${item.sourceType}|${item.title || ""}|${item.questionTitle || ""}|${item.excerpt || ""}|${item.isCollapsed ? 1 : 0}|${item.isLabeled ? 1 : 0}|${sensitivity}`;
+      let cacheKey = "";
       try {
-        const obj = await env.BUCKET.get(cacheKey);
-        if (obj) {
-          const parsed: unknown = JSON.parse(await obj.text());
-          if (parsed && typeof parsed === "object") {
-            const rec = parsed as Record<string, unknown>;
-            if (typeof rec.worth === "boolean" && rec.sourceId === item.sourceId) {
-              const riskRaw = Number(rec.risk);
-              hit = {
-                sourceId: item.sourceId,
-                worth: rec.worth,
-                risk: Number.isFinite(riskRaw) ? Math.min(100, Math.max(0, Math.round(riskRaw))) : 0,
-                reason: typeof rec.reason === "string" ? sanitizeAiReason(rec.reason) : "",
-                cached: true
-              };
-            }
-          }
+        cacheKey = `meta/ai-following/${await sha256(cacheSeed)}.json`;
+      } catch { /* 哈希失败则跳过缓存 */ }
+      if (cacheKey) cacheKeyMap.set(item.sourceId, cacheKey);
+      return { item, cacheKey };
+    })
+  );
+
+  const cacheOutcomes = await Promise.allSettled(
+    hashedKeys.map(async ({ item, cacheKey }) => {
+      if (!env.BUCKET || !cacheKey) return null;
+      const obj = await env.BUCKET.get(cacheKey);
+      if (!obj) return null;
+      const parsed: unknown = JSON.parse(await obj.text());
+      if (parsed && typeof parsed === "object") {
+        const rec = parsed as Record<string, unknown>;
+        if (typeof rec.worth === "boolean" && rec.sourceId === item.sourceId) {
+          const riskRaw = Number(rec.risk);
+          return {
+            sourceId: item.sourceId,
+            worth: rec.worth,
+            risk: Number.isFinite(riskRaw) ? Math.min(100, Math.max(0, Math.round(riskRaw))) : 0,
+            reason: typeof rec.reason === "string" ? sanitizeAiReason(rec.reason) : "",
+            cached: true
+          };
         }
-      } catch { /* 缓存损坏按未命中处理 */ }
-    }
+      }
+      return null;
+    })
+  );
+
+  hashedKeys.forEach(({ item }, idx) => {
+    const outcome = cacheOutcomes[idx];
+    const hit = outcome.status === "fulfilled" ? outcome.value : null;
     if (hit) {
       resultMap.set(item.sourceId, hit);
       cachedCount++;
     } else {
       misses.push(item);
     }
-  }
+  });
 
   let model = cachedCount > 0 && misses.length === 0 ? "cache" : "rule-fallback";
 
@@ -1143,18 +1456,19 @@ ${JSON.stringify(promptItems)}
         resultMap.set(item.sourceId, { ...result, cached: false });
         adopted.push(result);
       }
-      // 3. 只缓存真正采纳的判定（规则降级的条目下轮仍可重试），缓存里保留 model/at 便于追溯
-      if (adopted.length > 0 && env.BUCKET) {
+      // 3. 只缓存真正采纳的判定（规则降级的条目下轮仍可重试），并发写 R2，缓存里保留 model/at 便于追溯
+      const r2Bucket = env.BUCKET;
+      if (adopted.length > 0 && r2Bucket) {
         const at = new Date().toISOString();
-        for (const r of adopted) {
-          const key = cacheKeyMap.get(r.sourceId);
-          if (!key) continue;
-          try {
-            await env.BUCKET.put(key, JSON.stringify({ ...r, model: modelLabel, at }), {
+        await Promise.allSettled(
+          adopted.map(async r => {
+            const key = cacheKeyMap.get(r.sourceId);
+            if (!key) return;
+            await r2Bucket.put(key, JSON.stringify({ ...r, model: modelLabel, at }), {
               httpMetadata: { contentType: "application/json; charset=utf-8" }
             });
-          } catch { /* 缓存写入失败不影响本次结果 */ }
-        }
+          })
+        );
       }
       return adopted.length;
     };

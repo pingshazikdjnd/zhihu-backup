@@ -878,23 +878,25 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
   );
 
   // 3) CommentTree RootCommentList 同 pk 翻页序号作废与同页+跨页 id 去重
+  //    （分页进度与去重已抽到 root-comment-pager.ts 纯函数，这里直接执行它）
   assert.match(commentTreeSrc, /const loadMoreSeqRef = useRef\(0\);/);
-  assert.match(commentTreeSrc, /loadMoreSeqRef\.current\+\+;\s*setRootComments\(initialComments\);/);
+  assert.match(
+    commentTreeSrc,
+    /loadMoreSeqRef\.current\+\+;\s*setPager\(createRootCommentPagerState\(/,
+    "换 pk / 换初始数据时必须作废旧请求并重置 pager"
+  );
   assert.match(commentTreeSrc, /const reqSeq = \+\+loadMoreSeqRef\.current;/);
   assert.match(commentTreeSrc, /reqPk !== resolvedPkRef\.current \|\| reqSeq !== loadMoreSeqRef\.current/);
-  const dedupMatch = commentTreeSrc.match(
-    /setRootComments\(prev => \{([\s\S]*?)\}\);/
+  const pagerFns = loadFunctions(read("apps/web/src/lib/root-comment-pager.ts"), [
+    "createRootCommentPagerState",
+    "applyRootCommentsPage"
+  ], {});
+  const deduped = pagerFns.applyRootCommentsPage(
+    pagerFns.createRootCommentPagerState([{ id: "c1" }], true, undefined, false),
+    { data: [{ id: "c1" }, { id: "c2" }, { id: "c2" }, { id: "c3" }], hasMore: false },
+    20
   );
-  assert.ok(dedupMatch, "CommentTree 必须包含 setRootComments 去重更新");
-  assert.match(dedupMatch[1], /seen\.add\(item\.id\)/, "同页内接受的元素也必须立即写入 seen");
-  const dedupReducer = vm.runInNewContext(
-    `(function(prev, newItems) { let next; const setRootComments = fn => { next = fn(prev); }; ${dedupMatch[0]} return next; })`
-  );
-  const deduped = dedupReducer(
-    [{ id: "c1" }],
-    [{ id: "c1" }, { id: "c2" }, { id: "c2" }, { id: "c3" }]
-  );
-  assert.deepEqual(Array.from(deduped, x => x.id), ["c1", "c2", "c3"], "同页与跨页重复 id 均只保留一条");
+  assert.deepEqual([...deduped.items].map(x => x.id), ["c1", "c2", "c3"], "同页与跨页重复 id 均只保留一条");
 
   // 4) [防删归档] CommentTree 为已删除根评论、预览回复、展开子评论渲染「已删除」徽标
   assert.match(commentTreeSrc, /comment\.is_deleted === 1[\s\S]{0,200}已删除/);
@@ -950,9 +952,30 @@ test("全链路前端回归：收藏夹编码/排序闭包、内容搜索分页�
   assert.match(recommendSrc, /AI 引擎暂不可用（已降级为本地规则分析）/);
   assert.match(followingSrc, /AI 引擎暂不可用（已降级为本地规则分析）/);
 
-  // 6) 根评论精确 hasMore
+  // 6) 根评论精确 hasMore（回退逻辑已抽到 root-comment-pager.ts 纯函数）
   assert.match(contentDetailSrc, /initialHasMore=\{commentsHasMore\}/);
-  assert.match(commentTreeSrc, /typeof res\.hasMore === "boolean" \? res\.hasMore : newItems\.length >= limit/);
+  const pagerForHasMore = loadFunctions(read("apps/web/src/lib/root-comment-pager.ts"), [
+    "createRootCommentPagerState",
+    "applyRootCommentsPage"
+  ], {});
+  const fullPage = pagerForHasMore.applyRootCommentsPage(
+    pagerForHasMore.createRootCommentPagerState([], true, undefined, false),
+    { data: [{ id: "h1" }, { id: "h2" }] },
+    2
+  );
+  assert.equal(fullPage.hasMore, true, "未给 hasMore 时按「返回条数 >= limit」回退为 true");
+  const shortPage = pagerForHasMore.applyRootCommentsPage(
+    pagerForHasMore.createRootCommentPagerState([], true, undefined, false),
+    { data: [{ id: "h1" }] },
+    2
+  );
+  assert.equal(shortPage.hasMore, false, "未给 hasMore 且不满页时回退为 false");
+  const explicitPage = pagerForHasMore.applyRootCommentsPage(
+    pagerForHasMore.createRootCommentPagerState([], true, undefined, false),
+    { data: [{ id: "h1" }], hasMore: true },
+    2
+  );
+  assert.equal(explicitPage.hasMore, true, "后端显式 hasMore 必须优先");
 
   // 7) AuthPage 真伪校验、清除密码、分区提示、动态统计（无硬编码 562 / 1,099）
   assert.match(authSrc, /\/api\/auth\/verify-token/);
@@ -1090,4 +1113,166 @@ test("[P2-2] _worker.js：非 HTML 静态资源补全安全头，/assets/* 200 �
   assert.equal(missRes.headers.get("x-frame-options"), "DENY");
   assert.equal(missRes.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
   assert.equal(missRes.headers.get("cache-control"), null);
+});
+
+test("评论分页游标贯穿：真实执行分页状态机与 URL 构造（loadFunctions + 模拟响应）", () => {
+  const commentTreeSrc = read("apps/web/src/components/CommentTree.tsx");
+  const detailSrc = read("apps/web/src/pages/ContentDetailPage.tsx");
+  const pagerSrc = read("apps/web/src/lib/root-comment-pager.ts");
+
+  // ---------- 1) 真正执行纯函数（vm 隔离），而非只做源码文本匹配 ----------
+  const fns = loadFunctions(pagerSrc, [
+    "buildRootCommentsQueryPath",
+    "createRootCommentPagerState",
+    "buildNextRootCommentsRequest",
+    "applyRootCommentsPage"
+  ], {});
+  const {
+    buildRootCommentsQueryPath,
+    createRootCommentPagerState,
+    buildNextRootCommentsRequest,
+    applyRootCommentsPage
+  } = fns;
+
+  // vm 内创建的对象/数组原型与外层不同，deepStrictEqual 会因原型不等失败，
+  // 所以统一拷到外层 realm 再比较。
+  const ids = state => [...state.items].map(item => item.id);
+  const plain = obj => ({ ...obj });
+
+  // ---------- 2) URL 构造：无 cursor / 空串 cursor / 含 +/= 特殊字符 ----------
+  assert.equal(
+    buildRootCommentsQueryPath("answer:1", { limit: 20, offset: 0 }),
+    "/api/contents/answer%3A1/root-comments?limit=20&offset=0",
+    "无 cursor 时不得追加 cursor 查询串"
+  );
+  assert.equal(
+    buildRootCommentsQueryPath("answer:1", { limit: 20, offset: 0, cursor: "" }),
+    "/api/contents/answer%3A1/root-comments?limit=20&offset=0",
+    "空串 cursor 不得追加"
+  );
+  assert.equal(
+    buildRootCommentsQueryPath("answer:1", { limit: 20, offset: 0, cursor: "a+b/c=" }),
+    "/api/contents/answer%3A1/root-comments?limit=20&offset=0&cursor=a%2Bb%2Fc%3D",
+    "特殊字符必须 encodeURIComponent"
+  );
+
+  // ---------- 3) 正常连续翻页 + 扫描护栏空页续扫 ----------
+  let state = createRootCommentPagerState(
+    [{ id: "a", likes: 30 }, { id: "b", likes: 20 }],
+    true,
+    undefined,
+    false
+  );
+  assert.equal(state.committedCount, 2);
+  assert.equal(state.offset, 2);
+  assert.equal(state.cursor, undefined);
+  assert.deepEqual(plain(buildNextRootCommentsRequest(state, 20)), { limit: 20, offset: 2 });
+
+  // 护栏截断：空页 + nextCursor，offset 不得前进但游标必须更新
+  state = applyRootCommentsPage(state, { data: [], hasMore: true, nextCursor: "c_resume" }, 20);
+  assert.deepEqual(ids(state), ["a", "b"], "空页不得改变可见行");
+  assert.equal(state.offset, 2, "空页 offset 不前进");
+  assert.equal(state.cursor, "c_resume", "必须接住 nextCursor");
+  assert.equal(state.hasMore, true);
+
+  const resumeReq = buildNextRootCommentsRequest(state, 20);
+  assert.deepEqual(plain(resumeReq), { limit: 20, offset: 2, cursor: "c_resume" }, "下一请求必须带上续扫游标");
+  assert.equal(
+    buildRootCommentsQueryPath("answer:1", resumeReq),
+    "/api/contents/answer%3A1/root-comments?limit=20&offset=2&cursor=c_resume"
+  );
+
+  // 带游标成功拉回深页数据
+  state = applyRootCommentsPage(state, { data: [{ id: "c", likes: 10 }, { id: "d", likes: 5 }], hasMore: false }, 20);
+  assert.deepEqual(ids(state), ["a", "b", "c", "d"], "深页数据必须完整接上");
+  assert.equal(state.committedCount, 4);
+  assert.equal(state.offset, 4);
+  assert.equal(state.cursor, undefined);
+  assert.equal(state.hasMore, false);
+
+  // ---------- 4) 降级页 + 恢复页：临时展示、进度不推进、恢复后权威替换 ----------
+  let degraded = createRootCommentPagerState([{ id: "p1", likes: 30 }], true, undefined, false);
+  assert.equal(degraded.committedCount, 1);
+  assert.equal(degraded.offset, 1);
+
+  // 降级页返回主库陈旧副本 r1(likes=10)
+  degraded = applyRootCommentsPage(degraded, { data: [{ id: "r1", likes: 10 }], hasMore: true, degraded: true }, 20);
+  assert.deepEqual(ids(degraded), ["p1", "r1"], "降级行必须临时展示");
+  assert.equal(degraded.items.find(i => i.id === "p1").likes, 30, "已确认行不得被降级页覆盖");
+  assert.equal(degraded.committedCount, 1, "降级页不得推进 committedCount");
+  assert.equal(degraded.offset, 1, "降级页不得推进 offset");
+  assert.equal(degraded.cursor, undefined, "降级页不得推进 cursor");
+  assert.equal(degraded.hasMore, true);
+
+  // 恢复页返回权威的 [ext_top(999), r1(50)]
+  const recovered = applyRootCommentsPage(
+    degraded,
+    { data: [{ id: "ext_top", likes: 999 }, { id: "r1", likes: 50 }], hasMore: false },
+    20
+  );
+  assert.ok(!recovered.items.some(i => i.id === "r1" && i.likes === 10), "陈旧 r1(10) 必须被权威副本替换");
+  const r1 = recovered.items.find(i => i.id === "r1");
+  assert.equal(r1.likes, 50, "r1 必须是恢复回来的权威副本");
+  const extTopIdx = recovered.items.findIndex(i => i.id === "ext_top");
+  const r1Idx = recovered.items.findIndex(i => i.id === "r1");
+  assert.ok(extTopIdx >= 0, "ext_top 必须出现");
+  assert.ok(extTopIdx < r1Idx, "ext_top 必须排在 r1 前面");
+  assert.equal(new Set(ids(recovered)).size, ids(recovered).length, "不得出现重复 id");
+  assert.equal(recovered.committedCount, 3, "恢复页必须把临时尾巴转正");
+  assert.equal(recovered.offset, 3);
+  assert.equal(recovered.cursor, undefined);
+  assert.equal(recovered.hasMore, false);
+
+  // 恢复页里若命中「已确认行」的 id，必须就地替换并保持原位置
+  const inPlace = applyRootCommentsPage(
+    createRootCommentPagerState([{ id: "x", likes: 1 }, { id: "y", likes: 2 }], true, undefined, false),
+    { data: [{ id: "x", likes: 100 }], hasMore: false },
+    20
+  );
+  assert.deepEqual(ids(inPlace), ["x", "y"], "已确认行的位置必须保持");
+  assert.equal(inPlace.items[0].likes, 100, "已确认行必须被权威新行就地替换");
+
+  // ---------- 5) 首页本身降级：首屏可读，恢复后无损替换为权威首页 ----------
+  let firstDegraded = createRootCommentPagerState([{ id: "m1", likes: 5 }], true, undefined, true);
+  assert.deepEqual(ids(firstDegraded), ["m1"], "首页降级时主库行仍要可读");
+  assert.equal(firstDegraded.committedCount, 0, "首页降级行一条都不能算已确认");
+  assert.equal(firstDegraded.offset, 0);
+  assert.deepEqual(
+    plain(buildNextRootCommentsRequest(firstDegraded, 20)),
+    { limit: 20, offset: 0 },
+    "恢复后必须从 offset=0 重拉"
+  );
+
+  firstDegraded = applyRootCommentsPage(
+    firstDegraded,
+    { data: [{ id: "ext_top", likes: 999 }, { id: "m1", likes: 50 }], hasMore: false },
+    20
+  );
+  assert.deepEqual(ids(firstDegraded), ["ext_top", "m1"], "恢复后必须无损替换为权威首页");
+  assert.ok(!firstDegraded.items.some(i => i.id === "m1" && i.likes === 5), "临时降级首页不得残留");
+  assert.equal(firstDegraded.committedCount, 2);
+  assert.equal(firstDegraded.offset, 2);
+
+  // ---------- 6) 接线检查：三个文件确实调用纯函数并保留竞态保护 ----------
+  assert.match(apiSrc, /from "\.\/root-comment-pager\.js"/);
+  assert.match(apiSrc, /buildRootCommentsQueryPath\(contentPk, opts\)/);
+  assert.match(detailSrc, /const \[commentsDegraded, setCommentsDegraded\] = useState\(false\)/);
+  assert.match(detailSrc, /setCommentsNextCursor\(undefined\);\s*setCommentsDegraded\(false\);/);
+  assert.match(detailSrc, /setCommentsDegraded\(Boolean\(res\.degraded\)\);/);
+  assert.match(detailSrc, /initialDegraded=\{commentsDegraded\}/);
+
+  assert.match(commentTreeSrc, /from "\.\.\/lib\/root-comment-pager\.js"/);
+  assert.match(commentTreeSrc, /createRootCommentPagerState\(initialComments, initialHasMore, initialNextCursor, initialDegraded\)/);
+  assert.match(commentTreeSrc, /buildNextRootCommentsRequest\(pager, limit\)/);
+  assert.match(commentTreeSrc, /setPager\(prev => applyRootCommentsPage\(prev, res, limit\)\)/);
+  assert.match(
+    commentTreeSrc,
+    /\}, \[initialComments, initialHasMore, initialNextCursor, initialDegraded\]\);/,
+    "重置副作用必须依赖 initialDegraded"
+  );
+  assert.match(
+    commentTreeSrc,
+    /if \(reqPk !== resolvedPkRef\.current \|\| reqSeq !== loadMoreSeqRef\.current\) return;/,
+    "竞态保护必须保留"
+  );
 });

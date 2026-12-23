@@ -39,7 +39,11 @@ followingRoutes.get("/users/:token", async c => {
 
 // 切换单个关注答主的备份模式（default: 精选前 50 篇 vs full: 全量备份，受操作密码保护）
 followingRoutes.post("/users/:token/mode", async c => {
-  if (!(await authorizeWrite(c)).ok) {
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    if (authRes.storageError) {
+      return c.json({ error: "Auth storage unavailable" }, 503);
+    }
     return c.json({ error: "操作密码错误或未填写，请验证凭据页密码", needToken: true }, 401);
   }
   const token = c.req.param("token");

@@ -8,6 +8,7 @@ import {
   executeRemoteSql,
   executeRemoteSqlBatch,
   listReadableCommentOffloadTargets,
+  listReadableCommentOffloadTargetsWithStatus,
   resolveActiveOffloadTarget,
   type ExternalStorageTarget,
   type RemoteSqlStatement
@@ -46,17 +47,21 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
   const now = new Date().toISOString();
 
   const existingRows = await db.prepare(`
-    SELECT id, comment_hash, is_deleted, author_avatar, likes, time_text, location
+    SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location, is_author, is_top, is_featured
     FROM comments
     WHERE content_pk = ?
   `).all(input.contentPk) as Array<{
     id: string;
     comment_hash: string;
     is_deleted: number;
+    author_name: string | null;
     author_avatar: string | null;
     likes: number;
     time_text: string | null;
     location: string | null;
+    is_author: number;
+    is_top: number;
+    is_featured: number;
   }>;
 
   const existingMap = new Map(existingRows.map(row => [row.id, row]));
@@ -135,6 +140,10 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
     }
 
     if (exists.comment_hash !== hash || exists.is_deleted === 1) {
+      // 入参省略徽标字段时保留库内已有值：不能把「没传」当成 false 冲掉已有的答主/置顶/精选标记
+      const updateIsAuthor = c.isAuthor !== undefined ? (c.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
+      const updateIsTop = c.isTop !== undefined ? (c.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
+      const updateIsFeatured = c.isFeatured !== undefined ? (c.isFeatured ? 1 : 0) : Number(exists.is_featured ?? 0);
       stmts.push(db.prepare(`
         UPDATE comments
         SET parent_comment_id = ?,
@@ -158,9 +167,9 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
         c.time,
         c.location,
         c.likes,
-        c.isAuthor ? 1 : 0,
-        c.isTop ? 1 : 0,
-        c.isFeatured ? 1 : 0,
+        updateIsAuthor,
+        updateIsTop,
+        updateIsFeatured,
         hash,
         now,
         c.id
@@ -183,19 +192,41 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
     // 点赞数已纳入 comment_hash，不再单独判断。删除态复活由上面的更新分支处理。
     // 旧行 time_text/location 可能是 NULL，本次抓取缺失时是空串：二者视为相同，
     // 否则每次同步都会因 NULL !== "" 再发一条刷新 UPDATE。
+    const nextAuthor = c.author || "";
+    // 入参省略徽标字段时保留库内已有值；显式传 false 仍允许清除为 0
+    const nextIsAuthor = c.isAuthor !== undefined ? (c.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
+    const nextIsTop = c.isTop !== undefined ? (c.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
+    const nextIsFeatured = c.isFeatured !== undefined ? (c.isFeatured ? 1 : 0) : Number(exists.is_featured ?? 0);
     const needsRefresh =
       isAvatarUrlChanged(exists.author_avatar, c.authorAvatar) ||
       (exists.time_text || "") !== (c.time || "") ||
-      (exists.location || "") !== (c.location || "");
+      (exists.location || "") !== (c.location || "") ||
+      (nextAuthor !== "" && (exists.author_name || "") !== nextAuthor) ||
+      Number(exists.is_author ?? 0) !== nextIsAuthor ||
+      Number(exists.is_top ?? 0) !== nextIsTop ||
+      Number(exists.is_featured ?? 0) !== nextIsFeatured;
 
     if (needsRefresh) {
       stmts.push(db.prepare(`
         UPDATE comments
-        SET author_avatar = COALESCE(NULLIF(?, ''), author_avatar),
+        SET author_name = COALESCE(NULLIF(?, ''), author_name),
+            author_avatar = COALESCE(NULLIF(?, ''), author_avatar),
             last_seen_at = ?, likes = ?, time_text = ?, location = ?,
+            is_author = ?, is_top = ?, is_featured = ?,
             is_deleted = 0, deleted_at = NULL
         WHERE id = ?
-      `).raw(c.authorAvatar, now, c.likes, c.time, c.location, c.id));
+      `).raw(
+        c.author,
+        c.authorAvatar,
+        now,
+        c.likes,
+        c.time,
+        c.location,
+        nextIsAuthor,
+        nextIsTop,
+        nextIsFeatured,
+        c.id
+      ));
     }
   }
 
@@ -230,13 +261,21 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
   return { added, updated, deleted };
 }
 
-export async function listComments(contentPk: string) {
+export const MAX_LIST_COMMENTS_LIMIT = 500;
+
+export async function listComments(
+  contentPk: string,
+  opts: { limit?: number; offset?: number } = {}
+) {
+  const limit = clampInt(opts.limit, MAX_LIST_COMMENTS_LIMIT, 1, MAX_LIST_COMMENTS_LIMIT);
+  const offset = clampInt(opts.offset, 0, 0, MAX_ROOT_COMMENT_OFFSET);
   return await db.prepare(`
     SELECT *
     FROM comments
     WHERE content_pk = ?
     ORDER BY first_seen_at ASC
-  `).all(contentPk);
+    LIMIT ? OFFSET ?
+  `).all(contentPk, limit, offset);
 }
 
 // ---------------------------------------------------------------------------
@@ -252,10 +291,14 @@ type ExistingRootRow = {
   id: string;
   comment_hash: string;
   is_deleted: number;
+  author_name: string | null;
   author_avatar: string | null;
   likes: number;
   time_text: string | null;
   location: string | null;
+  is_author: number;
+  is_top: number;
+  is_featured: number;
   child_count: number;
   /** 软删根的新鲜度判断用（与 deleted_at 取最大值），随根行一次 SELECT 取回，无额外查询 */
   last_seen_at: string | null;
@@ -761,8 +804,8 @@ async function replaceCommentsByRootInner(
   const database = env.DB;
 
   const existingResult = await database.prepare(`
-    SELECT id, comment_hash, is_deleted, author_avatar, likes, time_text, location, child_count,
-           last_seen_at, deleted_at
+    SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location,
+           is_author, is_top, is_featured, child_count, last_seen_at, deleted_at
     FROM comments
     WHERE content_pk = ? AND parent_comment_id IS NULL
   `).bind(input.contentPk).all<ExistingRootRow>();
@@ -777,26 +820,36 @@ async function replaceCommentsByRootInner(
   `).bind(input.contentPk).all<ExistingThreadRow>();
   const existingThreads = new Map((threadResult.results ?? []).map(row => [row.root_id, row]));
 
+  // 同一 root 重复出现（翻页漂移）只保留最后一条
+  const uniqueRoots = new Map<string, IngestRootCommentInput>();
+  for (const root of input.roots) uniqueRoots.set(root.id, root);
+  const batchRootIds = Array.from(uniqueRoots.keys());
+
   // 合并只读 R2 会把迁移前写在 D1 的旧扁平子评论（含已软删历史）弄丢（R2 404 时尤其明显）。
-  // 只要本轮有根评论提交，就一次批量取出该内容的旧 D1 子评论行，供防删归档合并使用。
+  // 仅按本批提交的根 ID（<=20）走 idx_comments_parent 查询，彻底消除热帖全量扫描。
   const legacyChildrenByRoot = new Map<string, ChildCommentRecord[]>();
   let legacyChildrenReadFailed = false;
-  if (input.roots.length > 0) {
+  if (batchRootIds.length > 0) {
     try {
-      const legacyResult = await database.prepare(`
-        SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
-               img_url, time_text, location, likes, is_author, is_deleted
-        FROM comments
-        WHERE content_pk = ? AND parent_comment_id IS NOT NULL
-        ORDER BY first_seen_at ASC
-      `).bind(input.contentPk).all<ChildSelectRow>();
-      for (const row of legacyResult.results ?? []) {
-        const parentId = row.parent_comment_id;
-        if (!parentId) continue;
-        const child = mapStoredChildRow(row);
-        const list = legacyChildrenByRoot.get(parentId);
-        if (list) list.push(child);
-        else legacyChildrenByRoot.set(parentId, [child]);
+      const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
+      for (let i = 0; i < batchRootIds.length; i += maxIdsPerChunk) {
+        const chunk = batchRootIds.slice(i, i + maxIdsPerChunk);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const legacyResult = await database.prepare(`
+          SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
+                 img_url, time_text, location, likes, is_author, is_deleted
+          FROM comments
+          WHERE content_pk = ? AND parent_comment_id IN (${placeholders})
+          ORDER BY first_seen_at ASC
+        `).bind(input.contentPk, ...chunk).all<ChildSelectRow>();
+        for (const row of legacyResult.results ?? []) {
+          const parentId = row.parent_comment_id;
+          if (!parentId) continue;
+          const child = mapStoredChildRow(row);
+          const list = legacyChildrenByRoot.get(parentId);
+          if (list) list.push(child);
+          else legacyChildrenByRoot.set(parentId, [child]);
+        }
       }
     } catch (err) {
       // 旧 D1 子评论状态未知：后续根不能基于半份数据盲写 R2。
@@ -804,10 +857,6 @@ async function replaceCommentsByRootInner(
       console.warn(`[comments] failed to read legacy D1 children for ${input.contentPk}:`, err);
     }
   }
-
-  // 同一 root 重复出现（翻页漂移）只保留最后一条
-  const uniqueRoots = new Map<string, IngestRootCommentInput>();
-  for (const root of input.roots) uniqueRoots.set(root.id, root);
 
   const prepared: Array<{
     root: IngestRootCommentInput;
@@ -898,6 +947,10 @@ async function replaceCommentsByRootInner(
     }
 
     if (exists.comment_hash !== hash || exists.is_deleted === 1) {
+      // 入参省略徽标字段时保留库内已有值：不能把「没传」当成 false 冲掉已有的答主/置顶/精选标记
+      const updateIsAuthor = root.isAuthor !== undefined ? (root.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
+      const updateIsTop = root.isTop !== undefined ? (root.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
+      const updateIsFeatured = root.isFeatured !== undefined ? (root.isFeatured ? 1 : 0) : Number(exists.is_featured ?? 0);
       rootStmts.push(database.prepare(`
         UPDATE comments
         SET parent_comment_id = NULL,
@@ -920,9 +973,9 @@ async function replaceCommentsByRootInner(
         root.time ?? "",
         root.location ?? "",
         root.likes,
-        root.isAuthor ? 1 : 0,
-        root.isTop ? 1 : 0,
-        root.isFeatured ? 1 : 0,
+        updateIsAuthor,
+        updateIsTop,
+        updateIsFeatured,
         hash,
         liveChildCount,
         now,
@@ -942,27 +995,42 @@ async function replaceCommentsByRootInner(
       continue;
     }
 
-    // hash 未变：只有头像/时间/位置/子评论数确有变化才补一条轻量刷新
+    // hash 未变：只有头像/时间/位置/子评论数/答主名/置顶/精选/作者标记确有变化才补一条轻量刷新
+    // 入参省略徽标字段时保留库内已有值，避免弱数据源把已有的答主/置顶/精选标记刷成 0
+    const nextAuthor = root.author || "";
+    const nextIsAuthor = root.isAuthor !== undefined ? (root.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
+    const nextIsTop = root.isTop !== undefined ? (root.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
+    const nextIsFeatured = root.isFeatured !== undefined ? (root.isFeatured ? 1 : 0) : Number(exists.is_featured ?? 0);
     const needsRefresh =
       isAvatarUrlChanged(exists.author_avatar, root.authorAvatar) ||
       (exists.time_text || "") !== (root.time || "") ||
       (exists.location || "") !== (root.location || "") ||
-      Number(exists.child_count ?? 0) !== liveChildCount;
+      Number(exists.child_count ?? 0) !== liveChildCount ||
+      (nextAuthor !== "" && (exists.author_name || "") !== nextAuthor) ||
+      Number(exists.is_author ?? 0) !== nextIsAuthor ||
+      Number(exists.is_top ?? 0) !== nextIsTop ||
+      Number(exists.is_featured ?? 0) !== nextIsFeatured;
 
     if (needsRefresh) {
       rootStmts.push(database.prepare(`
         UPDATE comments
-        SET author_avatar = COALESCE(NULLIF(?, ''), author_avatar),
+        SET author_name = COALESCE(NULLIF(?, ''), author_name),
+            author_avatar = COALESCE(NULLIF(?, ''), author_avatar),
             last_seen_at = ?, likes = ?, time_text = ?, location = ?, child_count = ?,
+            is_author = ?, is_top = ?, is_featured = ?,
             is_deleted = 0, deleted_at = NULL
         WHERE id = ?
       `).bind(
+        root.author,
         root.authorAvatar ?? "",
         now,
         root.likes,
         root.time ?? "",
         root.location ?? "",
         liveChildCount,
+        nextIsAuthor,
+        nextIsTop,
+        nextIsFeatured,
         root.id
       ));
     }
@@ -1435,6 +1503,98 @@ async function replaceCommentsByRootInner(
  */
 export const MAX_ROOT_COMMENT_OFFSET = 100_000;
 export const MAX_MULTI_SOURCE_MERGE_ROWS = 1_000;
+// 多源归并单轮 keyset 批大小（offset+limit 超过 MAX_MULTI_SOURCE_MERGE_ROWS 后按批推进）。
+// 1000 行/批：双源有界扫描覆盖约 40,000 条交错根，浅页首轮仍只拉 offset+limit+1 不增加开销。
+const MULTI_SOURCE_BATCH_ROWS = 1000;
+// Workers 免费版单请求 50 子请求上限：归并最多用 40 个，留出 hydrateMainRootPreviews 等余量
+const MULTI_SOURCE_MAX_SUBREQUESTS = 40;
+
+/** 根评论全局排序键，严格对应 `ORDER BY is_top DESC, likes DESC, id DESC` */
+type RootSortKey = { isTop: number; likes: number; id: string };
+
+function rootSortKeyOf(row: RootCommentRow): RootSortKey {
+  return {
+    isTop: Number(row.is_top ?? 0) || 0,
+    likes: Number(row.likes ?? 0) || 0,
+    id: String(row.id ?? "")
+  };
+}
+
+/** 与 compareRootComments 同向：>0 表示 a 排在 b 之前（a 的排序键更靠前） */
+function compareRootSortKeys(a: RootSortKey, b: RootSortKey): number {
+  if (a.isTop !== b.isTop) return a.isTop - b.isTop;
+  if (a.likes !== b.likes) return a.likes - b.likes;
+  if (a.id === b.id) return 0;
+  return a.id > b.id ? 1 : -1;
+}
+
+/**
+ * keyset 续拉条件：严格小于已取到的最后一条排序键。
+ * 用 COALESCE 与归并器里的排序键取法保持一致（is_top / likes 为 NULL 时按 0 处理）。
+ */
+const ROOT_KEYSET_PREDICATE_SQL = ` AND (
+      COALESCE(c.is_top, 0) < ?
+      OR (COALESCE(c.is_top, 0) = ? AND COALESCE(c.likes, 0) < ?)
+      OR (COALESCE(c.is_top, 0) = ? AND COALESCE(c.likes, 0) = ? AND c.id < ?)
+    )`;
+
+// ---------------------------------------------------------------------------
+// 多源续扫游标：{ v: 1, after: RootSortKey, skip: number } 的 Base64URL JSON。
+// 纯后端闭环、不依赖外部库；畸形输入一律安全返回 null，绝不抛错。
+// ---------------------------------------------------------------------------
+const ROOT_CURSOR_MAX_LENGTH = 512;
+const ROOT_CURSOR_MAX_ID_LENGTH = 128;
+
+export type RootCommentCursor = { v: 1; after: RootSortKey; skip: number };
+
+export function encodeRootCommentCursor(payload: RootCommentCursor): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/**
+ * 严格校验：长度上限、Base64URL 字符集、v === 1、isTop 有限整数、likes 有限非负整数、
+ * id 非空且不超过 128 字符、skip 为 [0, MAX_ROOT_COMMENT_OFFSET] 内的非负整数。
+ * 任何不符都返回 null（调用方回退到普通 offset 分页）。
+ */
+export function decodeRootCommentCursor(raw?: string): RootCommentCursor | null {
+  try {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > ROOT_CURSOR_MAX_LENGTH) return null;
+    if (!/^[A-Za-z0-9_-]+$/.test(trimmed)) return null;
+    const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+    const padding = (4 - (normalized.length % 4)) % 4;
+    const binary = atob(normalized + "=".repeat(padding));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const parsed = JSON.parse(new TextDecoder().decode(bytes));
+    if (!parsed || typeof parsed !== "object") return null;
+    if (parsed.v !== 1) return null;
+    const after = parsed.after;
+    if (!after || typeof after !== "object") return null;
+    const isTop = Number(after.isTop);
+    const likes = Number(after.likes);
+    const id = after.id;
+    const skip = Number(parsed.skip);
+    if (!Number.isFinite(isTop) || !Number.isInteger(isTop)) return null;
+    if (!Number.isFinite(likes) || !Number.isInteger(likes) || likes < 0) return null;
+    if (typeof id !== "string" || id.length === 0 || id.length > ROOT_CURSOR_MAX_ID_LENGTH) return null;
+    if (
+      !Number.isFinite(skip) ||
+      !Number.isInteger(skip) ||
+      skip < 0 ||
+      skip > MAX_ROOT_COMMENT_OFFSET
+    ) {
+      return null;
+    }
+    return { v: 1, after: { isTop, likes, id }, skip };
+  } catch {
+    return null;
+  }
+}
 
 /** 与 SQL `ORDER BY c.is_top DESC, c.likes DESC, c.id DESC` 严格一致的根评论比较器 */
 export function compareRootComments(a: RootCommentRow, b: RootCommentRow): number {
@@ -1448,136 +1608,39 @@ export function compareRootComments(a: RootCommentRow, b: RootCommentRow): numbe
   return idB > idA ? 1 : -1;
 }
 
-export async function listRootCommentsPage(
+function pickPreferredRootRow(
+  prev: { row: RootCommentRow; isMain: boolean; isActiveSource: boolean },
+  next: { row: RootCommentRow; isMain: boolean; isActiveSource: boolean }
+): boolean {
+  const prevTs = maxTimestampMs(prev.row.thread_synced_at, prev.row.last_seen_at);
+  const nextTs = maxTimestampMs(next.row.thread_synced_at, next.row.last_seen_at);
+  if (nextTs !== null && prevTs !== null && nextTs !== prevTs) {
+    return nextTs > prevTs;
+  }
+  if (nextTs !== null && prevTs === null) return true;
+  if (prevTs !== null && nextTs === null) return false;
+  if (next.isActiveSource !== prev.isActiveSource) {
+    return next.isActiveSource;
+  }
+  if (next.isMain !== prev.isMain) {
+    return !next.isMain;
+  }
+  return compareRootComments(next.row, prev.row) < 0;
+}
+
+/** 从主 D1 原始根评论行补充 comment_threads 缺失的历史子评论预览（仅处理当前页 <=50 行） */
+async function hydrateMainRootPreviews(
   database: D1Database,
-  contentPk: string,
-  opts: { limit?: number; offset?: number; liveOnly?: boolean } = {},
-  bucket?: any
-): Promise<{ data: RootCommentRow[]; hasMore: boolean }> {
-  // 上限 50：D1 单条 SQL 最多 100 个绑定参数，历史预览兜底查询要为每个根绑定
-  // 一个 id（50 个根 = 50 参数，加外层查询参数仍在 100 以内），留足安全余量；
-  // 前端每页只取 20，完全兼容。
-  const limit = clampInt(opts.limit, 20, 1, 50);
-  const rawOffset = Number(opts.offset ?? 0);
-  if (Number.isFinite(rawOffset) && Math.trunc(rawOffset) > MAX_ROOT_COMMENT_OFFSET) {
-    return { data: [], hasMore: false };
-  }
-  const offset = clampInt(opts.offset, 0, 0, MAX_ROOT_COMMENT_OFFSET);
-  const liveOnly = Boolean(opts.liveOnly);
-  const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
-  const liveBareFilter = liveOnly ? " AND is_deleted = 0" : "";
-  const childCountSelectSql = liveOnly
-    ? `CASE
-         WHEN t.root_id IS NOT NULL THEN COALESCE(c.child_count, 0)
-         ELSE COALESCE(NULLIF(c.child_count, 0), (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0), 0)
-       END`
-    : `COALESCE(
-         t.child_count,
-         NULLIF(c.child_count, 0),
-         (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id = c.id),
-         0
-       )`;
-
-  // 主 D1 探测 limit + 1 条以精确判断 hasMore，截断为 ≤ limit（≤ 50）后再做 needsFallback 预览查询，
-  // 保证后续 IN (...) 绑定参数数仍严格 ≤ 50。
-  const result = await database.prepare(`
-    SELECT c.id, c.content_pk, c.author_name, c.author_avatar, c.be_replied,
-           c.content_md, c.img_url, c.time_text, c.location, c.likes,
-           c.is_author, c.is_top, c.is_featured, c.is_deleted, c.comment_hash,
-           c.first_seen_at, c.last_seen_at,
-           ${childCountSelectSql} AS child_count,
-           COALESCE(t.is_complete, 0) AS is_complete,
-           t.preview_json AS preview_json,
-           t.synced_at AS thread_synced_at,
-           CASE WHEN t.root_id IS NOT NULL AND COALESCE(t.is_complete, 0) = 0 THEN 1 ELSE 0 END AS needs_thread_retry
-    FROM comments c
-    LEFT JOIN comment_threads t ON t.root_id = c.id
-    WHERE c.content_pk = ? AND c.parent_comment_id IS NULL${liveFilter}
-    ORDER BY c.is_top DESC, c.likes DESC, c.id DESC
-    LIMIT ? OFFSET ?
-  `).bind(contentPk, limit + 1, offset).all<RootCommentRow>();
-
-  const rawRows = result.results ?? [];
-  let hasMore = rawRows.length > limit && offset + limit < MAX_ROOT_COMMENT_OFFSET;
-  const rows = rawRows.length > limit ? rawRows.slice(0, limit) : rawRows;
-  const offloadTargets = bucket ? await listReadableCommentOffloadTargets(bucket).catch(() => []) : [];
-
-  // 主 D1 一条都没有：评论整批被 offload 到外部扩容库（或位于主 D1 末尾之后），直接透明回源
-  if (rows.length === 0) {
-    if (offset > 0 && offloadTargets.length > 0) {
-      const mainIdsResult = await database.prepare(
-        `SELECT id FROM comments WHERE content_pk = ? AND parent_comment_id IS NULL${liveBareFilter}`
-      ).bind(contentPk).all<{ id: string }>().catch(() => ({ results: [] as Array<{ id: string }> }));
-      const mainIds = new Set(
-        (mainIdsResult.results ?? []).map(r => r.id).filter(Boolean)
-      );
-      if (mainIds.size > 0) {
-        if (offset >= MAX_MULTI_SOURCE_MERGE_ROWS) {
-          return { data: [], hasMore: false };
-        }
-        // 混合过渡态：主 D1 有旧根、外部库可能重存过同一根；跨目标有界拉取、去重并全局排序后再切片
-        const windowEnd = Math.min(offset + limit, MAX_MULTI_SOURCE_MERGE_ROWS);
-        const priorRemoteNeeded = Math.max(0, offset - mainIds.size);
-        const targetRemoteTotal = Math.max(0, windowEnd - mainIds.size);
-        const probeRemoteTotal = targetRemoteTotal + 1;
-        const fetchLimit = Math.min(probeRemoteTotal + mainIds.size, MAX_MULTI_SOURCE_MERGE_ROWS + 1);
-        const mergedMap = new Map<string, RootCommentRow>();
-        for (const target of offloadTargets) {
-          const remoteRows = await fetchOffloadRootComments(target, contentPk, fetchLimit, 0, liveOnly);
-          for (const row of remoteRows) {
-            if (!row.id || mainIds.has(row.id)) continue;
-            const existing = mergedMap.get(row.id);
-            if (!existing || compareRootComments(row, existing) < 0) {
-              mergedMap.set(row.id, row);
-            }
-          }
-        }
-        const dedupedRemote = Array.from(mergedMap.values()).sort(compareRootComments);
-        return {
-          data: dedupedRemote.slice(priorRemoteNeeded, targetRemoteTotal),
-          hasMore: windowEnd < MAX_MULTI_SOURCE_MERGE_ROWS && dedupedRemote.length > targetRemoteTotal
-        };
-      }
-    }
-    if (offloadTargets.length === 1) {
-      const remoteRows = await fetchOffloadRootComments(offloadTargets[0], contentPk, limit + 1, offset, liveOnly);
-      if (remoteRows.length > 0) {
-        return {
-          data: remoteRows.slice(0, limit),
-          hasMore: remoteRows.length > limit && offset + limit < MAX_ROOT_COMMENT_OFFSET
-        };
-      }
-    } else if (offloadTargets.length > 1) {
-      if (offset >= MAX_MULTI_SOURCE_MERGE_ROWS) {
-        return { data: [], hasMore: false };
-      }
-      const windowEnd = Math.min(offset + limit, MAX_MULTI_SOURCE_MERGE_ROWS);
-      const probeLimit = Math.min(offset + limit + 1, MAX_MULTI_SOURCE_MERGE_ROWS + 1);
-      const mergedMap = new Map<string, RootCommentRow>();
-      for (const target of offloadTargets) {
-        const remoteRows = await fetchOffloadRootComments(target, contentPk, probeLimit, 0, liveOnly);
-        for (const row of remoteRows) {
-          if (!row.id) continue;
-          const existing = mergedMap.get(row.id);
-          if (!existing || compareRootComments(row, existing) < 0) {
-            mergedMap.set(row.id, row);
-          }
-        }
-      }
-      const merged = Array.from(mergedMap.values()).sort(compareRootComments);
-      if (merged.length > 0) {
-        return {
-          data: merged.slice(offset, windowEnd),
-          hasMore: windowEnd < MAX_MULTI_SOURCE_MERGE_ROWS && merged.length > windowEnd
-        };
-      }
-    }
-    return { data: [], hasMore: false };
-  }
-
+  rows: RootCommentRow[]
+): Promise<RootCommentRow[]> {
+  if (rows.length === 0) return [];
   const previews = new Map<string, PreviewReply[]>();
   const needsFallback: string[] = [];
   for (const row of rows) {
+    if (!("preview_json" in row) && Array.isArray(row.preview_replies)) {
+      previews.set(row.id, row.preview_replies);
+      continue;
+    }
     const parsed = parsePreviewJson(row.preview_json);
     if (parsed.length > 0) {
       previews.set(row.id, parsed);
@@ -1588,7 +1651,6 @@ export async function listRootCommentsPage(
   }
 
   // 只对当前页（≤50 条）里需要兜底的根做一次批量查询，走 idx_comments_parent。
-  // 用窗口函数每个根只取前 2 条（预览只需要 2 条），避免热门根把几千条子评论拉回来。
   if (needsFallback.length > 0) {
     const placeholders = needsFallback.map(() => "?").join(", ");
     const childResult = await database.prepare(`
@@ -1628,59 +1690,596 @@ export async function listRootCommentsPage(
     }
   }
 
-  const finalRows: RootCommentRow[] = rows.map(({ preview_json, ...row }) => ({
+  return rows.map(({ preview_json: _ignored, ...row }) => ({
     ...row,
-    preview_replies: previews.get(row.id) ?? []
+    preview_replies: previews.get(row.id) ?? row.preview_replies ?? []
   }));
+}
 
-  // overflow 水位附近的过渡态：主库里是旧根评论、外部库里有新根评论。
-  // 主库未发现下一页时，若存在外部可读分流库，按总分页水位有界补齐、全局排序并多探测 1 条确定真实 hasMore。
-  if (!hasMore && offloadTargets.length > 0 && offset < MAX_MULTI_SOURCE_MERGE_ROWS) {
-    const seen = new Set(finalRows.map(row => row.id));
-    if (offset > 0) {
-      const mainIdsResult = await database.prepare(
-        `SELECT id FROM comments WHERE content_pk = ? AND parent_comment_id IS NULL${liveBareFilter}`
-      ).bind(contentPk).all<{ id: string }>().catch(() => ({ results: [] as Array<{ id: string }> }));
-      for (const r of mainIdsResult.results ?? []) {
-        if (r.id) seen.add(r.id);
+export async function listRootCommentsPage(
+  database: D1Database,
+  contentPk: string,
+  opts: { limit?: number; offset?: number; liveOnly?: boolean; cursor?: string } = {},
+  bucket?: any
+): Promise<{ data: RootCommentRow[]; hasMore: boolean; degraded?: boolean; nextCursor?: string }> {
+  // 上限 50：D1 单条 SQL 最多 100 个绑定参数，历史预览兜底查询要为每个根绑定
+  // 一个 id（50 个根 = 50 参数，加外层查询参数仍在 100 以内），留足安全余量；
+  // 前端每页只取 20，完全兼容。
+  const limit = clampInt(opts.limit, 20, 1, 50);
+  // 续扫游标（可选）：解析成功时忽略 offset，从 after 排序键之后继续。
+  // 畸形游标一律回退到普通 offset 分页，绝不抛错。
+  const parsedCursor = decodeRootCommentCursor(opts.cursor);
+  const rawOffset = Number(opts.offset ?? 0);
+  if (!parsedCursor && Number.isFinite(rawOffset) && Math.trunc(rawOffset) > MAX_ROOT_COMMENT_OFFSET) {
+    return { data: [], hasMore: false };
+  }
+  const offset = parsedCursor ? parsedCursor.skip : clampInt(opts.offset, 0, 0, MAX_ROOT_COMMENT_OFFSET);
+  const liveOnly = Boolean(opts.liveOnly);
+
+  // 外部目标发现失败不能静默吞成「没有外部库」：那会让带游标的续扫退回 OFFSET 0，
+  // 重复吐出首页并可能永久遮蔽后面的评论。必须记下来并按降级处理。
+  // 真实状态由 auth 的 listReadableCommentOffloadTargetsWithStatus 透出
+  // （D1 与 R2 配置读取同时失败即 failed），外层 catch 只作兜底。
+  let targetDiscoveryFailed = false;
+  let offloadTargets: ExternalStorageTarget[] = [];
+  if (bucket) {
+    const discovery = await listReadableCommentOffloadTargetsWithStatus(bucket).catch(() => ({
+      targets: [] as ExternalStorageTarget[],
+      failed: true
+    }));
+    offloadTargets = discovery.targets;
+    targetDiscoveryFailed = discovery.failed;
+  }
+
+  // 1) 无外部扩容库：纯主 D1 原生 LIMIT/OFFSET，零额外开销。
+  //    带有效游标时必须保留 after 的 keyset 边界，否则续扫会从 OFFSET 0 重新开始。
+  if (offloadTargets.length === 0) {
+    const result = parsedCursor
+      ? await database
+          .prepare(buildMainRootMergeSql(liveOnly, true))
+          .bind(
+            contentPk,
+            parsedCursor.after.isTop,
+            parsedCursor.after.isTop,
+            parsedCursor.after.likes,
+            parsedCursor.after.isTop,
+            parsedCursor.after.likes,
+            parsedCursor.after.id,
+            limit + 1,
+            offset
+          )
+          .all<RootCommentRow>()
+      : await database
+          .prepare(buildMainRootMergeSql(liveOnly, false))
+          .bind(contentPk, limit + 1, offset)
+          .all<RootCommentRow>();
+    const rawRows = result.results ?? [];
+    const withinRange = parsedCursor ? true : offset + limit < MAX_ROOT_COMMENT_OFFSET;
+    const hasMore = withinRange && (rawRows.length > limit || targetDiscoveryFailed);
+    const rows = rawRows.length > limit ? rawRows.slice(0, limit) : rawRows;
+    const data = await hydrateMainRootPreviews(database, rows);
+    // 目标发现失败时按降级处理：调用方应重试同一游标，而不是拿一个可能已错位的续扫游标继续。
+    if (targetDiscoveryFailed) {
+      return { data, hasMore, degraded: true };
+    }
+    // 无游标请求保持原有返回字段不变（既有单库测试断言精确字段）；
+    // 只有携带游标续扫时才签发下一个游标。
+    if (parsedCursor && hasMore && rows.length > 0) {
+      return {
+        data,
+        hasMore,
+        nextCursor: encodeRootCommentCursor({
+          v: 1,
+          after: rootSortKeyOf(rows[rows.length - 1]),
+          skip: 0
+        })
+      };
+    }
+    return { data, hasMore };
+  }
+
+  // 2) 主库与可读外部库共存：统一的有界 K-way keyset 归并。
+  //    对外 offset 契约保持不变：返回全局（主库 + 全部可读外库）去重排序后的
+  //    [offset, offset+limit) 切片。任何深度的翻页都走同一条归并路径，
+  //    不再有 offset=1000 处的割裂分支，也不会先 OFFSET 再去重。
+  const activeTarget = bucket
+    ? await resolveActiveOffloadTarget(bucket, "comments").catch(() => null)
+    : null;
+
+  const sources: RootMergeSource[] = [
+    {
+      index: 0,
+      isMain: true,
+      isActiveSource: activeTarget === null,
+      target: null,
+      cursor: null,
+      buffer: [],
+      exhausted: false,
+      failed: false
+    },
+    ...offloadTargets.map((target, i) => ({
+      index: i + 1,
+      isMain: false,
+      isActiveSource: activeTarget?.id === target.id,
+      target,
+      cursor: null as RootSortKey | null,
+      buffer: [] as RootCommentRow[],
+      exhausted: false,
+      failed: false
+    }))
+  ];
+
+  // 已消费（跳过或入页）的根 id：跨源重复只输出一次，重复副本直接跳过
+  const emittedIds = new Set<string>();
+  // 每个源已消费的行数：用于判断「单源直跳」是否精确（见下）
+  const consumedPerSource = new Array<number>(sources.length).fill(0);
+  const pageEntries: RootMergeEntry[] = [];
+  let skipRemaining = offset;
+  let anyRemoteFailed = false;
+  let leftoverExists = false;
+  let scanGuardHit = false;
+  // 本轮推进到的最新有效安全水位：扫描护栏中途截断时据此产出可续扫游标
+  let lastWatermark: RootSortKey | null = null;
+  // 本次调用已消耗的子请求数：与主拉取共享 MULTI_SOURCE_MAX_SUBREQUESTS 护栏
+  let subrequestsUsed = 0;
+  // 游标续扫路径的跨源权威副本校验结果（id -> 当前候选是否就是权威副本）
+  const verifiedWinnerCache = new Map<string, boolean>();
+
+  if (parsedCursor) {
+    // 续扫：所有源从 after 排序键之后继续，skipRemaining 用游标里的 skip。
+    for (const s of sources) s.cursor = parsedCursor.after;
+  }
+
+  // offset+limit 未超多源前缀上限时首轮直接拉 offset+limit+1（与旧实现同为 1 轮并行查询）；
+  // 更深的翻页按 MULTI_SOURCE_BATCH_ROWS 分批 keyset 推进。
+  const firstRoundRows = offset + limit + 1;
+  const batchRows = firstRoundRows <= MAX_MULTI_SOURCE_MERGE_ROWS ? firstRoundRows : MULTI_SOURCE_BATCH_ROWS;
+  const maxRounds = Math.max(2, Math.floor(MULTI_SOURCE_MAX_SUBREQUESTS / sources.length));
+
+  for (let round = 0; ; round++) {
+    const pending = sources.filter(s => !s.exhausted);
+    if (pending.length === 0) break;
+    if (round >= maxRounds || subrequestsUsed + pending.length > MULTI_SOURCE_MAX_SUBREQUESTS) {
+      scanGuardHit = true;
+      break;
+    }
+
+    // 单源直跳：只剩唯一未枯竭源、其余源均已枯竭且 buffer 已清空，且已消费的行
+    // 全部来自该源本身（其他源一行都没输出过）时，该源被跳过的区间里不可能出现
+    // 跨源重复 id，此时 cursor + OFFSET 才是精确的，可以直接跳过而不必逐批推进。
+    // 带游标续扫时必须禁用：本次调用尚未消费任何行，但此前调用可能已经从其他源输出过
+    // 同 id 的副本，被跳过的区间里就可能混有跨源重复 id，OFFSET 直跳不再精确。
+    let jumpOffset = 0;
+    const only = pending.length === 1 ? pending[0] : null;
+    if (
+      !parsedCursor &&
+      only &&
+      skipRemaining > only.buffer.length &&
+      sources.every(s => s === only || (s.exhausted && s.buffer.length === 0)) &&
+      consumedPerSource.every((count, idx) => idx === only.index || count === 0)
+    ) {
+      jumpOffset = skipRemaining - only.buffer.length;
+      for (const row of only.buffer) emittedIds.add(row.id);
+      consumedPerSource[only.index] += only.buffer.length;
+      only.buffer = [];
+      skipRemaining = 0;
+    }
+
+    const outcomes = await Promise.all(
+      pending.map(s => fetchRootMergeBatch(database, s, contentPk, batchRows, jumpOffset, liveOnly))
+    );
+    subrequestsUsed += pending.length;
+    for (let i = 0; i < pending.length; i++) {
+      const source = pending[i];
+      const outcome = outcomes[i];
+      if (outcome.failed) {
+        source.failed = true;
+        source.exhausted = true;
+        anyRemoteFailed = true;
+        continue;
+      }
+      if (outcome.rows.length === 0) {
+        source.exhausted = true;
+        continue;
+      }
+      source.buffer.push(...outcome.rows);
+      source.cursor = rootSortKeyOf(outcome.rows[outcome.rows.length - 1]);
+      if (outcome.rows.length < batchRows) source.exhausted = true;
+    }
+
+    // 安全水位：所有未枯竭源已取到的最低排序键里的最大值。
+    // 未枯竭源尚未取到的行必然严格小于它自己的 cursor，因此排序键 >= 水位的行
+    // 一定已被全部源覆盖，可以安全地参与全局去重与输出。
+    let watermark: RootSortKey | null = null;
+    for (const s of sources) {
+      if (s.exhausted || s.cursor === null) continue;
+      if (watermark === null || compareRootSortKeys(s.cursor, watermark) > 0) watermark = s.cursor;
+    }
+    if (watermark !== null) lastWatermark = watermark;
+
+    // 第一步：按 id 在「各源当前已加载的全部行」里择优，不做任何水位过滤。
+    // 水位只保证排序键覆盖，不保证同 id 的更优副本已经加载——若先按水位过滤，
+    // 排序键更低但更新鲜的副本会被直接丢掉，旧副本被永久当成权威副本输出。
+    const bestById = new Map<string, RootMergeEntry>();
+    const copyCountById = new Map<string, number>();
+    for (const s of sources) {
+      for (const row of s.buffer) {
+        if (!row?.id) continue;
+        const candidate: RootMergeEntry = {
+          row,
+          isMain: s.isMain,
+          isActiveSource: s.isActiveSource,
+          sourceIndex: s.index
+        };
+        copyCountById.set(row.id, (copyCountById.get(row.id) ?? 0) + 1);
+        const prev = bestById.get(row.id);
+        if (!prev || pickPreferredRootRow(prev, candidate)) bestById.set(row.id, candidate);
       }
     }
-    const windowEnd = Math.min(offset + limit, MAX_MULTI_SOURCE_MERGE_ROWS);
-    const maxPageSize = Math.max(finalRows.length, windowEnd - offset);
-    const remainingSlots = Math.max(0, maxPageSize - finalRows.length);
-    const probeLimit = Math.min(offset + limit + 1, MAX_MULTI_SOURCE_MERGE_ROWS + 1);
-    const remoteMap = new Map<string, RootCommentRow>();
-    let anyRemoteFailed = false;
-    for (const target of offloadTargets) {
-      const { rows: remoteRows, failed } = await fetchOffloadRootCommentsWithStatus(
-        target,
-        contentPk,
-        probeLimit,
-        0,
-        liveOnly
+
+    // 第二步：最优副本排序键 < 水位，说明它可能还有更优副本停在尚未加载的窗口里。
+    // 这时既不能输出旧副本，也不能把该 id 计入 emittedIds（否则后续窗口里加载到的
+    // 更优副本会被当成重复丢弃）；把各源 buffer 里已被击败的旧副本清掉，
+    // 让该 id 在水位推进到位后凭最优副本自然输出。
+    //
+    // 关键：只清「落败的旧副本」，获胜副本必须留在它所属源的 buffer 里。
+    // 旧实现按 id 整批过滤，会连获胜副本一起删掉——多轮归并里该 id 就此彻底消失（丢行）。
+    const deferredWinners = new Map<string, number>();
+    if (watermark !== null) {
+      for (const [id, entry] of bestById) {
+        if (compareRootSortKeys(rootSortKeyOf(entry.row), watermark) >= 0) continue;
+        if ((copyCountById.get(id) ?? 0) <= 1) continue;
+        deferredWinners.set(id, entry.sourceIndex);
+      }
+      if (deferredWinners.size > 0) {
+        for (const s of sources) {
+          if (s.buffer.length === 0) continue;
+          s.buffer = s.buffer.filter(r => {
+            const winnerIdx = deferredWinners.get(r.id);
+            // 未延迟的 id 原样保留；延迟的 id 只清掉非获胜源的落败副本
+            return winnerIdx === undefined || winnerIdx === s.index;
+          });
+        }
+        for (const id of deferredWinners.keys()) bestById.delete(id);
+      }
+    }
+
+    // 第三步：只有最优副本本身已过水位的条目才参与全局排序与分页
+    const merged = new Map<string, RootMergeEntry>();
+    for (const [id, entry] of bestById) {
+      if (watermark !== null && compareRootSortKeys(rootSortKeyOf(entry.row), watermark) < 0) continue;
+      merged.set(id, entry);
+    }
+
+    const sorted = Array.from(merged.values()).sort((a, b) => compareRootComments(a.row, b.row));
+
+    // 游标续扫路径：消费候选前先做跨源权威副本校验。
+    // 游标只记录末行排序键（保持 O(1) 无状态），每次调用都会重建 emittedIds，
+    // 所以此前调用里已被淘汰的旧副本可能在后续页「复活」——它们仍满足新的 keyset 边界。
+    // 这里只对本轮准备消费的候选做一次有界的轻量 id IN (...) 点查，
+    // 复用 pickPreferredRootRow 判定当前副本是否仍是权威副本。普通 offset 分页完全不触发。
+    if (parsedCursor !== null) {
+      const want = Math.min(
+        Math.max(0, limit - pageEntries.length) + 1 + skipRemaining,
+        D1_MAX_SQL_PARAMS - 1
       );
-      if (failed) anyRemoteFailed = true;
-      for (const row of remoteRows) {
-        if (!row.id || seen.has(row.id)) continue;
-        const existing = remoteMap.get(row.id);
-        if (!existing || compareRootComments(row, existing) < 0) {
-          remoteMap.set(row.id, row);
+      const batch: RootMergeEntry[] = [];
+      for (const entry of sorted) {
+        if (batch.length >= want) break;
+        if (emittedIds.has(entry.row.id)) continue;
+        if (verifiedWinnerCache.has(entry.row.id)) continue;
+        batch.push(entry);
+      }
+      if (batch.length > 0) {
+        const probeTargets = countAuthoritativeProbeTargets(sources, batch);
+        if (subrequestsUsed + probeTargets > MULTI_SOURCE_MAX_SUBREQUESTS) {
+          // 剩余子请求预算不足以完成校验：提前收尾，避免突破 Workers 50 子请求上限
+          scanGuardHit = true;
+          break;
+        }
+        subrequestsUsed += probeTargets;
+        const failedSources = await verifyCursorCandidates(
+          database,
+          sources,
+          contentPk,
+          liveOnly,
+          batch,
+          verifiedWinnerCache
+        );
+        for (const s of failedSources) {
+          s.failed = true;
+          s.exhausted = true;
+          anyRemoteFailed = true;
+        }
+        for (const [id, isWinner] of verifiedWinnerCache) {
+          if (!isWinner) emittedIds.add(id);
         }
       }
     }
-    const sortedRemote = Array.from(remoteMap.values()).sort(compareRootComments);
-    if (remainingSlots > 0) {
-      finalRows.push(...sortedRemote.slice(0, remainingSlots));
+
+    leftoverExists = false;
+    for (const entry of sorted) {
+      if (emittedIds.has(entry.row.id)) continue;
+      if (skipRemaining > 0) {
+        skipRemaining--;
+        emittedIds.add(entry.row.id);
+        consumedPerSource[entry.sourceIndex]++;
+        continue;
+      }
+      if (pageEntries.length < limit) {
+        pageEntries.push(entry);
+        emittedIds.add(entry.row.id);
+        consumedPerSource[entry.sourceIndex]++;
+        continue;
+      }
+      // 当前页已满且仍有未消费的唯一下一行：hasMore 必须为 true
+      leftoverExists = true;
+      break;
     }
-    if (
-      windowEnd < MAX_MULTI_SOURCE_MERGE_ROWS &&
-      (sortedRemote.length > remainingSlots || anyRemoteFailed)
-    ) {
-      hasMore = true;
+
+    for (const s of sources) {
+      if (s.buffer.length > 0) s.buffer = s.buffer.filter(r => !emittedIds.has(r.id));
     }
+
+    if (pageEntries.length >= limit && leftoverExists) break;
+    if (sources.every(s => s.exhausted)) break;
   }
 
-  return { data: finalRows, hasMore };
+  // 只要还在支持的 offset 范围内，剩余唯一行 / 任意外库故障都必须让调用方继续翻页重试，
+  // 不能把临时故障报成「已经到底」。
+  // 带有效游标续扫时不再受 offset+limit 上限提前阻断（深度由游标里的 skip 上限保护）；
+  // 无游标时保持原有 MAX_ROOT_COMMENT_OFFSET 上限不变。
+  const withinRange = parsedCursor ? true : offset + limit < MAX_ROOT_COMMENT_OFFSET;
+
+  // 续扫游标：让扫描护栏中途截断的调用方能真正推进到深页，而不是停在原地空点。
+  // - 本页有内容且后面还有行：从本页最后一条继续。
+  // - 本页为空但护栏截断时：从本轮推进到的最新安全水位继续，并带上剩余待跳过的条数。
+  // 任意外库故障时绝不签发游标：恢复后的源里可能有排序在本页边界之前的行，
+  // 重放这个游标会把它们永久过滤掉。调用方应重试原 offset（或上一合法游标）直到所有源恢复。
+  let nextCursor: string | undefined;
+  if (!anyRemoteFailed && pageEntries.length > 0 && (leftoverExists || scanGuardHit)) {
+    nextCursor = encodeRootCommentCursor({
+      v: 1,
+      after: rootSortKeyOf(pageEntries[pageEntries.length - 1].row),
+      skip: 0
+    });
+  } else if (!anyRemoteFailed && pageEntries.length === 0 && scanGuardHit && lastWatermark !== null) {
+    nextCursor = encodeRootCommentCursor({ v: 1, after: lastWatermark, skip: skipRemaining });
+  }
+
+  // 护栏截断且已推进水位、产出了可续扫游标时仍报 hasMore=true；
+  // 只有「没推进任何进度且页为空」才不报，避免调用方按 offset + data.length 原地踏步。
+  const scanGuardCanContinue = scanGuardHit && (pageEntries.length > 0 || Boolean(nextCursor));
+  const hasMore = withinRange && (leftoverExists || scanGuardCanContinue || anyRemoteFailed);
+
+  const mainRowsInPage = pageEntries.filter(e => e.isMain).map(e => e.row);
+  const hydratedMain = await hydrateMainRootPreviews(database, mainRowsInPage);
+  const hydratedById = new Map(hydratedMain.map(r => [r.id, r]));
+  const data = pageEntries.map(e => (e.isMain ? (hydratedById.get(e.row.id) ?? e.row) : e.row));
+  // 外库故障时仍返回主库可用行（高可用优先：单外库宕机不能拖垮主库历史评论可读性），
+  // 但用 degraded 显式暴露降级状态，供调用方提示重试。
+  const result: { data: RootCommentRow[]; hasMore: boolean; degraded?: boolean; nextCursor?: string } = {
+    data,
+    hasMore
+  };
+  if (anyRemoteFailed) result.degraded = true;
+  if (nextCursor) result.nextCursor = nextCursor;
+  return result;
+}
+
+type RootMergeEntry = {
+  row: RootCommentRow;
+  isMain: boolean;
+  isActiveSource: boolean;
+  sourceIndex: number;
+};
+
+type RootMergeSource = {
+  index: number;
+  isMain: boolean;
+  isActiveSource: boolean;
+  target: ExternalStorageTarget | null;
+  /** 已取到的最低排序键；null = 还没拉过任何行 */
+  cursor: RootSortKey | null;
+  /** 已拉取、尚未被消费的行，按排序键降序 */
+  buffer: RootCommentRow[];
+  exhausted: boolean;
+  failed: boolean;
+};
+
+// ---------------------------------------------------------------------------
+// 游标续扫的跨源权威副本轻量点查
+// 只取排序键与新鲜度元数据，走主键索引，不拉正文与预览。
+// ---------------------------------------------------------------------------
+type RootProbeRow = {
+  id: string;
+  is_top: number;
+  likes: number;
+  last_seen_at: string | null;
+  thread_synced_at: string | null;
+};
+
+function buildAuthoritativeCopyProbeSql(liveOnly: boolean, idCount: number): string {
+  const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
+  const placeholders = new Array(idCount).fill("?").join(", ");
+  return `
+    SELECT c.id, c.is_top, c.likes, c.last_seen_at, t.synced_at AS thread_synced_at
+    FROM comments c
+    LEFT JOIN comment_threads t ON t.root_id = c.id
+    WHERE c.content_pk = ? AND c.parent_comment_id IS NULL${liveFilter}
+      AND c.id IN (${placeholders})
+  `;
+}
+
+function normalizeProbeRow(raw: Record<string, any>): RootProbeRow {
+  return {
+    id: raw?.id == null ? "" : String(raw.id),
+    is_top: Number(raw?.is_top ?? 0) || 0,
+    likes: Number(raw?.likes ?? 0) || 0,
+    last_seen_at: raw?.last_seen_at == null ? null : String(raw.last_seen_at),
+    thread_synced_at: raw?.thread_synced_at == null ? null : String(raw.thread_synced_at)
+  };
+}
+
+/** 候选所属源以外、且未失败的源：每源只需 1 次批量点查 */
+function selectAuthoritativeProbeTargets(
+  sources: RootMergeSource[],
+  batch: RootMergeEntry[]
+): RootMergeSource[] {
+  const sourceIdxSet = new Set(batch.map(e => e.sourceIndex));
+  return sources.filter(
+    s => !s.failed && !(sourceIdxSet.size === 1 && sourceIdxSet.has(s.index))
+  );
+}
+
+function countAuthoritativeProbeTargets(
+  sources: RootMergeSource[],
+  batch: RootMergeEntry[]
+): number {
+  return selectAuthoritativeProbeTargets(sources, batch).length;
+}
+
+/**
+ * 对一批即将消费的候选做跨源权威副本校验，结果写入 verifiedWinnerCache。
+ * 另一源存在更优副本时记 false（当前旧副本不得输出、也不占用 offset/页位）。
+ * 返回点查失败的源，由调用方标记 failed + anyRemoteFailed（确保降级且不签发游标）。
+ */
+async function verifyCursorCandidates(
+  database: D1Database,
+  sources: RootMergeSource[],
+  contentPk: string,
+  liveOnly: boolean,
+  batch: RootMergeEntry[],
+  verifiedWinnerCache: Map<string, boolean>
+): Promise<RootMergeSource[]> {
+  const targets = selectAuthoritativeProbeTargets(sources, batch);
+  if (targets.length === 0) {
+    for (const entry of batch) verifiedWinnerCache.set(entry.row.id, true);
+    return [];
+  }
+  const ids = batch.map(e => e.row.id);
+  const sql = buildAuthoritativeCopyProbeSql(liveOnly, ids.length);
+
+  const foundById = new Map<string, Array<{ row: RootProbeRow; source: RootMergeSource }>>();
+  const failedSources: RootMergeSource[] = [];
+  await Promise.all(
+    targets.map(async s => {
+      try {
+        const rawRows = s.isMain
+          ? (await database.prepare(sql).bind(contentPk, ...ids).all<Record<string, any>>()).results ?? []
+          : (await executeRemoteSql(s.target as ExternalStorageTarget, sql, [contentPk, ...ids])).rows ?? [];
+        for (const raw of rawRows) {
+          const row = normalizeProbeRow(raw);
+          if (!row.id) continue;
+          const list = foundById.get(row.id) ?? [];
+          list.push({ row, source: s });
+          foundById.set(row.id, list);
+        }
+      } catch {
+        failedSources.push(s);
+      }
+    })
+  );
+
+  for (const entry of batch) {
+    const id = entry.row.id;
+    const others = (foundById.get(id) ?? []).filter(f => f.source.index !== entry.sourceIndex);
+    let defeated = false;
+    for (const other of others) {
+      const otherEntry: RootMergeEntry = {
+        row: {
+          id: other.row.id,
+          content_pk: contentPk,
+          is_top: other.row.is_top,
+          likes: other.row.likes,
+          last_seen_at: other.row.last_seen_at,
+          thread_synced_at: other.row.thread_synced_at
+        } as unknown as RootCommentRow,
+        isMain: other.source.isMain,
+        isActiveSource: other.source.isActiveSource,
+        sourceIndex: other.source.index
+      };
+      if (pickPreferredRootRow(entry, otherEntry)) {
+        defeated = true;
+        break;
+      }
+    }
+    verifiedWinnerCache.set(id, !defeated);
+  }
+  return failedSources;
+}
+
+/** 多源归并的单批 keyset 拉取：主库走 D1，外部库走 executeRemoteSql（失败只记 failed，不抛） */
+async function fetchRootMergeBatch(
+  database: D1Database,
+  source: RootMergeSource,
+  contentPk: string,
+  batchRows: number,
+  skipOffset: number,
+  liveOnly: boolean
+): Promise<{ rows: RootCommentRow[]; failed: boolean }> {
+  const params: unknown[] = [contentPk];
+  if (source.cursor) {
+    params.push(
+      source.cursor.isTop,
+      source.cursor.isTop,
+      source.cursor.likes,
+      source.cursor.isTop,
+      source.cursor.likes,
+      source.cursor.id
+    );
+  }
+  params.push(batchRows, skipOffset);
+  const withKeyset = source.cursor !== null;
+
+  if (source.isMain) {
+    const result = await database
+      .prepare(buildMainRootMergeSql(liveOnly, withKeyset))
+      .bind(...params)
+      .all<RootCommentRow>();
+    return { rows: result.results ?? [], failed: false };
+  }
+
+  const target = source.target as ExternalStorageTarget;
+  try {
+    const result = await executeRemoteSql(target, buildRemoteRootCommentsSql(liveOnly, withKeyset), params);
+    return { rows: normalizeRemoteRootRows(result.rows), failed: false };
+  } catch (err) {
+    console.warn(`[comments] 外部扩容库读取根评论失败 (${target.name}):`, err);
+    return { rows: [], failed: true };
+  }
+}
+
+/** 主库归并查询（与 listRootCommentsPage 内的快路径同构，额外支持 keyset 续拉） */
+function buildMainRootMergeSql(liveOnly: boolean, withKeyset: boolean): string {
+  const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
+  const childCountSelectSql = liveOnly
+    ? `CASE
+         WHEN t.root_id IS NOT NULL THEN COALESCE(c.child_count, 0)
+         ELSE COALESCE(NULLIF(c.child_count, 0), (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0), 0)
+       END`
+    : `COALESCE(
+         t.child_count,
+         NULLIF(c.child_count, 0),
+         (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id = c.id),
+         0
+       )`;
+  return `
+    SELECT c.id, c.content_pk, c.author_name, c.author_avatar, c.be_replied,
+           c.content_md, c.img_url, c.time_text, c.location, c.likes,
+           c.is_author, c.is_top, c.is_featured, c.is_deleted, c.comment_hash,
+           c.first_seen_at, c.last_seen_at,
+           ${childCountSelectSql} AS child_count,
+           COALESCE(t.is_complete, 0) AS is_complete,
+           t.preview_json AS preview_json,
+           t.synced_at AS thread_synced_at,
+           CASE WHEN t.root_id IS NOT NULL AND COALESCE(t.is_complete, 0) = 0 THEN 1 ELSE 0 END AS needs_thread_retry
+    FROM comments c
+    LEFT JOIN comment_threads t ON t.root_id = c.id
+    WHERE c.content_pk = ? AND c.parent_comment_id IS NULL${liveFilter}${withKeyset ? ROOT_KEYSET_PREDICATE_SQL : ""}
+    ORDER BY c.is_top DESC, c.likes DESC, c.id DESC
+    LIMIT ? OFFSET ?
+  `;
 }
 
 export async function listRootComments(
@@ -1694,7 +2293,7 @@ export async function listRootComments(
 }
 
 // 与主 D1 查询同构：外部库的 comments 存根评论行，comment_threads 存子评论数与预览
-function buildRemoteRootCommentsSql(liveOnly: boolean): string {
+function buildRemoteRootCommentsSql(liveOnly: boolean, withKeyset = false): string {
   const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
   const childCountSelectSql = liveOnly
     ? `CASE
@@ -1719,7 +2318,7 @@ function buildRemoteRootCommentsSql(liveOnly: boolean): string {
          CASE WHEN t.root_id IS NOT NULL AND COALESCE(t.is_complete, 0) = 0 THEN 1 ELSE 0 END AS needs_thread_retry
   FROM comments c
   LEFT JOIN comment_threads t ON t.root_id = c.id
-  WHERE c.content_pk = ? AND c.parent_comment_id IS NULL${liveFilter}
+  WHERE c.content_pk = ? AND c.parent_comment_id IS NULL${liveFilter}${withKeyset ? ROOT_KEYSET_PREDICATE_SQL : ""}
   ORDER BY c.is_top DESC, c.likes DESC, c.id DESC
   LIMIT ? OFFSET ?
 `;
@@ -1759,35 +2358,6 @@ function normalizeRemoteRootRows(rows: Record<string, any>[]): RootCommentRow[] 
   return normalized;
 }
 
-/** 从外部扩容库读取一页根评论（带失败状态），供满页探测区分「确认为空」与「临时故障」 */
-async function fetchOffloadRootCommentsWithStatus(
-  target: ExternalStorageTarget,
-  contentPk: string,
-  limit: number,
-  offset: number,
-  liveOnly = false
-): Promise<{ rows: RootCommentRow[]; failed: boolean }> {
-  try {
-    const result = await executeRemoteSql(target, buildRemoteRootCommentsSql(liveOnly), [contentPk, limit, offset]);
-    return { rows: normalizeRemoteRootRows(result.rows), failed: false };
-  } catch (err) {
-    console.warn(`[comments] 外部扩容库读取根评论失败 (${target.name}):`, err);
-    return { rows: [], failed: true };
-  }
-}
-
-/** 从外部扩容库读取一页根评论；单个库失败只记日志并返回空，不能拖垮整个列表接口 */
-async function fetchOffloadRootComments(
-  target: ExternalStorageTarget,
-  contentPk: string,
-  limit: number,
-  offset: number,
-  liveOnly = false
-): Promise<RootCommentRow[]> {
-  const { rows } = await fetchOffloadRootCommentsWithStatus(target, contentPk, limit, offset, liveOnly);
-  return rows;
-}
-
 // ---------------------------------------------------------------------------
 // 扩容分流写路径：评论 + 楼中楼 JSON 全部写外部 SQLite 兼容库
 // 主 D1（comments / comment_threads / change_events）与主 R2（childcomments/*）零写入。
@@ -1798,10 +2368,14 @@ function toRemoteRootRow(row: Record<string, any>): ExistingRootRow {
     id: String(row.id ?? ""),
     comment_hash: String(row.comment_hash ?? ""),
     is_deleted: Number(row.is_deleted ?? 0) || 0,
+    author_name: row.author_name == null ? null : String(row.author_name),
     author_avatar: row.author_avatar == null ? null : String(row.author_avatar),
     likes: Number(row.likes ?? 0) || 0,
     time_text: row.time_text == null ? null : String(row.time_text),
     location: row.location == null ? null : String(row.location),
+    is_author: Number(row.is_author ?? 0) || 0,
+    is_top: Number(row.is_top ?? 0) || 0,
+    is_featured: Number(row.is_featured ?? 0) || 0,
     child_count: Number(row.child_count ?? 0) || 0,
     last_seen_at: row.last_seen_at == null ? null : String(row.last_seen_at),
     deleted_at: row.deleted_at == null ? null : String(row.deleted_at)
@@ -1890,11 +2464,15 @@ async function replaceCommentsByRootOffloaded(
   const now = new Date().toISOString();
   await ensureRemoteCommentSchema(target);
 
-  // 远端现状：根评论 + 线程索引（有提交根时顺带取旧扁平子评论供防删归档合并）合成 1 次 pipeline 读取
+  const uniqueRoots = new Map<string, IngestRootCommentInput>();
+  for (const root of input.roots) uniqueRoots.set(root.id, root);
+  const batchRootIds = Array.from(uniqueRoots.keys());
+
+  // 远端现状：根评论 + 线程索引（仅按本批根 ID IN 查询旧扁平子评论）合成 1 次 pipeline 读取
   const readBatchStatements: RemoteSqlStatement[] = [
     {
-      sql: `SELECT id, comment_hash, is_deleted, author_avatar, likes, time_text, location, child_count,
-                   last_seen_at, deleted_at
+      sql: `SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location,
+                   is_author, is_top, is_featured, child_count, last_seen_at, deleted_at
             FROM comments
             WHERE content_pk = ? AND parent_comment_id IS NULL`,
       params: [input.contentPk]
@@ -1906,17 +2484,25 @@ async function replaceCommentsByRootOffloaded(
       params: [input.contentPk]
     }
   ];
-  if (input.roots.length > 0) {
-    readBatchStatements.push({
-      sql: `SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
-                   img_url, time_text, location, likes, is_author, is_deleted
-            FROM comments
-            WHERE content_pk = ? AND parent_comment_id IS NOT NULL
-            ORDER BY first_seen_at ASC`,
-      params: [input.contentPk]
-    });
+  let expectedRemoteLegacyChunks = 0;
+  if (batchRootIds.length > 0) {
+    const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
+    for (let i = 0; i < batchRootIds.length; i += maxIdsPerChunk) {
+      const chunk = batchRootIds.slice(i, i + maxIdsPerChunk);
+      const placeholders = chunk.map(() => "?").join(", ");
+      readBatchStatements.push({
+        sql: `SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
+                     img_url, time_text, location, likes, is_author, is_deleted
+              FROM comments
+              WHERE content_pk = ? AND parent_comment_id IN (${placeholders})
+              ORDER BY first_seen_at ASC`,
+        params: [input.contentPk, ...chunk]
+      });
+      expectedRemoteLegacyChunks++;
+    }
   }
-  const [existingResult, threadResult, remoteLegacyResult] = await executeRemoteSqlBatch(target, readBatchStatements);
+  const batchResults = await executeRemoteSqlBatch(target, readBatchStatements);
+  const [existingResult, threadResult, ...remoteLegacyResults] = batchResults;
   const existingRoots = existingResult.rows.map(toRemoteRootRow);
   const existingMap = new Map(existingRoots.map(row => [row.id, row]));
   const existingThreads = new Map(
@@ -1924,20 +2510,20 @@ async function replaceCommentsByRootOffloaded(
   );
   const remoteLegacyChildrenByRoot = new Map<string, ChildCommentRecord[]>();
   const remoteLegacyReadFailed: boolean =
-    input.roots.length > 0 && !(remoteLegacyResult as typeof existingResult | undefined);
-  if (remoteLegacyResult) {
-    for (const row of remoteLegacyResult.rows) {
-      const parentId = row.parent_comment_id == null ? "" : String(row.parent_comment_id);
-      if (!parentId) continue;
-      const child = mapRemoteChildRow(row);
-      const list = remoteLegacyChildrenByRoot.get(parentId);
-      if (list) list.push(child);
-      else remoteLegacyChildrenByRoot.set(parentId, [child]);
+    expectedRemoteLegacyChunks > 0 &&
+    (remoteLegacyResults.length < expectedRemoteLegacyChunks || remoteLegacyResults.some(r => !r));
+  if (!remoteLegacyReadFailed) {
+    for (const chunkRes of remoteLegacyResults) {
+      for (const row of chunkRes?.rows ?? []) {
+        const parentId = row.parent_comment_id == null ? "" : String(row.parent_comment_id);
+        if (!parentId) continue;
+        const child = mapRemoteChildRow(row);
+        const list = remoteLegacyChildrenByRoot.get(parentId);
+        if (list) list.push(child);
+        else remoteLegacyChildrenByRoot.set(parentId, [child]);
+      }
     }
   }
-
-  const uniqueRoots = new Map<string, IngestRootCommentInput>();
-  for (const root of input.roots) uniqueRoots.set(root.id, root);
 
   const prepared: Array<{
     root: IngestRootCommentInput;
@@ -1994,6 +2580,10 @@ async function replaceCommentsByRootOffloaded(
     }
 
     if (exists.comment_hash !== hash || exists.is_deleted === 1) {
+      // 入参省略徽标字段时保留库内已有值：不能把「没传」当成 false 冲掉已有的答主/置顶/精选标记
+      const updateIsAuthor = root.isAuthor !== undefined ? (root.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
+      const updateIsTop = root.isTop !== undefined ? (root.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
+      const updateIsFeatured = root.isFeatured !== undefined ? (root.isFeatured ? 1 : 0) : Number(exists.is_featured ?? 0);
       rootStatements.push({
         sql: `
         UPDATE comments
@@ -2018,9 +2608,9 @@ async function replaceCommentsByRootOffloaded(
           root.time ?? "",
           root.location ?? "",
           root.likes,
-          root.isAuthor ? 1 : 0,
-          root.isTop ? 1 : 0,
-          root.isFeatured ? 1 : 0,
+          updateIsAuthor,
+          updateIsTop,
+          updateIsFeatured,
           hash,
           liveChildCount,
           now,
@@ -2031,28 +2621,43 @@ async function replaceCommentsByRootOffloaded(
       continue;
     }
 
+    const nextAuthor = root.author || "";
+    // 入参省略徽标字段时保留库内已有值，避免弱数据源把已有的答主/置顶/精选标记刷成 0
+    const nextIsAuthor = root.isAuthor !== undefined ? (root.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
+    const nextIsTop = root.isTop !== undefined ? (root.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
+    const nextIsFeatured = root.isFeatured !== undefined ? (root.isFeatured ? 1 : 0) : Number(exists.is_featured ?? 0);
     const needsRefresh =
       isAvatarUrlChanged(exists.author_avatar, root.authorAvatar) ||
       (exists.time_text || "") !== (root.time || "") ||
       (exists.location || "") !== (root.location || "") ||
-      Number(exists.child_count ?? 0) !== liveChildCount;
+      Number(exists.child_count ?? 0) !== liveChildCount ||
+      (nextAuthor !== "" && (exists.author_name || "") !== nextAuthor) ||
+      Number(exists.is_author ?? 0) !== nextIsAuthor ||
+      Number(exists.is_top ?? 0) !== nextIsTop ||
+      Number(exists.is_featured ?? 0) !== nextIsFeatured;
 
     if (needsRefresh) {
       rootStatements.push({
         sql: `
         UPDATE comments
-        SET author_avatar = COALESCE(NULLIF(?, ''), author_avatar),
+        SET author_name = COALESCE(NULLIF(?, ''), author_name),
+            author_avatar = COALESCE(NULLIF(?, ''), author_avatar),
             last_seen_at = ?, likes = ?, time_text = ?, location = ?, child_count = ?,
+            is_author = ?, is_top = ?, is_featured = ?,
             is_deleted = 0, deleted_at = NULL
         WHERE id = ?
       `,
         params: [
+          root.author,
           root.authorAvatar ?? "",
           now,
           root.likes,
           root.time ?? "",
           root.location ?? "",
           liveChildCount,
+          nextIsAuthor,
+          nextIsTop,
+          nextIsFeatured,
           root.id
         ]
       });
@@ -2205,86 +2810,161 @@ async function replaceCommentsByRootOffloaded(
     }
   }
 
-  // 在进入根循环前向本地主 D1 与外部库各查一次该内容是否存在迁移前旧楼中楼历史，
-  // 只有远端或主库确有旧楼中楼历史时，才为 0 回复根捞回旧数据并标已删归档，
-  // 避免全新 0 回复根每批白白多发几十次子请求。
+  // 在进入根循环前向本地主 D1 按本批处于迁移过渡期的根（外部尚无线程或 is_complete !== 1）查询旧楼中楼历史，
+  // 无论本次 children 为空还是非空，均合并主 D1 旧扁平子评论与主 R2 历史后再执行防删归档，避免被外部新快照遮蔽。
   const mainLegacyRootIds = new Set<string>();
   const mainLegacyThreadChildCountByRoot = new Map<string, number>();
   const mainLegacyChildrenByRoot = new Map<string, ChildCommentRecord[]>();
   let mainLegacyQueryFailed = false;
   const remoteLegacyRootIds = new Set<string>();
   let remoteLegacyQueryFailed = false;
-  const hasZeroReplyCompleteCandidate =
-    !input.partial &&
-    prepared.some(
-      ({ root, children }) =>
-        children.length === 0 &&
-        Math.max(root.childCount, children.length) === 0 &&
-        root.isChildrenComplete
-    );
-  if (hasZeroReplyCompleteCandidate) {
+
+  const transitionCandidateIds: string[] = [];
+  const zeroReplyCompleteCandidateIds: string[] = [];
+  for (const { root, children } of prepared) {
+    const existingThread = existingThreads.get(root.id);
+    const hasChildren = children.length > 0;
+    const isZeroReplyComplete =
+      !input.partial && !hasChildren && Math.max(root.childCount, children.length) === 0 && root.isChildrenComplete;
+    if (isZeroReplyComplete) {
+      zeroReplyCompleteCandidateIds.push(root.id);
+    }
+    if ((!existingThread || existingThread.is_complete !== 1) && (hasChildren || isZeroReplyComplete)) {
+      transitionCandidateIds.push(root.id);
+    }
+  }
+
+  if (transitionCandidateIds.length > 0) {
     try {
-      const [mainThreadsRes, mainRootsRes, mainChildrenRes] = await Promise.all([
-        env.DB.prepare(`SELECT root_id, child_count FROM comment_threads WHERE content_pk = ?`)
-          .bind(input.contentPk)
-          .all<{ root_id: string; child_count: number }>(),
-        env.DB.prepare(`
-          SELECT id AS root_id, child_count FROM comments
-          WHERE content_pk = ? AND parent_comment_id IS NULL AND child_count > 0
-        `).bind(input.contentPk).all<{ root_id: string; child_count: number }>(),
-        env.DB.prepare(`
-          SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
-                 img_url, time_text, location, likes, is_author, is_deleted
-          FROM comments
-          WHERE content_pk = ? AND parent_comment_id IS NOT NULL
-          ORDER BY first_seen_at ASC
-        `).bind(input.contentPk).all<ChildSelectRow>()
-      ]);
-      for (const r of mainThreadsRes.results ?? []) {
-        if (!r.root_id) continue;
-        mainLegacyRootIds.add(r.root_id);
-        const count = Number(r.child_count ?? 0) || 0;
-        if (count > 0) {
-          mainLegacyThreadChildCountByRoot.set(
-            r.root_id,
-            Math.max(mainLegacyThreadChildCountByRoot.get(r.root_id) ?? 0, count)
-          );
+      const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
+      for (let i = 0; i < transitionCandidateIds.length; i += maxIdsPerChunk) {
+        const chunk = transitionCandidateIds.slice(i, i + maxIdsPerChunk);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const [mainThreadsRes, mainRootsRes, mainChildrenRes] = await Promise.all([
+          env.DB.prepare(
+            `SELECT root_id, child_count FROM comment_threads WHERE content_pk = ? AND root_id IN (${placeholders})`
+          )
+            .bind(input.contentPk, ...chunk)
+            .all<{ root_id: string; child_count: number }>(),
+          env.DB.prepare(`
+            SELECT id AS root_id, child_count FROM comments
+            WHERE content_pk = ? AND parent_comment_id IS NULL AND child_count > 0 AND id IN (${placeholders})
+          `).bind(input.contentPk, ...chunk).all<{ root_id: string; child_count: number }>(),
+          env.DB.prepare(`
+            SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
+                   img_url, time_text, location, likes, is_author, is_deleted
+            FROM comments
+            WHERE content_pk = ? AND parent_comment_id IN (${placeholders})
+            ORDER BY first_seen_at ASC
+          `).bind(input.contentPk, ...chunk).all<ChildSelectRow>()
+        ]);
+        for (const r of mainThreadsRes.results ?? []) {
+          if (!r.root_id) continue;
+          mainLegacyRootIds.add(r.root_id);
+          const count = Number(r.child_count ?? 0) || 0;
+          if (count > 0) {
+            mainLegacyThreadChildCountByRoot.set(
+              r.root_id,
+              Math.max(mainLegacyThreadChildCountByRoot.get(r.root_id) ?? 0, count)
+            );
+          }
         }
-      }
-      for (const r of mainRootsRes.results ?? []) {
-        if (!r.root_id) continue;
-        mainLegacyRootIds.add(r.root_id);
-        const count = Number(r.child_count ?? 0) || 0;
-        if (count > 0) {
-          mainLegacyThreadChildCountByRoot.set(
-            r.root_id,
-            Math.max(mainLegacyThreadChildCountByRoot.get(r.root_id) ?? 0, count)
-          );
+        for (const r of mainRootsRes.results ?? []) {
+          if (!r.root_id) continue;
+          mainLegacyRootIds.add(r.root_id);
+          const count = Number(r.child_count ?? 0) || 0;
+          if (count > 0) {
+            mainLegacyThreadChildCountByRoot.set(
+              r.root_id,
+              Math.max(mainLegacyThreadChildCountByRoot.get(r.root_id) ?? 0, count)
+            );
+          }
         }
-      }
-      for (const row of mainChildrenRes.results ?? []) {
-        const parentId = row.parent_comment_id;
-        if (!parentId) continue;
-        mainLegacyRootIds.add(parentId);
-        const child = mapStoredChildRow(row);
-        const list = mainLegacyChildrenByRoot.get(parentId);
-        if (list) list.push(child);
-        else mainLegacyChildrenByRoot.set(parentId, [child]);
+        for (const row of mainChildrenRes.results ?? []) {
+          const parentId = row.parent_comment_id;
+          if (!parentId) continue;
+          mainLegacyRootIds.add(parentId);
+          const child = mapStoredChildRow(row);
+          const list = mainLegacyChildrenByRoot.get(parentId);
+          if (list) list.push(child);
+          else mainLegacyChildrenByRoot.set(parentId, [child]);
+        }
       }
     } catch {
       mainLegacyQueryFailed = true;
     }
+  }
+  if (zeroReplyCompleteCandidateIds.length > 0) {
     try {
-      const remoteLegacyRes = await executeRemoteSqlBatch(target, [{
-        sql: `SELECT root_id FROM child_comment_blobs WHERE content_pk = ?`,
-        params: [input.contentPk]
-      }]);
-      for (const row of remoteLegacyRes[0]?.rows ?? []) {
-        const rid = row.root_id == null ? "" : String(row.root_id);
-        if (rid) remoteLegacyRootIds.add(rid);
+      const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
+      for (let i = 0; i < zeroReplyCompleteCandidateIds.length; i += maxIdsPerChunk) {
+        const chunk = zeroReplyCompleteCandidateIds.slice(i, i + maxIdsPerChunk);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const remoteLegacyRes = await executeRemoteSqlBatch(target, [{
+          sql: `SELECT root_id FROM child_comment_blobs WHERE content_pk = ? AND root_id IN (${placeholders})`,
+          params: [input.contentPk, ...chunk]
+        }]);
+        for (const row of remoteLegacyRes[0]?.rows ?? []) {
+          const rid = row.root_id == null ? "" : String(row.root_id);
+          if (rid) remoteLegacyRootIds.add(rid);
+        }
       }
     } catch {
       remoteLegacyQueryFailed = true;
+    }
+  }
+
+  // 仅对「确有主库历史记录且需要落盘」的迁移过渡根批量并发读取主 R2，控制子请求数并防止串行拖慢
+  const mainR2StoredByRoot = new Map<string, StoredChildThread>();
+  if (!mainLegacyQueryFailed && mainLegacyRootIds.size > 0) {
+    const mainR2ReadIds: string[] = [];
+    for (const { root, children } of prepared) {
+      if (!mainLegacyRootIds.has(root.id)) continue;
+      const existingThread = existingThreads.get(root.id);
+      if (existingThread && existingThread.is_complete === 1) continue;
+      const hasChildren = children.length > 0;
+      const childCount = Math.max(root.childCount, children.length);
+      const isChildrenClosed = Boolean(root.isChildrenClosed);
+      if (!input.partial && !hasChildren && childCount === 0 && root.isChildrenComplete) {
+        const emptyIncomingHash = await sha256(JSON.stringify({ children: [], childCount: 0, complete: true }));
+        if (
+          existingThread &&
+          existingThread.incoming_hash === emptyIncomingHash &&
+          existingThread.is_complete === 1 &&
+          existingThread.thread_hash !== ""
+        ) {
+          continue;
+        }
+        mainR2ReadIds.push(root.id);
+        continue;
+      }
+      if (!hasChildren) continue;
+      const incomingHash = await sha256(JSON.stringify({
+        children,
+        childCount,
+        complete: root.isChildrenComplete,
+        ...(isChildrenClosed ? { closed: true } : {})
+      }));
+      if (
+        existingThread &&
+        existingThread.incoming_hash === incomingHash &&
+        existingThread.child_count >= childCount &&
+        (existingThread.is_complete === 1 || (!root.isChildrenComplete && (!isChildrenClosed || existingThread.is_complete === 2))) &&
+        existingThread.thread_hash !== ""
+      ) {
+        continue;
+      }
+      mainR2ReadIds.push(root.id);
+    }
+    const MAIN_R2_READ_CONCURRENCY = 6;
+    for (let i = 0; i < mainR2ReadIds.length; i += MAIN_R2_READ_CONCURRENCY) {
+      const batch = mainR2ReadIds.slice(i, i + MAIN_R2_READ_CONCURRENCY);
+      const results = await Promise.all(
+        batch.map(id => readStoredChildThread(env.BUCKET, id, { bypassCache: true }))
+      );
+      batch.forEach((id, idx) => {
+        mainR2StoredByRoot.set(id, results[idx]);
+      });
     }
   }
 
@@ -2447,16 +3127,18 @@ async function replaceCommentsByRootOffloaded(
 
       let prevChildren: ChildCommentRecord[] = [];
       let parsedBlobInvalid = false;
+      let parsedBlobComplete = false;
       if (raw) {
         try {
           const parsed = JSON.parse(raw) as { children?: unknown; complete?: unknown } | null;
           if (!parsed || !Array.isArray(parsed.children)) {
             parsedBlobInvalid = true;
           } else {
+            parsedBlobComplete = parsed.complete === true;
             prevChildren = parsed.children.filter(
               (c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string"
             );
-            if (parsed.complete !== true) {
+            if (!parsedBlobComplete) {
               prevChildren = mergeStoredChildrenLists(remoteLegacyChildrenByRoot.get(root.id) ?? [], prevChildren);
             }
           }
@@ -2472,20 +3154,22 @@ async function replaceCommentsByRootOffloaded(
         continue;
       }
 
-      // 迁移前主库有历史线程/子评论而外部库尚无回复：从主 R2 与主 D1 捞回并标已删归档，防止切换 offload 后丢失旧楼中楼
+      // 迁移前主库有历史线程/子评论而外部库尚无完整快照：从主 R2 与主 D1 捞回并合并后再标已删归档
       const mainLegacyList = mainLegacyChildrenByRoot.get(root.id) ?? [];
-      if (prevChildren.length === 0 && hadMainLegacyData) {
-        const mainStored = await readStoredChildThread(env.BUCKET, root.id, { bypassCache: true });
+      const needsMainHistory = (!existingThread || existingThread.is_complete !== 1 || !parsedBlobComplete) && hadMainLegacyData;
+      if (needsMainHistory) {
+        const mainStored = mainR2StoredByRoot.get(root.id)
+          ?? await readStoredChildThread(env.BUCKET, root.id, { bypassCache: true });
         if (mainStored.status === "error") {
           console.warn(`[comments] skip offload archive empty for ${root.id}: main R2 object unreadable`);
           pushZeroReplyArchiveRetryRow(root.id, existingThread);
           continue;
         }
-        if (mainStored.status === "ok") {
-          prevChildren = mergeStoredChildrenLists(mainLegacyList, mainStored.children);
-        } else {
-          prevChildren = mainLegacyList;
-        }
+        const mainHistoryChildren =
+          mainStored.status === "ok"
+            ? (!mainStored.complete ? mergeStoredChildrenLists(mainLegacyList, mainStored.children) : mainStored.children)
+            : mainLegacyList;
+        prevChildren = mergeStoredChildrenLists(mainHistoryChildren, prevChildren);
       }
 
       const archivedChildren = archiveMergeChildren(prevChildren, [], true);
@@ -2584,8 +3268,26 @@ async function replaceCommentsByRootOffloaded(
 
     const key = childCommentsKey(root.id);
     const remoteLegacyList = remoteLegacyChildrenByRoot.get(root.id) ?? [];
-    let childrenToStore = archiveMergeChildren(remoteLegacyList, children, root.isChildrenComplete);
-    let readFailed: boolean = remoteLegacyReadFailed;
+    const mainLegacyList = mainLegacyChildrenByRoot.get(root.id) ?? [];
+    const isTransitionRoot = !existingThread || existingThread.is_complete !== 1;
+    let readFailed: boolean = remoteLegacyReadFailed || (isTransitionRoot && mainLegacyQueryFailed);
+
+    let mainHistoryChildren: ChildCommentRecord[] = [];
+    if (isTransitionRoot && !mainLegacyQueryFailed && mainLegacyRootIds.has(root.id)) {
+      const mainStored = mainR2StoredByRoot.get(root.id)
+        ?? await readStoredChildThread(env.BUCKET, root.id, { bypassCache: true });
+      if (mainStored.status === "error") {
+        readFailed = true;
+      } else if (mainStored.status === "ok") {
+        mainHistoryChildren = !mainStored.complete
+          ? mergeStoredChildrenLists(mainLegacyList, mainStored.children)
+          : mainStored.children;
+      } else {
+        mainHistoryChildren = mainLegacyList;
+      }
+    }
+
+    let remoteHistoryChildren: ChildCommentRecord[] = remoteLegacyList;
     const hadRemoteMergeCandidate =
       !root.isChildrenComplete ||
       Boolean(existingThread) ||
@@ -2604,24 +3306,29 @@ async function replaceCommentsByRootOffloaded(
             const existingChildren = parsed.children.filter(
               (c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string"
             );
-            const baseChildren =
+            remoteHistoryChildren =
               parsed.complete !== true
                 ? mergeStoredChildrenLists(remoteLegacyList, existingChildren)
                 : existingChildren;
-            childrenToStore = archiveMergeChildren(baseChildren, children, root.isChildrenComplete);
           }
         } catch {
           readFailed = true;
         }
-      } else {
-        childrenToStore = archiveMergeChildren(remoteLegacyList, children, root.isChildrenComplete);
       }
     }
 
+    const combinedBaseChildren = mergeStoredChildrenLists(mainHistoryChildren, remoteHistoryChildren);
+    const childrenToStore = archiveMergeChildren(combinedBaseChildren, children, root.isChildrenComplete);
+
     const complete = root.isChildrenComplete;
     const effectiveChildCount = !readFailed
-      ? Math.max(childCount, childrenToStore.length, existingThread?.child_count ?? 0)
-      : Math.max(childCount, existingThread?.child_count ?? 0);
+      ? Math.max(
+          childCount,
+          childrenToStore.length,
+          existingThread?.child_count ?? 0,
+          mainLegacyThreadChildCountByRoot.get(root.id) ?? 0
+        )
+      : Math.max(childCount, existingThread?.child_count ?? 0, mainLegacyThreadChildCountByRoot.get(root.id) ?? 0);
     const previewJson = JSON.stringify(buildPreviewReplies(childrenToStore));
     const nextThreadHash = await sha256(JSON.stringify({ children: childrenToStore, complete }));
     const targetIsComplete = complete
@@ -3079,6 +3786,7 @@ export async function probeIncompleteLiveRoot(
   // B2) 收集所有非活跃库（主 D1 + 其余外部库）的未完成活根。
   const unresolved = new Map<string, number | null>();
   let mainProbeFailed = false;
+  let inactiveRemoteFailed = false;
   try {
     const { results } = await database.prepare(rootRowsSql).bind(contentPk).all<IncompleteRootRow>();
     mergeIncompleteRows(results ?? [], unresolved);
@@ -3097,10 +3805,11 @@ export async function probeIncompleteLiveRoot(
     if (outcome.status === "fulfilled") {
       mergeIncompleteRows(outcome.value.rows as IncompleteRootRow[], unresolved);
     } else {
+      inactiveRemoteFailed = true;
       warnProbeFailure(inactiveTargets[index], outcome.reason);
     }
   });
-  if (unresolved.size === 0) return mainProbeFailed ? "unknown" : "complete";
+  if (unresolved.size === 0) return (mainProbeFailed || inactiveRemoteFailed) ? "unknown" : "complete";
 
   // B3) 仅用实际写入库的收敛证据剔除；失败时同样保守触发重试。
   const { sql, params } = buildSettledQuery(Array.from(unresolved.keys()));
@@ -3114,7 +3823,7 @@ export async function probeIncompleteLiveRoot(
     );
     return "incomplete";
   }
-  return unresolved.size > 0 ? "incomplete" : mainProbeFailed ? "unknown" : "complete";
+  return unresolved.size > 0 ? "incomplete" : (mainProbeFailed || inactiveRemoteFailed) ? "unknown" : "complete";
 }
 
 /**

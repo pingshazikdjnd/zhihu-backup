@@ -303,22 +303,33 @@ async function readExternalTargetsWithVersion(
     if (cleaned.length >= 10) break;
   }
 
-  cachedExternalTargets = {
-    at: Date.now(),
-    list: cloneTargets(cleaned),
-    d1UpdatedAt,
-    r2Etag,
-    r2UpdatedMs,
-    configVersion: computeExternalTargetsVersion(cleaned, d1UpdatedAt, r2Etag)
-  };
+  // allReadsFailed 只用于「本次请求该返回什么」：双源全失败时返回空列表，
+  // 单边失败时仍返回可读那一边的结果（listReadableCommentOffloadTargetsWithStatus
+  // 依此判断是否降级），这部分行为保持不变。
+  const allReadsFailed = Boolean(d1ReadErr) && (!bucket || Boolean(r2ReadErr));
+  // 写缓存必须更严格：只有参与读取的配置源（D1 与 R2）全部成功才更新 cachedExternalTargets。
+  // 任何单边读取失败都不写缓存——否则「D1 瞬时失败 + R2 无该配置对象」（或反过来）
+  // 会把空快照 / 残缺降级快照毒化整整 60 秒 TTL，把唯一存在的外部目标藏起来。
+  const anyReadFailed = Boolean(d1ReadErr) || Boolean(r2ReadErr);
+  const configVersion = computeExternalTargetsVersion(cleaned, d1UpdatedAt, r2Etag);
+  if (!anyReadFailed) {
+    cachedExternalTargets = {
+      at: Date.now(),
+      list: cloneTargets(cleaned),
+      d1UpdatedAt,
+      r2Etag,
+      r2UpdatedMs,
+      configVersion
+    };
+  }
   return {
-    targets: cleaned,
+    targets: allReadsFailed ? [] : cleaned,
     d1UpdatedAt,
     r2Etag,
     r2UpdatedMs,
     d1ReadErr,
     r2ReadErr,
-    configVersion: cachedExternalTargets.configVersion
+    configVersion
   };
 }
 
@@ -1126,11 +1137,10 @@ export async function resolveActiveOffloadTarget(
  * 可透明回读评论的外部库列表（读路径用）。
  * offload 与 overflow 都可能持有评论数据，读接口必须按顺序逐个回源查找。
  */
-export async function listReadableCommentOffloadTargets(
-  bucket: any,
+function filterReadableCommentOffloadTargets(
+  targets: ExternalStorageTarget[],
   policy?: ExternalTargetUrlPolicy
-): Promise<ExternalStorageTarget[]> {
-  const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
+): ExternalStorageTarget[] {
   return targets.filter(t =>
     t.enabled &&
     Array.isArray(t.syncScopes) &&
@@ -1139,6 +1149,35 @@ export async function listReadableCommentOffloadTargets(
     (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror" &&
     !validateExternalTargetEndpoint(t, policy)
   );
+}
+
+/**
+ * 与 listReadableCommentOffloadTargets 同源，但把「配置读取整体失败」的真实状态透出来。
+ * D1 与 R2 同时读取失败（或未预期异常）时返回 failed: true，调用方据此降级，
+ * 而不是把「读不到配置」误当成「没有外部库」。
+ */
+export async function listReadableCommentOffloadTargetsWithStatus(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<{ targets: ExternalStorageTarget[]; failed: boolean }> {
+  try {
+    const result = await readExternalTargetsWithVersion(bucket);
+    const allReadsFailed = Boolean(result.d1ReadErr) && (!bucket || Boolean(result.r2ReadErr));
+    if (allReadsFailed) {
+      return { targets: [], failed: true };
+    }
+    return { targets: filterReadableCommentOffloadTargets(result.targets, policy), failed: false };
+  } catch {
+    return { targets: [], failed: true };
+  }
+}
+
+export async function listReadableCommentOffloadTargets(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget[]> {
+  const { targets } = await listReadableCommentOffloadTargetsWithStatus(bucket, policy);
+  return targets;
 }
 
 /** 可透明回读正文的外部库列表（读路径用） */
@@ -1807,7 +1846,7 @@ export async function getActiveWriteToken(c: any): Promise<string> {
  * - 依次接受 API_SECRET / 写入口令（D1 在线设置 > COOKIE_WRITE_TOKEN > API_SECRET）；
  * - 连 API_SECRET 都没配的空环境或 D1 不可用且无 env 兜底时直接拒绝，绝不默认放行。
  */
-export async function authorizeWrite(c: any): Promise<{ ok: boolean }> {
+export async function authorizeWrite(c: any): Promise<{ ok: boolean; storageError?: boolean }> {
   const apiSecret = c.env.API_SECRET;
   const auth = c.req.header("authorization") || "";
 
@@ -1822,7 +1861,9 @@ export async function authorizeWrite(c: any): Promise<{ ok: boolean }> {
   try {
     writeToken = await getActiveWriteToken(c);
   } catch {
-    return { ok: false };
+    // 首次授权读取就失败了：调用方必须能区分「存储故障（503）」与「口令不对（401）」。
+    // 不能再靠第二次读取去推断，否则第二次恰好成功就会把存储故障误报成 401。
+    return { ok: false, storageError: true };
   }
   if (!writeToken) return { ok: false };
 
@@ -1835,8 +1876,18 @@ export const NO_WRITE_TOKEN_HINT =
 /**
  * 写鉴权失败的统一响应：纯本地空环境（D1 / COOKIE_WRITE_TOKEN / API_SECRET 都没配）时
  * 给出「先去设置页初始化操作密码」的可操作提示，而不是含糊的「密码错误」。
+ *
+ * 传入 authRes 时优先按首次授权读取的失败原因判定：storageError 直接 503，
+ * 不再靠第二次读取推断（首次失败、二次成功时旧实现会把存储故障误报成 401）。
  */
-async function denyWrite(c: any, fallback: string) {
+async function denyWrite(
+  c: any,
+  fallback: string,
+  authRes?: { ok: boolean; storageError?: boolean }
+) {
+  if (authRes?.storageError) {
+    return c.json({ error: "Auth storage unavailable" }, 503);
+  }
   try {
     const token = await getActiveWriteToken(c);
     return c.json({ error: token ? fallback : NO_WRITE_TOKEN_HINT, needToken: true }, 401);
@@ -1849,8 +1900,9 @@ async function denyWrite(c: any, fallback: string) {
  * 保存 cookie。
  */
 authRoutes.post("/zhihu-cookie", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "密码错误或未填写操作密码");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "密码错误或未填写操作密码", authRes);
   }
 
   const body = await c.req.json().catch(() => null) as { cookieString?: unknown } | null;
@@ -2101,8 +2153,9 @@ authRoutes.get("/zhihu-status", async c => {
  * 验证管理员操作密码是否有效（只读校验，不写入也不返回任何密钥）
  */
 authRoutes.post("/verify-token", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "操作密码错误，请重新核对");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "操作密码错误，请重新核对", authRes);
   }
   return c.json({ ok: true });
 });
@@ -2118,8 +2171,9 @@ authRoutes.get("/settings", async c => {
 });
 
 authRoutes.post("/settings", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
   }
   const body = await c.req.json().catch(() => null) as SyncConfigPatch | null;
   if (!body || typeof body !== "object") {
@@ -2182,8 +2236,9 @@ authRoutes.post("/settings", async c => {
  * 清除 D1 里存的 cookie（env 里的不受影响）。
  */
 authRoutes.post("/zhihu-cookie/clear", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "密码错误或未填写操作密码");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "密码错误或未填写操作密码", authRes);
   }
   await db.prepare(`DELETE FROM app_settings WHERE key = ?`).run(COOKIE_KEY);
   return c.json({ ok: true });
@@ -2201,8 +2256,9 @@ authRoutes.get("/external-targets", async c => {
  * 新增或编辑外部存储目标
  */
 authRoutes.post("/external-targets", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
   }
 
   const body = await c.req.json().catch(() => null) as Partial<ExternalStorageTarget> | null;
@@ -2352,8 +2408,9 @@ authRoutes.post("/external-targets", async c => {
  * 删除外部存储目标
  */
 authRoutes.post("/external-targets/delete", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
   }
 
   const body = await c.req.json().catch(() => null) as { id?: string } | null;
@@ -2388,8 +2445,9 @@ authRoutes.post("/external-targets/delete", async c => {
  * 真实连通性探测
  */
 authRoutes.post("/external-targets/test", async c => {
-  if (!(await authorizeWrite(c)).ok) {
-    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码");
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) {
+    return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
   }
 
   const body = await c.req.json().catch(() => null) as {
