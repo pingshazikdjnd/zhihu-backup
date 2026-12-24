@@ -486,10 +486,21 @@ function saveProgress(progress) {
     // copyFileSync 抛错时也要清掉临时文件
     try {
       if (fs.existsSync(PROGRESS_PATH)) {
+        // 只有主文件本身是合法 JSON 时才允许覆盖 .bak：主文件已损坏时覆盖会把唯一可恢复的
+        // 检查点也换成坏数据，loadProgress 的 .bak 回退就彻底失效了
+        let mainIsValidJson = false;
         try {
-          fs.copyFileSync(PROGRESS_PATH, `${PROGRESS_PATH}.bak`);
+          JSON.parse(fs.readFileSync(PROGRESS_PATH, "utf8"));
+          mainIsValidJson = true;
         } catch {
-          /* ignore */
+          mainIsValidJson = false;
+        }
+        if (mainIsValidJson) {
+          try {
+            fs.copyFileSync(PROGRESS_PATH, `${PROGRESS_PATH}.bak`);
+          } catch {
+            /* ignore */
+          }
         }
       }
       fs.copyFileSync(tmpPath, PROGRESS_PATH);
@@ -512,12 +523,17 @@ function saveProgress(progress) {
 }
 
 function scanCandidates(d1, r2, blobDir) {
-  const stmtObj = r2.prepare("SELECT blob_id FROM _mf_objects WHERE key = ?");
+  const stmtObj = r2.prepare("SELECT blob_id, size FROM _mf_objects WHERE key = ?");
   const hasValidBlob = (row) => {
     if (!row?.blob_id) return false;
     try {
       const st = fs.statSync(path.join(blobDir, row.blob_id));
-      return st.isFile() && st.size > 0;
+      if (!st.isFile() || st.size <= 0) return false;
+      // 磁盘 blob 与 _mf_objects.size 不一致 = 截断/损坏：必须判为无效，
+      // 否则残缺正文会一直被当成「已有正文」，永远不触发 forceRewriteBody 补采
+      const expectedSize = Number(row.size);
+      if (Number.isFinite(expectedSize) && expectedSize > 0 && st.size !== expectedSize) return false;
+      return true;
     } catch {
       return false;
     }

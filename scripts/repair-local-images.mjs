@@ -1069,9 +1069,11 @@ async function main() {
     // （r2.close() / 卸载信号监听 / cleanupTempDir()），并等在途 wrangler 子进程退出。
     void stopActiveChild();
   };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
-  if (process.platform !== "win32") process.once("SIGHUP", onSignal);
+  // process.on（而非 once）：停机刷盘 / 等子进程期间收到二次信号时，Node 默认行为会直接强杀本进程，
+  // 导致锁与临时目录残留；处理函数内已有 stopRequested 幂等守卫，finally 也有对应 process.off。
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  if (process.platform !== "win32") process.on("SIGHUP", onSignal);
 
   let r2 = null;
   try {

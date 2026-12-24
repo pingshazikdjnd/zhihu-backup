@@ -963,14 +963,18 @@ test("图片身份规则与 Worker 生产实现逐字等价（常量/正则/扩�
   const identityChain = '.replace(/^\\/+/, "").replace(/_\\d+w(?=\\.[^./]+$)/i, "")';
   const extMatch = "pathname.match(/\\.([a-z0-9]+)$/i)";
   const jpegRule = 'ext === "jpeg" ? "jpg" : ext';
-  const ampRule = 'src.trim().replace(/&amp;/gi, "&")';
+  // 生产实现已增强为兼容数字/十六进制字符引用（&#38; / &#x26;）；本地脚本仍沿用旧规则
+  const ampRule = 'src.trim().replace(/&(?:amp|#38|#x0*26);/gi, "&")';
+  const ampRuleLocal = 'src.trim().replace(/&amp;/gi, "&")';
   const imgTagRe = "const tagRe = /<img\\b[^>]*>/gi;";
   const imgSrcAttrRe = `const srcAttrRe = /\\ssrc\\s*=\\s*(?:"([^"]*)"|'([^']*)')/i;`;
   const hostRule = 'host === "zhimg.com" || host.endsWith(".zhimg.com")';
-  for (const snippet of [identityChain, extMatch, jpegRule, ampRule, imgTagRe, imgSrcAttrRe, hostRule]) {
+  for (const snippet of [identityChain, extMatch, jpegRule, imgTagRe, imgSrcAttrRe, hostRule]) {
     assert.ok(imagesProductionSrc.includes(snippet), `生产图片规则缺少预期片段：${snippet}`);
     assert.ok(repairImagesSrc.includes(snippet), `本地脚本必须沿用生产片段：${snippet}`);
   }
+  assert.ok(imagesProductionSrc.includes(ampRule), "生产图片规则必须兼容 &#38; / &#x26; 数字字符引用");
+  assert.ok(repairImagesSrc.includes(ampRuleLocal), "本地脚本仍沿用 &amp; 还原规则");
   assert.ok(imagesProductionSrc.includes('parsed.protocol !== "https:"'));
   assert.ok(repairImagesSrc.includes('parsed.protocol !== "https:"'));
 
@@ -2047,7 +2051,7 @@ if (process.env.__LOCAL_SYNC_PROXY_BOOTSTRAPPED && process.env.__TEST_CHILD_SIGN
     const exitC = await waitForExit(spawnedProc);
     const elapsedC = Date.now() - tStartC;
     spawnedProc = null;
-    assert.equal(exitC, 130);
+    assert.equal(exitC, 132, "代理父进程被强杀（孙进程未确认退出）必须以 LOCAL_LOCK_RETAINED_EXIT_CODE 退出");
     assert.ok(elapsedC >= 200 && elapsedC < 2000, `超时强杀应落在 200..2000ms 区间而非自然退出或长时间卡死，实际=${elapsedC}ms`);
     assert.equal(
       fs.existsSync(lockFile),
@@ -2917,6 +2921,7 @@ test("[AUDIT-9] local-sync 在强杀或子进程退出码 131 时不释放云端
       PROXY_SHUTDOWN_TIMEOUT_MS: 40,
       FORCE_KILL_CLOSE_WAIT_MS: 20,
       CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
+      LOCAL_LOCK_RETAINED_EXIT_CODE: 132,
       retainCloudLockOnExit: false,
       retainLocalLockOnExit: false,
       INPUT_JSON_PATH: "fake-input.json",
@@ -2951,7 +2956,7 @@ test("[AUDIT-9] local-sync 在强杀或子进程退出码 131 时不释放云端
   assert.deepEqual(resKill.kills, ["SIGTERM", "SIGKILL"]);
   assert.equal(resKill.retained, true);
   assert.equal(resKill.relCalls, 0, "触发 SIGKILL 强杀子进程后绝不可释放云端锁");
-  assert.equal(resKill.exitCodeSeen, 130);
+  assert.equal(resKill.exitCodeSeen, 131, "保留云端锁时必须以 131 退出，让外层父进程识别");
 
   // 3b) 子进程收到 SIGTERM 后自身放弃放锁并以 131 退出 → 跳过释放云端锁
   const res131 = await runSignalScenario({
@@ -2962,7 +2967,7 @@ test("[AUDIT-9] local-sync 在强杀或子进程退出码 131 时不释放云端
   assert.deepEqual(res131.kills, ["SIGTERM"]);
   assert.equal(res131.retained, true);
   assert.equal(res131.relCalls, 0, "子进程返回 131 保留云端锁时绝不可释放云端锁");
-  assert.equal(res131.exitCodeSeen, 130);
+  assert.equal(res131.exitCodeSeen, 131, "保留云端锁时必须以 131 退出");
 
   // 3c) 子进程收到 SIGTERM 后正常排空并以 130 退出 → 正常释放云端锁
   const res130 = await runSignalScenario({
@@ -3605,7 +3610,11 @@ test("[AUDIT-R4-1] upload-to-cloudflare 保护 R2 运行态、处理空 blob_id 
   assert.match(uploadSrc, /stdio:\s*\["ignore",\s*"pipe",\s*"pipe"\]/);
   assert.match(uploadSrc, /const r2 = r2File \? openReadonly\(r2File\.file\) : null;/);
   assert.match(uploadSrc, /if \(!blobId\) \{\s*missingBlobs\.push/);
-  assert.match(uploadSrc, /const st = fs\.statSync\(blobPath\);\s*if \(!st\.isFile\(\)\)/);
+  assert.match(
+    uploadSrc,
+    /const st = fs\.statSync\(blobPath\);[\s\S]{0,700}reason: !st\.isFile\(\) \? "not_a_file" : "size_mismatch"/,
+    "必须校验磁盘 blob 尺寸与 _mf_objects.size 一致"
+  );
 
   // 3) 导出单行超 98KB 阻断校验（从源码提取 export-only 的 makeChunkWriter 逻辑在 VM 执行）
   const mwStart = uploadSrc.indexOf("  function makeChunkWriter(table, cols) {");
@@ -4255,6 +4264,7 @@ test("[AUDIT-R4-6] local-sync：spawn error 时清理 INPUT.json 与锁；win32 
     PROXY_SHUTDOWN_TIMEOUT_MS: 50,
     FORCE_KILL_CLOSE_WAIT_MS: 20,
     CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
+    LOCAL_LOCK_RETAINED_EXIT_CODE: 132,
     retainCloudLockOnExit: false,
     retainLocalLockOnExit: false,
     INPUT_JSON_PATH: "fake-input.json",
@@ -4301,6 +4311,7 @@ test("[AUDIT-R4-6] local-sync：spawn error 时清理 INPUT.json 与锁；win32 
     PROXY_SHUTDOWN_TIMEOUT_MS: 50,
     FORCE_KILL_CLOSE_WAIT_MS: 20,
     CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
+    LOCAL_LOCK_RETAINED_EXIT_CODE: 132,
     retainCloudLockOnExit: false,
     retainLocalLockOnExit: false,
     INPUT_JSON_PATH: "fake-input.json",
@@ -4581,7 +4592,7 @@ test("[AUDIT-R4C-2] download-images-direct：拒绝非 .svg 收到 image/svg+xml
     buildR2Row: (key) => ({ key, size: 3, etag: "e", http_metadata: '{"contentType":"image/jpeg"}' }),
     log: () => {},
     console: { log() {}, warn() {}, error() {} },
-    process: { platform: "linux", once() {}, off() {}, exitCode: 0 },
+    process: { platform: "linux", once() {}, on() {}, off() {}, exitCode: 0 },
     Date, Map, Set, Array, Math, Promise, JSON, Error, String, Number
   });
   vm.runInContext(`${IMAGE_OBJECT_KEY_RE}\n${MAX_IMAGE_TASK_ATTEMPTS}\n${PROCESSING_STALE_MS}\n${mainSrc}\nglobalThis.__main = main;`, poolCtx);
@@ -4676,14 +4687,14 @@ test("[AUDIT-R4C-3] repair-upvotes-and-gaps：拒绝非 zhihu.com 与重定向�
       CREATE TABLE contents (pk TEXT PRIMARY KEY, source_type TEXT, source_id TEXT, excerpt TEXT, content_hash TEXT, content_md TEXT, is_deleted INTEGER);
       CREATE TABLE upvotes (content_pk TEXT, upvote_time TEXT);
     `);
-    r2.exec(`CREATE TABLE _mf_objects (key TEXT PRIMARY KEY, blob_id TEXT);`);
+    r2.exec(`CREATE TABLE _mf_objects (key TEXT PRIMARY KEY, blob_id TEXT, size INTEGER);`);
 
     d1.prepare("INSERT INTO contents VALUES (?, 'answer', '100', '', ?, 'body', 0)").run("answer:100", "hash-missing");
-    r2.prepare("INSERT INTO _mf_objects VALUES (?, ?)").run("html/answer:100/hash-missing", "non-existent-blob");
+    r2.prepare("INSERT INTO _mf_objects VALUES (?, ?, NULL)").run("html/answer:100/hash-missing", "non-existent-blob");
 
     d1.prepare("INSERT INTO contents VALUES (?, 'answer', '101', '', ?, 'body', 0)").run("answer:101", "hash-ok");
     fs.writeFileSync(path.join(tmpDir, "valid-blob"), "<p>ok</p>", "utf8");
-    r2.prepare("INSERT INTO _mf_objects VALUES (?, ?)").run("html/answer:101/hash-ok", "valid-blob");
+    r2.prepare("INSERT INTO _mf_objects VALUES (?, ?, NULL)").run("html/answer:101/hash-ok", "valid-blob");
 
     const scan = ctx.__scan(d1, r2, tmpDir);
     assert.deepEqual(Array.from(scan.missingHtml, x => x.pk), ["answer:100"]);
@@ -4698,8 +4709,9 @@ test("[AUDIT-R4C-4] repair-local-images：首批全永久失败(404)继续消费
   const { sqlLiteral } = loadPureFunctions(repairImagesSrc, ["sqlLiteral"]);
   assert.equal(sqlLiteral("a\u0000b'c"), "'ab''c'");
   assert.match(repairImagesSrc, /SQLITE_BUSY|database is locked/);
-  assert.match(repairImagesSrc, /process\.once\("SIGINT",\s*onSignal\)/);
-  assert.match(repairImagesSrc, /process\.once\("SIGTERM",\s*onSignal\)/);
+  assert.match(repairImagesSrc, /process\.on\("SIGINT",\s*onSignal\)/);
+  assert.match(repairImagesSrc, /process\.on\("SIGTERM",\s*onSignal\)/);
+  assert.doesNotMatch(repairImagesSrc, /process\.once\("SIGINT",\s*onSignal\)/);
 
   const fnCode = [
     extractFunction(repairImagesSrc, "normalizeBatchResult"),
@@ -5140,13 +5152,13 @@ test("[AUDIT-R5C] repair-upvotes-and-gaps / smoke-test.sh / repair-local-images 
   assert.match(saveSrc, /sleepSync\(50\)/);
   assert.match(
     saveSrc,
-    /process\.platform === "win32"[\s\S]{0,700}fs\.copyFileSync\(tmpPath, PROGRESS_PATH\)/,
+    /process\.platform === "win32"[\s\S]{0,1400}fs\.copyFileSync\(tmpPath, PROGRESS_PATH\)/,
     "win32 降级拷贝必须保留（覆写前允许先留 .bak 备份）"
   );
   assert.match(
     saveSrc,
-    /fs\.copyFileSync\(PROGRESS_PATH, `\$\{PROGRESS_PATH\}\.bak`\)/,
-    "copyFileSync 覆写前必须留存上一份完整检查点"
+    /JSON\.parse\(fs\.readFileSync\(PROGRESS_PATH, "utf8"\)\)[\s\S]{0,200}fs\.copyFileSync\(PROGRESS_PATH, `\$\{PROGRESS_PATH\}\.bak`\)/,
+    "只有主文件为合法 JSON 时才允许覆盖 .bak（否则会把唯一可恢复的检查点换成坏数据）"
   );
   assert.match(gapRepairSrc, /function sleepSync\(ms\)/);
 
@@ -6802,6 +6814,7 @@ test("[AUDIT-R7-1] local-sync：二次信号不重复清理；子进程未确认
       PROXY_SHUTDOWN_TIMEOUT_MS: 20,
       FORCE_KILL_CLOSE_WAIT_MS: 10,
       CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
+      LOCAL_LOCK_RETAINED_EXIT_CODE: 132,
       retainCloudLockOnExit: false,
       retainLocalLockOnExit: false,
       INPUT_JSON_PATH: "fake-input.json",
@@ -6829,12 +6842,13 @@ test("[AUDIT-R7-1] local-sync：二次信号不重复清理；子进程未确认
   const unconfirmed = await runScenario({ proxyParent: false, closeOnSend: false, closeOnKill: false });
   assert.equal(unconfirmed.retained, true, "子进程未确认退出时必须保留本地单实例锁");
   assert.equal(unconfirmed.releaseLocalLockCalls, 0, "未确认退出时绝不得删除本地锁");
-  assert.equal(unconfirmed.exitCode, 130);
+  assert.equal(unconfirmed.exitCode, 132, "未确认退出必须以 LOCAL_LOCK_RETAINED_EXIT_CODE 退出");
 
   // B) 代理父进程被强杀（即使收到 close）：孙进程可能仍在写库 → 同样保留本地锁
   const proxyKilled = await runScenario({ proxyParent: true, closeOnSend: false, closeOnKill: true });
   assert.equal(proxyKilled.retained, true, "代理父进程被强杀时必须保留本地锁");
   assert.equal(proxyKilled.releaseLocalLockCalls, 0);
+  assert.equal(proxyKilled.exitCode, 132, "代理父进程被强杀必须以 132 退出");
 
   // C) 直接子进程优雅退出（IPC 软停 + close）：正常释放本地锁
   const graceful = await runScenario({ proxyParent: false, closeOnSend: true, closeOnKill: false });
@@ -6866,6 +6880,7 @@ test("[AUDIT-R7-1] local-sync：二次信号不重复清理；子进程未确认
     PROXY_SHUTDOWN_TIMEOUT_MS: 20,
     FORCE_KILL_CLOSE_WAIT_MS: 10,
     CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
+    LOCAL_LOCK_RETAINED_EXIT_CODE: 132,
     retainCloudLockOnExit: false,
     retainLocalLockOnExit: false,
     INPUT_JSON_PATH: "fake-input.json",
@@ -6935,7 +6950,11 @@ test("[AUDIT-R7-2] crawler cleanHtml：src 属性安全转义且不双重转义 
   assert.equal(alreadyAmp, "https://pic.zhimg.com/v2-abc.jpg?source=1&amp;sig=xyz", "已有 &amp; 不得双重转义");
   assert.doesNotMatch(alreadyAmp, /&amp;amp;/);
   const numeric = readSrc(`<img data-original="https://pic.zhimg.com/v2-abc.jpg?a=1&#38;b=2&#x26;c=3">`);
-  assert.equal(numeric, "https://pic.zhimg.com/v2-abc.jpg?a=1&#38;b=2&#x26;c=3", "数字/十六进制实体不得被改写");
+  assert.equal(
+    numeric,
+    "https://pic.zhimg.com/v2-abc.jpg?a=1&amp;b=2&amp;c=3",
+    "数字/十六进制字符引用必须先解码再统一标准转义（下游 toFetchableUrl 只认 &amp;）"
+  );
 
   // 3) < 必须转义，属性值内不得残留裸尖括号
   //    （裸 > 不会进入匹配：外层 /<img([^>]*)>/ 遇 > 即止，因此该分支无法也无需处理裸 >）
@@ -6955,12 +6974,14 @@ test("[AUDIT-R7-2] crawler cleanHtml：src 属性安全转义且不双重转义 
 
   // 6) 源码契约
   assert.ok(
-    crawlerSrc.includes(
-      String.raw`.replace(/&(?!#(?:\d+|x[0-9a-f]+);|[a-z][a-z0-9]+;)/gi, "&amp;")`
-    ),
-    "必须只转义裸 &（已有实体不双重转义）"
+    crawlerSrc.includes(String.raw`.replace(/&(?:amp|#38|#x0*26);/gi, "&")`),
+    "必须先解码 &amp; / &#38; / &#x26;"
   );
-  assert.ok(crawlerSrc.includes('const src = escapeAttrValue(rawSrc);'), "三条分支必须共用转义后的 src");
+  assert.ok(crawlerSrc.includes('.replace(/&/g, "&amp;")'), "解码后必须无条件标准转义 &");
+  assert.ok(
+    crawlerSrc.includes("const src = escapeAttrValue(decodeAttrEntities(rawSrc));"),
+    "三条分支必须共用「先解码后转义」的值"
+  );
 });
 
 test("[AUDIT-R7-3] full-local-harvest：INPUT.json 以 0600 写出；shuttingDown 阻断后续批次与阶段", async () => {
@@ -7093,5 +7114,496 @@ test("[AUDIT-R7-4] upload-to-cloudflare --export-only：missingBlobs 默认 fail
   const allowed = runGuard(true);
   assert.equal(allowed.exitCode, null, "--allow-missing-blobs 时不得中止");
   assert.equal(allowed.cleanupCalls, 0, "显式放行时不得清理产物");
+});
+
+// ---------------------------------------------------------------------------
+// [AUDIT-R8] 第十轮：132 透传 / blob 尺寸校验 / 实体解码 / 凭据不落盘 / 信号 / .bak 与截断 blob
+// ---------------------------------------------------------------------------
+test("[AUDIT-R8-1] local-sync：代理自重启内层以 132 退出时，外层必须同时保留本地锁与云锁", async () => {
+  const localSync = readScript("scripts/local-sync.mjs");
+  const sigStart = localSync.indexOf("  let activeChild = null;");
+  const sigEnd = localSync.indexOf('  process.on("SIGINT", handleSignal);', sigStart);
+  assert.ok(sigStart >= 0 && sigEnd > sigStart, "应能定位 local-sync handleSignal 代码段");
+  const sigSnippet = localSync.slice(sigStart, sigEnd);
+
+  // 内层代理子进程：孙进程未确认退出 → 以 132 退出
+  const listeners = new Map();
+  const child = {
+    connected: true,
+    exitCode: null,
+    signalCode: null,
+    once(ev, fn) { listeners.set(ev, fn); },
+    off(ev, fn) { if (listeners.get(ev) === fn) listeners.delete(ev); },
+    send() {
+      setTimeout(() => {
+        child.exitCode = 132;
+        listeners.get("close")?.(132, null);
+      }, 1);
+    },
+    kill() {}
+  };
+  let releaseLocalLockCalls = 0;
+  let cloudReleaseCalls = 0;
+  let exitCode = null;
+  const ctx = vm.createContext({
+    setTimeout,
+    clearTimeout,
+    CRAWLER_STOP_TIMEOUT_MS: 50,
+    PROXY_SHUTDOWN_TIMEOUT_MS: 50,
+    FORCE_KILL_CLOSE_WAIT_MS: 20,
+    CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
+    LOCAL_LOCK_RETAINED_EXIT_CODE: 132,
+    retainCloudLockOnExit: false,
+    retainLocalLockOnExit: false,
+    INPUT_JSON_PATH: "fake-input.json",
+    ownsLocalLock: true,
+    console: { log() {}, warn() {}, error() {} },
+    fs: { rmSync() {} },
+    releaseLocalLock: () => { releaseLocalLockCalls++; },
+    disconnectIpcSafely: () => {},
+    emergencyReleaseCloudLock: async () => { cloudReleaseCalls++; },
+    process: { platform: "linux", exit: code => { exitCode = code; } }
+  });
+  vm.runInContext(
+    `${sigSnippet}
+     activeChild = globalThis.__child;
+     activeChildKind = "proxy";
+     globalThis.__trigger = handleSignal;
+     globalThis.__getLocal = () => retainLocalLockOnExit;
+     globalThis.__getCloud = () => retainCloudLockOnExit;`,
+    Object.assign(ctx, { __child: child })
+  );
+  await ctx.__trigger("SIGTERM");
+
+  assert.equal(ctx.__getLocal(), true, "内层 132 必须让外层保留本地单实例锁");
+  assert.equal(ctx.__getCloud(), true, "内层 132 必须让外层同时保留云端锁");
+  assert.equal(releaseLocalLockCalls, 0, "绝不得删除本地锁（孙进程可能仍在写库）");
+  assert.equal(cloudReleaseCalls, 0, "绝不得释放云端锁");
+  assert.equal(exitCode, 132, "必须以 LOCAL_LOCK_RETAINED_EXIT_CODE 退出");
+
+  // 源码：信号结算与代理 close 监听都必须识别 132；退出码三选一
+  assert.match(localSync, /const LOCAL_LOCK_RETAINED_EXIT_CODE = 132;/);
+  assert.match(
+    localSync,
+    /if \(childOutcome\?\.exitCode === LOCAL_LOCK_RETAINED_EXIT_CODE\) \{\s*\n\s*retainLocalLockOnExit = true;\s*\n\s*retainCloudLockOnExit = true;/
+  );
+  assert.match(
+    localSync,
+    /if \(exitCode === LOCAL_LOCK_RETAINED_EXIT_CODE\) \{\s*\n\s*retainLocalLockOnExit = true;\s*\n\s*retainCloudLockOnExit = true;/
+  );
+  assert.match(
+    localSync,
+    /process\.exit\(\s*\n\s*retainLocalLockOnExit\s*\n\s*\?\s*LOCAL_LOCK_RETAINED_EXIT_CODE\s*\n\s*:\s*shouldRetainCloudLock\(\)\s*\n\s*\?\s*CRAWLER_LOCK_RETAINED_EXIT_CODE\s*\n\s*:\s*130\s*\n\s*\);/
+  );
+});
+
+test("[AUDIT-R8-2] upload-to-cloudflare --export-only：磁盘 blob 尺寸与 _mf_objects.size 不匹配按损坏处理（默认 fail-closed）", async () => {
+  const upload = readScript("scripts/upload-to-cloudflare.mjs");
+  const loopStart = upload.indexOf("  for (const row of manifestRows) {");
+  assert.ok(loopStart > 0, "源码中缺少 R2 清单循环");
+  const braceStart = upload.indexOf("{", loopStart);
+  let depth = 0;
+  let end = -1;
+  for (let i = braceStart; i < upload.length; i++) {
+    if (upload[i] === "{") depth++;
+    else if (upload[i] === "}") {
+      depth--;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+  assert.ok(end > 0, "R2 清单循环未闭合");
+  const loopSrc = upload.slice(loopStart, end + 1);
+
+  const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-r8-blob-"));
+  try {
+    // 截断/损坏：声明 100 字节，磁盘只有 10 字节
+    fs.writeFileSync(path.join(blobDir, "blob-trunc"), "0123456789", "utf8");
+    // 正常：声明与磁盘一致（以实际落盘尺寸为准，避免换行/编码差异）
+    fs.writeFileSync(path.join(blobDir, "blob-ok"), "<p>ok</p>", "utf8");
+    const okSize = fs.statSync(path.join(blobDir, "blob-ok")).size;
+    // 非普通文件
+    fs.mkdirSync(path.join(blobDir, "blob-dir"), { recursive: true });
+
+    const manifestRows = [
+      { key: "html/answer:1/h", blob_id: "blob-trunc", size: 100, http_metadata: '{"contentType":"text/html"}' },
+      { key: "html/answer:2/h", blob_id: "blob-ok", size: okSize, http_metadata: '{"contentType":"text/html"}' },
+      { key: "html/answer:3/h", blob_id: "blob-dir", size: 0, http_metadata: "{}" },
+      { key: "html/answer:4/h", blob_id: "", size: 12, http_metadata: "{}" }
+    ];
+    const ctx = vm.createContext({
+      fs,
+      path,
+      R2_BLOB_DIR: blobDir,
+      manifestRows,
+      isPreservedRemoteR2Key: () => false,
+      missingBlobs: [],
+      manifestLines: [],
+      prefixSummary: {}
+    });
+    vm.runInContext(
+      `let manifestBytes = 0;
+       let skippedPreservedR2 = 0;
+       ${loopSrc}
+       globalThis.__missing = missingBlobs;
+       globalThis.__lines = manifestLines;
+       globalThis.__bytes = manifestBytes;`,
+      ctx
+    );
+
+    const missing = Array.from(ctx.__missing);
+    assert.equal(missing.length, 3, "截断 / 非文件 / 空 blob_id 三类都必须排除");
+    const trunc = missing.find(m => m.key === "html/answer:1/h");
+    assert.equal(trunc.reason, "size_mismatch", "尺寸不匹配必须标记 size_mismatch");
+    assert.equal(trunc.expectedSize, 100);
+    assert.equal(trunc.diskSize, 10);
+    const notFile = missing.find(m => m.key === "html/answer:3/h");
+    assert.equal(notFile.reason, "not_a_file");
+    assert.equal(Array.from(ctx.__lines).length, 1, "只有尺寸一致的对象才能进清单");
+    assert.match(String(ctx.__lines[0]), /html\/answer:2\/h/);
+
+    // 默认模式：missingBlobs 非空 → fail-closed（守卫块行为已由 AUDIT-R7-4 覆盖，这里断言文案与开关）
+    assert.match(upload, /缺失或大小不匹配（疑似截断\/损坏）/);
+    assert.match(upload, /allowMissingBlobs: false,/);
+  } finally {
+    fs.rmSync(blobDir, { recursive: true, force: true });
+  }
+});
+
+test("[AUDIT-R8-3] cleanHtml + toFetchableUrl：数字引用 / &amp; / 裸 & / 单引号内双引号联调正确", async () => {
+  const { crawlerSrc, crawlerJs } = await compileCrawlerForTest();
+  const ctx = vm.createContext({});
+  vm.runInContext(`${extractFunction(crawlerJs, "cleanHtml")}\nglobalThis.__cleanHtml = cleanHtml;`, ctx);
+
+  const { createRequire } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const workerRequire = createRequire(path.join(ROOT, "apps", "worker", "package.json"));
+  const tsMod = await import(pathToFileURL(workerRequire.resolve("typescript")).href);
+  const ts = tsMod.default ?? tsMod;
+  const imagesJs = ts.transpileModule(readScript("apps/worker/src/services/images.ts"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+  }).outputText;
+  const wCtx = vm.createContext({ URL });
+  vm.runInContext(
+    `${extractFunction(imagesJs, "isZhihuImageUrl")}\n${extractFunction(imagesJs, "toFetchableUrl")}\nglobalThis.__fetchable = toFetchableUrl;`,
+    wCtx
+  );
+  const readSrc = html => /src="([^"]*)"/.exec(ctx.__cleanHtml(html))?.[1] ?? "";
+
+  // 1) 四种 & 形态必须统一归一化成 &amp;（下游只认 &amp;）
+  const expected = "https://pic.zhimg.com/v2-abc.jpg?source=1&amp;sig=xyz";
+  for (const raw of [
+    "https://pic.zhimg.com/v2-abc.jpg?source=1&sig=xyz",
+    "https://pic.zhimg.com/v2-abc.jpg?source=1&amp;sig=xyz",
+    "https://pic.zhimg.com/v2-abc.jpg?source=1&#38;sig=xyz",
+    "https://pic.zhimg.com/v2-abc.jpg?source=1&#x26;sig=xyz",
+    "https://pic.zhimg.com/v2-abc.jpg?source=1&#x0026;sig=xyz"
+  ]) {
+    const out = readSrc(`<img data-original="${raw}">`);
+    assert.equal(out, expected, `必须归一化：${raw}`);
+    assert.doesNotMatch(out, /&amp;amp;/, "绝不得双重转义");
+    assert.equal(
+      wCtx.__fetchable(out),
+      new URL("https://pic.zhimg.com/v2-abc.jpg?source=1&sig=xyz").toString(),
+      "Worker toFetchableUrl 必须还原出原始签名 URL"
+    );
+  }
+
+  // 2) 单引号属性值内的双引号：必须转义成 &quot;，不得属性逃逸
+  const quoted = ctx.__cleanHtml(
+    `<img data-actualsrc='https://pic.zhimg.com/a"b.jpg?x=1&#38;y=2' onerror="alert(1)">`
+  );
+  assert.match(quoted, /src="https:\/\/pic\.zhimg\.com\/a&quot;b\.jpg\?x=1&amp;y=2"/);
+  assert.equal((quoted.match(/src="/g) || []).length, 1, "只允许一个 src 属性");
+  // 属性值内的裸引号必须被转义：src 属性值内不得出现未转义的 "（否则会提前闭合并注入新属性）
+  const srcValue = /src="([^"]*)"/.exec(quoted)?.[1] ?? "";
+  assert.doesNotMatch(srcValue, /"/, "src 属性值内不得残留裸双引号");
+  assert.match(srcValue, /&quot;/, "属性值内的双引号必须转义为 &quot;");
+
+  // 3) toFetchableUrl 兼容历史已入库的数字引用
+  assert.equal(
+    wCtx.__fetchable("https://pic.zhimg.com/v2-abc.jpg?source=1&#38;sig=xyz"),
+    new URL("https://pic.zhimg.com/v2-abc.jpg?source=1&sig=xyz").toString()
+  );
+  assert.equal(
+    wCtx.__fetchable("https://pic.zhimg.com/v2-abc.jpg?source=1&#x26;sig=xyz"),
+    new URL("https://pic.zhimg.com/v2-abc.jpg?source=1&sig=xyz").toString()
+  );
+
+  // 4) 源码契约
+  for (const frag of [
+    String.raw`.replace(/&(?:amp|#38|#x0*26);/gi, "&")`,
+    String.raw`.replace(/&(?:quot|#34|#x0*22);/gi, '"')`,
+    String.raw`.replace(/&(?:apos|#39|#x0*27);/gi, "'")`,
+    String.raw`.replace(/&(?:lt|#60|#x0*3c);/gi, "<")`,
+    String.raw`.replace(/&(?:gt|#62|#x0*3e);/gi, ">")`,
+    '.replace(/&/g, "&amp;")'
+  ]) {
+    assert.ok(crawlerSrc.includes(frag), `cleanHtml 缺少解码/转义片段：${frag}`);
+  }
+  assert.ok(
+    readScript("apps/worker/src/services/images.ts").includes(
+      'src.trim().replace(/&(?:amp|#38|#x0*26);/gi, "&")'
+    ),
+    "images.ts toFetchableUrl 必须兼容数字/十六进制字符引用"
+  );
+});
+
+test("[AUDIT-R8-4] 凭据不再落盘 INPUT.json：改走子进程 env，爬虫仍兼容 input 传值", async () => {
+  const harvest = readScript("scripts/full-local-harvest.mjs");
+  const localSync = readScript("scripts/local-sync.mjs");
+  const { crawlerJs } = await compileCrawlerForTest();
+
+  // 1) harvest：buildCrawlerInput 的 payload 不得含明文凭据
+  const ctx = vm.createContext({
+    LOCAL_WORKER_URL: "http://127.0.0.1:8787",
+    GOLDEN_POLICY: { commentsMyAnswers: "full" }
+  });
+  vm.runInContext(
+    `${extractFunction(harvest, "buildCrawlerInput")}\nglobalThis.__build = buildCrawlerInput;`,
+    ctx
+  );
+  const payload = ctx.__build(
+    { runType: "answers" },
+    { secret: "SECRET", cookieString: "z_c0=COOKIE", zhihuUsername: "u" }
+  );
+  assert.equal("apiSecret" in payload, false, "INPUT.json 不得含明文 apiSecret");
+  assert.equal("cookieString" in payload, false, "INPUT.json 不得含明文 cookieString");
+  assert.equal(payload.zhihuUsername, "u");
+
+  const repairStart = harvest.indexOf("async function runRepairBatch(");
+  const repairPayloadSrc = harvest.slice(
+    repairStart,
+    harvest.indexOf("writeInputJson(payload);", repairStart)
+  );
+  assert.doesNotMatch(repairPayloadSrc, /apiSecret:\s*ctx\.secret/, "补采 payload 不得含明文 apiSecret");
+  assert.doesNotMatch(repairPayloadSrc, /cookieString:\s*ctx\.cookieString/, "补采 payload 不得含明文 cookieString");
+  assert.equal(
+    (harvest.match(/ZHIHU_COOKIE: ctx\.cookieString,/g) || []).length,
+    2,
+    "两处子进程 env 都必须传 ZHIHU_COOKIE"
+  );
+  assert.equal(
+    (harvest.match(/API_SECRET: ctx\.secret,/g) || []).length,
+    2,
+    "两处子进程 env 都必须传 API_SECRET"
+  );
+
+  // 2) local-sync：inputPayload 不得含凭据，crawlerEnv 必须传 env
+  const payloadStart = localSync.indexOf("    const inputPayload = {");
+  const payloadBlock = localSync.slice(payloadStart, localSync.indexOf("    };", payloadStart) + 6);
+  assert.doesNotMatch(payloadBlock, /^\s*apiSecret,$/m, "local-sync INPUT.json 不得含明文 apiSecret");
+  assert.doesNotMatch(payloadBlock, /^\s*cookieString,$/m, "local-sync INPUT.json 不得含明文 cookieString");
+  assert.match(localSync, /API_SECRET: apiSecret,/);
+  assert.match(localSync, /ZHIHU_COOKIE: cookieString,/);
+
+  // 3) 爬虫：input 优先，其次环境变量（与 syncOwnerId 同一模式）
+  const initLines = crawlerJs
+    .split("\n")
+    .filter(l => /const (apiSecret|cookieString) = String\(input\./.test(l))
+    .join("\n");
+  assert.ok(initLines.includes("process.env.API_SECRET"), "apiSecret 必须支持环境变量兜底");
+  assert.ok(initLines.includes("process.env.ZHIHU_COOKIE"), "cookieString 必须支持环境变量兜底");
+
+  const envOnlyCtx = vm.createContext({
+    input: {},
+    process: { env: { API_SECRET: "env-secret", ZHIHU_COOKIE: "z_c0=env" } }
+  });
+  vm.runInContext(`${initLines}\nglobalThis.__s = apiSecret; globalThis.__c = cookieString;`, envOnlyCtx);
+  assert.equal(envOnlyCtx.__s, "env-secret", "无 input 时必须读环境变量");
+  assert.equal(envOnlyCtx.__c, "z_c0=env");
+
+  const cloudCtx = vm.createContext({
+    input: { apiSecret: "input-secret", cookieString: "z_c0=input" },
+    process: { env: { API_SECRET: "env-secret", ZHIHU_COOKIE: "z_c0=env" } }
+  });
+  vm.runInContext(`${initLines}\nglobalThis.__s = apiSecret; globalThis.__c = cookieString;`, cloudCtx);
+  assert.equal(cloudCtx.__s, "input-secret", "Apify 云端 input 传值必须优先（向后兼容）");
+  assert.equal(cloudCtx.__c, "z_c0=input");
+});
+
+test("[AUDIT-R8-5] download-images-direct / repair-local-images：连续两次 SIGINT 仍只收尾一次（process.on 不得被默认强杀）", async () => {
+  const dlSrc = readScript("scripts/download-images-direct.mjs");
+  const repairImagesSrc = readScript("scripts/repair-local-images.mjs");
+
+  const extractBlock = (src, header) => {
+    const start = src.indexOf(header);
+    assert.ok(start > 0, `源码中缺少 ${header}`);
+    const braceStart = src.indexOf("{", start + header.length - 1);
+    let depth = 0;
+    let end = -1;
+    for (let i = braceStart; i < src.length; i++) {
+      if (src[i] === "{") depth++;
+      else if (src[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    assert.ok(end > 0, `${header} 未闭合`);
+    return src.slice(start, end + 1);
+  };
+
+  // 1) download-images-direct：二次信号不得重复收尾
+  const logs = [];
+  const dlCtx = vm.createContext({ log: msg => logs.push(String(msg)) });
+  vm.runInContext(
+    `let stopRequested = false;
+     let stopSignal = "";
+     ${extractBlock(dlSrc, "const onStopSignal = (sig) => {")}
+     globalThis.__onStop = onStopSignal;
+     globalThis.__getSignal = () => stopSignal;`,
+    dlCtx
+  );
+  dlCtx.__onStop("SIGINT");
+  dlCtx.__onStop("SIGINT");
+  assert.equal(logs.length, 1, "二次 SIGINT 不得重复打印/收尾（幂等守卫）");
+  assert.equal(dlCtx.__getSignal(), "SIGINT", "必须保留首个信号");
+
+  // 2) repair-local-images：二次信号不得重复 stopActiveChild
+  let stopCalls = 0;
+  const repairLogs = [];
+  const rCtx = vm.createContext({
+    log: msg => repairLogs.push(String(msg)),
+    stopActiveChild: async () => { stopCalls++; }
+  });
+  vm.runInContext(
+    `let stopRequested = false;
+     let signalExitCode = 0;
+     ${extractBlock(repairImagesSrc, "const onSignal = (sig) => {")}
+     globalThis.__onSignal = onSignal;
+     globalThis.__getExit = () => signalExitCode;`,
+    rCtx
+  );
+  rCtx.__onSignal("SIGTERM");
+  rCtx.__onSignal("SIGTERM");
+  assert.equal(stopCalls, 1, "二次信号不得重复停止在途子进程");
+  assert.equal(rCtx.__getExit(), 143, "必须保留首个信号的退出码");
+
+  // 3) 源码：监听必须是 process.on，且 finally 仍有对应 process.off
+  for (const [name, src, fn] of [
+    ["download-images-direct", dlSrc, "onStopSignal"],
+    ["repair-local-images", repairImagesSrc, "onSignal"]
+  ]) {
+    assert.match(src, new RegExp(`process\\.on\\("SIGINT", ${fn}\\)`), `${name} 必须用 process.on`);
+    assert.match(src, new RegExp(`process\\.on\\("SIGTERM", ${fn}\\)`), `${name} 必须用 process.on`);
+    assert.doesNotMatch(src, new RegExp(`process\\.once\\("SIGINT", ${fn}\\)`), `${name} 不得再用 once`);
+    assert.match(src, new RegExp(`process\\.off\\("SIGINT", ${fn}\\)`), `${name} finally 必须解绑`);
+  }
+});
+
+test("[AUDIT-R8-6] repair-upvotes-and-gaps：主进度文件损坏时不覆写完好 .bak；scanCandidates 检出截断的非空 blob", async () => {
+  const gapSrc = readScript("scripts/repair-upvotes-and-gaps.mjs");
+
+  // 1) saveProgress：win32 降级拷贝前必须校验主文件 JSON
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-r8-progress-"));
+  const progressPath = path.join(dir, "progress.json");
+  const bakPath = `${progressPath}.bak`;
+  try {
+    const makeCtx = () =>
+      vm.createContext({
+        fs: {
+          ...fs,
+          renameSync: () => {
+            const err = new Error("EPERM: operation not permitted");
+            err.code = "EPERM";
+            throw err;
+          }
+        },
+        path,
+        PROGRESS_PATH: progressPath,
+        sleepSync: () => {},
+        process: { platform: "win32", pid: 4242 },
+        JSON,
+        Date
+      });
+
+    // 1a) 主文件损坏：.bak 必须原样保留
+    fs.writeFileSync(progressPath, "{ 这不是合法 JSON", "utf8");
+    fs.writeFileSync(bakPath, JSON.stringify({ batchesRun: 7, good: true }), "utf8");
+    const ctxA = makeCtx();
+    vm.runInContext(`${extractFunction(gapSrc, "saveProgress")}\nglobalThis.__save = saveProgress;`, ctxA);
+    ctxA.__save({ batchesRun: 8 });
+    assert.equal(
+      fs.readFileSync(bakPath, "utf8"),
+      JSON.stringify({ batchesRun: 7, good: true }),
+      "主进度文件损坏时绝不得覆盖完好的 .bak（否则 loadProgress 的 .bak 回退彻底失效）"
+    );
+    assert.equal(JSON.parse(fs.readFileSync(progressPath, "utf8")).batchesRun, 8, "主文件仍应被新检查点覆盖");
+
+    // 1b) 主文件合法：.bak 允许被上一份完整检查点覆盖
+    fs.writeFileSync(bakPath, JSON.stringify({ batchesRun: 1 }), "utf8");
+    const ctxB = makeCtx();
+    vm.runInContext(`${extractFunction(gapSrc, "saveProgress")}\nglobalThis.__save = saveProgress;`, ctxB);
+    ctxB.__save({ batchesRun: 9 });
+    assert.equal(
+      JSON.parse(fs.readFileSync(bakPath, "utf8")).batchesRun,
+      8,
+      "主文件为合法 JSON 时必须留存上一份完整检查点到 .bak"
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 2) scanCandidates：磁盘 blob 尺寸与 _mf_objects.size 不一致（截断）必须判为无效
+  const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-r8-scan-"));
+  const d1 = new Database(":memory:");
+  const r2 = new Database(":memory:");
+  try {
+    d1.exec(`
+      CREATE TABLE contents (pk TEXT PRIMARY KEY, source_type TEXT, source_id TEXT, excerpt TEXT, content_hash TEXT, content_md TEXT, is_deleted INTEGER);
+      CREATE TABLE upvotes (content_pk TEXT, upvote_time TEXT);
+    `);
+    r2.exec(`CREATE TABLE _mf_objects (key TEXT PRIMARY KEY, blob_id TEXT, size INTEGER);`);
+
+    // 截断：磁盘 8 字节、声明 508 字节
+    fs.writeFileSync(path.join(blobDir, "blob-trunc"), "<p>short</p>", "utf8");
+    const truncSize = fs.statSync(path.join(blobDir, "blob-trunc")).size;
+    d1.prepare("INSERT INTO contents VALUES (?, 'answer', '200', '', ?, 'body', 0)").run("answer:200", "hash-trunc");
+    r2.prepare("INSERT INTO _mf_objects VALUES (?, ?, ?)").run("html/answer:200/hash-trunc", "blob-trunc", truncSize + 500);
+
+    // 正常：声明与磁盘一致
+    fs.writeFileSync(path.join(blobDir, "blob-ok"), "<p>ok</p>", "utf8");
+    d1.prepare("INSERT INTO contents VALUES (?, 'answer', '201', '', ?, 'body', 0)").run("answer:201", "hash-ok");
+    r2.prepare("INSERT INTO _mf_objects VALUES (?, ?, ?)").run(
+      "html/answer:201/hash-ok",
+      "blob-ok",
+      fs.statSync(path.join(blobDir, "blob-ok")).size
+    );
+
+    const ctx = vm.createContext({
+      fs,
+      path,
+      EMPTY_SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      opts: { includeWithPunct: false },
+      log: () => {},
+      htmlToPlain: s => String(s || ""),
+      isPlainTruncatedCandidate: () => false,
+      countImgTags: () => 0
+    });
+    vm.runInContext(`${extractFunction(gapSrc, "scanCandidates")}\nglobalThis.__scan = scanCandidates;`, ctx);
+    const scan = ctx.__scan(d1, r2, blobDir);
+    assert.deepEqual(
+      Array.from(scan.missingHtml, x => x.pk),
+      ["answer:200"],
+      "被截断的非空正文 blob 必须被检出（触发 forceRewriteBody 补采），尺寸一致的不得误报"
+    );
+  } finally {
+    d1.close();
+    r2.close();
+    fs.rmSync(blobDir, { recursive: true, force: true });
+  }
+
+  // 3) 源码契约
+  assert.match(gapSrc, /SELECT blob_id, size FROM _mf_objects WHERE key = \?/);
+  assert.match(
+    gapSrc,
+    /Number\.isFinite\(expectedSize\) && expectedSize > 0 && st\.size !== expectedSize\) return false;/
+  );
+  assert.match(gapSrc, /JSON\.parse\(fs\.readFileSync\(PROGRESS_PATH, "utf8"\)\)/);
 });
 

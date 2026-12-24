@@ -543,9 +543,11 @@ async function main() {
     stopSignal = sig;
     log(`[signal] 收到 ${sig}，等待在途图片处理并刷盘后安全退出...`);
   };
-  process.once("SIGINT", onStopSignal);
-  process.once("SIGTERM", onStopSignal);
-  if (process.platform !== "win32") process.once("SIGHUP", onStopSignal);
+  // process.on（而非 once）：停机刷盘 / 等子进程期间收到二次信号时，Node 默认行为会直接强杀本进程，
+  // 导致锁与临时目录残留；处理函数内已有 stopRequested 幂等守卫，finally 也有对应 process.off。
+  process.on("SIGINT", onStopSignal);
+  process.on("SIGTERM", onStopSignal);
+  if (process.platform !== "win32") process.on("SIGHUP", onStopSignal);
 
   try {
     d1 = new Database(d1Path, opts.dryRun ? { readonly: true, fileMustExist: true, timeout: 10_000 } : { fileMustExist: true, timeout: 10_000 });

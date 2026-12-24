@@ -961,9 +961,9 @@ function buildCrawlerInput(stage, ctx) {
     // 全量模式绝不带 --fast
     isFast: false,
     apiUrl: LOCAL_WORKER_URL,
-    apiSecret: ctx.secret,
     zhihuUsername: ctx.zhihuUsername,
-    cookieString: ctx.cookieString,
+    // 明文凭据（apiSecret / cookieString）不再落盘 INPUT.json：Windows 上 chmod 0o600
+    // 不保护 NTFS 继承 ACL，改由 runCrawlerStage / runRepairBatch 通过子进程 env 内存传递
     syncConfig: { ...GOLDEN_POLICY },
     ...(stage.runType === "upvotes" && ctx.upvotesCursor ? { upvotesCursor: ctx.upvotesCursor } : {}),
     ...(stage.runType === "following" && ctx.followedProgress ? { followedProgress: ctx.followedProgress } : {}),
@@ -1013,6 +1013,8 @@ async function runCrawlerStage(stage, ctx) {
         // 统一注入：本地 Worker 地址 + 本地密钥 + 无限写开关
         WORKER_URL: LOCAL_WORKER_URL,
         API_SECRET: ctx.secret,
+        // 明文 cookie 只走环境变量（内存传递），不再写入 INPUT.json
+        ZHIHU_COOKIE: ctx.cookieString,
         UNLIMITED_LOCAL_WRITES: "1",
         APIFY_LOCAL_STORAGE_DIR: STORAGE_DIR,
         CRAWLEE_STORAGE_DIR: STORAGE_DIR
@@ -1120,9 +1122,8 @@ async function runRepairBatch(batch, ctx) {
     runType: "repair-comments",
     isFast: false,
     apiUrl: LOCAL_WORKER_URL,
-    apiSecret: ctx.secret,
     zhihuUsername: ctx.zhihuUsername,
-    cookieString: ctx.cookieString,
+    // 明文凭据不再落盘 INPUT.json（Windows NTFS 继承 ACL 保护不了 chmod 0o600），改走子进程 env
     syncConfig: { ...GOLDEN_POLICY },
     repairTargets: batch
   };
@@ -1133,6 +1134,7 @@ async function runRepairBatch(batch, ctx) {
       env: {
         WORKER_URL: LOCAL_WORKER_URL,
         API_SECRET: ctx.secret,
+        ZHIHU_COOKIE: ctx.cookieString,
         UNLIMITED_LOCAL_WRITES: "1",
         APIFY_LOCAL_STORAGE_DIR: STORAGE_DIR,
         CRAWLEE_STORAGE_DIR: STORAGE_DIR

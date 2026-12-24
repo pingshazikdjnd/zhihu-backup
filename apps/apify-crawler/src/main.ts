@@ -8,7 +8,8 @@ interface InputSchema {
     apiUrl: string;
     apiSecret?: string;
     zhihuUsername: string;
-    cookieString: string;
+    /** 可选：本地脚本改用环境变量 ZHIHU_COOKIE 传递，避免明文 cookie 落盘 INPUT.json */
+    cookieString?: string;
     /** 赞同段断点游标（moments 的 paging.next）：从上次中断处继续补历史 */
     upvotesCursor?: string;
     /** 开启了「全量备份」的关注答主 url_token 列表 */
@@ -35,7 +36,12 @@ interface InputSchema {
 await Actor.init();
 const input = await Actor.getInput<InputSchema>();
 if (!input) throw new Error("Missing input");
-const { runType, isFast, apiUrl, apiSecret, zhihuUsername, cookieString, upvotesCursor, fullModeUsers, followedProgress, syncConfig, repairTargets } = input;
+const { runType, isFast, apiUrl, zhihuUsername, upvotesCursor, fullModeUsers, followedProgress, syncConfig, repairTargets } = input;
+// 凭据读取与 syncOwnerId 同一模式：优先 Apify 云端 input，其次本地脚本注入的环境变量。
+// 本地脚本不再把明文 cookie / apiSecret 写进 INPUT.json（Windows NTFS 继承 ACL 下 chmod 0o600 无效），
+// 改由子进程 env（ZHIHU_COOKIE / API_SECRET）内存传递。
+const apiSecret = String(input.apiSecret || process.env.API_SECRET || "").trim();
+const cookieString = String(input.cookieString || process.env.ZHIHU_COOKIE || "").trim();
 const fullModeSet = new Set(Array.isArray(fullModeUsers) ? fullModeUsers : []);
 const followedProgMap = followedProgress && typeof followedProgress === "object" ? followedProgress : {};
 // 同步租约：云端 Apify 由 Worker 注入 input.syncOwnerId，本地同步由 local-sync.mjs
@@ -1071,13 +1077,19 @@ function cleanHtml(html: any) {
     }
     return quote === null;
   };
-  // 写入 src="..." 前必须做 HTML 属性转义：属性值里的 " 会提前闭合属性造成属性逃逸。
-  // 裸 & 才转义（已有 &amp; / &#38; / &lt; 等实体不再二次转义）：知乎签名 URL 里常带 &amp;，
-  // 双重转义成 &amp;amp; 会让下游 apps/worker/src/services/images.ts 的 toFetchableUrl
-  // （只把 &amp; 还原成 &）解出错误 URL。
+  // 先解码常见 HTML 字符引用（含数字/十六进制引用），再做统一标准转义：
+  // 既消除历史残留的 &#38; / &#x26; 等数字引用（下游 toFetchableUrl 只认 &amp;），
+  // 又保证输出只有一种标准转义形态（绝不出现 &amp;amp;），同时彻底防属性逃逸。
+  const decodeAttrEntities = (value: string): string =>
+    value
+      .replace(/&(?:amp|#38|#x0*26);/gi, "&")
+      .replace(/&(?:quot|#34|#x0*22);/gi, '"')
+      .replace(/&(?:apos|#39|#x0*27);/gi, "'")
+      .replace(/&(?:lt|#60|#x0*3c);/gi, "<")
+      .replace(/&(?:gt|#62|#x0*3e);/gi, ">");
   const escapeAttrValue = (value: string): string =>
     value
-      .replace(/&(?!#(?:\d+|x[0-9a-f]+);|[a-z][a-z0-9]+;)/gi, "&amp;")
+      .replace(/&/g, "&amp;")
       .replace(/"/g, "&quot;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;");
@@ -1085,7 +1097,7 @@ function cleanHtml(html: any) {
      const realSrc = attrs.match(DATA_SRC_RE);
      if (!realSrc) return match;
      const rawSrc = realSrc[1] !== undefined ? realSrc[1] : realSrc[2];
-     const src = escapeAttrValue(rawSrc);
+     const src = escapeAttrValue(decodeAttrEntities(rawSrc));
       // 懒加载图常见 src="" 或没有 src 属性；注意 \s 前缀——不带的话正则会
       // 误配到 data-actualsrc 属性名内部的 "src="，替换错位置后图片仍空白。
       // 替换值必须用函数返回：src 含 $& / $$ 等序列时模板字符串会被当成替换序列展开

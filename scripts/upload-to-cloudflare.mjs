@@ -854,8 +854,17 @@ if (opts.exportOnly) {
     let diskSize = -1;
     try {
       const st = fs.statSync(blobPath);
-      if (!st.isFile()) {
-        missingBlobs.push({ key: row.key, blobId });
+      const expectedSize = Number(row.size);
+      // 磁盘 blob 与 _mf_objects.size 不一致 = 截断/损坏：绝不能进清单，
+      // 否则 --execute-remote 会用残缺对象覆盖线上唯一副本。
+      if (!st.isFile() || (Number.isFinite(expectedSize) && expectedSize >= 0 && st.size !== expectedSize)) {
+        missingBlobs.push({
+          key: row.key,
+          blobId,
+          reason: !st.isFile() ? "not_a_file" : "size_mismatch",
+          expectedSize,
+          diskSize: st.size
+        });
         continue;
       }
       diskSize = st.size;
@@ -888,8 +897,10 @@ if (opts.exportOnly) {
   // 等于把线上唯一副本删掉。默认 fail-closed：清理本轮产物并以 1 退出，
   // 只有显式 --allow-missing-blobs（确认这些对象可以放弃）才允许继续。
   if (missingBlobs.length > 0 && !opts.allowMissingBlobs) {
-    console.error(`[FATAL] ${fmtInt(missingBlobs.length)} 个 _mf_objects 记录的 blob 文件缺失，禁止生成半残 bundle：`);
-    for (const m of missingBlobs.slice(0, 8)) console.error(`    - ${m.key}`);
+    console.error(`[FATAL] ${fmtInt(missingBlobs.length)} 个 _mf_objects 记录的 blob 文件缺失或大小不匹配（疑似截断/损坏），禁止生成半残 bundle：`);
+    for (const m of missingBlobs.slice(0, 8)) {
+      console.error(`    - ${m.key}${m.reason === "size_mismatch" ? `（声明 ${m.expectedSize} 字节 / 磁盘 ${m.diskSize} 字节）` : ""}`);
+    }
     if (missingBlobs.length > 8) console.error(`    …… 另有 ${fmtInt(missingBlobs.length - 8)} 条`);
     console.error("        确认这些对象可以放弃后，可加 --allow-missing-blobs 强制放行（清单仍会排除它们）。");
     cleanupExportArtifacts();
@@ -955,8 +966,10 @@ if (opts.exportOnly) {
     console.log(`  R2 运行态保护：已排除 ${fmtInt(skippedPreservedR2)} 个本地配置/预算对象（不覆盖线上运行态）`);
   }
   if (missingBlobs.length) {
-    console.log(`  [WARN] ${fmtInt(missingBlobs.length)} 个 _mf_objects 记录的 blob 文件缺失，已从清单排除：`);
-    for (const m of missingBlobs.slice(0, 8)) console.log(`    - ${m.key}`);
+    console.log(`  [WARN] ${fmtInt(missingBlobs.length)} 个 _mf_objects 记录的 blob 文件缺失或大小不匹配（疑似截断/损坏），已从清单排除：`);
+    for (const m of missingBlobs.slice(0, 8)) {
+      console.log(`    - ${m.key}${m.reason === "size_mismatch" ? `（声明 ${m.expectedSize} 字节 / 磁盘 ${m.diskSize} 字节）` : ""}`);
+    }
   }
   console.log("");
   console.log(`完成，用时 ${fmtDuration((Date.now() - startedAt) / 1000)}。`);
