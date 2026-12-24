@@ -649,12 +649,29 @@ function secretCandidates() {
   return out;
 }
 
+/**
+ * 组合「每请求超时」与「停机」两个信号。
+ * 现代运行时直接用 AbortSignal.any；缺失时手动 race —— 绝不能只回退到停机信号，
+ * 否则挂起的 /ingest/image-batch 请求会忽略超时永久占用 worker。
+ */
+function composeRequestSignal(timeoutMs) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([timeoutSignal, shutdownController.signal]);
+  }
+  const controller = new AbortController();
+  const onTimeout = () => controller.abort(timeoutSignal.reason);
+  const onShutdown = () => controller.abort(shutdownController.signal.reason);
+  if (timeoutSignal.aborted) onTimeout();
+  else timeoutSignal.addEventListener("abort", onTimeout, { once: true });
+  if (shutdownController.signal.aborted) onShutdown();
+  else shutdownController.signal.addEventListener("abort", onShutdown, { once: true });
+  return controller.signal;
+}
+
 async function fetchJson(url, init = {}, timeoutMs = 30_000) {
   // 合并超时与停机信号：信号到来时立即中止在途请求，而不是干等 180s 超时
-  const signal =
-    typeof AbortSignal.any === "function"
-      ? AbortSignal.any([AbortSignal.timeout(timeoutMs), shutdownController.signal])
-      : shutdownController.signal;
+  const signal = composeRequestSignal(timeoutMs);
   const res = await fetch(url, {
     ...init,
     signal

@@ -4463,6 +4463,7 @@ test("[AUDIT-R4C-2] download-images-direct：拒绝非 .svg 收到 image/svg+xml
   const fnSnippets = [
     extractFunction(dlDirectSrc, "contentTypeForImageName"),
     extractFunction(dlDirectSrc, "normalizeStoredImageContentType"),
+    extractFunction(dlDirectSrc, "composeRequestSignal"),
     "async " + extractFunction(dlDirectSrc, "readResponseWithLimit"),
     "async " + extractFunction(dlDirectSrc, "fetchSingleCandidate"),
     extractFunction(dlDirectSrc, "buildR2Row")
@@ -7642,7 +7643,7 @@ test("[AUDIT-R9-1] repair-local-images：/ingest/image-batch 挂起时收到 SIG
       })
   });
   vm.runInContext(
-    `async ${extractFunction(repairImagesSrc, "fetchJson")}\nglobalThis.__fetchJson = fetchJson;`,
+    `${extractFunction(repairImagesSrc, "composeRequestSignal")}\nasync ${extractFunction(repairImagesSrc, "fetchJson")}\nglobalThis.__fetchJson = fetchJson;`,
     ctx
   );
   const startedAt = Date.now();
@@ -7651,11 +7652,12 @@ test("[AUDIT-R9-1] repair-local-images：/ingest/image-batch 挂起时收到 SIG
   await assert.rejects(() => pending, /aborted/i, "停机信号必须立即中止在途 fetch");
   assert.ok(Date.now() - startedAt < 2_000, "不得等到 180s 超时");
 
-  // 2) 源码契约：AbortController + AbortSignal.any 合并 + onSignal 立即 abort + 消费循环优雅 break
+  // 2) 源码契约：AbortController + 组合信号（超时 + 停机）+ onSignal 立即 abort + 消费循环优雅 break
   assert.match(repairImagesSrc, /const shutdownController = new AbortController\(\);/);
+  assert.match(repairImagesSrc, /const signal = composeRequestSignal\(timeoutMs\);/);
   assert.match(
     repairImagesSrc,
-    /AbortSignal\.any\(\[AbortSignal\.timeout\(timeoutMs\), shutdownController\.signal\]\)/
+    /return AbortSignal\.any\(\[timeoutSignal, shutdownController\.signal\]\);/
   );
   assert.match(
     repairImagesSrc,
@@ -7700,6 +7702,7 @@ test("[AUDIT-R9-2] download-images-direct：图床挂起时收到 SIGINT 立即�
   });
   vm.runInContext(
     [
+      extractFunction(dlSrc, "composeRequestSignal"),
       "async " + extractFunction(dlSrc, "readResponseWithLimit"),
       "async " + extractFunction(dlSrc, "fetchSingleCandidate"),
       "async " + extractFunction(dlSrc, "downloadGroupImage"),
@@ -8011,6 +8014,69 @@ test("[AUDIT-R9-5] publish-release.sh：同 tag 多个残留草稿必须全部�
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// [AUDIT-R10] 第十二轮：无 AbortSignal.any 的运行时必须同时保留每请求超时与停机中止
+// ---------------------------------------------------------------------------
+test("[AUDIT-R10-1] 停机信号组合：缺失 AbortSignal.any 时不得丢掉 --timeout-ms", async () => {
+  const dlSrc = readScript("scripts/download-images-direct.mjs");
+  const repairImagesSrc = readScript("scripts/repair-local-images.mjs");
+
+  for (const [name, src] of [
+    ["download-images-direct", dlSrc],
+    ["repair-local-images", repairImagesSrc]
+  ]) {
+    const fnSrc = extractFunction(src, "composeRequestSignal");
+    assert.ok(fnSrc.includes("AbortSignal.timeout(timeoutMs)"), `${name} 必须保留每请求超时`);
+    assert.ok(fnSrc.includes("shutdownController.signal"), `${name} 必须合并停机信号`);
+    assert.ok(
+      fnSrc.includes("const controller = new AbortController();"),
+      `${name} 缺失 AbortSignal.any 时必须手动 race`
+    );
+
+    // 1) 模拟旧运行时（无 AbortSignal.any）：超时必须仍然生效
+    const legacyCtx = vm.createContext({
+      AbortSignal: { timeout: ms => AbortSignal.timeout(ms) },
+      AbortController,
+      shutdownController: new AbortController()
+    });
+    vm.runInContext(`${fnSrc}\nglobalThis.__compose = composeRequestSignal;`, legacyCtx);
+    const timeoutOnly = legacyCtx.__compose(40);
+    await new Promise(r => setTimeout(r, 250));
+    assert.equal(timeoutOnly.aborted, true, `${name}：无 AbortSignal.any 时 --timeout-ms 必须仍然中止`);
+
+    // 2) 停机信号同样必须立即中止
+    const shutdownCtx = vm.createContext({
+      AbortSignal: { timeout: ms => AbortSignal.timeout(ms) },
+      AbortController,
+      shutdownController: new AbortController()
+    });
+    vm.runInContext(`${fnSrc}\nglobalThis.__compose = composeRequestSignal;`, shutdownCtx);
+    const longLived = shutdownCtx.__compose(60_000);
+    assert.equal(longLived.aborted, false);
+    shutdownCtx.shutdownController.abort();
+    assert.equal(longLived.aborted, true, `${name}：停机信号必须立即中止在途请求`);
+
+    // 3) 现代运行时（AbortSignal.any 可用）两条路径都必须工作
+    const modernCtx = vm.createContext({
+      AbortSignal,
+      AbortController,
+      shutdownController: new AbortController()
+    });
+    vm.runInContext(`${fnSrc}\nglobalThis.__compose = composeRequestSignal;`, modernCtx);
+    const modern = modernCtx.__compose(60_000);
+    modernCtx.shutdownController.abort();
+    assert.equal(modern.aborted, true, `${name}：AbortSignal.any 路径同样必须响应停机`);
+
+    // 4) 调用点必须走统一组合函数（不得再只回退到停机信号）
+    assert.match(src, /const signal = composeRequestSignal\(timeoutMs\);/, `${name} 必须统一使用组合信号`);
+    assert.doesNotMatch(
+      src,
+      /:\s*shutdownController\.signal;/,
+      `${name} 绝不得把停机信号当作唯一 signal（会丢掉超时）`
+    );
   }
 });
 
