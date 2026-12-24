@@ -1155,20 +1155,27 @@ function filterReadableCommentOffloadTargets(
  * 与 listReadableCommentOffloadTargets 同源，但把「配置读取整体失败」的真实状态透出来。
  * D1 与 R2 同时读取失败（或未预期异常）时返回 failed: true，调用方据此降级，
  * 而不是把「读不到配置」误当成「没有外部库」。
+ * partialFailure 额外透出「只有部分配置源读取失败」：此时仍能拿到另一边的目标列表，
+ * 但列表可能残缺，调用方应按降级处理（failed 语义保持不变，既有契约不受影响）。
  */
 export async function listReadableCommentOffloadTargetsWithStatus(
   bucket: any,
   policy?: ExternalTargetUrlPolicy
-): Promise<{ targets: ExternalStorageTarget[]; failed: boolean }> {
+): Promise<{ targets: ExternalStorageTarget[]; failed: boolean; partialFailure: boolean }> {
   try {
     const result = await readExternalTargetsWithVersion(bucket);
     const allReadsFailed = Boolean(result.d1ReadErr) && (!bucket || Boolean(result.r2ReadErr));
+    const anyReadFailed = Boolean(result.d1ReadErr) || Boolean(result.r2ReadErr);
     if (allReadsFailed) {
-      return { targets: [], failed: true };
+      return { targets: [], failed: true, partialFailure: true };
     }
-    return { targets: filterReadableCommentOffloadTargets(result.targets, policy), failed: false };
+    return {
+      targets: filterReadableCommentOffloadTargets(result.targets, policy),
+      failed: false,
+      partialFailure: anyReadFailed
+    };
   } catch {
-    return { targets: [], failed: true };
+    return { targets: [], failed: true, partialFailure: true };
   }
 }
 

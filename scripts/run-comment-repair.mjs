@@ -203,41 +203,56 @@ function scanCandidates(d1) {
   return { totalMatched: rows.length, skippedAlreadyComplete, targets };
 }
 
+function normalizeProgress(parsed) {
+  return {
+    updatedAt: parsed?.updatedAt || null,
+    completedPks: Array.isArray(parsed?.completedPks) ? parsed.completedPks : [],
+    skippedClosedPks: Array.isArray(parsed?.skippedClosedPks) ? parsed.skippedClosedPks : [],
+    skippedPks: Array.isArray(parsed?.skippedPks) ? parsed.skippedPks : [],
+    stats: {
+      batchesRun: Number(parsed?.stats?.batchesRun || 0),
+      cooldowns: Number(parsed?.stats?.cooldowns || 0)
+    }
+  };
+}
+
+function emptyProgress() {
+  return {
+    updatedAt: null,
+    completedPks: [],
+    skippedClosedPks: [],
+    skippedPks: [],
+    stats: { batchesRun: 0, cooldowns: 0 }
+  };
+}
+
 function loadProgress() {
   if (opts.resetProgress || !fs.existsSync(PROGRESS_PATH)) {
-    return {
-      updatedAt: null,
-      completedPks: [],
-      skippedClosedPks: [],
-      skippedPks: [],
-      stats: { batchesRun: 0, cooldowns: 0 }
-    };
+    return emptyProgress();
   }
   try {
-    const parsed = JSON.parse(fs.readFileSync(PROGRESS_PATH, "utf8"));
-    return {
-      updatedAt: parsed?.updatedAt || null,
-      completedPks: Array.isArray(parsed?.completedPks) ? parsed.completedPks : [],
-      skippedClosedPks: Array.isArray(parsed?.skippedClosedPks) ? parsed.skippedClosedPks : [],
-      skippedPks: Array.isArray(parsed?.skippedPks) ? parsed.skippedPks : [],
-      stats: {
-        batchesRun: Number(parsed?.stats?.batchesRun || 0),
-        cooldowns: Number(parsed?.stats?.cooldowns || 0)
-      }
-    };
+    return normalizeProgress(JSON.parse(fs.readFileSync(PROGRESS_PATH, "utf8")));
   } catch {
-    return {
-      updatedAt: null,
-      completedPks: [],
-      skippedClosedPks: [],
-      skippedPks: [],
-      stats: { batchesRun: 0, cooldowns: 0 }
-    };
+    // 主文件损坏（copyFileSync 降级覆写时被强杀/断电）：回退 .bak 恢复已完成进度，
+    // 否则会把已完成的补采全部重跑一遍
+    try {
+      const backup = JSON.parse(fs.readFileSync(`${PROGRESS_PATH}.bak`, "utf8"));
+      console.warn(`⚠️ ${PROGRESS_PATH} 读取/解析失败，已从备份 ${PROGRESS_PATH}.bak 恢复断点`);
+      return normalizeProgress(backup);
+    } catch {
+      return emptyProgress();
+    }
   }
 }
 
 /** Windows 上文件被杀毒/索引短暂占用时 rename 会 EPERM/EACCES/EBUSY，同步阻塞等待 */
 function sleepSync(ms) {
+  if (!(ms > 0)) return;
+  // 非忙等阻塞：Atomics.wait 在主线程同样可用，避免空转烧 CPU
+  if (typeof SharedArrayBuffer !== "undefined" && typeof Atomics?.wait === "function") {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    return;
+  }
   const end = Date.now() + ms;
   while (Date.now() < end) { /* 阻塞等待：saveProgress 是同步函数 */ }
 }
@@ -263,8 +278,13 @@ function saveProgress(progress) {
   }
   const code = lastErr?.code;
   if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
-    // 仍被占用：降级为拷贝覆盖，保证断点不丢；无论成败都清掉临时文件
+    // 仍被占用：降级为拷贝覆盖。copyFileSync 不是原子替换，强杀/断电可能留下半截 JSON，
+    // 因此覆盖前先留存上一份完整检查点（.bak），loadProgress 解析失败时据此恢复；
+    // 无论成败都清掉临时文件
     try {
+      if (fs.existsSync(PROGRESS_PATH)) {
+        try { fs.copyFileSync(PROGRESS_PATH, `${PROGRESS_PATH}.bak`); } catch { /* ignore */ }
+      }
       fs.copyFileSync(tmpPath, PROGRESS_PATH);
       return;
     } finally {

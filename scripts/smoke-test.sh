@@ -278,14 +278,26 @@ expect_contains "统计接口可用" "$R" '"total_contents"'
 echo "== 9. cookie 表单 =="
 # 本地开发库可能已经登录了真实知乎账号：先备份 app_settings 里的真实 cookie，
 # 结束时只删除本次写入的 smoke 假值并恢复备份，绝不误删真实登录态。
-# 状态探测 fail-closed：请求失败或响应无法识别时一律按「库里有真实 cookie」处理，
-# 绝不因为探测失败就放心覆盖；只有明确拿到合法响应且来源不是 db 时才置 0
-STATUS_BEFORE=$(curl -s "$BASE_URL/api/auth/zhihu-status" "${auth[@]}" 2>/dev/null || echo "")
+# 状态探测严格 fail-closed：必须拿到 HTTP 2xx（curl -fsS）且整段 JSON 可解析成对象，
+# 才允许判定「库里没有真实 cookie」；截断响应（连接在发出 "hasCookie":false 后断开）
+# 绝不能被当成合法证据，否则会无备份地覆盖真实 cookie。
+STATUS_BEFORE=""
 HAS_DB_COOKIE=1
-case "$STATUS_BEFORE" in
-  *'"source":"db"'*) HAS_DB_COOKIE=1 ;;
-  *'"hasCookie":false'*|*'"source":"env"'*|*'"source":"none"'*) HAS_DB_COOKIE=0 ;;
-esac
+STATUS_KIND=""
+if STATUS_RESPONSE=$(curl -fsS "$BASE_URL/api/auth/zhihu-status" "${auth[@]}" 2>/dev/null) &&
+  STATUS_KIND=$(node -e '
+    let v;
+    try { v = JSON.parse(process.argv[1]); } catch { process.exit(1); }
+    if (!v || typeof v !== "object" || Array.isArray(v)) process.exit(1);
+    if (v.source === "db") { console.log("db"); process.exit(0); }
+    if (v.hasCookie === false || v.source === "env" || v.source === "none") { console.log("non-db"); process.exit(0); }
+    process.exit(1);
+  ' "$STATUS_RESPONSE" 2>/dev/null); then
+  STATUS_BEFORE="$STATUS_RESPONSE"
+  if [ "$STATUS_KIND" = "non-db" ]; then
+    HAS_DB_COOKIE=0
+  fi
+fi
 ALLOW_COOKIE_WRITE=1
 BACKUP_PROBE_OK=0
 PENDING_BACKUP=0

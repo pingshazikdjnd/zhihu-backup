@@ -2236,6 +2236,16 @@ test("[AUDIT-R5H] ai-assess 代次隔离 + store 写移出 updater；PasswordPro
   assert.match(aiAssessSrc, /const gen = getStoreGeneration\(\);/);
   assert.match(
     aiAssessSrc,
+    /if \(!needAuth\) throw err;\s*\n\s*\/\/[^\n]*\n\s*if \(gen !== getStoreGeneration\(\)\) return;\s*\n\s*const input = await requestWriteToken\(/,
+    "弹密码框之前必须复核代次（清除口令后旧的 401/403 不得再弹窗）"
+  );
+  assert.match(
+    aiAssessSrc,
+    /if \(!trimmed\) return;\s*\n\s*\/\/[^\n]*\n\s*if \(gen !== getStoreGeneration\(\)\) return;\s*\n\s*res = await callAssess\(trimmed\);/,
+    "发出带口令的重试请求之前必须复核代次"
+  );
+  assert.match(
+    aiAssessSrc,
     /res = await callAssess\(trimmed\);\s*\n\s*if \(gen !== getStoreGeneration\(\)\) return;\s*\n\s*safeSetWriteToken\(trimmed\);/,
     "写入本地口令前必须复核代次"
   );
@@ -2249,13 +2259,31 @@ test("[AUDIT-R5H] ai-assess 代次隔离 + store 写移出 updater；PasswordPro
     .replace(/^\s*import\s+[^;]+;\s*$/gm, "")
     .replace(/\bexport\s+/g, "");
   const makeAiCtx = () => {
-    const state = { gen: 0, store: {}, alerts: [], ls: new Map(), setResultsCalls: [], loadingSet: new Set() };
+    const state = {
+      gen: 0,
+      store: {},
+      alerts: [],
+      ls: new Map(),
+      setResultsCalls: [],
+      loadingSet: new Set(),
+      promptCalls: 0,
+      apiCalls: 0,
+      apiHandler: null,
+      apiBehavior: "ok",
+      promptValue: null
+    };
     const ctx = vm.createContext({
-      api: async () => {
+      // apiHandler(callNo, path, opts) 优先；否则按 apiBehavior 走默认成功 / 401
+      api: async (p, opts) => {
+        state.apiCalls += 1;
+        if (state.apiHandler) return state.apiHandler(state.apiCalls, p, opts);
         if (state.apiBehavior === "401") throw new Error("401 Unauthorized");
         return { ai: { model: "m", analysis: "ok" } };
       },
-      requestWriteToken: async () => state.promptValue ?? null,
+      requestWriteToken: async () => {
+        state.promptCalls += 1;
+        return state.promptValue;
+      },
       localStorage: { setItem: (k, v) => state.ls.set(k, v) },
       alert: msg => state.alerts.push(String(msg)),
       recommendStore: { aiCache: state.store },
@@ -2309,12 +2337,20 @@ test("[AUDIT-R5H] ai-assess 代次隔离 + store 写移出 updater；PasswordPro
     assert.equal(state.alerts.length, 0, "代次变化后不得弹窗");
   }
 
-  // 1c) 401 → prompt → 重试成功，但重试期间代次变化：不得写入口令
+  // 1c) 401 → prompt → 重试成功，但重试响应在途时清除口令：不得写口令 / 结果 / 弹窗
   {
     const { ctx, state } = makeAiCtx();
-    state.apiBehavior = "401";
-    state.promptValue = "  rec-secret  ";
     state.gen = 0;
+    state.promptValue = "  rec-secret  ";
+    let resolveRetry;
+    const retryPromise = new Promise(resolve => {
+      resolveRetry = resolve;
+    });
+    // 第 1 次抛 401；第 2 次（带口令重试）返回挂起中的 deferred，成功结果稍后 resolve
+    state.apiHandler = callNo => {
+      if (callNo === 1) throw new Error("401 Unauthorized");
+      return retryPromise;
+    };
     const pending = ctx.__assess({
       pk: "answer:3",
       aiResults: {},
@@ -2322,11 +2358,46 @@ test("[AUDIT-R5H] ai-assess 代次隔离 + store 写移出 updater；PasswordPro
       setAiLoadingPks: () => {},
       setAiResults: fn => state.setResultsCalls.push(fn)
     });
-    // requestWriteToken 是 async：等一个微任务后再改代次，确保落在重试与写口令之间
-    await Promise.resolve();
-    state.gen = 1;
+    // 等到密码框已弹出、带口令的重试请求已发出
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(state.promptCalls, 1, "首次 401 必须弹一次密码框");
+    assert.equal(state.apiCalls, 2, "输入口令后必须发出重试请求");
+    state.gen = 1; // clearAllStores()：重试响应仍在途
+    resolveRetry({ ai: { model: "m", analysis: "ok" } });
     await pending;
     assert.equal(state.ls.has("cookie_write_token"), false, "代次变化后不得写入本地口令");
+    assert.equal(Object.keys(state.store).length, 0, "代次变化后不得回灌 store");
+    assert.equal(state.setResultsCalls.length, 0, "代次变化后不得再 setAiResults");
+    assert.equal(state.alerts.length, 0, "代次变化后不得弹窗");
+  }
+
+  // 1d) 首次请求在途时清除口令：401 响应到达后绝不得弹密码框、也不得发重试
+  {
+    const { ctx, state } = makeAiCtx();
+    state.gen = 0;
+    state.promptValue = "  rec-secret  ";
+    let rejectFirst;
+    const firstPromise = new Promise((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+    firstPromise.catch(() => {});
+    state.apiHandler = () => firstPromise;
+    const pending = ctx.__assess({
+      pk: "answer:4",
+      aiResults: {},
+      aiLoadingSetRef: { current: state.loadingSet },
+      setAiLoadingPks: () => {},
+      setAiResults: fn => state.setResultsCalls.push(fn)
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(state.apiCalls, 1, "首次请求已发出");
+    state.gen = 1; // clearAllStores()：首次请求仍在途
+    rejectFirst(new Error("401 Unauthorized"));
+    await pending;
+    assert.equal(state.promptCalls, 0, "清除口令后旧的 401 绝不得再弹密码框");
+    assert.equal(state.apiCalls, 1, "不得发出带旧口令的重试请求");
+    assert.equal(state.ls.has("cookie_write_token"), false);
+    assert.equal(state.alerts.length, 0, "代次变化后不得弹窗");
   }
 
   // ---------- 2) PasswordPromptModal：双击/重复关闭不得串关队列下一任务 ----------
@@ -2374,10 +2445,14 @@ test("[AUDIT-R5H] ai-assess 代次隔离 + store 写移出 updater；PasswordPro
   const storeSrc = read("apps/web/src/lib/store.ts");
   assert.match(
     storeSrc,
-    /set aiCache\(val: Record<string, any>\) \{\s*\n\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*clearRecord\(_recommendAiCache\);/,
-    "setter 必须就地清空既有 Proxy，不得替换引用"
+    /set aiCache\(val: Record<string, any>\) \{[\s\S]{0,400}if \(val === _recommendAiCache\) return;[\s\S]{0,400}clearRecord\(_recommendAiCache\);/,
+    "setter 必须先挡自赋值，再就地清空既有 Proxy（不得替换引用）"
   );
-  assert.match(storeSrc, /set similarCache\(val: Record<string, any\[\]>\) \{\s*\n\s*clearRecord\(_recommendSimilarCache\);/);
+  assert.match(
+    storeSrc,
+    /set similarCache\(val: Record<string, any\[\]>\) \{\s*\n\s*if \(val === _recommendSimilarCache\) return;\s*\n\s*clearRecord\(_recommendSimilarCache\);/,
+    "similarCache 同样必须先挡自赋值"
+  );
   const aiSetterSrc = storeSrc
     .slice(storeSrc.indexOf("set aiCache("), storeSrc.indexOf("get similarCache("))
     .split("\n")
@@ -2413,6 +2488,15 @@ test("[AUDIT-R5H] ai-assess 代次隔离 + store 写移出 updater；PasswordPro
     assert.equal(keys.length, 50, "必须受 MAX_STORE_CACHE_ENTRIES 约束");
     assert.equal(keys[0], "k10", "必须按插入顺序淘汰最早的 10 个键");
     assert.equal(keys[49], "k59");
+
+    // 自赋值（recommendStore.aiCache = recommendStore.aiCache）必须原样保留缓存
+    ctx.__store.recommendStore.aiCache = { a: { v: 1 }, b: { v: 2 } };
+    ctx.__store.recommendStore.aiCache = ctx.__store.recommendStore.aiCache;
+    assert.equal(Object.keys(aiRef).length, 2, "aiCache 自赋值不得清空缓存");
+    ctx.__store.recommendStore.similarCache = { x: [1], y: [2] };
+    ctx.__store.recommendStore.similarCache = ctx.__store.recommendStore.similarCache;
+    assert.equal(Object.keys(similarRef).length, 2, "similarCache 自赋值不得清空缓存");
+    assert.equal(ctx.__store.recommendStore.aiCache, aiRef, "自赋值后引用仍不变");
 
     // clearAllStores 不得替换引用
     ctx.__store.clearAllStores();

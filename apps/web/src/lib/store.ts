@@ -177,6 +177,9 @@ export const recommendStore = {
     return _recommendAiCache;
   },
   set aiCache(val: Record<string, any>) {
+    // 自赋值（recommendStore.aiCache = recommendStore.aiCache）必须原样保留：
+    // 否则会先清空同一个 Proxy 再读它，把缓存整体抹掉
+    if (val === _recommendAiCache) return;
     // 就地清空 + 逐键写入既有 Proxy：保持同一引用（已持有旧引用的组件/闭包仍可见），
     // 并走 Proxy 内置 Set 的 FIFO 淘汰，不再用基于 Object.keys() 的 trimRecordFifo
     // （纯数字键会按数值序重排，误删最近写入的条目）
@@ -191,6 +194,7 @@ export const recommendStore = {
     return _recommendSimilarCache;
   },
   set similarCache(val: Record<string, any[]>) {
+    if (val === _recommendSimilarCache) return;
     clearRecord(_recommendSimilarCache);
     if (val && typeof val === "object") {
       for (const [key, value] of Object.entries(val)) {

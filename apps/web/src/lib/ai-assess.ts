@@ -56,9 +56,13 @@ export async function assessContentRisk({
       const msg = String(err?.message || "");
       const needAuth = msg.startsWith("401") || (msg.startsWith("403") && !/Forbidden origin/i.test(msg));
       if (!needAuth) throw err;
+      // 清除口令后旧的 401/403 不得再弹密码框（否则用户会被过期请求打扰）
+      if (gen !== getStoreGeneration()) return;
       const input = await requestWriteToken("AI 风险鉴定需验证操作密码（验证后本浏览器自动记住）：");
       const trimmed = input?.trim() || "";
       if (!trimmed) return;
+      // 等待用户输入期间口令可能已被清除：不得再发出带旧口令的重试请求
+      if (gen !== getStoreGeneration()) return;
       res = await callAssess(trimmed);
       if (gen !== getStoreGeneration()) return;
       safeSetWriteToken(trimmed);

@@ -435,6 +435,15 @@ function loadProgress() {
       return JSON.parse(fs.readFileSync(PROGRESS_PATH, "utf8"));
     }
   } catch {
+    /* 主文件损坏（copyFileSync 降级覆写时被强杀/断电）：回退 .bak */
+  }
+  try {
+    if (fs.existsSync(`${PROGRESS_PATH}.bak`)) {
+      const backup = JSON.parse(fs.readFileSync(`${PROGRESS_PATH}.bak`, "utf8"));
+      console.warn(`⚠️ ${PROGRESS_PATH} 读取/解析失败，已从备份 ${PROGRESS_PATH}.bak 恢复断点`);
+      return backup;
+    }
+  } catch {
     /* ignore */
   }
   return { checkedTruncatedPks: [], repairedHtmlPks: [], updatedAt: null };
@@ -442,6 +451,12 @@ function loadProgress() {
 
 /** Windows 上文件被杀毒/索引短暂占用时 rename 会 EPERM/EACCES/EBUSY，同步阻塞等待 */
 function sleepSync(ms) {
+  if (!(ms > 0)) return;
+  // 非忙等阻塞：Atomics.wait 在主线程同样可用，避免空转烧 CPU
+  if (typeof SharedArrayBuffer !== "undefined" && typeof Atomics?.wait === "function") {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    return;
+  }
   const end = Date.now() + ms;
   while (Date.now() < end) { /* 阻塞等待：saveProgress 是同步函数 */ }
 }
@@ -466,8 +481,17 @@ function saveProgress(progress) {
   }
   const code = lastErr?.code;
   if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
-    // 仍被占用：降级为拷贝覆盖，保证断点不丢；copyFileSync 抛错时也要清掉临时文件
+    // 仍被占用：降级为拷贝覆盖。copyFileSync 不是原子替换，强杀/断电可能留下半截 JSON，
+    // 因此覆盖前先留存上一份完整检查点（.bak），loadProgress 解析失败时据此恢复；
+    // copyFileSync 抛错时也要清掉临时文件
     try {
+      if (fs.existsSync(PROGRESS_PATH)) {
+        try {
+          fs.copyFileSync(PROGRESS_PATH, `${PROGRESS_PATH}.bak`);
+        } catch {
+          /* ignore */
+        }
+      }
       fs.copyFileSync(tmpPath, PROGRESS_PATH);
       return;
     } finally {

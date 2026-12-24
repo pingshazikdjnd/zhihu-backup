@@ -5114,12 +5114,21 @@ test("[AUDIT-R5C] repair-upvotes-and-gaps / smoke-test.sh / repair-local-images 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 
-  // 2) saveProgress：保留原子 rename 语句 + 最多 5 次重试 + win32 降级拷贝
+  // 2) saveProgress：保留原子 rename 语句 + 最多 5 次重试 + win32 降级拷贝（覆写前先留 .bak）
   const saveSrc = extractFunction(gapRepairSrc, "saveProgress");
   assert.match(saveSrc, /fs\.renameSync\(tmpPath, PROGRESS_PATH\)/, "必须保留原子 rename 语句");
   assert.match(saveSrc, /const maxAttempts = 5;/);
   assert.match(saveSrc, /sleepSync\(50\)/);
-  assert.match(saveSrc, /process\.platform === "win32"[\s\S]{0,200}fs\.copyFileSync\(tmpPath, PROGRESS_PATH\)/);
+  assert.match(
+    saveSrc,
+    /process\.platform === "win32"[\s\S]{0,700}fs\.copyFileSync\(tmpPath, PROGRESS_PATH\)/,
+    "win32 降级拷贝必须保留（覆写前允许先留 .bak 备份）"
+  );
+  assert.match(
+    saveSrc,
+    /fs\.copyFileSync\(PROGRESS_PATH, `\$\{PROGRESS_PATH\}\.bak`\)/,
+    "copyFileSync 覆写前必须留存上一份完整检查点"
+  );
   assert.match(gapRepairSrc, /function sleepSync\(ms\)/);
 
   // 3) smoke-test.sh：每轮唯一哨兵 + 精确匹配清理 + 备份表必删
@@ -6017,18 +6026,21 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
     "exit:143"
   ]);
 
-  // ---------- 4) smoke-test.sh：状态探测 fail-closed + acquire 前登记 LOCK_OWNED ----------
+  // ---------- 4) smoke-test.sh：状态探测严格 fail-closed + acquire 前登记 LOCK_OWNED ----------
   const smoke = readScript("scripts/smoke-test.sh");
   assert.match(
     smoke,
-    /STATUS_BEFORE=\$\(curl -s "\$BASE_URL\/api\/auth\/zhihu-status" "\$\{auth\[@\]\}" 2>\/dev\/null \|\| echo ""\)/,
-    "状态探测必须带鉴权头"
+    /STATUS_RESPONSE=\$\(curl -fsS "\$BASE_URL\/api\/auth\/zhihu-status" "\$\{auth\[@\]\}" 2>\/dev\/null\)/,
+    "状态探测必须用 curl -fsS 校验 HTTP 2xx 并带鉴权头"
   );
+  assert.match(smoke, /JSON\.parse\(process\.argv\[1\]\)/, "必须用 node -e 严格解析整段 JSON");
+  assert.match(smoke, /if \(!v \|\| typeof v !== "object" \|\| Array\.isArray\(v\)\) process\.exit\(1\);/);
   assert.match(
     smoke,
-    /HAS_DB_COOKIE=1\s*\ncase "\$STATUS_BEFORE" in\s*\n\s*\*'"source":"db"'\*\) HAS_DB_COOKIE=1 ;;\s*\n\s*\*'"hasCookie":false'\*\|\*'"source":"env"'\*\|\*'"source":"none"'\*\) HAS_DB_COOKIE=0 ;;\s*\nesac/,
-    "默认必须 fail-closed，只有明确非 db 来源才置 0"
+    /if \[ "\$STATUS_KIND" = "non-db" \]; then\s*\n\s*HAS_DB_COOKIE=0\s*\n\s*fi/,
+    "只有严格解析确认非 db 来源才置 0"
   );
+  assert.doesNotMatch(smoke, /case "\$STATUS_BEFORE" in/, "不得再用子串匹配判定状态（截断响应会被误判）");
   const smokeLines = smoke.split("\n");
   const owner1Acquires = [];
   for (let i = 0; i < smokeLines.length - 1; i++) {
@@ -6046,8 +6058,8 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
   }
 
   if (cpMod.spawnSync("bash", ["-c", "exit 0"], { encoding: "utf8" }).status === 0) {
-    const probeStart = smoke.indexOf('STATUS_BEFORE=$(curl');
-    const probeEnd = smoke.indexOf("esac", probeStart) + 4;
+    const probeStart = smoke.indexOf('STATUS_BEFORE=""');
+    const probeEnd = smoke.indexOf("ALLOW_COOKIE_WRITE=1", probeStart);
     assert.ok(probeStart > 0 && probeEnd > probeStart, "必须能提取状态探测分支");
     const probeDir = fs.mkdtempSync(path.join(osMod.tmpdir(), "smoke-probe-status-"));
     try {
@@ -6058,9 +6070,9 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
           "#!/usr/bin/env bash",
           'BASE_URL="http://127.0.0.1:8788"',
           'auth=(-H "authorization: Bearer test")',
-          'curl() { if [ -n "$CURL_FAIL" ]; then return 7; fi; printf "%s" "$CURL_OUT"; return 0; }',
+          'curl() { if [ -n "$CURL_FAIL" ]; then return 22; fi; printf "%s" "$CURL_OUT"; return 0; }',
           smoke.slice(probeStart, probeEnd),
-          'echo "HAS=$HAS_DB_COOKIE"'
+          'echo "HAS=$HAS_DB_COOKIE KIND=$STATUS_KIND"'
         ].join("\n"),
         "utf8"
       );
@@ -6069,6 +6081,12 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
       assert.match(runProbe({ CURL_FAIL: "1" }), /HAS=1/, "探测失败必须 fail-closed（按有真实 cookie 处理）");
       assert.match(runProbe({ CURL_OUT: "" }), /HAS=1/, "空响应必须 fail-closed");
       assert.match(runProbe({ CURL_OUT: "totally unexpected" }), /HAS=1/, "无法识别的响应必须 fail-closed");
+      // 截断响应：连接在发出非 db 标记后断开，绝不能被当成合法证据
+      assert.match(runProbe({ CURL_OUT: '{"hasCookie":false' }), /HAS=1/, "截断的 hasCookie:false 必须 fail-closed");
+      assert.match(runProbe({ CURL_OUT: '{"source":"env"' }), /HAS=1/, "截断的 source:env 必须 fail-closed");
+      assert.match(runProbe({ CURL_OUT: "[]" }), /HAS=1/, "数组响应必须 fail-closed");
+      assert.match(runProbe({ CURL_OUT: '"str"' }), /HAS=1/, "非对象响应必须 fail-closed");
+      assert.match(runProbe({ CURL_OUT: '{"foo":1}' }), /HAS=1/, "无法识别的对象必须 fail-closed");
       assert.match(runProbe({ CURL_OUT: '{"source":"db"}' }), /HAS=1/);
       assert.match(runProbe({ CURL_OUT: '{"source":"env"}' }), /HAS=0/);
       assert.match(runProbe({ CURL_OUT: '{"hasCookie":false}' }), /HAS=0/);
@@ -6095,10 +6113,11 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
     "写入后必须显式 chmod 0o600"
   );
 
-  // ---------- 6) saveProgress：pid 临时名 + 5 次重试 + win32 降级 + 全出口清理 tmpPath ----------
+  // ---------- 6) saveProgress：pid 临时名 + 5 次重试 + win32 降级（留 .bak）+ 全出口清理 tmpPath ----------
   const makeSaveHarness = (src, label) => {
     const dir = fs.mkdtempSync(path.join(osMod.tmpdir(), `zcode-save-${label}-`));
     const progressPath = path.join(dir, "progress.json");
+    const bakPath = `${progressPath}.bak`;
     const tmpName = `progress.json.tmp.${process.pid}`;
     const code = [
       extractFunction(src, "sleepSync"),
@@ -6110,6 +6129,7 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
         fs: {
           mkdirSync: fs.mkdirSync.bind(fs),
           writeFileSync: fs.writeFileSync.bind(fs),
+          existsSync: fs.existsSync.bind(fs),
           renameSync: renameImpl,
           copyFileSync: copyImpl ?? fs.copyFileSync.bind(fs),
           rmSync: fs.rmSync.bind(fs)
@@ -6128,7 +6148,8 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
       return {
         thrown,
         files: fs.readdirSync(dir),
-        progressExists: fs.existsSync(progressPath)
+        progressExists: fs.existsSync(progressPath),
+        bakExists: fs.existsSync(bakPath)
       };
     };
     return { dir, progressPath, tmpName, run };
@@ -6143,6 +6164,12 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
   // 6a) run-comment-repair
   const rcSrc = readScript("scripts/run-comment-repair.mjs");
   assert.match(rcSrc, /const tmpPath = `\$\{PROGRESS_PATH\}\.tmp\.\$\{process\.pid\}`;/, "临时名必须带 pid");
+  assert.match(
+    rcSrc,
+    /if \(typeof SharedArrayBuffer !== "undefined" && typeof Atomics\?\.wait === "function"\) \{\s*\n\s*Atomics\.wait\(new Int32Array\(new SharedArrayBuffer\(4\)\), 0, 0, ms\);\s*\n\s*return;/,
+    "sleepSync 必须优先用 Atomics.wait 非忙等阻塞"
+  );
+  assert.match(rcSrc, /if \(!\(ms > 0\)\) return;/, "ms <= 0 必须直接返回");
   const noTmpLeft = files => files.some(f => f.includes(".tmp.")) === false;
   const rcHarness = makeSaveHarness(rcSrc, "rc");
   try {
@@ -6150,6 +6177,7 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
     assert.equal(ok.thrown, null);
     assert.equal(ok.progressExists, true, "正常路径必须原子写入");
     assert.ok(noTmpLeft(ok.files), "正常路径不得残留临时文件");
+    assert.equal(ok.bakExists, false, "原子 rename 路径不需要留 .bak");
 
     const win32Fallback = rcHarness.run({
       renameImpl: alwaysThrow("EPERM"),
@@ -6157,6 +6185,7 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
     });
     assert.equal(win32Fallback.thrown, null, "win32 EPERM 必须降级拷贝覆盖");
     assert.equal(win32Fallback.progressExists, true, "降级后断点不能丢");
+    assert.equal(win32Fallback.bakExists, true, "copyFileSync 覆写前必须留存上一份完整检查点 .bak");
     assert.ok(noTmpLeft(win32Fallback.files), "降级路径必须清理临时文件");
 
     const linuxFail = rcHarness.run({
@@ -6180,6 +6209,11 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
   // 6b) repair-upvotes-and-gaps：最终失败出口同样清理 tmpPath
   const gapSrc = readScript("scripts/repair-upvotes-and-gaps.mjs");
   assert.match(gapSrc, /fs\.renameSync\(tmpPath, PROGRESS_PATH\)/, "必须保留原子 rename 语句");
+  assert.match(
+    gapSrc,
+    /if \(typeof SharedArrayBuffer !== "undefined" && typeof Atomics\?\.wait === "function"\) \{\s*\n\s*Atomics\.wait\(new Int32Array\(new SharedArrayBuffer\(4\)\), 0, 0, ms\);/,
+    "sleepSync 必须优先用 Atomics.wait 非忙等阻塞"
+  );
   const gapHarness = makeSaveHarness(gapSrc, "gap");
   try {
     const copyFails = gapHarness.run({
@@ -6198,5 +6232,62 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
     assert.ok(noTmpLeft(finalThrow.files), "throw lastErr 前必须清理 tmpPath");
   } finally {
     fs.rmSync(gapHarness.dir, { recursive: true, force: true });
+  }
+
+  // 6c) loadProgress：主文件损坏时必须从 .bak 恢复断点（强杀/断电不丢已完成进度）
+  const loadDir = fs.mkdtempSync(path.join(osMod.tmpdir(), "zcode-load-"));
+  try {
+    const progressPath = path.join(loadDir, "progress.json");
+    const bakPath = `${progressPath}.bak`;
+    const warns = [];
+    const runLoad = (src, extraDecls = []) => {
+      const ctx = vm.createContext({
+        fs,
+        path,
+        PROGRESS_PATH: progressPath,
+        opts: { resetProgress: false },
+        console: { warn: m => warns.push(String(m)) }
+      });
+      vm.runInContext(
+        [...extraDecls, extractFunction(src, "loadProgress"), "globalThis.__load = loadProgress;"].join("\n"),
+        ctx
+      );
+      return ctx.__load();
+    };
+
+    // run-comment-repair：主文件被截断 → 恢复 .bak
+    fs.writeFileSync(progressPath, '{"completedPks":["answer:1"', "utf8");
+    fs.writeFileSync(
+      bakPath,
+      JSON.stringify({
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        completedPks: ["answer:1", "answer:2"],
+        skippedClosedPks: [],
+        skippedPks: [],
+        stats: { batchesRun: 3, cooldowns: 1 }
+      }),
+      "utf8"
+    );
+    const rcLoaded = runLoad(rcSrc, [
+      extractFunction(rcSrc, "normalizeProgress"),
+      extractFunction(rcSrc, "emptyProgress")
+    ]);
+    // 跨 vm realm 的数组原型不同，必须先复制到宿主 realm 再 deepEqual
+    assert.deepEqual(Array.from(rcLoaded.completedPks), ["answer:1", "answer:2"], "必须从 .bak 恢复已完成断点");
+    assert.equal(rcLoaded.stats.batchesRun, 3);
+    assert.ok(warns.some(m => m.includes(".bak")), "必须打印恢复日志");
+
+    // repair-upvotes-and-gaps：同样回退 .bak
+    fs.writeFileSync(progressPath, "not json at all", "utf8");
+    fs.writeFileSync(bakPath, JSON.stringify({ checkedTruncatedPks: ["answer:9"], repairedHtmlPks: [] }), "utf8");
+    const gapLoaded = runLoad(gapSrc);
+    assert.deepEqual(Array.from(gapLoaded.checkedTruncatedPks), ["answer:9"], "gap 脚本同样必须从 .bak 恢复");
+
+    // 两份都损坏：仍返回空进度（不抛错）
+    fs.writeFileSync(bakPath, "also broken", "utf8");
+    const gapEmpty = runLoad(gapSrc);
+    assert.deepEqual(Array.from(gapEmpty.checkedTruncatedPks), []);
+  } finally {
+    fs.rmSync(loadDir, { recursive: true, force: true });
   }
 });

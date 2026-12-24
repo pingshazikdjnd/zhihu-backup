@@ -1549,7 +1549,9 @@ function handleHarvestSignal(sig) {
  *   并发启动者要么看到完整锁，要么看不到锁，不会读到半截内容（平台不支持硬链接时降级 wx）；
  * - EEXIST 且锁可读、pid 仍存活或状态无法确认 → 打印信息并退出非零；
  * - EEXIST 但锁不可读 / JSON 解析失败 / pid 无效 → 一律视为有效持有锁拒绝启动，绝不自动删锁；
- * - 唯一允许清理的路径：pid 确认已不存在（ESRCH）→ 删除陈旧锁后重试一次（仍 EEXIST 则安全放弃）。
+ * - pid 确认已不存在（ESRCH）同样 fail-closed：绝不自动删锁重试（PID 可能已被其它进程复用，
+ *   或旧进程仍在收尾；自动删除存在 TOCTOU 窗口，可能与刚启动的另一个全量进程并发抓取），
+ *   打印旧 PID、启动时间与完整 LOCK_PATH，提示人工确认无存活进程后手动删除再重试。
  */
 function acquireInstanceLock() {
   fs.mkdirSync(LOGS_DIR, { recursive: true });

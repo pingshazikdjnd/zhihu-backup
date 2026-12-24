@@ -3873,12 +3873,14 @@ export async function getChildCommentsDetailed(
   let r2ReadFailed = false;
   if (bucket) {
     // 外部目标配置读取失败（单边/全部读失败）同样属于「读取失败」：否则会把空目标列表
-    // 当成「没有外部库」，直接回退主 R2/D1 并把降级结果缓存成权威数据
+    // 当成「没有外部库」，直接回退主 R2/D1 并把降级结果缓存成权威数据。
+    // partialFailure 覆盖「只有 D1 失败但 R2 没有配置对象」这种单边源失败。
     const offloadRes = await listReadableCommentOffloadTargetsWithStatus(bucket).catch(() => ({
       targets: [] as ExternalStorageTarget[],
-      failed: true
+      failed: true,
+      partialFailure: true
     }));
-    if (offloadRes.failed) r2ReadFailed = true;
+    if (offloadRes.failed || offloadRes.partialFailure) r2ReadFailed = true;
     const offloadTargets = offloadRes.targets;
     for (const target of offloadTargets) {
       const blob = await readRemoteChildBlob(target, rootId);

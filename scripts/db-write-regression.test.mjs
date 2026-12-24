@@ -17214,11 +17214,37 @@ test("[R5G] getChildCommentsDetailed：外部目标配置读取失败必须 degr
   assert.equal(clean.degraded, false, "无故障的早期 D1 数据属正常权威返回，不得误标 degraded");
   assert.deepEqual(clean.data.map(child => child.id), ["c-legacy-1"]);
 
-  // 3) 源码：必须改用 WithStatus 版本并透传三处 degraded
+  // 3) D1 单边失败 + R2 无配置对象（partialFailure）：同样必须标 degraded / 抛错，
+  //    不能把「配置源读失败」当成「确认没有外部库」而把结果缓存成权威数据
+  auth.invalidateExternalTargetsCache();
+  const partialD1 = {
+    prepare: sql => {
+      if (/FROM app_settings/i.test(sql)) throw new Error("d1 config read boom");
+      return d1.prepare(sql);
+    },
+    batch: stmts => d1.batch(stmts)
+  };
+  const noConfigBucket = {
+    async get() {
+      return null;
+    }
+  };
+  const partial = await runWithDb(partialD1, () =>
+    commentsModule.getChildCommentsDetailed(noConfigBucket, "r1", partialD1)
+  );
+  assert.equal(partial.degraded, true, "D1 单边配置源失败也必须标 degraded");
+  assert.deepEqual(partial.data.map(child => child.id), ["c-legacy-1"]);
+  await assert.rejects(
+    () => runWithDb(partialD1, () => commentsModule.getChildCommentsDetailed(noConfigBucket, "r-none", partialD1)),
+    /child_comments_storage_unavailable/,
+    "单边配置源失败 + D1 无历史行时不得伪装成空线程"
+  );
+
+  // 4) 源码：必须改用 WithStatus 版本并透传三处 degraded + partialFailure
   const commentsSrc = readFileSync(path.join(workerSrc, "services", "comments.ts"), "utf8").replace(/\r\n/g, "\n");
   assert.match(
     commentsSrc,
-    /const offloadRes = await listReadableCommentOffloadTargetsWithStatus\(bucket\)\.catch\(\(\) => \(\{\s*targets: \[\] as ExternalStorageTarget\[\],\s*failed: true\s*\}\)\);\s*\n\s*if \(offloadRes\.failed\) r2ReadFailed = true;/
+    /const offloadRes = await listReadableCommentOffloadTargetsWithStatus\(bucket\)\.catch\(\(\) => \(\{\s*targets: \[\] as ExternalStorageTarget\[\],\s*failed: true,\s*partialFailure: true\s*\}\)\);\s*\n\s*if \(offloadRes\.failed \|\| offloadRes\.partialFailure\) r2ReadFailed = true;/
   );
   assert.match(
     commentsSrc,
@@ -17229,6 +17255,21 @@ test("[R5G] getChildCommentsDetailed：外部目标配置读取失败必须 degr
     commentsSrc,
     /degraded: r2ReadFailed\s*\n\s*\};\s*\n\s*\}\s*\n\s*if \(stored\.status === "error"\) r2ReadFailed = true;/,
     "外部库失败后回退的主 R2 旧快照必须标 degraded"
+  );
+
+  // 5) auth：failed 契约保持不变（单边失败仍 failed:false），partialFailure 单独透出
+  const authSrc = readFileSync(path.join(workerSrc, "routes", "auth.ts"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(
+    authSrc,
+    /Promise<\{ targets: ExternalStorageTarget\[\]; failed: boolean; partialFailure: boolean \}>/,
+    "返回类型必须新增 partialFailure"
+  );
+  assert.match(authSrc, /const anyReadFailed = Boolean\(result\.d1ReadErr\) \|\| Boolean\(result\.r2ReadErr\);/);
+  assert.match(authSrc, /return \{ targets: \[\], failed: true, partialFailure: true \};/);
+  assert.match(
+    authSrc,
+    /return \{\s*targets: filterReadableCommentOffloadTargets\(result\.targets, policy\),\s*failed: false,\s*partialFailure: anyReadFailed\s*\};/,
+    "单边失败必须 failed:false + partialFailure:true（不破坏既有契约）"
   );
 });
 
