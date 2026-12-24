@@ -1718,17 +1718,19 @@ export async function listRootCommentsPage(
 
   // 外部目标发现失败不能静默吞成「没有外部库」：那会让带游标的续扫退回 OFFSET 0，
   // 重复吐出首页并可能永久遮蔽后面的评论。必须记下来并按降级处理。
-  // 真实状态由 auth 的 listReadableCommentOffloadTargetsWithStatus 透出
-  // （D1 与 R2 配置读取同时失败即 failed），外层 catch 只作兜底。
+  // 真实状态由 auth 的 listReadableCommentOffloadTargetsWithStatus 透出：
+  // D1 与 R2 配置读取同时失败即 failed；只有一边配置源失败（partialFailure）时目标列表可能残缺，
+  // 同样必须按降级处理——否则会把不完整的根评论页当成健康结果返回，外层 catch 只作兜底。
   let targetDiscoveryFailed = false;
   let offloadTargets: ExternalStorageTarget[] = [];
   if (bucket) {
     const discovery = await listReadableCommentOffloadTargetsWithStatus(bucket).catch(() => ({
       targets: [] as ExternalStorageTarget[],
-      failed: true
+      failed: true,
+      partialFailure: true
     }));
     offloadTargets = discovery.targets;
-    targetDiscoveryFailed = discovery.failed;
+    targetDiscoveryFailed = discovery.failed || discovery.partialFailure;
   }
 
   // 1) 无外部扩容库：纯主 D1 原生 LIMIT/OFFSET，零额外开销。
@@ -1815,7 +1817,9 @@ export async function listRootCommentsPage(
   const consumedPerSource = new Array<number>(sources.length).fill(0);
   const pageEntries: RootMergeEntry[] = [];
   let skipRemaining = offset;
-  let anyRemoteFailed = false;
+  // 单边配置源故障（partialFailure）时目标列表可能残缺：即使各源本身查询成功，
+  // 也必须按降级处理（degraded + 保留 hasMore 重试 + 绝不签发可能跳过缺失外库的游标）
+  let anyRemoteFailed = targetDiscoveryFailed;
   let leftoverExists = false;
   let scanGuardHit = false;
   // 本轮推进到的最新有效安全水位：扫描护栏中途截断时据此产出可续扫游标

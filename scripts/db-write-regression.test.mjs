@@ -15700,21 +15700,25 @@ test("[AUDIT-R6-2][P0] 真实配置读取失败注入：D1+R2 双失败时降级
     assert.equal(second.hasMore, true, "降级时必须 hasMore:true");
     assert.equal(second.nextCursor, undefined, "降级时绝不能签发 nextCursor");
 
-    // 3) 恢复 D1/R2 读取后【不清缓存】再次请求：必须立刻重新发现外部目标且不再降级，
+    // 3) 恢复 D1 与 R2 读取后【不清缓存】再次请求：必须立刻重新发现外部目标且不再降级，
     //    证明双失败时的空结果没有毒化缓存
+    r2Throws = false;
     const recovered = await runWithDb(d1, () =>
       commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset: 0 }, bucket)
     );
     assert.equal(recovered.degraded, undefined, "恢复后不得再降级（空结果不得毒化缓存）");
     assert.equal(recovered.data[0].id, "ext-top", "恢复后必须立刻发现并回源外部库最高赞根");
 
-    // 4) 单边读失败（仅 R2 抛错、D1 可读）时正常发现目标，不得误报降级
+    // 4) 单边读失败（仅 R2 抛错、D1 可读）：仍能发现目标，但 partialFailure 必须传播成降级，
+    //    保留 hasMore 允许重试且绝不签发可能跳过缺失外库的 nextCursor
     auth.invalidateExternalTargetsCache();
     r2Throws = true;
     const oneSided = await runWithDb(d1, () =>
       commentsModule.listRootCommentsPage(d1, pk, { limit: 20, offset: 0 }, bucket)
     );
-    assert.equal(oneSided.degraded, undefined, "单边读失败但另一边可读时不得误报降级");
+    assert.equal(oneSided.degraded, true, "单边配置源失败必须标记 degraded（partialFailure 传播）");
+    assert.equal(oneSided.hasMore, true, "单边失败必须 hasMore:true 让调用方重试");
+    assert.equal(oneSided.nextCursor, undefined, "降级时绝不能签发 nextCursor");
     assert.equal(oneSided.data[0].id, "ext-top", "单边读失败时仍应正常发现外部目标");
   } finally {
     globalThis.fetch = originalFetch;
@@ -17453,4 +17457,81 @@ test("[R5G] contents.ts：0 字节 html/{pk}/{hash} 不得阻断旧 key / md 回
   assert.match(contentsSrc, /if \(legacyHtml\) \{/);
   assert.doesNotMatch(contentsSrc, /if \(hashedHtml !== null\)/);
   assert.doesNotMatch(contentsSrc, /if \(legacyHtml !== null\)/);
+});
+
+// ---------------------------------------------------------------------------
+// [R5J] 第七轮：根评论分页必须把 partialFailure 传播进降级/重试判定
+// ---------------------------------------------------------------------------
+test("[R5J] listRootCommentsPage：单边配置源失败必须 degraded + hasMore 且不签发 nextCursor", async () => {
+  const auth = workerModules.auth;
+  const pk = "answer:r5j-paging";
+
+  // A) D1 配置读抛错 + R2 无配置对象 → offloadTargets 为空（走单库路径），partialFailure=true
+  const remoteA = new Database(":memory:");
+  ensureRemoteRootTable(remoteA);
+  const hA = makeMultiSourcePagingHarness(pk, [{ id: "r5j-a", endpointUrl: "https://r5j-a.example.com", sqlite: remoteA }]);
+  try {
+    insertRootRows(hA.sqlite, pk, [{ id: "m-1", likes: 10 }]);
+    hA.bucket.store.delete(auth.R2_EXTERNAL_TARGETS_KEY); // R2 侧没有配置对象
+    auth.invalidateExternalTargetsCache();
+    const failingD1 = {
+      prepare: sql => {
+        if (/FROM app_settings/i.test(sql)) throw new Error("d1 config read boom");
+        return hA.d1.prepare(sql);
+      },
+      batch: stmts => hA.d1.batch(stmts)
+    };
+    const single = await runWithDb(failingD1, () =>
+      commentsModule.listRootCommentsPage(failingD1, pk, { limit: 20, offset: 0 }, hA.bucket)
+    );
+    assert.equal(single.degraded, true, "D1 单边配置源失败（单库路径）必须 degraded");
+    assert.equal(single.hasMore, true, "必须保留 hasMore 允许调用方重试");
+    assert.equal(single.nextCursor, undefined, "绝不得签发可能跳过缺失外库的游标");
+  } finally {
+    hA.restore();
+  }
+
+  // B) R2 配置读抛错 + D1 返回 1 个外部目标 → offloadTargets 非空（走 K-way 归并），partialFailure=true
+  const remoteB = new Database(":memory:");
+  ensureRemoteRootTable(remoteB);
+  const hB = makeMultiSourcePagingHarness(pk, [{ id: "r5j-b", endpointUrl: "https://r5j-b.example.com", sqlite: remoteB }]);
+  try {
+    insertRootRows(hB.sqlite, pk, [{ id: "m-1", likes: 10 }]);
+    insertRootRows(remoteB, pk, [{ id: "r-1", likes: 20 }]);
+    auth.invalidateExternalTargetsCache();
+    const failingR2 = {
+      ...hB.bucket,
+      async get(key) {
+        if (key === auth.R2_EXTERNAL_TARGETS_KEY) throw new Error("r2 config read boom");
+        return hB.bucket.get(key);
+      }
+    };
+    const merged = await runWithDb(hB.d1, () =>
+      commentsModule.listRootCommentsPage(hB.d1, pk, { limit: 20, offset: 0 }, failingR2)
+    );
+    assert.equal(merged.degraded, true, "R2 单边配置源失败（K-way 归并）同样必须 degraded");
+    assert.equal(merged.hasMore, true, "必须保留 hasMore 允许调用方重试");
+    assert.equal(merged.nextCursor, undefined, "绝不得签发可能跳过缺失外库的游标");
+    assert.ok(
+      merged.data.some(row => row.id === "r-1"),
+      "仍应走多源归并并返回外部库的行（证明 degraded 来自配置源故障而非外库查询失败）"
+    );
+  } finally {
+    hB.restore();
+  }
+
+  // C) 源码：partialFailure 必须传播到 targetDiscoveryFailed，并初始化 K-way 的 anyRemoteFailed
+  const commentsSrc = readFileSync(path.join(workerSrc, "services", "comments.ts"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(
+    commentsSrc,
+    /targets: \[\] as ExternalStorageTarget\[\],\s*failed: true,\s*partialFailure: true\s*\}\)\);\s*\n\s*offloadTargets = discovery\.targets;\s*\n\s*targetDiscoveryFailed = discovery\.failed \|\| discovery\.partialFailure;/
+  );
+  assert.match(commentsSrc, /let anyRemoteFailed = targetDiscoveryFailed;/);
+  // auth 的 failed 语义不得改动（单边失败仍 failed:false）
+  const authSrc = readFileSync(path.join(workerSrc, "routes", "auth.ts"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(
+    authSrc,
+    /failed: false,\s*partialFailure: anyReadFailed/,
+    "auth 的 failed 契约必须保持不变"
+  );
 });
