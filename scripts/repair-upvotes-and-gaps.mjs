@@ -530,9 +530,12 @@ function scanCandidates(d1, r2, blobDir) {
       const st = fs.statSync(path.join(blobDir, row.blob_id));
       if (!st.isFile() || st.size <= 0) return false;
       // 磁盘 blob 与 _mf_objects.size 不一致 = 截断/损坏：必须判为无效，
-      // 否则残缺正文会一直被当成「已有正文」，永远不触发 forceRewriteBody 补采
-      const expectedSize = Number(row.size);
-      if (Number.isFinite(expectedSize) && expectedSize > 0 && st.size !== expectedSize) return false;
+      // 否则残缺正文会一直被当成「已有正文」，永远不触发 forceRewriteBody 补采。
+      // 仅 NULL 视为「未知」；0 / 负数 / 非安全整数（畸形值）一律严格比对。
+      if (row.size != null) {
+        const expectedSize = Number(row.size);
+        if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || st.size !== expectedSize) return false;
+      }
       return true;
     } catch {
       return false;

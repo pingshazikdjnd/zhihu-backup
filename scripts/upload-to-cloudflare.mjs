@@ -854,15 +854,19 @@ if (opts.exportOnly) {
     let diskSize = -1;
     try {
       const st = fs.statSync(blobPath);
-      const expectedSize = Number(row.size);
       // 磁盘 blob 与 _mf_objects.size 不一致 = 截断/损坏：绝不能进清单，
       // 否则 --execute-remote 会用残缺对象覆盖线上唯一副本。
-      if (!st.isFile() || (Number.isFinite(expectedSize) && expectedSize >= 0 && st.size !== expectedSize)) {
+      // 仅 NULL 视为「未知」；0 / 负数 / 非安全整数（畸形值）一律严格比对。
+      const expectedSize = row.size == null ? null : Number(row.size);
+      const badSize =
+        expectedSize !== null &&
+        (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || st.size !== expectedSize);
+      if (!st.isFile() || badSize) {
         missingBlobs.push({
           key: row.key,
           blobId,
           reason: !st.isFile() ? "not_a_file" : "size_mismatch",
-          expectedSize,
+          expectedSize: Number.isSafeInteger(expectedSize) ? expectedSize : row.size,
           diskSize: st.size
         });
         continue;

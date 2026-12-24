@@ -25,7 +25,7 @@ lookup_state() {
     if ($matches | any(.draft == false)) then
       "published"
     elif ($matches | any(.draft == true)) then
-      "draft:" + (($matches | map(select(.draft == true)) | .[0].id) | tostring)
+      "draft:" + (($matches | map(select(.draft == true) | .id | tostring) | join(" ")))
     else
       "none"
     end
@@ -44,9 +44,12 @@ for attempt in 1 2; do
       exit 0
       ;;
     draft:*)
-      draft_id=${state#draft:}
-      echo "Removing leftover draft release for $tag (id: $draft_id)."
-      gh api -X DELETE "repos/{owner}/{repo}/releases/${draft_id}"
+      # 同 tag 可能残留多个草稿（重跑/中断），必须一次清干净，否则 gh release create 会失败
+      draft_ids=${state#draft:}
+      for draft_id in $draft_ids; do
+        echo "Removing leftover draft release for $tag (id: $draft_id)."
+        gh api -X DELETE "repos/{owner}/{repo}/releases/${draft_id}"
+      done
       ;;
   esac
 

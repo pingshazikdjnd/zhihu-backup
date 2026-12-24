@@ -1316,8 +1316,12 @@ test("[AUDIT-R5] CI/CD 发版阻断修复与 Node 22 / --yes 对齐", async () =
   const ciYmlSrc = read(".github/workflows/ci.yml");
   const workerPkgJson = JSON.parse(read("apps/worker/package.json"));
 
-  // 1) publish-release.sh 通过 release ID 删除 draft，不再对 draft 调 gh release delete
-  assert.match(publishShSrc, /"draft:" \+ \(\(\$matches \| map\(select\(\.draft == true\)\) \| \.\[0\]\.id\) \| tostring\)/);
+  // 1) publish-release.sh 通过 release ID 删除 draft（全部残留草稿），不再对 draft 调 gh release delete
+  assert.match(
+    publishShSrc,
+    /"draft:" \+ \(\(\$matches \| map\(select\(\.draft == true\) \| \.id \| tostring\) \| join\(" "\)\)\)/
+  );
+  assert.match(publishShSrc, /for draft_id in \$draft_ids; do/);
   assert.match(publishShSrc, /gh api -X DELETE "repos\/\{owner\}\/\{repo\}\/releases\/\$\{draft_id\}"/);
   assert.doesNotMatch(publishShSrc, /gh release delete/);
 

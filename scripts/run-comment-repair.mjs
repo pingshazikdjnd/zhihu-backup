@@ -283,7 +283,18 @@ function saveProgress(progress) {
     // 无论成败都清掉临时文件
     try {
       if (fs.existsSync(PROGRESS_PATH)) {
-        try { fs.copyFileSync(PROGRESS_PATH, `${PROGRESS_PATH}.bak`); } catch { /* ignore */ }
+        // 只有主文件本身是合法 JSON 时才允许覆盖 .bak：主文件已损坏时覆盖会把唯一可恢复的
+        // 检查点也换成坏数据，loadProgress 的 .bak 回退就彻底失效了
+        let mainIsValidJson = false;
+        try {
+          JSON.parse(fs.readFileSync(PROGRESS_PATH, "utf8"));
+          mainIsValidJson = true;
+        } catch {
+          mainIsValidJson = false;
+        }
+        if (mainIsValidJson) {
+          try { fs.copyFileSync(PROGRESS_PATH, `${PROGRESS_PATH}.bak`); } catch { /* ignore */ }
+        }
       }
       fs.copyFileSync(tmpPath, PROGRESS_PATH);
       return;
@@ -377,32 +388,38 @@ function stopLocalWorker(proc) {
 
 function stopCrawlerChild(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) {
-    return Promise.resolve();
+    return Promise.resolve({ exited: true });
   }
   return new Promise((resolve) => {
     let done = false;
     let forceKillTimer = null;
-    const finish = () => {
+    // exited 只有在「确认子进程已退出」时才为 true：close 触发，或退出状态已落定。
+    // 强杀后仍无 close 一律按未退出处理（可能变孤儿仍在写库），调用方据此保留锁。
+    const finish = (exited = false) => {
       if (done) return;
       done = true;
       clearTimeout(stopTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
-      child.off?.("close", finish);
-      resolve();
+      child.off?.("close", onChildClose);
+      resolve({ exited });
     };
+    const onChildClose = () => finish(true);
     const stopTimer = setTimeout(() => {
       if (child.exitCode !== null || child.signalCode !== null) {
-        finish();
+        finish(true);
         return;
       }
       try { child.kill("SIGKILL"); } catch {}
-      forceKillTimer = setTimeout(finish, CRAWLER_FORCE_KILL_WAIT_MS);
+      forceKillTimer = setTimeout(() => {
+        // 二次核验：强杀后退出状态仍未落定 → 未确认退出
+        finish(child.exitCode !== null || child.signalCode !== null);
+      }, CRAWLER_FORCE_KILL_WAIT_MS);
     }, CRAWLER_STOP_TIMEOUT_MS);
-    child.once?.("close", finish);
+    child.once?.("close", onChildClose);
     try {
       child.kill("SIGTERM");
     } catch {
-      finish();
+      finish(child.exitCode !== null || child.signalCode !== null);
     }
   });
 }
@@ -467,13 +484,13 @@ function runCrawlerBatch(batchPks, { baseUrl, secret, username, cookie, onItemDo
     runType: "repair-comments",
     isFast: false,
     apiUrl: baseUrl,
-    apiSecret: secret,
     zhihuUsername: username,
-    cookieString: cookie,
+    // 明文凭据（apiSecret / cookieString）不再落盘 INPUT.json：Windows NTFS 继承 ACL 下
+    // chmod 0o600 无效，改由下方子进程 env（API_SECRET / ZHIHU_COOKIE）内存传递
     repairTargets: batchPks
   };
   // 旧 INPUT.json 可能是 0644：writeFileSync 的 mode 不会收紧已存在文件的权限，
-  // 必须先删掉再写，并在写后显式 chmod，避免 cookie / apiSecret 以宽权限残留。
+  // 必须先删掉再写，并在写后显式 chmod（凭据已移除，仍保持最小权限）。
   try {
     fs.rmSync(INPUT_JSON_PATH, { force: true });
   } catch {}
@@ -497,6 +514,8 @@ function runCrawlerBatch(batchPks, { baseUrl, secret, username, cookie, onItemDo
           API_URL: baseUrl,
           WORKER_URL: baseUrl,
           API_SECRET: secret,
+          // 明文 cookie 只走环境变量（内存传递），不再写入 INPUT.json
+          ZHIHU_COOKIE: cookie,
           UNLIMITED_LOCAL_WRITES: "1",
           APIFY_LOCAL_STORAGE_DIR: STORAGE_DIR,
           CRAWLEE_STORAGE_DIR: STORAGE_DIR
@@ -752,8 +771,10 @@ async function main() {
     signalCleanupPromise = (async () => {
       log(`[signal] 收到 ${signal}，正在停止活动爬虫并保存断点、清理 INPUT.json、Worker 与锁...`);
       const childToStop = activeCrawlerChild;
+      let crawlerExited = true;
       if (childToStop) {
-        await stopCrawlerChild(childToStop);
+        const outcome = await stopCrawlerChild(childToStop);
+        crawlerExited = outcome?.exited === true;
         if (activeCrawlerChild === childToStop) activeCrawlerChild = null;
       }
       try {
@@ -763,13 +784,21 @@ async function main() {
         fs.rmSync(INPUT_JSON_PATH, { force: true });
       } catch {}
       cleanupWorker();
-      releaseLock();
-      process.exit(130);
+      // fail-closed：只有确认爬虫已退出才释放锁，否则保留锁文件交由人工确认后删除，
+      // 避免下一次补采与仍在写库的爬虫并发
+      if (crawlerExited) {
+        releaseLock();
+      } else {
+        log(`[signal] 爬虫未确认退出：保留锁文件 ${LOCK_PATH}，请确认进程已结束后手动删除再重试`);
+      }
+      process.exit(signal === "SIGTERM" ? 143 : signal === "SIGHUP" ? 129 : 130);
     })();
   };
-  process.once("SIGINT", handleSignal);
-  process.once("SIGTERM", handleSignal);
-  if (process.platform !== "win32") process.once("SIGHUP", handleSignal);
+  // process.on（而非 once）：等待爬虫退出/刷盘期间收到二次信号时，Node 默认行为会直接强杀本进程，
+  // 导致锁与 INPUT.json 残留；handleSignal 内已有 cleaningUp 幂等守卫，finally 也有对应 process.off。
+  process.on("SIGINT", handleSignal);
+  process.on("SIGTERM", handleSignal);
+  if (process.platform !== "win32") process.on("SIGHUP", handleSignal);
 
   const markItemDone = (kind, pk) => {
     if (kind === "closed") {

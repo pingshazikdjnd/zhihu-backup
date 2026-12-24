@@ -353,11 +353,19 @@ async function readResponseWithLimit(res, maxBytes) {
   return { ok: true, buffer: Buffer.concat(chunks, total) };
 }
 
+// 停机中止：信号到来时立即打断在途 fetch（图床挂起时否则只能干等 --timeout-ms），
+// 且被中止的下载绝不能记为 failed（会污染 D1 状态并触发无谓重试）
+const shutdownController = new AbortController();
+
 async function fetchSingleCandidate(url, timeoutMs, expectedExt = "") {
+  const signal =
+    typeof AbortSignal.any === "function"
+      ? AbortSignal.any([AbortSignal.timeout(timeoutMs), shutdownController.signal])
+      : shutdownController.signal;
   let res;
   try {
     res = await fetch(url, {
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
       redirect: "manual",
       headers: {
         accept: "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5"
@@ -365,7 +373,12 @@ async function fetchSingleCandidate(url, timeoutMs, expectedExt = "") {
     });
   } catch (err) {
     const code = err?.cause?.code || err?.name || "fetch_error";
-    return { ok: false, transient: true, reason: `network ${code}` };
+    return {
+      ok: false,
+      transient: true,
+      aborted: shutdownController.signal.aborted,
+      reason: `network ${code}`
+    };
   }
 
   if (res.status >= 300 && res.status < 400) {
@@ -414,7 +427,12 @@ async function fetchSingleCandidate(url, timeoutMs, expectedExt = "") {
 
   const body = await readResponseWithLimit(res, MAX_IMAGE_BYTES);
   if (!body.ok) {
-    return { ok: false, transient: false, reason: body.reason };
+    return {
+      ok: false,
+      transient: shutdownController.signal.aborted,
+      aborted: shutdownController.signal.aborted,
+      reason: body.reason
+    };
   }
 
   return { ok: true, buffer: body.buffer, contentType };
@@ -433,9 +451,12 @@ async function downloadGroupImage(group, quality, timeoutMs) {
     const candidates = variantUrl === sourceUrl ? [sourceUrl] : [variantUrl, sourceUrl];
     for (const candidate of candidates) {
       let attempt = await fetchSingleCandidate(candidate, timeoutMs, expectedExt);
+      // 停机中止：跳过重试与剩余候选，立即把「已中止」透传给调用方
+      if (attempt.aborted) return { ok: false, aborted: true, reason: attempt.reason };
       if (!attempt.ok && attempt.transient) {
         await sleep(500);
         attempt = await fetchSingleCandidate(candidate, timeoutMs, expectedExt);
+        if (attempt.aborted) return { ok: false, aborted: true, reason: attempt.reason };
       }
       if (attempt.ok) {
         return {
@@ -542,6 +563,8 @@ async function main() {
     stopRequested = true;
     stopSignal = sig;
     log(`[signal] 收到 ${sig}，等待在途图片处理并刷盘后安全退出...`);
+    // 立即中止在途 fetch（图床挂起时否则只能干等 --timeout-ms）
+    shutdownController.abort();
   };
   // process.on（而非 once）：停机刷盘 / 等子进程期间收到二次信号时，Node 默认行为会直接强杀本进程，
   // 导致锁与临时目录残留；处理函数内已有 stopRequested 幂等守卫，finally 也有对应 process.off。
@@ -716,6 +739,8 @@ async function main() {
           const group = targetGroups[idx];
           const res = await downloadGroupImage(group, quality, opts.timeoutMs);
           if (firstWorkerError) return;
+          // 停机中止的下载绝不能写入 pendingD1Commits 记为 failed（否则污染 D1 状态并触发无谓重试）
+          if (res.aborted || (stopRequested && !res.ok)) return;
           const now = new Date().toISOString();
 
           if (res.ok) {

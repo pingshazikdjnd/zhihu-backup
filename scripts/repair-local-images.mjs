@@ -500,6 +500,9 @@ function readImageTaskStatusCounts(db) {
 let activeChild = null;
 let stopRequested = false;
 let signalExitCode = 0;
+// 停机中止：信号到来时立即打断在途 fetch（否则挂起的 /ingest/image-batch 要干等 180s 超时，
+// 持久 process.on 监听下二次信号也救不了）。fetchJson 通过 AbortSignal.any 合并超时与停机信号。
+const shutdownController = new AbortController();
 
 function isChildExited(child) {
   return !child || child.exitCode !== null || child.signalCode !== null;
@@ -647,9 +650,14 @@ function secretCandidates() {
 }
 
 async function fetchJson(url, init = {}, timeoutMs = 30_000) {
+  // 合并超时与停机信号：信号到来时立即中止在途请求，而不是干等 180s 超时
+  const signal =
+    typeof AbortSignal.any === "function"
+      ? AbortSignal.any([AbortSignal.timeout(timeoutMs), shutdownController.signal])
+      : shutdownController.signal;
   const res = await fetch(url, {
     ...init,
-    signal: AbortSignal.timeout(timeoutMs)
+    signal
   });
   const text = await res.text().catch(() => "");
   let json = null;
@@ -911,16 +919,29 @@ async function consumeImageBatches(secret) {
       log(`[consume] 已达到 --image-max-batches=${opts.imageMaxBatches}，停止消费`);
       break;
     }
-    const { res, json } = await localRequest(
-      "/ingest/image-batch",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ limit: opts.imageBatchSize })
-      },
-      secret.value,
-      IMAGE_BATCH_TIMEOUT_MS
-    );
+    const { res, json } = await (async () => {
+      try {
+        return await localRequest(
+          "/ingest/image-batch",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ limit: opts.imageBatchSize })
+          },
+          secret.value,
+          IMAGE_BATCH_TIMEOUT_MS
+        );
+      } catch (err) {
+        // 停机中止在途请求：按优雅停止处理（走 finally 关 r2 / 删 tempDir / 保留 signalExitCode），
+        // 绝不当作致命错误抛出
+        if (stopRequested) {
+          log("[signal] 收到停止信号，已中止在途消费请求");
+          return null;
+        }
+        throw err;
+      }
+    })();
+    if (!res) break;
     if (stopRequested) {
       log("[signal] 已请求停止，中止消费");
       break;
@@ -1065,6 +1086,8 @@ async function main() {
     stopRequested = true;
     signalExitCode = sig === "SIGTERM" ? 143 : sig === "SIGHUP" ? 129 : 130;
     log(`[signal] 收到 ${sig}，正在停止在途子进程并等待清理完成...`);
+    // 立即中止在途 fetch（/ingest/image-batch 最长 180s），否则只能干等超时
+    shutdownController.abort();
     // 不在这里同步 process.exit()：必须让 main 走完 finally
     // （r2.close() / 卸载信号监听 / cleanupTempDir()），并等在途 wrangler 子进程退出。
     void stopActiveChild();

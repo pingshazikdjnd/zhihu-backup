@@ -2493,7 +2493,7 @@ test("[M8][M9][M15] local-sync 代理透传与双向强杀等待、run-comment-r
 
   // M9: run-comment-repair 启动中登记 startingWorkerProc 并在失败/信号时停进程组，非 Windows 监听并解绑 SIGHUP
   const repairCommentsSrc = readScript("scripts/run-comment-repair.mjs");
-  assert.match(repairCommentsSrc, /if \(process\.platform !== "win32"\) process\.once\("SIGHUP", handleSignal\)/);
+  assert.match(repairCommentsSrc, /if \(process\.platform !== "win32"\) process\.on\("SIGHUP", handleSignal\)/);
   assert.match(repairCommentsSrc, /if \(process\.platform !== "win32"\) process\.off\("SIGHUP", handleSignal\)/);
   assert.match(repairCommentsSrc, /if \(startingWorkerProc\)/);
 
@@ -2745,6 +2745,7 @@ test("[AUDIT-8] run-comment-repair 收到 SIGTERM/SIGHUP 时先停止并等待�
     CRAWLER_STOP_TIMEOUT_MS: 500,
     CRAWLER_FORCE_KILL_WAIT_MS: 100,
     INPUT_JSON_PATH: "fake-input.json",
+    LOCK_PATH: "fake-repair.lock",
     activeCrawlerChild: fakeChild,
     signalCleanupPromise: null,
     cleaningUp: false,
@@ -2759,15 +2760,15 @@ test("[AUDIT-8] run-comment-repair 收到 SIGTERM/SIGHUP 时先停止并等待�
   });
   // 提取 handleSignal 函数体并放到隔离上下文中驱动 SIGTERM 与 SIGHUP
   const handleStart = repairCommentsSrc.indexOf("  const handleSignal = (signal) => {");
-  const handleEnd = repairCommentsSrc.indexOf('  process.once("SIGINT", handleSignal);', handleStart);
+  const handleEnd = repairCommentsSrc.indexOf('  process.on("SIGINT", handleSignal);', handleStart);
   assert.ok(handleStart >= 0 && handleEnd > handleStart);
   const handleSrc = repairCommentsSrc.slice(handleStart, handleEnd);
   vm.runInContext(`${stopFnSrc}\n${handleSrc}\nglobalThis.__handleSignal = handleSignal;`, sigCtx);
 
   sigCtx.__handleSignal("SIGTERM");
   await sigCtx.signalCleanupPromise;
-  assert.equal(exitedCode, 130);
-  assert.deepEqual(events, ["crawler.kill:SIGTERM", "crawler.close", "saveProgress", "rmInput", "cleanupWorker", "releaseLock", "exit:130"]);
+  assert.equal(exitedCode, 143, "SIGTERM 必须以 143 退出");
+  assert.deepEqual(events, ["crawler.kill:SIGTERM", "crawler.close", "saveProgress", "rmInput", "cleanupWorker", "releaseLock", "exit:143"]);
 
   // 同时验证 SIGHUP 走同一路径
   const eventsHup = [];
@@ -2792,6 +2793,7 @@ test("[AUDIT-8] run-comment-repair 收到 SIGTERM/SIGHUP 时先停止并等待�
     CRAWLER_STOP_TIMEOUT_MS: 500,
     CRAWLER_FORCE_KILL_WAIT_MS: 100,
     INPUT_JSON_PATH: "fake-input.json",
+    LOCK_PATH: "fake-repair.lock",
     activeCrawlerChild: fakeChildHup,
     signalCleanupPromise: null,
     cleaningUp: false,
@@ -2807,7 +2809,7 @@ test("[AUDIT-8] run-comment-repair 收到 SIGTERM/SIGHUP 时先停止并等待�
   vm.runInContext(`${stopFnSrc}\n${handleSrc}\nglobalThis.__handleSignal = handleSignal;`, hupCtx);
   hupCtx.__handleSignal("SIGHUP");
   await hupCtx.signalCleanupPromise;
-  assert.deepEqual(eventsHup, ["crawler.kill:SIGTERM", "crawler.close", "rmInput", "cleanupWorker", "releaseLock", "exit:130"]);
+  assert.deepEqual(eventsHup, ["crawler.kill:SIGTERM", "crawler.close", "rmInput", "cleanupWorker", "releaseLock", "exit:129"]);
 });
 
 test("[AUDIT-9] local-sync 在强杀或子进程退出码 131 时不释放云端锁，正常排空退出 130 时释放", async () => {
@@ -4478,6 +4480,7 @@ test("[AUDIT-R4C-2] download-images-direct：拒绝非 .svg 收到 image/svg+xml
     JSON,
     crypto: nodeCrypto,
     AbortSignal,
+    shutdownController: new AbortController(),
     fetch: async () => ({
       ok: true,
       status: 200,
@@ -4593,6 +4596,7 @@ test("[AUDIT-R4C-2] download-images-direct：拒绝非 .svg 收到 image/svg+xml
     log: () => {},
     console: { log() {}, warn() {}, error() {} },
     process: { platform: "linux", once() {}, on() {}, off() {}, exitCode: 0 },
+    shutdownController: new AbortController(),
     Date, Map, Set, Array, Math, Promise, JSON, Error, String, Number
   });
   vm.runInContext(`${IMAGE_OBJECT_KEY_RE}\n${MAX_IMAGE_TASK_ATTEMPTS}\n${PROCESSING_STALE_MS}\n${mainSrc}\nglobalThis.__main = main;`, poolCtx);
@@ -6163,6 +6167,7 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
           existsSync: fs.existsSync.bind(fs),
           renameSync: renameImpl,
           copyFileSync: copyImpl ?? fs.copyFileSync.bind(fs),
+          readFileSync: fs.readFileSync.bind(fs),
           rmSync: fs.rmSync.bind(fs)
         },
         path,
@@ -7450,7 +7455,10 @@ test("[AUDIT-R8-5] download-images-direct / repair-local-images：连续两次 S
 
   // 1) download-images-direct：二次信号不得重复收尾
   const logs = [];
-  const dlCtx = vm.createContext({ log: msg => logs.push(String(msg)) });
+  const dlCtx = vm.createContext({
+    log: msg => logs.push(String(msg)),
+    shutdownController: { signal: { aborted: false }, abort() {} }
+  });
   vm.runInContext(
     `let stopRequested = false;
      let stopSignal = "";
@@ -7469,7 +7477,8 @@ test("[AUDIT-R8-5] download-images-direct / repair-local-images：连续两次 S
   const repairLogs = [];
   const rCtx = vm.createContext({
     log: msg => repairLogs.push(String(msg)),
-    stopActiveChild: async () => { stopCalls++; }
+    stopActiveChild: async () => { stopCalls++; },
+    shutdownController: new AbortController()
   });
   vm.runInContext(
     `let stopRequested = false;
@@ -7598,12 +7607,410 @@ test("[AUDIT-R8-6] repair-upvotes-and-gaps：主进度文件损坏时不覆写�
     fs.rmSync(blobDir, { recursive: true, force: true });
   }
 
-  // 3) 源码契约
+  // 3) 源码契约：仅 NULL 视为未知，其余 size 一律严格比对
   assert.match(gapSrc, /SELECT blob_id, size FROM _mf_objects WHERE key = \?/);
-  assert.match(
-    gapSrc,
-    /Number\.isFinite\(expectedSize\) && expectedSize > 0 && st\.size !== expectedSize\) return false;/
+  assert.ok(gapSrc.includes("if (row.size != null) {"), "仅 row.size == null 才允许跳过尺寸比对");
+  assert.ok(
+    gapSrc.includes(
+      "if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || st.size !== expectedSize) return false;"
+    ),
+    "0 / 负数 / 非安全整数（畸形值）必须严格比对并判无效"
   );
   assert.match(gapSrc, /JSON\.parse\(fs\.readFileSync\(PROGRESS_PATH, "utf8"\)\)/);
+});
+
+// ---------------------------------------------------------------------------
+// [AUDIT-R9] 第十一轮：停机 AbortController / 严格 size 校验 / run-comment-repair 锁与凭据 / 草稿清理
+// ---------------------------------------------------------------------------
+test("[AUDIT-R9-1] repair-local-images：/ingest/image-batch 挂起时收到 SIGINT 立即中止 fetch 并优雅收尾", async () => {
+  const repairImagesSrc = readScript("scripts/repair-local-images.mjs");
+
+  // 1) fetchJson：停机信号必须立即打断在途 fetch（而不是干等 180s 超时）
+  const ctx = vm.createContext({
+    AbortSignal,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    shutdownController: new AbortController(),
+    fetch: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => {
+          const err = new Error("The operation was aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      })
+  });
+  vm.runInContext(
+    `async ${extractFunction(repairImagesSrc, "fetchJson")}\nglobalThis.__fetchJson = fetchJson;`,
+    ctx
+  );
+  const startedAt = Date.now();
+  const pending = ctx.__fetchJson("http://127.0.0.1:18787/ingest/image-batch", { method: "POST" }, 180_000);
+  ctx.shutdownController.abort();
+  await assert.rejects(() => pending, /aborted/i, "停机信号必须立即中止在途 fetch");
+  assert.ok(Date.now() - startedAt < 2_000, "不得等到 180s 超时");
+
+  // 2) 源码契约：AbortController + AbortSignal.any 合并 + onSignal 立即 abort + 消费循环优雅 break
+  assert.match(repairImagesSrc, /const shutdownController = new AbortController\(\);/);
+  assert.match(
+    repairImagesSrc,
+    /AbortSignal\.any\(\[AbortSignal\.timeout\(timeoutMs\), shutdownController\.signal\]\)/
+  );
+  assert.match(
+    repairImagesSrc,
+    /log\(`\[signal\] 收到 \$\{sig\}，正在停止在途子进程并等待清理完成\.\.\.`\);\s*\n\s*\/\/[^\n]*\n\s*shutdownController\.abort\(\);/
+  );
+  assert.match(
+    repairImagesSrc,
+    /if \(stopRequested\) \{\s*\n\s*log\("\[signal\] 收到停止信号，已中止在途消费请求"\);\s*\n\s*return null;/
+  );
+  assert.match(repairImagesSrc, /if \(!res\) break;/);
+});
+
+test("[AUDIT-R9-2] download-images-direct：图床挂起时收到 SIGINT 立即中止，且中止项绝不记为 failed", async () => {
+  const dlSrc = readScript("scripts/download-images-direct.mjs");
+
+  // 1) fetchSingleCandidate / downloadGroupImage：中止后立即返回 aborted，且不得重试
+  let fetchCalls = 0;
+  const ctx = vm.createContext({
+    AbortSignal,
+    AbortController,
+    URL,
+    Buffer,
+    Number,
+    String,
+    Math,
+    JSON,
+    MAX_IMAGE_BYTES: 1024,
+    shutdownController: new AbortController(),
+    sleep: async () => {},
+    isZhihuImageUrl: () => true,
+    applySizeVariant: url => url,
+    fetch: (_url, init) => {
+      fetchCalls += 1;
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => {
+          const err = new Error("The operation was aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+  });
+  vm.runInContext(
+    [
+      "async " + extractFunction(dlSrc, "readResponseWithLimit"),
+      "async " + extractFunction(dlSrc, "fetchSingleCandidate"),
+      "async " + extractFunction(dlSrc, "downloadGroupImage"),
+      "globalThis.__group = downloadGroupImage;"
+    ].join("\n"),
+    ctx
+  );
+  const startedAt = Date.now();
+  const pending = ctx.__group({ objectKey: "images/a.jpg", urls: ["https://pic1.zhimg.com/a.jpg"] }, "original", 60_000);
+  ctx.shutdownController.abort();
+  const res = await pending;
+  assert.equal(res.ok, false);
+  assert.equal(res.aborted, true, "中止必须透出 aborted 标记");
+  assert.equal(fetchCalls, 1, "中止后不得再重试第二个候选");
+  assert.ok(Date.now() - startedAt < 2_000, "不得等到 --timeout-ms");
+
+  // 2) 源码契约：worker 在写入 failed 之前必须早退；onStopSignal 立即 abort
+  assert.match(
+    dlSrc,
+    /if \(res\.aborted \|\| \(stopRequested && !res\.ok\)\) return;/
+  );
+  assert.match(
+    dlSrc,
+    /log\(`\[signal\] 收到 \$\{sig\}，等待在途图片处理并刷盘后安全退出\.\.\.`\);\s*\n\s*\/\/[^\n]*\n\s*shutdownController\.abort\(\);/
+  );
+  assert.match(dlSrc, /const shutdownController = new AbortController\(\);/);
+});
+
+test("[AUDIT-R9-3] _mf_objects.size 严格校验：0 / 负数 / 非数字字符串一律判无效，仅 NULL 视为未知", async () => {
+  const gapSrc = readScript("scripts/repair-upvotes-and-gaps.mjs");
+  const upload = readScript("scripts/upload-to-cloudflare.mjs");
+
+  // 1) repair-upvotes-and-gaps：scanCandidates
+  const blobDir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-r9-scan-"));
+  const d1 = new Database(":memory:");
+  const r2 = new Database(":memory:");
+  try {
+    d1.exec(`
+      CREATE TABLE contents (pk TEXT PRIMARY KEY, source_type TEXT, source_id TEXT, excerpt TEXT, content_hash TEXT, content_md TEXT, is_deleted INTEGER);
+      CREATE TABLE upvotes (content_pk TEXT, upvote_time TEXT);
+    `);
+    r2.exec(`CREATE TABLE _mf_objects (key TEXT PRIMARY KEY, blob_id TEXT, size INTEGER);`);
+    fs.writeFileSync(path.join(blobDir, "blob"), "<p>ok</p>", "utf8");
+    const realSize = fs.statSync(path.join(blobDir, "blob")).size;
+
+    const rows = [
+      ["answer:zero", 0],
+      ["answer:negative", -1],
+      ["answer:null", null],
+      ["answer:exact", realSize]
+    ];
+    for (const [pk, size] of rows) {
+      d1.prepare("INSERT INTO contents VALUES (?, 'answer', '1', '', ?, 'body', 0)").run(pk, "hash");
+      r2.prepare("INSERT INTO _mf_objects VALUES (?, ?, ?)").run(`html/${pk}/hash`, "blob", size);
+    }
+
+    const ctx = vm.createContext({
+      fs,
+      path,
+      EMPTY_SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      opts: { includeWithPunct: false },
+      log: () => {},
+      htmlToPlain: s => String(s || ""),
+      isPlainTruncatedCandidate: () => false,
+      countImgTags: () => 0
+    });
+    vm.runInContext(`${extractFunction(gapSrc, "scanCandidates")}\nglobalThis.__scan = scanCandidates;`, ctx);
+    const scan = ctx.__scan(d1, r2, blobDir);
+    assert.deepEqual(
+      Array.from(scan.missingHtml, x => x.pk).sort(),
+      ["answer:negative", "answer:zero"],
+      "size 为 0 / 负数必须判无效；NULL（未知）与精确一致必须有效"
+    );
+  } finally {
+    d1.close();
+    r2.close();
+    fs.rmSync(blobDir, { recursive: true, force: true });
+  }
+
+  // 2) upload-to-cloudflare：清单生成同样口径
+  const loopStart = upload.indexOf("  for (const row of manifestRows) {");
+  const braceStart = upload.indexOf("{", loopStart);
+  let depth = 0;
+  let end = -1;
+  for (let i = braceStart; i < upload.length; i++) {
+    if (upload[i] === "{") depth++;
+    else if (upload[i] === "}") {
+      depth--;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+  const loopSrc = upload.slice(loopStart, end + 1);
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-r9-upload-"));
+  try {
+    fs.writeFileSync(path.join(dir2, "blob"), "<p>ok</p>", "utf8");
+    const realSize = fs.statSync(path.join(dir2, "blob")).size;
+    const manifestRows = [
+      { key: "html/a/h", blob_id: "blob", size: 0, http_metadata: "{}" },
+      { key: "html/b/h", blob_id: "blob", size: -5, http_metadata: "{}" },
+      { key: "html/c/h", blob_id: "blob", size: "abc", http_metadata: "{}" },
+      { key: "html/d/h", blob_id: "blob", size: null, http_metadata: "{}" },
+      { key: "html/e/h", blob_id: "blob", size: realSize, http_metadata: "{}" }
+    ];
+    const uctx = vm.createContext({
+      fs,
+      path,
+      R2_BLOB_DIR: dir2,
+      manifestRows,
+      isPreservedRemoteR2Key: () => false,
+      missingBlobs: [],
+      manifestLines: [],
+      prefixSummary: {}
+    });
+    vm.runInContext(
+      `let manifestBytes = 0;
+       let skippedPreservedR2 = 0;
+       ${loopSrc}
+       globalThis.__missing = missingBlobs;
+       globalThis.__lines = manifestLines;`,
+      uctx
+    );
+    const missingKeys = Array.from(uctx.__missing, m => m.key).sort();
+    assert.deepEqual(
+      missingKeys,
+      ["html/a/h", "html/b/h", "html/c/h"],
+      "size 为 0 / 负数 / 非数字字符串必须拦截；仅 NULL 与精确一致可进清单"
+    );
+    assert.deepEqual(
+      Array.from(uctx.__lines, l => JSON.parse(l).key).sort(),
+      ["html/d/h", "html/e/h"]
+    );
+  } finally {
+    fs.rmSync(dir2, { recursive: true, force: true });
+  }
+});
+
+test("[AUDIT-R9-4] run-comment-repair：二次信号不重复收尾；未确认爬虫退出时保留锁；凭据不落盘；损坏主进度不覆写 .bak", async () => {
+  const src = readScript("scripts/run-comment-repair.mjs");
+
+  // 1) 源码：process.on + finally process.off；payload 不含凭据；env 传 ZHIHU_COOKIE
+  assert.match(src, /process\.on\("SIGINT", handleSignal\);/);
+  assert.match(src, /process\.on\("SIGTERM", handleSignal\);/);
+  assert.doesNotMatch(src, /process\.once\("SIGINT", handleSignal\);/);
+  assert.match(src, /process\.off\("SIGINT", handleSignal\);/);
+  const batchStart = src.indexOf("function runCrawlerBatch(");
+  const payloadBlock = src.slice(batchStart, src.indexOf("  // 旧 INPUT.json", batchStart));
+  assert.doesNotMatch(payloadBlock, /apiSecret:\s*secret/, "INPUT.json 不得含明文 apiSecret");
+  assert.doesNotMatch(payloadBlock, /cookieString:\s*cookie/, "INPUT.json 不得含明文 cookieString");
+  assert.match(src, /ZHIHU_COOKIE: cookie,/);
+  assert.match(src, /API_SECRET: secret,/);
+
+  // 2) 行为：handleSignal 在爬虫未确认退出时保留锁，且按信号区分退出码
+  const stopFnSrc = extractFunction(src, "stopCrawlerChild");
+  const handleStart = src.indexOf("  const handleSignal = (signal) => {");
+  const handleEnd = src.indexOf('  process.on("SIGINT", handleSignal);', handleStart);
+  assert.ok(handleStart >= 0 && handleEnd > handleStart);
+  const handleSrc = src.slice(handleStart, handleEnd);
+
+  const makeCtx = (child, events) =>
+    vm.createContext({
+      clearTimeout,
+      setTimeout,
+      CRAWLER_STOP_TIMEOUT_MS: 20,
+      CRAWLER_FORCE_KILL_WAIT_MS: 10,
+      INPUT_JSON_PATH: "fake-input.json",
+      LOCK_PATH: "fake-repair.lock",
+      activeCrawlerChild: child,
+      signalCleanupPromise: null,
+      cleaningUp: false,
+      progressDirty: false,
+      progress: {},
+      log: msg => events.push(`log:${String(msg).includes("保留锁文件")}`),
+      saveProgress: () => events.push("saveProgress"),
+      fs: { rmSync: () => events.push("rmInput") },
+      cleanupWorker: () => events.push("cleanupWorker"),
+      releaseLock: () => events.push("releaseLock"),
+      process: { exit: code => events.push(`exit:${code}`) }
+    });
+
+  // 2a) 爬虫永不 close（强杀后仍无退出状态）→ 必须保留锁
+  const eventsA = [];
+  const stuckChild = {
+    exitCode: null,
+    signalCode: null,
+    once() {},
+    off() {},
+    kill() {}
+  };
+  const ctxA = makeCtx(stuckChild, eventsA);
+  vm.runInContext(`${stopFnSrc}\n${handleSrc}\nglobalThis.__handleSignal = handleSignal;`, ctxA);
+  ctxA.__handleSignal("SIGINT");
+  await ctxA.signalCleanupPromise;
+  assert.equal(eventsA.includes("releaseLock"), false, "未确认退出时绝不得释放锁");
+  assert.ok(eventsA.some(e => e === "log:true"), "必须打印保留锁告警");
+  assert.ok(eventsA.includes("exit:130"), "SIGINT 必须以 130 退出");
+
+  // 2b) 二次信号：幂等，不重复收尾
+  const eventsB = [];
+  let emitClose;
+  const goodChild = {
+    exitCode: null,
+    signalCode: null,
+    once(ev, cb) { if (ev === "close") emitClose = cb; },
+    off() {},
+    kill() {
+      setTimeout(() => {
+        goodChild.exitCode = 130;
+        emitClose?.(130, null);
+      }, 5);
+    }
+  };
+  const ctxB = makeCtx(goodChild, eventsB);
+  vm.runInContext(`${stopFnSrc}\n${handleSrc}\nglobalThis.__handleSignal = handleSignal;`, ctxB);
+  ctxB.__handleSignal("SIGTERM");
+  await ctxB.signalCleanupPromise;
+  const firstCount = eventsB.length;
+  ctxB.__handleSignal("SIGTERM");
+  assert.equal(eventsB.length, firstCount, "二次信号不得重复收尾");
+  assert.ok(eventsB.includes("releaseLock"), "确认退出后必须释放锁");
+  assert.ok(eventsB.includes("exit:143"), "SIGTERM 必须以 143 退出");
+
+  // 3) 损坏主进度文件不得覆写完好 .bak
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-r9-progress-"));
+  const progressPath = path.join(dir, "progress.json");
+  const bakPath = `${progressPath}.bak`;
+  try {
+    fs.writeFileSync(progressPath, "{ 损坏", "utf8");
+    fs.writeFileSync(bakPath, JSON.stringify({ batchesRun: 3 }), "utf8");
+    const ctx = vm.createContext({
+      fs: {
+        ...fs,
+        renameSync: () => {
+          const err = new Error("EPERM");
+          err.code = "EPERM";
+          throw err;
+        }
+      },
+      path,
+      PROGRESS_PATH: progressPath,
+      sleepSync: () => {},
+      process: { platform: "win32", pid: 4242 },
+      JSON,
+      Date
+    });
+    vm.runInContext(
+      `${extractFunction(src, "sleepSync")}\n${extractFunction(src, "saveProgress")}\nglobalThis.__save = saveProgress;`,
+      ctx
+    );
+    ctx.__save({ batchesRun: 4 });
+    assert.equal(
+      JSON.parse(fs.readFileSync(bakPath, "utf8")).batchesRun,
+      3,
+      "主进度损坏时绝不得覆盖完好 .bak"
+    );
+    assert.equal(JSON.parse(fs.readFileSync(progressPath, "utf8")).batchesRun, 4);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[AUDIT-R9-5] publish-release.sh：同 tag 多个残留草稿必须全部删除后再发布", async () => {
+  const sh = fs.readFileSync(path.join(ROOT, ".github", "scripts", "publish-release.sh"), "utf8").replace(/\r\n/g, "\n");
+
+  // 1) 源码契约：lookup_state 返回全部草稿 ID，主循环逐个删除
+  assert.match(
+    sh,
+    /"draft:" \+ \(\(\$matches \| map\(select\(\.draft == true\) \| \.id \| tostring\) \| join\(" "\)\)\)/
+  );
+  assert.match(sh, /draft_ids=\$\{state#draft:\}/);
+  assert.match(sh, /for draft_id in \$draft_ids; do/);
+
+  // 2) 行为：真实执行 draft:* 分支，fake gh 记录 DELETE 次数
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-r9-release-"));
+  try {
+    const logFile = path.join(dir, "gh-calls.log");
+    const fakeGh = path.join(dir, "gh");
+    fs.writeFileSync(
+      fakeGh,
+      `#!/usr/bin/env sh\nprintf '%s\\n' "$*" >> "${logFile.replace(/\\/g, "/")}"\nexit 0\n`,
+      { mode: 0o755 }
+    );
+    const branchStart = sh.indexOf("    draft:*)");
+    const bodyStart = sh.indexOf("\n", branchStart) + 1;
+    const branchEnd = sh.indexOf("      ;;", bodyStart);
+    assert.ok(branchStart > 0 && branchEnd > bodyStart, "应能定位 draft:* 分支");
+    // 只取分支体：case 标签本身在 case 语句之外是语法错误
+    const branchSrc = sh.slice(bodyStart, branchEnd);
+    const script = `state="draft:111 222"\ntag="v1.2.3"\n${branchSrc}\n`;
+    const scriptFile = path.join(dir, "run.sh");
+    fs.writeFileSync(scriptFile, script, "utf8");
+
+    const { spawnSync } = await import("node:child_process");
+    const res = spawnSync("sh", [scriptFile], {
+      env: { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH || ""}` },
+      encoding: "utf8"
+    });
+    assert.equal(res.status, 0, `draft 分支必须成功执行：${res.stderr || ""}`);
+    const calls = fs.readFileSync(logFile, "utf8").trim().split("\n");
+    assert.deepEqual(
+      calls,
+      [
+        "api -X DELETE repos/{owner}/{repo}/releases/111",
+        "api -X DELETE repos/{owner}/{repo}/releases/222"
+      ],
+      "两个残留草稿必须都被删除"
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
