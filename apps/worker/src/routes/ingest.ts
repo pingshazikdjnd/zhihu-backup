@@ -411,7 +411,11 @@ ingestRoutes.post("/content", async c => {
             // 主 R2 遗留的同 hash 旧/坏对象会永久遮蔽外部库新正文，forceRewriteBody 修复脚本等于白跑。
             // 因此这里必须清理主 R2 遗留对象并失效两层缓存（进程内 + 边缘）。
             if (forceRewriteBody) {
-              await bucket.delete(`html/${pk}/${targetHash}`).catch(() => {});
+              // 删除失败绝不能吞：主 R2 遗留的同 hash 旧/坏对象会永久遮蔽外部库新正文。
+              // 抛出后由外层 catch 把 htmlOffloadedTo 置回 null，降级走下方主 R2 putIfAbsent
+              // （forceRewriteBody 直接覆盖同 key 并 purge 缓存）；主 R2 同样不可写时向上抛错，
+              // 由路由返回 500 供修复脚本重试，绝不假成功。
+              await bucket.delete(`html/${pk}/${targetHash}`);
             }
             const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
             await purgeR2EdgeCache(`html/${pk}/${targetHash}`, { cacheOrigins });

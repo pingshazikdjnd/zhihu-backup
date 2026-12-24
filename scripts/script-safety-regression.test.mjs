@@ -751,7 +751,7 @@ test("local-sync 在拿锁前不做任何网络/输入/编译操作，且不自�
   assert.match(localSyncSrc, /flag: "wx"/, "本地锁必须用 wx 原子创建");
   assert.match(localSyncSrc, /err\?\.code === "EEXIST"/);
   assert.match(localSyncSrc, /__LOCAL_SYNC_LOCK_INHERITED/);
-  assert.match(localSyncSrc, /if \(lockState\.owned\) releaseLocalLock\(\);/);
+  assert.match(localSyncSrc, /if \(lockState\.owned && !retainLocalLockOnExit\) releaseLocalLock\(\);/);
   assert.ok(!localSyncSrc.includes("if (lockWritten) {"), "旧的内层锁释放必须移除");
 
   // 不得再保留 rename/quarantine/恢复式自动接管；EEXIST 后只读诊断
@@ -1248,11 +1248,16 @@ test("upload / local-sync / repair-comments / download-images 安全回归", () 
   assert.match(uploadSrc, /flushChunk\(\);\s*\/\/[^\n]*\n\s*pendingText = rowSql;\s*pendingBytes =/);
 
   // 2) local-sync runMain 内注册 SIGINT/SIGTERM 清理并在 finally 解绑；等待子进程退出并先放云锁再放本地锁
-  assert.match(localSyncSrc, /process\.once\("SIGINT", handleSignal\)/);
-  assert.match(localSyncSrc, /process\.once\("SIGTERM", handleSignal\)/);
+  //    必须用 process.on：等待子进程优雅退出期间收到二次信号时，once 已注销会让 Node 直接强杀本进程
+  assert.match(localSyncSrc, /process\.on\("SIGINT", handleSignal\)/);
+  assert.match(localSyncSrc, /process\.on\("SIGTERM", handleSignal\)/);
+  assert.doesNotMatch(localSyncSrc, /process\.once\("SIGINT", handleSignal\)/);
   assert.match(localSyncSrc, /process\.off\("SIGINT", handleSignal\)/);
-  assert.match(localSyncSrc, /childToStop\.once\("close", finish\)/);
-  assert.match(localSyncSrc, /await emergencyReleaseCloudLock\(\)[\s\S]{0,120}if \(ownsLocalLock\) releaseLocalLock\(\)/);
+  assert.match(localSyncSrc, /childToStop\.once\("close", onChildClose\)/);
+  assert.match(
+    localSyncSrc,
+    /await emergencyReleaseCloudLock\(\)[\s\S]{0,600}else if \(ownsLocalLock\) \{\s*\n\s*releaseLocalLock\(\);/
+  );
   assert.match(localSyncSrc, /spawn\(process\.execPath, \[tscBin\][\s\S]{0,120}activeChild = p;/);
 
   // 3) run-comment-repair 分离 stdout/stderr 行缓冲并解析显式 status 标签
@@ -2044,7 +2049,11 @@ if (process.env.__LOCAL_SYNC_PROXY_BOOTSTRAPPED && process.env.__TEST_CHILD_SIGN
     spawnedProc = null;
     assert.equal(exitC, 130);
     assert.ok(elapsedC >= 200 && elapsedC < 2000, `超时强杀应落在 200..2000ms 区间而非自然退出或长时间卡死，实际=${elapsedC}ms`);
-    assert.equal(fs.existsSync(lockFile), false, "超时强杀 wait close 后必须清理 .local-sync.lock");
+    assert.equal(
+      fs.existsSync(lockFile),
+      true,
+      "代理父进程被强杀时必须保留 .local-sync.lock（其孙进程可能仍在写库），由人工确认后手动删除"
+    );
   } finally {
     hangRelease = false;
     for (const res of openReleaseResponses) {
@@ -2876,7 +2885,7 @@ test("[AUDIT-9] local-sync 在强杀或子进程退出码 131 时不释放云端
 
   // 3) 跨平台确定性验证 handleSignal 分支：SIGKILL 强杀 / 子进程退出 131 / 子进程正常排空退出 130
   const sigStart = localSyncSrc.indexOf("  let activeChild = null;");
-  const sigEnd = localSyncSrc.indexOf('  process.once("SIGINT", handleSignal);', sigStart);
+  const sigEnd = localSyncSrc.indexOf('  process.on("SIGINT", handleSignal);', sigStart);
   assert.ok(sigStart >= 0 && sigEnd > sigStart, "应能定位 local-sync handleSignal 代码段");
   const sigSnippet = localSyncSrc.slice(sigStart, sigEnd);
 
@@ -2909,6 +2918,7 @@ test("[AUDIT-9] local-sync 在强杀或子进程退出码 131 时不释放云端
       FORCE_KILL_CLOSE_WAIT_MS: 20,
       CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
       retainCloudLockOnExit: false,
+      retainLocalLockOnExit: false,
       INPUT_JSON_PATH: "fake-input.json",
       ownsLocalLock: true,
       console: { log() {}, warn() {}, error() {} },
@@ -4222,7 +4232,7 @@ test("[AUDIT-R4-6] local-sync：spawn error 时清理 INPUT.json 与锁；win32 
 
   // 3) win32 强杀子进程（无可用 IPC 时回退 kill）不得释放云端锁
   const sigStart = localSyncSrc.indexOf("  let activeChild = null;");
-  const sigEnd = localSyncSrc.indexOf('  process.once("SIGINT", handleSignal);', sigStart);
+  const sigEnd = localSyncSrc.indexOf('  process.on("SIGINT", handleSignal);', sigStart);
   const sigSnippet = localSyncSrc.slice(sigStart, sigEnd);
   let cloudReleaseOnWinKill = 0;
   const listeners = new Map();
@@ -4246,6 +4256,7 @@ test("[AUDIT-R4-6] local-sync：spawn error 时清理 INPUT.json 与锁；win32 
     FORCE_KILL_CLOSE_WAIT_MS: 20,
     CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
     retainCloudLockOnExit: false,
+    retainLocalLockOnExit: false,
     INPUT_JSON_PATH: "fake-input.json",
     ownsLocalLock: true,
     console: { log() {}, warn() {}, error() {} },
@@ -4291,6 +4302,7 @@ test("[AUDIT-R4-6] local-sync：spawn error 时清理 INPUT.json 与锁；win32 
     FORCE_KILL_CLOSE_WAIT_MS: 20,
     CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
     retainCloudLockOnExit: false,
+    retainLocalLockOnExit: false,
     INPUT_JSON_PATH: "fake-input.json",
     ownsLocalLock: true,
     console: { log() {}, warn() {}, error() {} },
@@ -4864,7 +4876,9 @@ test("[AUDIT-R5C] full-local-harvest：损坏/不可读锁一律视为持有绝�
         kill: (p, s) => process.kill(p, s),
         once: (ev, fn) => {
           if (ev === "exit") exitHandlers.push(fn);
-        }
+        },
+        // SIGINT/SIGTERM 必须是 process.on（等待子进程退出期间二次信号不得强杀本进程）
+        on: () => {}
       },
       console: { error: () => {}, warn: () => {}, log: () => {} }
     });
@@ -6536,15 +6550,16 @@ test("[AUDIT-R6-4] crawler cleanHtml：异种引号 / $& 替换序列 / 自闭�
   const mixed = ctx.__cleanHtml(`<img data-original="https://pic.zhimg.com/a'b.jpg" src="">`);
   assert.match(mixed, /src="https:\/\/pic\.zhimg\.com\/a'b\.jpg"/, "异种引号不得截断 URL");
 
-  // 2) 单引号属性值内含双引号
+  // 2) 单引号属性值内含双引号：必须转义成 &quot;，绝不能提前闭合 src 属性造成属性逃逸
   const mixed2 = ctx.__cleanHtml(`<img data-actualsrc='https://pic.zhimg.com/a"b.jpg'>`);
-  assert.match(mixed2, /src="https:\/\/pic\.zhimg\.com\/a"b\.jpg"/);
+  assert.match(mixed2, /src="https:\/\/pic\.zhimg\.com\/a&quot;b\.jpg"/, "属性值内的 \" 必须转义为 &quot;");
+  assert.doesNotMatch(mixed2, /src="[^"]*"[^>]*\sonerror=/i, "不得出现属性逃逸");
 
-  // 3) src 含 $& / $$：不得被当成替换序列展开
+  // 3) src 含 $& / $$：不得被当成替换序列展开；裸 & 必须转义成 &amp;
   const dollar = ctx.__cleanHtml(
     `<img data-original="https://pic.zhimg.com/x$&y$$z.jpg" src="https://old.example/x.jpg">`
   );
-  assert.match(dollar, /src="https:\/\/pic\.zhimg\.com\/x\$&y\$\$z\.jpg"/, "$& / $$ 不得展开成匹配串");
+  assert.match(dollar, /src="https:\/\/pic\.zhimg\.com\/x\$&amp;y\$\$z\.jpg"/, "$& / $$ 不得展开成匹配串，裸 & 必须转义");
   assert.doesNotMatch(dollar, /src="https:\/\/old\.example/);
 
   // 4) 无 src 的自闭合标签：补写的属性必须落在 "/>" 之前
@@ -6742,5 +6757,341 @@ test("[AUDIT-R6-6] crawler runScraperBody：partial（游标链断裂 / 楼中�
     crawlerSrc,
     /\} else if \(cfg\.commentsMyAnswers === "full" && cIncomplete\) \{\s*\n\s*if \(fellBackToScore && cIsEnd && !childPageLimited\) \{/
   );
+});
+
+// ---------------------------------------------------------------------------
+// [AUDIT-R7] 第九轮：属性转义 / 二次信号 / 本地锁保留 / export-only fail-closed
+// ---------------------------------------------------------------------------
+test("[AUDIT-R7-1] local-sync：二次信号不重复清理；子进程未确认退出或代理父进程被强杀时保留本地锁", async () => {
+  const localSync = readScript("scripts/local-sync.mjs");
+  const sigStart = localSync.indexOf("  let activeChild = null;");
+  const sigEnd = localSync.indexOf('  process.on("SIGINT", handleSignal);', sigStart);
+  assert.ok(sigStart >= 0 && sigEnd > sigStart, "应能定位 local-sync handleSignal 代码段");
+  const sigSnippet = localSync.slice(sigStart, sigEnd);
+
+  const runScenario = async ({ proxyParent, closeOnSend, closeOnKill }) => {
+    const listeners = new Map();
+    const child = {
+      connected: true,
+      exitCode: null,
+      signalCode: null,
+      once(ev, fn) { listeners.set(ev, fn); },
+      off(ev, fn) { if (listeners.get(ev) === fn) listeners.delete(ev); },
+      send() {
+        if (!closeOnSend) return;
+        setTimeout(() => {
+          child.exitCode = 0;
+          listeners.get("close")?.(0, null);
+        }, 1);
+      },
+      kill(sig) {
+        if (!closeOnKill || sig !== "SIGKILL") return;
+        setTimeout(() => {
+          child.signalCode = "SIGKILL";
+          listeners.get("close")?.(null, "SIGKILL");
+        }, 1);
+      }
+    };
+    let releaseLocalLockCalls = 0;
+    let rmCalls = 0;
+    let exitCode = null;
+    const ctx = vm.createContext({
+      setTimeout,
+      clearTimeout,
+      CRAWLER_STOP_TIMEOUT_MS: 20,
+      PROXY_SHUTDOWN_TIMEOUT_MS: 20,
+      FORCE_KILL_CLOSE_WAIT_MS: 10,
+      CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
+      retainCloudLockOnExit: false,
+      retainLocalLockOnExit: false,
+      INPUT_JSON_PATH: "fake-input.json",
+      ownsLocalLock: true,
+      console: { log() {}, warn() {}, error() {} },
+      fs: { rmSync() { rmCalls++; } },
+      releaseLocalLock: () => { releaseLocalLockCalls++; },
+      disconnectIpcSafely: () => {},
+      emergencyReleaseCloudLock: proxyParent ? null : async () => {},
+      process: { platform: "linux", exit: code => { exitCode = code; } }
+    });
+    vm.runInContext(
+      `${sigSnippet}
+       activeChild = globalThis.__child;
+       activeChildKind = "crawler";
+       globalThis.__trigger = handleSignal;
+       globalThis.__getRetainLocal = () => retainLocalLockOnExit;`,
+      Object.assign(ctx, { __child: child })
+    );
+    await ctx.__trigger("SIGTERM");
+    return { releaseLocalLockCalls, rmCalls, exitCode, retained: ctx.__getRetainLocal() };
+  };
+
+  // A) 直接子进程：强杀后仍未确认退出（无 close）→ 必须保留本地锁
+  const unconfirmed = await runScenario({ proxyParent: false, closeOnSend: false, closeOnKill: false });
+  assert.equal(unconfirmed.retained, true, "子进程未确认退出时必须保留本地单实例锁");
+  assert.equal(unconfirmed.releaseLocalLockCalls, 0, "未确认退出时绝不得删除本地锁");
+  assert.equal(unconfirmed.exitCode, 130);
+
+  // B) 代理父进程被强杀（即使收到 close）：孙进程可能仍在写库 → 同样保留本地锁
+  const proxyKilled = await runScenario({ proxyParent: true, closeOnSend: false, closeOnKill: true });
+  assert.equal(proxyKilled.retained, true, "代理父进程被强杀时必须保留本地锁");
+  assert.equal(proxyKilled.releaseLocalLockCalls, 0);
+
+  // C) 直接子进程优雅退出（IPC 软停 + close）：正常释放本地锁
+  const graceful = await runScenario({ proxyParent: false, closeOnSend: true, closeOnKill: false });
+  assert.equal(graceful.retained, false, "确认退出后必须正常释放本地锁");
+  assert.equal(graceful.releaseLocalLockCalls, 1);
+
+  // D) 二次信号：handleSignal 幂等，清理只做一次（process.on 不得让 Node 默认强杀本进程）
+  const listeners = new Map();
+  const child = {
+    connected: true,
+    exitCode: null,
+    signalCode: null,
+    once(ev, fn) { listeners.set(ev, fn); },
+    off(ev, fn) { if (listeners.get(ev) === fn) listeners.delete(ev); },
+    send() {
+      setTimeout(() => {
+        child.exitCode = 0;
+        listeners.get("close")?.(0, null);
+      }, 1);
+    },
+    kill() {}
+  };
+  let rmCalls = 0;
+  let exitCalls = 0;
+  const ctx = vm.createContext({
+    setTimeout,
+    clearTimeout,
+    CRAWLER_STOP_TIMEOUT_MS: 20,
+    PROXY_SHUTDOWN_TIMEOUT_MS: 20,
+    FORCE_KILL_CLOSE_WAIT_MS: 10,
+    CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
+    retainCloudLockOnExit: false,
+    retainLocalLockOnExit: false,
+    INPUT_JSON_PATH: "fake-input.json",
+    ownsLocalLock: true,
+    console: { log() {}, warn() {}, error() {} },
+    fs: { rmSync() { rmCalls++; } },
+    releaseLocalLock: () => {},
+    disconnectIpcSafely: () => {},
+    emergencyReleaseCloudLock: async () => {},
+    process: { platform: "linux", exit: () => { exitCalls++; } }
+  });
+  vm.runInContext(
+    `${sigSnippet}
+     activeChild = globalThis.__child;
+     activeChildKind = "crawler";
+     globalThis.__trigger = handleSignal;`,
+    Object.assign(ctx, { __child: child })
+  );
+  await ctx.__trigger("SIGINT");
+  await ctx.__trigger("SIGINT");
+  assert.equal(rmCalls, 1, "二次信号不得重复清理 INPUT.json");
+  assert.equal(exitCalls, 1, "二次信号不得重复退出");
+
+  // E) 源码契约
+  assert.match(localSync, /process\.on\("SIGINT", handleSignal\);/);
+  assert.match(localSync, /process\.on\("SIGTERM", handleSignal\);/);
+  assert.doesNotMatch(localSync, /process\.once\("SIGINT", handleSignal\);/);
+  assert.match(
+    localSync,
+    /if \(!childOutcome\?\.exited \|\| \(isProxyParent && childOutcome\?\.killedByForce\)\) \{\s*\n\s*retainLocalLockOnExit = true;/
+  );
+  assert.match(localSync, /if \(lockState\.owned && !retainLocalLockOnExit\) releaseLocalLock\(\);/);
+  assert.match(harvestSrc, /process\.on\(sig, \(\) => \{/);
+});
+
+test("[AUDIT-R7-2] crawler cleanHtml：src 属性安全转义且不双重转义 &amp;，与 Worker toFetchableUrl 联调还原正确", async () => {
+  const { crawlerSrc, crawlerJs } = await compileCrawlerForTest();
+  const ctx = vm.createContext({});
+  vm.runInContext(`${extractFunction(crawlerJs, "cleanHtml")}\nglobalThis.__cleanHtml = cleanHtml;`, ctx);
+
+  // Worker 侧真实 toFetchableUrl（只把 &amp; 还原成 &）
+  const { createRequire } = await import("node:module");
+  const { pathToFileURL } = await import("node:url");
+  const workerRequire = createRequire(path.join(ROOT, "apps", "worker", "package.json"));
+  const tsMod = await import(pathToFileURL(workerRequire.resolve("typescript")).href);
+  const ts = tsMod.default ?? tsMod;
+  const imagesJs = ts.transpileModule(readScript("apps/worker/src/services/images.ts"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+  }).outputText;
+  const wCtx = vm.createContext({ URL });
+  vm.runInContext(
+    `${extractFunction(imagesJs, "isZhihuImageUrl")}\n${extractFunction(imagesJs, "toFetchableUrl")}\nglobalThis.__fetchable = toFetchableUrl;`,
+    wCtx
+  );
+  const readSrc = html => /src="([^"]*)"/.exec(ctx.__cleanHtml(html))?.[1] ?? "";
+
+  // 1) 属性值内的 " 必须转义成 &quot;，不得提前闭合属性造成属性逃逸
+  const quoteEscaped = ctx.__cleanHtml(`<img data-actualsrc='https://pic.zhimg.com/a"b.jpg' onerror="alert(1)">`);
+  assert.match(quoteEscaped, /src="https:\/\/pic\.zhimg\.com\/a&quot;b\.jpg"/);
+  assert.equal((quoteEscaped.match(/src="/g) || []).length, 1, "只允许一个 src 属性");
+
+  // 2) 裸 & → &amp;；已有 &amp; / 数字实体不得双重转义
+  const signed = "https://pic.zhimg.com/v2-abc.jpg?source=1&sig=xyz";
+  const escapedBare = readSrc(`<img data-original="${signed}">`);
+  assert.equal(escapedBare, "https://pic.zhimg.com/v2-abc.jpg?source=1&amp;sig=xyz", "裸 & 必须转义");
+  const alreadyAmp = readSrc(`<img data-original="https://pic.zhimg.com/v2-abc.jpg?source=1&amp;sig=xyz">`);
+  assert.equal(alreadyAmp, "https://pic.zhimg.com/v2-abc.jpg?source=1&amp;sig=xyz", "已有 &amp; 不得双重转义");
+  assert.doesNotMatch(alreadyAmp, /&amp;amp;/);
+  const numeric = readSrc(`<img data-original="https://pic.zhimg.com/v2-abc.jpg?a=1&#38;b=2&#x26;c=3">`);
+  assert.equal(numeric, "https://pic.zhimg.com/v2-abc.jpg?a=1&#38;b=2&#x26;c=3", "数字/十六进制实体不得被改写");
+
+  // 3) < 必须转义，属性值内不得残留裸尖括号
+  //    （裸 > 不会进入匹配：外层 /<img([^>]*)>/ 遇 > 即止，因此该分支无法也无需处理裸 >）
+  const angle = readSrc(`<img data-original="https://pic.zhimg.com/a<b.jpg">`);
+  assert.equal(angle, "https://pic.zhimg.com/a&lt;b.jpg");
+
+  // 4) 与 Worker toFetchableUrl 联调：转义后的 src 必须还原出原始签名 URL
+  assert.equal(wCtx.__fetchable(escapedBare), new URL(signed).toString());
+  assert.equal(wCtx.__fetchable(alreadyAmp), new URL(signed).toString());
+
+  // 5) 三条写入分支（替换既有 src / 自闭合 / 无 src 追加）都必须使用转义后的值
+  const selfClosing = ctx.__cleanHtml(`<img data-original="https://pic.zhimg.com/x.jpg?a=1&b=2" />`);
+  assert.match(selfClosing, /src="https:\/\/pic\.zhimg\.com\/x\.jpg\?a=1&amp;b=2" \/>/);
+  const replaced = ctx.__cleanHtml(`<img data-original="https://pic.zhimg.com/x.jpg?a=1&b=2" src="https://old/x.jpg">`);
+  assert.match(replaced, /src="https:\/\/pic\.zhimg\.com\/x\.jpg\?a=1&amp;b=2"/);
+  assert.doesNotMatch(replaced, /old\/x\.jpg/);
+
+  // 6) 源码契约
+  assert.ok(
+    crawlerSrc.includes(
+      String.raw`.replace(/&(?!#(?:\d+|x[0-9a-f]+);|[a-z][a-z0-9]+;)/gi, "&amp;")`
+    ),
+    "必须只转义裸 &（已有实体不双重转义）"
+  );
+  assert.ok(crawlerSrc.includes('const src = escapeAttrValue(rawSrc);'), "三条分支必须共用转义后的 src");
+});
+
+test("[AUDIT-R7-3] full-local-harvest：INPUT.json 以 0600 写出；shuttingDown 阻断后续批次与阶段", async () => {
+  const harvest = readScript("scripts/full-local-harvest.mjs");
+
+  // 1) writeInputJson：先删旧文件再以 mode 0o600 写入 + chmod 兜底
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-harvest-input-"));
+  const inputPath = path.join(dir, "INPUT.json");
+  try {
+    const ctx = vm.createContext({ fs, path, KV_DEFAULT_DIR: dir, INPUT_JSON_PATH: inputPath });
+    vm.runInContext(`${extractFunction(harvest, "writeInputJson")}\nglobalThis.__write = writeInputJson;`, ctx);
+    fs.writeFileSync(inputPath, "stale", "utf8");
+    ctx.__write({ apiSecret: "s", cookieString: "c" });
+    const parsed = JSON.parse(fs.readFileSync(inputPath, "utf8"));
+    assert.equal(parsed.apiSecret, "s");
+    assert.equal(parsed.cookieString, "c");
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(inputPath).mode & 0o777, 0o600, "INPUT.json 权限必须是 0600");
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  assert.match(
+    harvest,
+    /fs\.rmSync\(INPUT_JSON_PATH, \{ force: true \}\);\s*\n\s*fs\.writeFileSync\(INPUT_JSON_PATH, JSON\.stringify\(payload, null, 2\), \{ encoding: "utf8", mode: 0o600 \}\);\s*\n[^\n]*\n\s*try \{ fs\.chmodSync\(INPUT_JSON_PATH, 0o600\); \} catch/,
+    "两处 INPUT.json 写入必须共用 0600 辅助函数"
+  );
+  assert.equal((harvest.match(/writeInputJson\(payload\);/g) || []).length, 2, "两处写入都必须改用辅助函数");
+
+  // 2) shuttingDown：批次循环首行早退，不得再开启下一批
+  const runRepair = [
+    extractFunction(harvest, "parseRepairSummary"),
+    `async ${extractFunction(harvest, "runRepairCommentsMode")}`
+  ].join("\n");
+  const batchCalls = [];
+  const ctx2 = vm.createContext({
+    console: { log() {}, warn() {}, error() {} },
+    opts: { repairMax: 0, repairBatchSize: 1, cooldownSeconds: 60 },
+    log: () => {},
+    queryRepairCommentTargets: async () => [{ pk: "answer:1" }, { pk: "answer:2" }],
+    detectRiskTerminal: () => false,
+    detectRiskMarkers: () => [],
+    runRepairBatch: async batch => {
+      batchCalls.push(batch.length);
+      return { code: 0, tail: "" };
+    }
+  });
+  vm.runInContext(
+    `let shuttingDown = false;
+     ${runRepair}
+     globalThis.__run = runRepairCommentsMode;
+     globalThis.__setShuttingDown = v => { shuttingDown = v; };`,
+    ctx2
+  );
+  ctx2.__setShuttingDown(true);
+  const blocked = await ctx2.__run({});
+  assert.equal(batchCalls.length, 0, "shuttingDown 时不得开启任何补采批次");
+  assert.equal(blocked, false, "被信号中断的补采不得报告为已完成");
+
+  ctx2.__setShuttingDown(false);
+  const done = await ctx2.__run({});
+  assert.equal(batchCalls.length, 2, "未中断时必须跑完全部批次");
+  assert.equal(done, true);
+
+  // 3) main() 阶段循环同样必须早退
+  const stageLoop = harvest.slice(harvest.indexOf("  for (const stage of stages) {"));
+  assert.match(
+    stageLoop.slice(0, 400),
+    /for \(const stage of stages\) \{\s*\n\s*\/\/[^\n]*\n\s*if \(shuttingDown\) \{/,
+    "阶段循环首行必须有 shuttingDown 早退守卫"
+  );
+});
+
+test("[AUDIT-R7-4] upload-to-cloudflare --export-only：missingBlobs 默认 fail-closed 退出 1 并清理产物，--allow-missing-blobs 才放行", async () => {
+  const upload = readScript("scripts/upload-to-cloudflare.mjs");
+
+  // 1) CLI：默认 false + 显式开关
+  assert.match(upload, /allowMissingBlobs: false,/);
+  assert.match(upload, /else if \(arg === "--allow-missing-blobs"\) opts\.allowMissingBlobs = true;/);
+  assert.match(upload, /--allow-missing-blobs/);
+
+  // 2) 行为：按大括号配平提取 fail-closed 守卫块，在 vm 里用桩件执行
+  const header = /if \(missingBlobs\.length > 0 && !opts\.allowMissingBlobs\) \{/.exec(upload);
+  assert.ok(header, "源码中缺少 missingBlobs fail-closed 守卫");
+  const braceStart = upload.indexOf("{", header.index + header[0].length - 1);
+  let depth = 0;
+  let end = -1;
+  for (let i = braceStart; i < upload.length; i++) {
+    if (upload[i] === "{") depth++;
+    else if (upload[i] === "}") {
+      depth--;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+  assert.ok(end > 0, "fail-closed 守卫未闭合");
+  const guardSrc = upload.slice(header.index, end + 1);
+
+  const runGuard = allowMissingBlobs => {
+    const errors = [];
+    let cleanupCalls = 0;
+    let d1Closed = 0;
+    let r2Closed = 0;
+    let exitCode = null;
+    const ctx = vm.createContext({
+      missingBlobs: Array.from({ length: 10 }, (_, i) => ({ key: `html/answer:${i}/h`, blobId: `b${i}` })),
+      opts: { allowMissingBlobs },
+      fmtInt: n => String(n),
+      console: { error: msg => errors.push(String(msg)), log() {}, warn() {} },
+      cleanupExportArtifacts: () => { cleanupCalls++; },
+      d1: { close: () => { d1Closed++; } },
+      r2: { close: () => { r2Closed++; } },
+      process: { exit: code => { exitCode = code; } }
+    });
+    vm.runInContext(guardSrc, ctx);
+    return { errors, cleanupCalls, d1Closed, r2Closed, exitCode };
+  };
+
+  const blocked = runGuard(false);
+  assert.equal(blocked.exitCode, 1, "缺失 blob 时默认必须以退出码 1 中止");
+  assert.equal(blocked.cleanupCalls, 1, "必须清理本轮半残 bundle 产物");
+  assert.equal(blocked.d1Closed, 1, "必须关闭 D1 连接");
+  assert.equal(blocked.r2Closed, 1, "必须关闭 R2 连接");
+  assert.ok(blocked.errors.some(m => m.includes("10")), "必须打印缺失条目数量");
+  assert.ok(blocked.errors.some(m => m.includes("html/answer:0/h")), "必须打印前若干条缺失 key");
+  assert.ok(blocked.errors.some(m => m.includes("--allow-missing-blobs")), "必须提示可显式放行");
+
+  const allowed = runGuard(true);
+  assert.equal(allowed.exitCode, null, "--allow-missing-blobs 时不得中止");
+  assert.equal(allowed.cleanupCalls, 0, "显式放行时不得清理产物");
 });
 

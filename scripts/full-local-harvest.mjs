@@ -987,10 +987,21 @@ async function buildCrawlerOnce() {
   log("✅ 爬虫编译完成");
 }
 
+/**
+ * 写入 INPUT.json（明文 cookie / apiSecret）：先删旧文件再以 0600 创建，并显式 chmod 兜底，
+ * 与 scripts/local-sync.mjs 一致——避免同机其他用户/进程读到明文凭据。
+ */
+function writeInputJson(payload) {
+  fs.mkdirSync(KV_DEFAULT_DIR, { recursive: true });
+  fs.rmSync(INPUT_JSON_PATH, { force: true });
+  fs.writeFileSync(INPUT_JSON_PATH, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+  // Windows 不支持 POSIX 权限位：chmod 可能抛错，忽略即可（写入时已带 mode）
+  try { fs.chmodSync(INPUT_JSON_PATH, 0o600); } catch { /* ignore */ }
+}
+
 async function runCrawlerStage(stage, ctx) {
   const payload = buildCrawlerInput(stage, ctx);
-  fs.mkdirSync(KV_DEFAULT_DIR, { recursive: true });
-  fs.writeFileSync(INPUT_JSON_PATH, JSON.stringify(payload, null, 2), "utf8");
+  writeInputJson(payload);
   log(
     `🚀 启动阶段 ${stage.id}（runType=${stage.runType}, isFast=false）` +
       (payload.upvotesCursor ? " · 携带 upvotes_cursor 断点续跑" : "")
@@ -1115,8 +1126,7 @@ async function runRepairBatch(batch, ctx) {
     syncConfig: { ...GOLDEN_POLICY },
     repairTargets: batch
   };
-  fs.mkdirSync(KV_DEFAULT_DIR, { recursive: true });
-  fs.writeFileSync(INPUT_JSON_PATH, JSON.stringify(payload, null, 2), "utf8");
+  writeInputJson(payload);
   try {
     const result = await runChild(process.execPath, ["dist/main.js"], {
       cwd: CRAWLER_DIR,
@@ -1162,6 +1172,12 @@ async function runRepairCommentsMode(ctx) {
   let completed = true;
 
   for (let i = 0; i < targets.length; i += batchSize) {
+    // 信号中断期间不得再开启下一批：否则会与正在收尾的子进程/锁状态打架
+    if (shuttingDown) {
+      completed = false;
+      log("⏹️ 已收到停止信号，不再开启新的补采批次");
+      break;
+    }
     const batch = targets.slice(i, i + batchSize);
     const batchNo = Math.floor(i / batchSize) + 1;
     log(`🩹 补采批次 ${batchNo}/${batches}：${batch.length} 条`);
@@ -1639,7 +1655,10 @@ function acquireInstanceLock() {
   };
   process.once("exit", cleanup);
   for (const sig of ["SIGINT", "SIGTERM"]) {
-    process.once(sig, () => {
+    // process.on（而非 once）：等待子进程优雅退出期间收到二次信号时，Node 默认行为会直接强杀本进程，
+    // 导致 INPUT.json 明文凭据残留与子进程变孤儿。handleHarvestSignal 内已有
+    // signalShutdownPromise 幂等守卫，二次信号只会复用同一个收尾 Promise。
+    process.on(sig, () => {
       void handleHarvestSignal(sig);
     });
   }
@@ -1788,6 +1807,12 @@ async function main() {
   const stages = selectStages();
   let failed = false;
   for (const stage of stages) {
+    // 信号中断期间不得再开启下一阶段：正在收尾的子进程/实例锁尚未释放
+    if (shuttingDown) {
+      failed = true;
+      log("⏹️ 已收到停止信号，不再开启新的阶段");
+      break;
+    }
     const entry = progress.stages[stage.id];
     if (entry.status === "completed") {
       log(`⏭️ 跳过已完成阶段 ${stage.id}`);

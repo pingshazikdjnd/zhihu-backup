@@ -165,6 +165,7 @@ const opts = {
   confirmWipeRemote: false,
   skipR2Wipe: false,
   forceWipe: false,
+  allowMissingBlobs: false,
   json: false,
   help: false,
   concurrency: 16,
@@ -179,6 +180,7 @@ for (const arg of argv) {
   else if (arg === "--confirm-wipe-remote") opts.confirmWipeRemote = true;
   else if (arg === "--skip-r2-wipe") opts.skipR2Wipe = true;
   else if (arg === "--force-wipe") opts.forceWipe = true;
+  else if (arg === "--allow-missing-blobs") opts.allowMissingBlobs = true;
   else if (arg === "--json") opts.json = true;
   else if (arg === "--help" || arg === "-h") opts.help = true;
   else if (arg.startsWith("--concurrency=")) opts.concurrency = Math.max(1, Math.min(64, Number(arg.split("=")[1]) || 16));
@@ -205,6 +207,7 @@ if (opts.help) {
   --chunk-mb=5       分片最大 MB
   --skip-r2-wipe     跳过清空线上 R2（无 API 凭据时）
   --force-wipe       已有进度也强制重新清空线上（危险）
+  --allow-missing-blobs  --export-only 存在缺失 blob 时仍生成 bundle（默认 fail-closed 退出 1）
   --json             预检 JSON 输出
 `);
   process.exit(0);
@@ -880,6 +883,27 @@ if (opts.exportOnly) {
     if (!prefixSummary[prefix]) prefixSummary[prefix] = { count: 0, bytes: 0 };
     prefixSummary[prefix].count += 1;
     prefixSummary[prefix].bytes += diskSize;
+  }
+  // 半残 bundle 绝不能放行：--execute-remote 会先清空线上 R2，而缺失的 blob 永远不会被补传，
+  // 等于把线上唯一副本删掉。默认 fail-closed：清理本轮产物并以 1 退出，
+  // 只有显式 --allow-missing-blobs（确认这些对象可以放弃）才允许继续。
+  if (missingBlobs.length > 0 && !opts.allowMissingBlobs) {
+    console.error(`[FATAL] ${fmtInt(missingBlobs.length)} 个 _mf_objects 记录的 blob 文件缺失，禁止生成半残 bundle：`);
+    for (const m of missingBlobs.slice(0, 8)) console.error(`    - ${m.key}`);
+    if (missingBlobs.length > 8) console.error(`    …… 另有 ${fmtInt(missingBlobs.length - 8)} 条`);
+    console.error("        确认这些对象可以放弃后，可加 --allow-missing-blobs 强制放行（清单仍会排除它们）。");
+    cleanupExportArtifacts();
+    try {
+      d1.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (r2) r2.close();
+    } catch {
+      /* ignore */
+    }
+    process.exit(1);
   }
   atomicWrite(MANIFEST_PATH, manifestLines.join("\n") + (manifestLines.length ? "\n" : ""));
 

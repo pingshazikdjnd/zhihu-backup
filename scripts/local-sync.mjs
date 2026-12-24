@@ -61,6 +61,9 @@ const PROXY_SHUTDOWN_TIMEOUT_MS = resolveTimeoutMs(
 );
 const CRAWLER_LOCK_RETAINED_EXIT_CODE = 131;
 let retainCloudLockOnExit = false;
+// 子进程未确认退出（或代理父进程被强杀，其孙进程可能仍在写库）时置 true：
+// 本地单实例锁必须保留，否则下一次同步会与仍在跑的子进程重叠双写。
+let retainLocalLockOnExit = false;
 const SUPPORTS_USE_ENV_PROXY = Boolean(process.allowedNodeEnvironmentFlags?.has("--use-env-proxy"));
 
 function disconnectIpcSafely() {
@@ -223,6 +226,7 @@ async function runMain() {
   let signalHandled = false;
   let forceKilledChild = false;
   retainCloudLockOnExit = false;
+  retainLocalLockOnExit = false;
   const shouldRetainCloudLock = () => forceKilledChild || retainCloudLockOnExit;
   const handleSignal = async signal => {
     if (signalHandled) return;
@@ -235,17 +239,20 @@ async function runMain() {
         let done = false;
         let forceKillTimer = null;
         let killedByForce = false;
-        const finish = (exitCode = null, sig = null) => {
+        // exited 只有在「确认子进程已退出」时才为 true：close 事件触发，或轮询到
+        // exitCode / signalCode 已非 null。强杀后仍无 close 一律按未退出处理（可能变孤儿）。
+        const finish = (exitCode = null, sig = null, exited = false) => {
           if (done) return;
           done = true;
           clearTimeout(timer);
           if (forceKillTimer) clearTimeout(forceKillTimer);
-          childToStop.off("close", finish);
-          resolve({ killedByForce, exitCode, signal: sig });
+          childToStop.off("close", onChildClose);
+          resolve({ killedByForce, exitCode, signal: sig, exited });
         };
+        const onChildClose = (code, sig) => finish(code ?? null, sig ?? null, true);
         const timer = setTimeout(() => {
           if (childToStop.exitCode !== null || childToStop.signalCode !== null) {
-            finish(childToStop.exitCode, childToStop.signalCode);
+            finish(childToStop.exitCode, childToStop.signalCode, true);
             return;
           }
           // 无论代理父进程还是直接子进程，超时后均先强杀并等待 close（带保底）再清理锁
@@ -254,10 +261,12 @@ async function runMain() {
           retainCloudLockOnExit = true;
           try { childToStop.kill("SIGKILL"); } catch { /* ignore */ }
           forceKillTimer = setTimeout(() => {
-            finish(null, "SIGKILL");
+            // 二次核验：强杀后仍未收到 close 时，只有退出状态确实已落定才算退出
+            const confirmed = childToStop.exitCode !== null || childToStop.signalCode !== null;
+            finish(childToStop.exitCode, childToStop.signalCode ?? "SIGKILL", confirmed);
           }, FORCE_KILL_CLOSE_WAIT_MS);
         }, isProxyParent ? PROXY_SHUTDOWN_TIMEOUT_MS : CRAWLER_STOP_TIMEOUT_MS);
-        childToStop.once("close", finish);
+        childToStop.once("close", onChildClose);
         if (!isProxyParent) {
           let sent = false;
           if (childToStop.connected && typeof childToStop.send === "function") {
@@ -302,6 +311,12 @@ async function runMain() {
       ) {
         retainCloudLockOnExit = true;
       }
+      // 本地单实例锁的保护口径与 full-local-harvest.mjs 对齐：
+      // - 子进程未确认退出（强杀后仍无 close / 退出状态未落定）→ 可能仍在写库，必须保留锁；
+      // - 代理父进程被强杀 → 其孙进程（真正爬虫）可能仍存活，同样必须保留锁。
+      if (!childOutcome?.exited || (isProxyParent && childOutcome?.killedByForce)) {
+        retainLocalLockOnExit = true;
+      }
     }
     try { fs.rmSync(INPUT_JSON_PATH, { force: true }); } catch { /* ignore */ }
     if (shouldRetainCloudLock()) {
@@ -309,7 +324,11 @@ async function runMain() {
     } else if (emergencyReleaseCloudLock) {
       try { await emergencyReleaseCloudLock(); } catch { /* ignore */ }
     }
-    if (ownsLocalLock) releaseLocalLock();
+    if (retainLocalLockOnExit) {
+      console.warn("⚠️ 子进程未确认退出或代理父进程被强杀：保留本地单实例锁文件，请确认相关进程已结束后手动删除该锁再重试，避免两次同步重叠。");
+    } else if (ownsLocalLock) {
+      releaseLocalLock();
+    }
     disconnectIpcSafely();
     process.exit(130);
   };
@@ -318,8 +337,10 @@ async function runMain() {
       void handleSignal(msg.signal || "SIGTERM");
     }
   };
-  process.once("SIGINT", handleSignal);
-  process.once("SIGTERM", handleSignal);
+  // process.on（而非 once）：等待子进程优雅退出期间若收到二次信号，Node 默认行为会直接强杀本进程，
+  // 导致 INPUT.json 明文凭据残留、子进程变孤儿。handleSignal 内已有 signalHandled 幂等守卫。
+  process.on("SIGINT", handleSignal);
+  process.on("SIGTERM", handleSignal);
   process.on("message", onGracefulShutdownMessage);
 
   try {
@@ -709,7 +730,8 @@ async function main() {
   try {
     await runMain();
   } finally {
-    if (lockState.owned) releaseLocalLock();
+    // 子进程未确认退出 / 代理父进程被强杀时保留本地锁，交由人工确认后手动删除
+    if (lockState.owned && !retainLocalLockOnExit) releaseLocalLock();
   }
 }
 

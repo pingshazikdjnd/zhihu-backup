@@ -1071,10 +1071,21 @@ function cleanHtml(html: any) {
     }
     return quote === null;
   };
+  // 写入 src="..." 前必须做 HTML 属性转义：属性值里的 " 会提前闭合属性造成属性逃逸。
+  // 裸 & 才转义（已有 &amp; / &#38; / &lt; 等实体不再二次转义）：知乎签名 URL 里常带 &amp;，
+  // 双重转义成 &amp;amp; 会让下游 apps/worker/src/services/images.ts 的 toFetchableUrl
+  // （只把 &amp; 还原成 &）解出错误 URL。
+  const escapeAttrValue = (value: string): string =>
+    value
+      .replace(/&(?!#(?:\d+|x[0-9a-f]+);|[a-z][a-z0-9]+;)/gi, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
   let cleaned = html.replace(/<img([^>]*)>/gi, (match, attrs) => {
      const realSrc = attrs.match(DATA_SRC_RE);
      if (!realSrc) return match;
-     const src = realSrc[1] !== undefined ? realSrc[1] : realSrc[2];
+     const rawSrc = realSrc[1] !== undefined ? realSrc[1] : realSrc[2];
+     const src = escapeAttrValue(rawSrc);
       // 懒加载图常见 src="" 或没有 src 属性；注意 \s 前缀——不带的话正则会
       // 误配到 data-actualsrc 属性名内部的 "src="，替换错位置后图片仍空白。
       // 替换值必须用函数返回：src 含 $& / $$ 等序列时模板字符串会被当成替换序列展开

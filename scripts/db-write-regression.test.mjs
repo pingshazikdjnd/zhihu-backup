@@ -17913,3 +17913,188 @@ test("[R6C] ingest 正文 offload：forceRewriteBody 清理主 R2 同 hash 遗�
     await Promise.allSettled(waitUntil);
   }
 });
+
+// ---------------------------------------------------------------------------
+// [R7A] 第九轮：主 R2 删除失败不得吞错，必须降级走主 R2 覆盖写入；主 R2 也不可写时报错
+// ---------------------------------------------------------------------------
+test("[R7A] ingest 正文 offload：bucket.delete 失败必须降级走主 R2 覆盖写入并 purge；主 R2 也不可写时抛错（路由 500）", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  auth.invalidateMainCommentCountCache();
+  auth.resetRemoteSchemaCache();
+
+  const sharedIndexUrl = await moduleUrlFor(sharedIndexPath);
+  const ingest = await loadTs(
+    path.join(workerSrc, "routes", "ingest.ts"),
+    new Map([["hono", honoMockUrl], ["shared", sharedIndexUrl]])
+  );
+
+  const edgeStore = new Map();
+  const originalCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match(url) {
+        const hit = edgeStore.get(String(url));
+        return hit === undefined ? undefined : new Response(hit);
+      },
+      async put(url, response) {
+        edgeStore.set(String(url), await response.text());
+      },
+      async delete(url) {
+        edgeStore.delete(String(url));
+      }
+    }
+  };
+
+  const { sqlite, d1 } = createMemoryDb();
+  const PK = "answer:r7a-delete";
+  const target = {
+    ...makeTursoTarget("r7a-ext", "https://r7a-ext.example.com"),
+    syncScopes: ["contents"],
+    storageRole: "offload"
+  };
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify([target]), NOW_ISO);
+
+  const store = new Map([[auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([target])]]);
+  const state = { deleteThrows: false, putThrows: false, deletes: [], puts: [] };
+  const bucket = {
+    async head(key) {
+      const value = store.get(key);
+      return value === undefined ? null : { size: value.length };
+    },
+    async get(key) {
+      const value = store.get(key);
+      return value === undefined ? null : { httpEtag: `"${key}"`, async text() { return value; } };
+    },
+    async put(key, value) {
+      if (state.putThrows) throw new Error("r2 put boom");
+      state.puts.push(key);
+      store.set(key, String(value));
+    },
+    async delete(key) {
+      state.deletes.push(key);
+      if (state.deleteThrows) throw new Error("r2 delete boom");
+      store.delete(key);
+    }
+  };
+
+  const remote = new Database(":memory:");
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (!String(url).startsWith("https://r7a-ext.example.com")) {
+      throw new Error(`unexpected fetch in r7a offload test: ${url}`);
+    }
+    const body = JSON.parse(String(init.body));
+    const results = [];
+    for (const req of body.requests) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const args = (req.stmt.args || []).map(arg => {
+        if (!arg || arg.type === "null") return null;
+        if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+        return String(arg.value);
+      });
+      const statement = remote.prepare(req.stmt.sql);
+      if (statement.reader) {
+        const cols = statement.columns().map(col => ({ name: col.name }));
+        const rows = statement.all(...args).map(row => cols.map(col => tursoCell(row[col.name])));
+        results.push({
+          type: "ok",
+          response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } }
+        });
+      } else {
+        const info = statement.run(...args);
+        results.push({
+          type: "ok",
+          response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes, last_insert_rowid: null } }
+        });
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+  };
+
+  const env = { DB: d1, BUCKET: bucket, API_SECRET: "r7a-secret", ALLOWED_ORIGIN: "https://app.example" };
+  const waitUntil = [];
+  const executionCtx = { waitUntil: p => waitUntil.push(p) };
+  const body = {
+    sourceType: "answer",
+    sourceId: "r7a-delete",
+    title: "T",
+    sourceUrl: "https://www.zhihu.com/question/1/answer/r7a-delete",
+    contentHtml: "<p>offloaded body</p>"
+  };
+  const postContent = payload =>
+    runWithDb(d1, () =>
+      ingest.ingestRoutes.__call(
+        "POST",
+        "/content",
+        {
+          headers: { authorization: "Bearer r7a-secret" },
+          url: "https://app.example/api/ingest/content",
+          executionCtx,
+          body: payload
+        },
+        env
+      )
+    );
+
+  try {
+    const first = await postContent(body);
+    assert.equal(first.status, 200);
+    assert.equal(first.body.offloadedTo, "r7a-ext");
+    const row = sqlite.prepare(`SELECT content_hash FROM contents WHERE pk = ?`).get(PK);
+    const htmlKey = `html/${PK}/${row.content_hash}`;
+    const legacyKey = `html/${PK}`;
+    assert.equal(store.has(htmlKey), false);
+
+    // 1) 主 R2 删除失败：不得吞错，必须降级把正文覆盖写回主 R2 并 purge 两层缓存
+    store.set(htmlKey, "<p>corrupt main r2</p>");
+    edgeStore.set(`https://app.example/${encodeURIComponent(htmlKey)}`, "<p>corrupt main r2</p>");
+    edgeStore.set(`https://app.example/${encodeURIComponent(legacyKey)}`, "<p>stale legacy</p>");
+    state.deleteThrows = true;
+    state.puts = [];
+
+    const fallback = await postContent({ ...body, forceRewriteBody: true });
+    assert.equal(fallback.status, 200);
+    assert.equal(fallback.body.offloadedTo, undefined, "删除失败必须降级回主 R2，不得继续声称已 offload");
+    assert.deepEqual(Array.from(state.puts), [htmlKey], "降级路径必须覆盖写入主 R2 同 hash key");
+    assert.equal(store.get(htmlKey), "<p>offloaded body</p>", "主 R2 必须被覆盖成新正文");
+    assert.equal(
+      edgeStore.has(`https://app.example/${encodeURIComponent(htmlKey)}`),
+      false,
+      "降级写入后必须 purge 正文 key 的边缘缓存"
+    );
+    assert.equal(
+      edgeStore.has(`https://app.example/${encodeURIComponent(legacyKey)}`),
+      false,
+      "降级写入后必须一并 purge 历史旧 key 的边缘缓存"
+    );
+
+    // 2) 主 R2 删除与写入都失败：必须向上抛错（真实路由返回 500），绝不假成功
+    state.putThrows = true;
+    await assert.rejects(
+      () => postContent({ ...body, forceRewriteBody: true }),
+      /r2 put boom/,
+      "主 R2 不可写时必须抛错供修复脚本重试"
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = originalCaches;
+    auth.invalidateExternalTargetsCache();
+    auth.resetRemoteSchemaCache();
+    await Promise.allSettled(waitUntil);
+  }
+
+  // 3) 源码：delete 上不得再挂 .catch(() => {})
+  const ingestSrc = readFileSync(path.join(workerSrc, "routes", "ingest.ts"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(ingestSrc, /await bucket\.delete\(`html\/\$\{pk\}\/\$\{targetHash\}`\);/);
+  assert.doesNotMatch(
+    ingestSrc,
+    /bucket\.delete\(`html\/\$\{pk\}\/\$\{targetHash\}`\)\.catch/,
+    "主 R2 删除失败绝不能被吞掉"
+  );
+});
