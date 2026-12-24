@@ -2339,7 +2339,8 @@ test("[M2][M3] crawler hot 模式不传 partial:false、score 回退保留在 co
   assert.equal(postRootCalls[0].opts.partial, true, "hot 模式绝不允许提交 partial: false");
 
   // 2) M2: full 模式 score 回退抓满 200 根后：
-  //    - runScraperBody 仍保留在 commentSyncIncomplete；
+  //    - runScraperBody 与 syncHotCommentsForContent 收尾严格对齐：完整翻到 is_end、无失败、
+  //      无楼中楼页数截断时不再登记 commentSyncIncomplete（避免补采死循环）；
   //    - syncHotCommentsForContent 在完整翻到 is_end 无失败时保持 partial: true 不做删除对账，但不再置 failed 引发补采死循环
   sandbox.cfg.commentsMyAnswers = "full";
   postRootCalls = [];
@@ -2366,7 +2367,11 @@ test("[M2][M3] crawler hot 模式不传 partial:false、score 回退保留在 co
     };
   };
   await ctx.__run({});
-  assert.equal(incompleteSet.has("answer:ans-score-200"), true, "runScraperBody score 回退必须保留在 commentSyncIncomplete");
+  assert.equal(
+    incompleteSet.has("answer:ans-score-200"),
+    false,
+    "runScraperBody score 回退完整翻到 is_end 且无失败/无楼中楼页数截断时不得登记 commentSyncIncomplete（与 syncHotCommentsForContent 对齐）"
+  );
 
   postRootCalls = [];
   incompleteSet = new Set();
@@ -6291,3 +6296,451 @@ test("[AUDIT-R5H] scripts：SVG 白名单防回退、死亡 PID 锁 fail-closed�
     fs.rmSync(loadDir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// [AUDIT-R6] 第八轮：降级页不得被采信 / 1~9 根不得猜测收敛 / post 未捕获拒绝 / cleanHtml
+// ---------------------------------------------------------------------------
+test("[AUDIT-R6-1] crawler fetchStoredCommentState / shouldSyncCommentsDeep：degraded 页不得被 has_incomplete_roots:false 清零，也不得用于收敛判断", async () => {
+  const { crawlerSrc, crawlerJs } = await compileCrawlerForTest();
+  const fnBlock = [
+    extractFunction(crawlerJs, "shouldSyncComments"),
+    extractFunction(crawlerJs, "isStoredRootCommentRow"),
+    "async " + extractFunction(crawlerJs, "fetchStoredCommentState"),
+    "async " + extractFunction(crawlerJs, "shouldSyncCommentsDeep")
+  ].join("\n");
+
+  let returnedJson = { data: [] };
+  const ctx = vm.createContext({
+    apiUrl: "https://worker.example",
+    apiSecret: "sec",
+    commentSyncIncomplete: new Set(),
+    fetch: async () => ({ ok: true, json: async () => returnedJson })
+  });
+  vm.runInContext(`${fnBlock}\nglobalThis.__state = fetchStoredCommentState;\nglobalThis.__deep = shouldSyncCommentsDeep;`, ctx);
+
+  // 1) 降级页 + 显式 false：不得清零本页已发现的待重试根，且必须立即补抓
+  returnedJson = {
+    data: [{ child_count: 1, is_complete: 0, needs_thread_retry: 1 }],
+    has_incomplete_roots: false,
+    degraded: true
+  };
+  const degradedRetry = await ctx.__state("answer:r6-degraded-retry");
+  assert.equal(degradedRetry.incompleteRoots, 1, "降级页不得采信 has_incomplete_roots:false 清零本页未完成计数");
+  assert.equal(degradedRetry.degraded, true, "必须透出 degraded");
+  assert.equal(degradedRetry.allRootsThreadSynced, false, "降级页绝不能宣称全部线程已同步");
+  assert.equal(await ctx.__deep("answer:r6-degraded-retry", 2, 2, "full"), true, "降级页仍有待重试根时必须立即补抓");
+
+  // 2) 降级页 + 本页无未完成根：直接 false，不得拿残缺页做收敛判断
+  returnedJson = {
+    data: [{ child_count: 0, is_complete: 1, thread_synced_at: "2024-01-01T00:00:00.000Z" }],
+    degraded: true
+  };
+  const degradedClean = await ctx.__state("answer:r6-degraded-clean");
+  assert.equal(degradedClean.incompleteRoots, 0);
+  assert.equal(degradedClean.degraded, true);
+  assert.equal(await ctx.__deep("answer:r6-degraded-clean", 5, 5, "full"), false);
+
+  // 3) 降级页 + 显式 true：跨库权威信号仍保证 >=1 并补抓
+  returnedJson = {
+    data: [{ child_count: 0, is_complete: 1 }],
+    has_incomplete_roots: true,
+    degraded: true
+  };
+  const degradedTrue = await ctx.__state("answer:r6-degraded-true");
+  assert.equal(degradedTrue.incompleteRoots, 1);
+  assert.equal(await ctx.__deep("answer:r6-degraded-true", 5, 5, "full"), true);
+
+  // 4) 非降级页行为不变：显式 false 仍权威清零
+  returnedJson = {
+    data: [{ child_count: 1, is_complete: 0, needs_thread_retry: 1 }],
+    has_incomplete_roots: false
+  };
+  const healthy = await ctx.__state("answer:r6-healthy");
+  assert.equal(healthy.incompleteRoots, 0, "非降级页仍须采信服务端显式 false");
+  assert.equal(healthy.degraded, false);
+
+  // 5) 源码契约
+  assert.match(
+    crawlerSrc,
+    /const isDegraded = Boolean\(\s*json && typeof json === "object" && \(json as \{ degraded\?: unknown \}\)\.degraded === true\s*\);/
+  );
+  assert.match(crawlerSrc, /else if \(!isDegraded\) finalIncompleteRoots = 0;/);
+  assert.match(crawlerSrc, /!isDegraded && liveRoots > 0 && syncedRoots === liveRoots && finalIncompleteRoots === 0/);
+  assert.match(crawlerSrc, /if \(state\.degraded\) return false;/);
+});
+
+test("[AUDIT-R6-2] crawler shouldSyncCommentsDeep：存量 1~9 根已完成线程不得被 roots<10 猜测短路永久跳过", async () => {
+  const { crawlerSrc, crawlerJs } = await compileCrawlerForTest();
+  const fnBlock = [
+    extractFunction(crawlerJs, "shouldSyncComments"),
+    extractFunction(crawlerJs, "isStoredRootCommentRow"),
+    "async " + extractFunction(crawlerJs, "fetchStoredCommentState"),
+    "async " + extractFunction(crawlerJs, "shouldSyncCommentsDeep")
+  ].join("\n");
+
+  let returnedJson = { data: [] };
+  const ctx = vm.createContext({
+    apiUrl: "https://worker.example",
+    apiSecret: "sec",
+    commentSyncIncomplete: new Set(),
+    fetch: async () => ({ ok: true, json: async () => returnedJson })
+  });
+  vm.runInContext(`${fnBlock}\nglobalThis.__state = fetchStoredCommentState;\nglobalThis.__deep = shouldSyncCommentsDeep;`, ctx);
+
+  // 1) 3 根全部线程已同步，但入库总数远低于站点预期：必须重抓（否则永久静默漏采）
+  returnedJson = {
+    data: Array.from({ length: 3 }, () => ({
+      child_count: 2,
+      is_complete: 1,
+      thread_synced_at: "2024-01-01T00:00:00.000Z",
+      needs_thread_retry: 0
+    }))
+  };
+  const smallState = await ctx.__state("answer:r6-small");
+  assert.equal(smallState.roots, 3);
+  assert.equal(smallState.storedComments, 9);
+  assert.equal(smallState.incompleteRoots, 0);
+  assert.equal(smallState.allRootsThreadSynced, true, "前置条件：3 根全部线程已同步");
+  assert.equal(
+    await ctx.__deep("answer:r6-small", 30, 30, "full"),
+    true,
+    "存量 1~9 根已完成线程时不得被 roots<10 猜测短路永久跳过（涨评后抓评失败 / partial 刷库都会漏采剩余评论）"
+  );
+
+  // 2) 对照：已读满 50 根且入库总数达标时仍不重抓（不得引入新的全量重抓）
+  returnedJson = {
+    data: Array.from({ length: 50 }, () => ({
+      child_count: 0,
+      is_complete: 1,
+      thread_synced_at: "2024-01-01T00:00:00.000Z"
+    }))
+  };
+  assert.equal(await ctx.__deep("answer:r6-full", 50, 50, "full"), false);
+
+  // 3) 源码：猜测式短路必须彻底移除
+  assert.doesNotMatch(crawlerSrc, /state\.roots < 10 && state\.allRootsThreadSynced/);
+  assert.doesNotMatch(crawlerSrc, /roots > 0 && state\.roots < 10/);
+});
+
+test("[AUDIT-R6-3] crawler post()：响应体读取前信号已中止时不产生 unhandledRejection，记录不确定写入并保留 131 保锁退出", async () => {
+  const { crawlerSrc, crawlerJs } = await compileCrawlerForTest();
+  const fnCode = [
+    extractFunction(crawlerJs, "sanitizeErrorForLog"),
+    "async " + extractFunction(crawlerJs, "post")
+  ].join("\n");
+
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+
+  let jsonCalls = 0;
+  let textCalls = 0;
+  let cancelCalls = 0;
+  let arm = () => {};
+  const response = {
+    ok: true,
+    status: 200,
+    body: {
+      cancel: () => {
+        cancelCalls++;
+        return Promise.resolve();
+      }
+    },
+    json: () => {
+      jsonCalls++;
+      return Promise.reject(new Error("body stream aborted"));
+    },
+    text: () => {
+      textCalls++;
+      return Promise.reject(new Error("body stream aborted"));
+    }
+  };
+
+  const ctx = vm.createContext({
+    AbortController,
+    AbortSignal,
+    Promise,
+    Set,
+    Array,
+    Math,
+    Number,
+    String,
+    Error,
+    JSON,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+    apiUrl: "https://worker.example",
+    apiSecret: "sec",
+    syncOwnerId: "owner-r6",
+    UNLIMITED_LOCAL_WRITES: true,
+    MAX_DAILY_ESTIMATED_WRITES: 100000,
+    stats: { saved: 0, failed: 0, consecutiveFailures: 0, circuitBroken: false, estimatedWrites: 0 },
+    fetch: async () => {
+      // fetch 已返回，但在读取响应体之前中止信号已到达
+      arm();
+      return response;
+    }
+  });
+  vm.runInContext(
+    `let abortRequested = false;
+     const ingestAbortController = new AbortController();
+     const inFlightIngestWrites = new Set();
+     let syncLockSkippedOnAbort = false;
+     let lastUncertainIngestWriteAt = 0;
+     const markUncertainIngestWrite = () => {
+       lastUncertainIngestWriteAt = Date.now();
+       if (abortRequested) syncLockSkippedOnAbort = true;
+     };
+     ${fnCode}
+     globalThis.__arm = () => { abortRequested = true; ingestAbortController.abort(); };
+     globalThis.__post = post;
+     globalThis.__getUncertain = () => lastUncertainIngestWriteAt;
+     globalThis.__getSkipped = () => syncLockSkippedOnAbort;`,
+    ctx
+  );
+  arm = ctx.__arm;
+
+  try {
+    await assert.rejects(() => ctx.__post("/ingest/content", { pk: "answer:1" }), /aborted|Request aborted/);
+    assert.equal(jsonCalls, 0, "信号已中止时不得启动 res.json()（延迟工厂），否则已锁定的 res.body 无法取消");
+    assert.equal(textCalls, 0, "非 2xx 分支同样不得提前启动 res.text()");
+    assert.equal(cancelCalls, 1, "此时 res.body 尚未被锁定，cancel 必须真正生效");
+    assert.ok(ctx.__getUncertain() > 0, "已发出的写入必须记录不确定写入时间");
+    assert.equal(ctx.__getSkipped(), true, "中止期间的不确定写入必须保留云锁（退出码 131 协议）");
+    // 让出事件循环，确认没有任何未捕获拒绝（否则进程以 1 退出并绕过保锁协议）
+    await new Promise(r => setTimeout(r, 20));
+    assert.deepEqual(unhandled, [], "不得产生 UnhandledPromiseRejection");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+
+  // 源码：两处调用点必须都是延迟工厂，且任何路径都不得留下未捕获拒绝
+  assert.match(
+    crawlerSrc,
+    /const readWithSignal = async <T>\(read: \(\) => Promise<T>, cancelBody\?: \(\) => Promise<void>\): Promise<T> => \{/
+  );
+  assert.match(crawlerSrc, /void promise\.catch\(\(\) => \{\}\);/);
+  assert.match(crawlerSrc, /readWithSignal\(\(\) => res\.text\(\), cancelResBody\)/);
+  assert.match(crawlerSrc, /readWithSignal\(\(\) => res\.json\(\), cancelResBody\)/);
+  assert.doesNotMatch(crawlerSrc, /readWithSignal\(res\.(text|json)\(\)/);
+  assert.match(crawlerSrc, /process\.exit\(syncLockSkippedOnAbort \? 131 : 130\);/);
+});
+
+test("[AUDIT-R6-4] crawler cleanHtml：异种引号 / $& 替换序列 / 自闭合 /> / data-pid 配对引号", async () => {
+  const { crawlerSrc, crawlerJs } = await compileCrawlerForTest();
+  const ctx = vm.createContext({});
+  vm.runInContext(`${extractFunction(crawlerJs, "cleanHtml")}\nglobalThis.__cleanHtml = cleanHtml;`, ctx);
+
+  // 1) 双引号属性值内含单引号：URL 不得被截断
+  const mixed = ctx.__cleanHtml(`<img data-original="https://pic.zhimg.com/a'b.jpg" src="">`);
+  assert.match(mixed, /src="https:\/\/pic\.zhimg\.com\/a'b\.jpg"/, "异种引号不得截断 URL");
+
+  // 2) 单引号属性值内含双引号
+  const mixed2 = ctx.__cleanHtml(`<img data-actualsrc='https://pic.zhimg.com/a"b.jpg'>`);
+  assert.match(mixed2, /src="https:\/\/pic\.zhimg\.com\/a"b\.jpg"/);
+
+  // 3) src 含 $& / $$：不得被当成替换序列展开
+  const dollar = ctx.__cleanHtml(
+    `<img data-original="https://pic.zhimg.com/x$&y$$z.jpg" src="https://old.example/x.jpg">`
+  );
+  assert.match(dollar, /src="https:\/\/pic\.zhimg\.com\/x\$&y\$\$z\.jpg"/, "$& / $$ 不得展开成匹配串");
+  assert.doesNotMatch(dollar, /src="https:\/\/old\.example/);
+
+  // 4) 无 src 的自闭合标签：补写的属性必须落在 "/>" 之前
+  const selfClosing = ctx.__cleanHtml(`<img data-actualsrc="https://pic.zhimg.com/c.jpg" />`);
+  assert.match(selfClosing, /src="https:\/\/pic\.zhimg\.com\/c\.jpg"/);
+  assert.ok(selfClosing.trimEnd().endsWith("/>"), "自闭合尾部 /> 必须保留在标签最末");
+  assert.doesNotMatch(selfClosing, /\/ src=/, "不得产出破损的 / src=...");
+
+  // 5) 属性值以 "/" 结尾且引号未闭合时不得误判自闭合
+  const notSelfClosing = ctx.__cleanHtml(
+    `<img data-actualsrc="https://pic.zhimg.com/d.jpg" data-x="a/">`
+  );
+  assert.match(notSelfClosing, /data-x="a\/" src="https:\/\/pic\.zhimg\.com\/d\.jpg">/);
+
+  // 6) data-pid 同样必须配对引号
+  const pid = ctx.__cleanHtml(`<img data-pid="a'b" src="https://pic.zhimg.com/e.jpg">`);
+  assert.doesNotMatch(pid, /data-pid/);
+
+  // 7) 既有行为回归：单引号 + 大小写不敏感
+  assert.equal(
+    ctx.__cleanHtml(`<IMG DATA-ORIGINAL='https://pic1.zhimg.com/a.jpg' src='' data-pid='123'>`),
+    `<img DATA-ORIGINAL='https://pic1.zhimg.com/a.jpg' src="https://pic1.zhimg.com/a.jpg">`
+  );
+
+  // 8) 源码契约
+  assert.ok(
+    crawlerSrc.includes("const DATA_SRC_RE = /data-(?:original|actualsrc)=(?:\"([^\"]+)\"|'([^']+)')/i;"),
+    "真实地址匹配必须使用配对引号"
+  );
+  assert.ok(
+    crawlerSrc.includes('attrs.replace(SRC_ATTR_RE, () => ` src="${src}"`)'),
+    "替换值必须用函数返回，避免 $ 替换序列展开"
+  );
+  assert.ok(
+    crawlerSrc.includes(String.raw`cleaned = cleaned.replace(/\sdata-pid=(?:"[^"]*"|'[^']*')/gi, "");`),
+    "data-pid 清除同样必须配对引号"
+  );
+});
+
+test("[AUDIT-R6-5] crawler 关注答主：超额 AI 候选入队前按本地风险阈值过滤，溢出日志如实描述兜底行为", async () => {
+  const { crawlerSrc } = await compileCrawlerForTest();
+
+  assert.equal(
+    (crawlerSrc.match(/AiCandidates\.length >= MAX_AI_CANDIDATES_PER_USER &&\s*evalRes\.riskScore < followingRiskThreshold\(\)/g) || []).length,
+    2,
+    "回答与文章两条链路都必须在入队前按本地风险阈值过滤超额候选"
+  );
+  assert.doesNotMatch(crawlerSrc, /本轮按规则跳过/, "溢出日志不得再声称「按规则跳过」");
+  assert.equal(
+    (crawlerSrc.match(/超额部分转本地风险规则兜底/g) || []).length,
+    2,
+    "两处溢出日志都必须如实描述「超额候选转本地风险规则兜底」"
+  );
+  // evaluateFollowingCandidatesWithAI 的兜底口径保持不变
+  assert.match(crawlerSrc, /const overflowKept = fallbackByRisk\(overflow\);/);
+  assert.match(crawlerSrc, /const kept = list\.filter\(c => c\.riskScore >= threshold\);/);
+});
+
+test("[AUDIT-R6-6] crawler runScraperBody：partial（游标链断裂 / 楼中楼页数上限）必须登记 commentSyncIncomplete", async () => {
+  const { crawlerSrc, crawlerJs } = await compileCrawlerForTest();
+  const fnCode = [
+    extractFunction(crawlerJs, "resolveZhihuApiUrl"),
+    extractFunction(crawlerJs, "explicitCommentCount"),
+    extractFunction(crawlerJs, "pickCommentImageUrl"),
+    extractFunction(crawlerJs, "normalizeCommentImage"),
+    extractFunction(crawlerJs, "toChildComment"),
+    extractFunction(crawlerJs, "toRootCommentGroup"),
+    "async " + extractFunction(crawlerJs, "runScraperBody")
+  ].join("\n");
+
+  let zhihuHandler;
+  let postRootCalls = [];
+  let incompleteSet = new Set();
+  const makeStats = () => ({
+    saved: 0, failed: 0, authRejected: 0, riskEmpty: 0, zhihuRejected: 0,
+    riskFailStreak: 0, riskExhausted: false, riskPaused: false, riskPauseMs: 0,
+    consecutiveFailures: 0, circuitBroken: false, estimatedWrites: 0
+  });
+  const sandbox = {
+    URL,
+    Set,
+    Map,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Math,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+    MAX_COMMENT_PAGES: 200,
+    ZHIHU_USERNAME: "tester",
+    isFast: false,
+    cfg: { commentsMyAnswers: "full", commentsCollections: "full", commentsUpvotes: "full", commentsFollowing: "full" },
+    stats: makeStats(),
+    get commentSyncIncomplete() { return incompleteSet; },
+    jitterSleep: async () => {},
+    createStealthContext: async () => ({ addCookies: async () => {} }),
+    getCookiesArray: () => [],
+    fetchAnswerTrueStats: async () => null,
+    resolveAnswerQuestionMeta: (q, id) => ({ sourceUrl: `https://www.zhihu.com/question/1/answer/${id}`, question: q }),
+    cleanHtml: s => String(s || ""),
+    toIsoOrNull: () => "2026-01-01T00:00:00.000Z",
+    sendContent: async () => ({ created: false, changed: false, prevCommentCount: 0 }),
+    shouldSyncCommentsDeep: async () => true,
+    sanitizeErrorForLog: e => String(e?.message || e),
+    zhihuJson: async (ctx, url, opts) => zhihuHandler(ctx, url, opts),
+    postCommentsByRoot: async (contentPk, roots, opts = {}) => {
+      postRootCalls.push({ contentPk, count: roots.length, opts });
+      return { batches: 1, roots: roots.length, children: 0, aborted: false };
+    }
+  };
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(`${fnCode}\nglobalThis.__run = runScraperBody;`, ctx);
+
+  const makeRoot = (id, childCount, inlineChildren) => ({
+    id,
+    content: `root ${id}`,
+    author: { name: "U", avatar_url: "" },
+    vote_count: 1,
+    child_comment_count: childCount,
+    child_comments: inlineChildren
+  });
+  const answersPage = answerId => ({
+    json: {
+      data: [{ id: answerId, type: "answer", comment_count: 40, content: "<p>body</p>", question: { id: 1, title: "Q" } }],
+      paging: { is_end: true }
+    }
+  });
+
+  // 1) 根评论游标链断裂（is_end=false 且无 paging.next）：仅置 cIncomplete 也必须登记补抓
+  postRootCalls = [];
+  incompleteSet = new Set();
+  sandbox.stats = makeStats();
+  sandbox.MAX_COMMENT_PAGES = 200;
+  zhihuHandler = async (_c, url) => {
+    if (url.includes("/members/tester/answers")) return answersPage("ans-cursor-break");
+    return { json: { data: [makeRoot("cur-1", 0, []), makeRoot("cur-2", 0, [])], paging: { is_end: false } } };
+  };
+  await ctx.__run({});
+  assert.equal(postRootCalls.every(c => c.opts?.partial === true), true, "游标链断裂必须 partial:true");
+  assert.equal(
+    incompleteSet.has("answer:ans-cursor-break"),
+    true,
+    "游标链断裂的 partial 批次必须登记 commentSyncIncomplete（否则残缺根列表被当成已同步）"
+  );
+
+  // 2) score 回退 + 楼中楼撞页数上限：不得被 score 快路径洗白成「已收敛」
+  postRootCalls = [];
+  incompleteSet = new Set();
+  sandbox.stats = makeStats();
+  sandbox.MAX_COMMENT_PAGES = 1;
+  zhihuHandler = async (_c, url) => {
+    if (url.includes("/members/tester/answers")) return answersPage("ans-child-limit");
+    if (url.includes("order_by=ts")) return { json: { data: [], paging: { is_end: false } } };
+    if (url.includes("/child_comments")) {
+      return {
+        json: {
+          data: [{ id: "ch-1", content: "c", author: { name: "C" }, vote_count: 0 }],
+          paging: { is_end: false }
+        }
+      };
+    }
+    return { json: { data: [makeRoot("cl-1", 5, [])], paging: { is_end: true } } };
+  };
+  await ctx.__run({});
+  assert.equal(
+    incompleteSet.has("answer:ans-child-limit"),
+    true,
+    "楼中楼撞页数上限时 score 回退快路径不得删除补抓标记"
+  );
+
+  // 3) 对照：score 回退完整翻到 is_end 且无楼中楼页数截断 → 不登记（避免补采死循环）
+  postRootCalls = [];
+  incompleteSet = new Set();
+  sandbox.stats = makeStats();
+  sandbox.MAX_COMMENT_PAGES = 200;
+  zhihuHandler = async (_c, url) => {
+    if (url.includes("/members/tester/answers")) return answersPage("ans-score-ok");
+    if (url.includes("order_by=ts")) return { json: { data: [], paging: { is_end: false } } };
+    return { json: { data: [makeRoot("ok-1", 0, [])], paging: { is_end: true } } };
+  };
+  await ctx.__run({});
+  assert.equal(
+    incompleteSet.has("answer:ans-score-ok"),
+    false,
+    "完整 score 回退无失败无截断时不得登记 commentSyncIncomplete"
+  );
+
+  // 4) 源码：childPageLimited 必须存在且参与收尾判定
+  assert.match(crawlerSrc, /let childPageLimited = false;/);
+  assert.match(crawlerSrc, /childPageLimited = true;/);
+  assert.match(
+    crawlerSrc,
+    /\} else if \(cfg\.commentsMyAnswers === "full" && cIncomplete\) \{\s*\n\s*if \(fellBackToScore && cIsEnd && !childPageLimited\) \{/
+  );
+});
+

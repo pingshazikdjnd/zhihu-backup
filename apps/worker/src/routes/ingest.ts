@@ -407,6 +407,15 @@ ingestRoutes.post("/content", async c => {
           if (!alreadyOffloaded) {
             await ensureRemoteCommentSchema(contentOffload, targetPolicy);
             await putOffloadedContentHtml(contentOffload, pk, targetHash, storedHtml, targetPolicy);
+            // 正文已落到外部库，但详情页优先读主 R2 html/{pk}/{hash}（1 年 immutable 边缘缓存）：
+            // 主 R2 遗留的同 hash 旧/坏对象会永久遮蔽外部库新正文，forceRewriteBody 修复脚本等于白跑。
+            // 因此这里必须清理主 R2 遗留对象并失效两层缓存（进程内 + 边缘）。
+            if (forceRewriteBody) {
+              await bucket.delete(`html/${pk}/${targetHash}`).catch(() => {});
+            }
+            const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+            await purgeR2EdgeCache(`html/${pk}/${targetHash}`, { cacheOrigins });
+            await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins });
           }
           htmlOffloadedTo = contentOffload.name;
         } catch (err) {

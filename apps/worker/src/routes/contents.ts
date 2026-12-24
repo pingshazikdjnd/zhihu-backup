@@ -10,7 +10,7 @@ import {
 } from "../services/comments.js";
 import {
   isLocalDevRequest,
-  listReadableCommentOffloadTargets,
+  listReadableCommentOffloadTargetsWithStatus,
   listReadableContentOffloadTargets,
   localDevContext,
   readOffloadedContentHtml,
@@ -128,9 +128,17 @@ contentRoutes.get("/:pk", async c => {
     // 详情页渲染只用 HTML：HTML 命中时 md/ 读取必然 miss（旧通道从不写 md/），
     // 跳过可以省掉 2 次 R2 Class B 读取
     if (!htmlFound && c.env.BUCKET) {
-      let mdObj = hash ? await c.env.BUCKET.get(`md/${pk}/${hash}`) : null;
-      if (!mdObj) mdObj = await c.env.BUCKET.get(`md/${pk}`);
-      if (mdObj) detail.content.content_md = await mdObj.text();
+      // 与 html/ 同一套判定：按文本非空判断，0 字节损坏对象不得阻断向旧 key md/{pk} 的回退
+      let mdText = "";
+      if (hash) {
+        const hashedMd = await c.env.BUCKET.get(`md/${pk}/${hash}`);
+        if (hashedMd) mdText = await hashedMd.text();
+      }
+      if (!mdText) {
+        const legacyMd = await c.env.BUCKET.get(`md/${pk}`);
+        if (legacyMd) mdText = await legacyMd.text();
+      }
+      if (mdText) detail.content.content_md = mdText;
     }
   }
   return c.json(detail);
@@ -179,16 +187,25 @@ contentRoutes.get("/:pk/root-comments", async c => {
           Number(row.needs_thread_retry ?? 0) === 1 ||
           (Number(row.child_count ?? 0) > 0 && Number(row.is_complete ?? 0) === 0)
       );
-      const offloadTargets = c.env.BUCKET
-        ? await listReadableCommentOffloadTargets(c.env.BUCKET).catch(() => [])
-        : [];
+      // 外部库配置读取失败（双源或单边）时本页目标列表可能残缺，probeIncompleteLiveRoot 也只会给出
+      // unknown；此时绝不签发 has_incomplete_roots = false，否则会把「配置源故障导致的残缺」当成
+      // 「整篇已收敛」，让爬虫永久跳过剩余待重试线程。
+      const discovery = c.env.BUCKET
+        ? await listReadableCommentOffloadTargetsWithStatus(c.env.BUCKET).catch(() => ({
+            targets: [] as ExternalStorageTarget[],
+            failed: true,
+            partialFailure: true
+          }))
+        : { targets: [] as ExternalStorageTarget[], failed: false, partialFailure: false };
+      const offloadTargets = discovery.targets;
+      const discoveryUnreliable = degraded === true || discovery.failed || discovery.partialFailure;
       if (offloadTargets.length === 0 && pageHasIncomplete) {
         body.has_incomplete_roots = true;
       } else {
         const probeResult = await probeIncompleteLiveRoot(c.env.DB, pk, c.env.BUCKET);
         if (probeResult === "incomplete") {
           body.has_incomplete_roots = true;
-        } else if (probeResult === "complete") {
+        } else if (probeResult === "complete" && !discoveryUnreliable) {
           body.has_incomplete_roots = offloadTargets.length > 0 ? false : pageHasIncomplete;
         } else if (pageHasIncomplete) {
           body.has_incomplete_roots = true;

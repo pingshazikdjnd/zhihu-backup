@@ -17535,3 +17535,381 @@ test("[R5J] listRootCommentsPage：单边配置源失败必须 degraded + hasMor
     "auth 的 failed 契约必须保持不变"
   );
 });
+
+// ---------------------------------------------------------------------------
+// [R6] 第八轮：外部库 blob 降级透传 / 探测 unknown / 正文 offload 清理主 R2
+// ---------------------------------------------------------------------------
+test("[R6A] getChildCommentsDetailed：前置外库失败或配置 partialFailure 后命中外库旧 blob 必须 degraded，路由 no-store", async () => {
+  const auth = workerModules.auth;
+  const pk = "answer:r6a-blob";
+  const blobDdl = `
+    CREATE TABLE child_comment_blobs (
+      root_id TEXT PRIMARY KEY,
+      content_pk TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      complete INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+  `;
+  const remoteFirst = new Database(":memory:");
+  ensureRemoteRootTable(remoteFirst);
+  remoteFirst.exec(blobDdl);
+  const remoteSecond = new Database(":memory:");
+  ensureRemoteRootTable(remoteSecond);
+  remoteSecond.exec(blobDdl);
+  remoteSecond.prepare(`
+    INSERT INTO child_comment_blobs (root_id, content_pk, payload_json, complete, updated_at)
+    VALUES (?, ?, ?, 1, ?)
+  `).run(
+    "r6a-root",
+    pk,
+    JSON.stringify({ children: [{ id: "ext-blob-1", content_md: "old blob reply" }], complete: true }),
+    NOW_ISO
+  );
+
+  const h = makeMultiSourcePagingHarness(pk, [
+    { id: "r6a-first", endpointUrl: "https://r6a-first.example.com", sqlite: remoteFirst },
+    { id: "r6a-second", endpointUrl: "https://r6a-second.example.com", sqlite: remoteSecond }
+  ]);
+  const callChildrenRoute = (db, bucket) =>
+    runWithDb(db, () =>
+      workerModules.contentsRoute.contentRoutes.__call(
+        "GET",
+        "/:pk/comments/:rootId/children",
+        { params: { pk, rootId: "r6a-root" }, url: "https://app.example/api/contents/x/comments/r6a-root/children" },
+        { DB: db, BUCKET: bucket, ALLOWED_ORIGIN: "https://app.example" }
+      )
+    );
+
+  try {
+    // A) 前置外库整库读取失败 → 回退命中后续外库的旧 blob：必须 degraded，
+    //    否则路由会下发 30s stale 缓存把陈旧楼中楼写进边缘
+    h.failEndpoints.add("https://r6a-first.example.com");
+    const multi = await runWithDb(h.d1, () =>
+      commentsModule.getChildCommentsDetailed(h.bucket, "r6a-root", h.d1)
+    );
+    assert.equal(multi.degraded, true, "前置外库读取失败后命中的后续外库旧 blob 必须标 degraded");
+    assert.deepEqual(Array.from(multi.data.map(child => child.id)), ["ext-blob-1"]);
+
+    const routeA = await callChildrenRoute(h.d1, h.bucket);
+    assert.equal(routeA.status, 200);
+    assert.equal(routeA.headers["cache-control"], "no-store", "降级楼中楼绝不能进边缘缓存");
+    assert.equal(routeA.body.degraded, true);
+    assert.deepEqual(Array.from(routeA.body.data.map(child => child.id)), ["ext-blob-1"]);
+
+    // B) 配置源单边失败（D1 读抛错 + R2 有配置）命中外库 blob：partialFailure 同样必须 degraded
+    h.failEndpoints.clear();
+    auth.invalidateExternalTargetsCache();
+    const failingD1 = {
+      prepare: sql => {
+        if (/FROM app_settings/i.test(sql)) throw new Error("d1 config read boom");
+        return h.d1.prepare(sql);
+      },
+      batch: stmts => h.d1.batch(stmts)
+    };
+    const partial = await runWithDb(failingD1, () =>
+      commentsModule.getChildCommentsDetailed(h.bucket, "r6a-root", failingD1)
+    );
+    assert.equal(partial.degraded, true, "配置源单边失败时命中的外库 blob 必须标 degraded");
+    assert.deepEqual(Array.from(partial.data.map(child => child.id)), ["ext-blob-1"]);
+    const routeB = await callChildrenRoute(failingD1, h.bucket);
+    assert.equal(routeB.headers["cache-control"], "no-store");
+    assert.equal(routeB.body.degraded, true);
+
+    // C) 健康对照：配置与全部外库读取正常时命中权威 blob 不得误标 degraded
+    auth.invalidateExternalTargetsCache();
+    const healthy = await runWithDb(h.d1, () =>
+      commentsModule.getChildCommentsDetailed(h.bucket, "r6a-root", h.d1)
+    );
+    assert.equal(healthy.degraded, false, "无任何读取故障时命中外库权威 blob 不得误标 degraded");
+  } finally {
+    h.restore();
+  }
+
+  // D) 源码：blob 出口必须透传 degraded: r2ReadFailed（与其余三个出口一致）
+  const commentsSrc = readFileSync(path.join(workerSrc, "services", "comments.ts"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(
+    commentsSrc,
+    /if \(blob\.status === "ok" && \(blob\.complete \|\| blob\.children\.length > 0\)\) \{\s*\n\s*return \{ data: blob\.children, degraded: r2ReadFailed \};/,
+    "外部库 blob 出口必须透传 degraded: r2ReadFailed"
+  );
+});
+
+test("[R6B] 外部库配置读取失败：probeIncompleteLiveRoot 返回 unknown，root-comments 降级且绝不签发 has_incomplete_roots:false", async () => {
+  const auth = workerModules.auth;
+  const pk = "answer:r6b-probe";
+  const remote = new Database(":memory:");
+  ensureRemoteRootTable(remote);
+  const h = makeMultiSourcePagingHarness(pk, [
+    { id: "r6b-ext", endpointUrl: "https://r6b-ext.example.com", sqlite: remote }
+  ]);
+  const callRootComments = (db, bucket) =>
+    runWithDb(db, () =>
+      workerModules.contentsRoute.contentRoutes.__call(
+        "GET",
+        "/:pk/root-comments",
+        {
+          params: { pk },
+          url: `https://app.example/api/contents/${encodeURIComponent(pk)}/root-comments?live_only=1`
+        },
+        { DB: db, BUCKET: bucket, ALLOWED_ORIGIN: "https://app.example" }
+      )
+    );
+
+  try {
+    insertRootRows(h.sqlite, pk, [{ id: "m-1", likes: 10 }]);
+
+    // 0) 健康基线：配置可读且无未完成活根 → probe complete，路由仍可签发 false（不得破坏既有契约）
+    const healthyProbe = await runWithDb(h.d1, () => commentsModule.probeIncompleteLiveRoot(h.d1, pk, h.bucket));
+    assert.equal(healthyProbe, "complete");
+    const healthyRes = await callRootComments(h.d1, h.bucket);
+    assert.equal(healthyRes.body.degraded, undefined, "健康页不得带 degraded");
+    assert.equal(healthyRes.body.has_incomplete_roots, false, "健康且无未完成根时仍可签发 false");
+
+    // A) D1 + R2 双源失败（failed）：探测必须 unknown，路由降级且不得写 false
+    auth.invalidateExternalTargetsCache();
+    const failingD1 = {
+      prepare: sql => {
+        if (/FROM app_settings/i.test(sql)) throw new Error("d1 config read boom");
+        return h.d1.prepare(sql);
+      },
+      batch: stmts => h.d1.batch(stmts)
+    };
+    const failingBucket = {
+      ...h.bucket,
+      async get(key) {
+        if (key === auth.R2_EXTERNAL_TARGETS_KEY) throw new Error("r2 config read boom");
+        return h.bucket.get(key);
+      }
+    };
+    const probeA = await runWithDb(failingD1, () =>
+      commentsModule.probeIncompleteLiveRoot(failingD1, pk, failingBucket)
+    );
+    assert.equal(probeA, "unknown", "配置双源读取失败时探测必须 unknown");
+    const resA = await callRootComments(failingD1, failingBucket);
+    assert.equal(resA.body.degraded, true, "配置读取失败时根评论分页必须 degraded");
+    assert.notEqual(resA.body.has_incomplete_roots, false, "绝不得凭残缺目标列表签发 has_incomplete_roots:false");
+
+    // B) 单边失败（partialFailure：D1 抛错 + R2 有配置）：同样必须 unknown / 不签发 false
+    auth.invalidateExternalTargetsCache();
+    const probeB = await runWithDb(failingD1, () =>
+      commentsModule.probeIncompleteLiveRoot(failingD1, pk, h.bucket)
+    );
+    assert.equal(probeB, "unknown", "配置单边读取失败时探测同样必须 unknown");
+    const resB = await callRootComments(failingD1, h.bucket);
+    assert.equal(resB.body.degraded, true);
+    assert.notEqual(resB.body.has_incomplete_roots, false, "单边失败时同样不得签发 has_incomplete_roots:false");
+  } finally {
+    h.restore();
+  }
+
+  // C) 源码：两处都必须改用 WithStatus 并在 failed / partialFailure 时 fail-closed
+  const commentsSrc = readFileSync(path.join(workerSrc, "services", "comments.ts"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(
+    commentsSrc,
+    /withDatabaseContext\(\(\) => listReadableCommentOffloadTargetsWithStatus\(bucket\)\)\.catch\(\(\) => \(\{\s*targets: \[\] as ExternalStorageTarget\[\],\s*failed: true,\s*partialFailure: true\s*\}\)\)/,
+    "probeIncompleteLiveRoot 必须改用 WithStatus 且 catch 兜底按失败处理"
+  );
+  assert.match(
+    commentsSrc,
+    /if \(discovery\.failed \|\| discovery\.partialFailure\) return "unknown";/,
+    "配置读取失败（双源或单边）时探测必须直接返回 unknown"
+  );
+  const contentsSrc = readFileSync(path.join(workerSrc, "routes", "contents.ts"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(
+    contentsSrc,
+    /const discoveryUnreliable = degraded === true \|\| discovery\.failed \|\| discovery\.partialFailure;/,
+    "路由必须把 degraded 与配置读取失败一起视为不可信"
+  );
+  assert.match(
+    contentsSrc,
+    /\} else if \(probeResult === "complete" && !discoveryUnreliable\) \{/,
+    "只有配置可读且未降级时才允许签发 has_incomplete_roots:false"
+  );
+  assert.doesNotMatch(
+    contentsSrc,
+    /await listReadableCommentOffloadTargets\(c\.env\.BUCKET\)/,
+    "live_only 分支不得再用丢弃错误状态的旧接口"
+  );
+});
+
+test("[R6C] ingest 正文 offload：forceRewriteBody 清理主 R2 同 hash 遗留对象并失效边缘缓存；md/ 0 字节回退旧 key", async () => {
+  const auth = workerModules.auth;
+  auth.invalidateExternalTargetsCache();
+  auth.invalidateMainCommentCountCache();
+  auth.resetRemoteSchemaCache();
+
+  const sharedIndexUrl = await moduleUrlFor(sharedIndexPath);
+  const ingest = await loadTs(
+    path.join(workerSrc, "routes", "ingest.ts"),
+    new Map([["hono", honoMockUrl], ["shared", sharedIndexUrl]])
+  );
+
+  const edgeStore = new Map();
+  const originalCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match(url) {
+        const hit = edgeStore.get(String(url));
+        return hit === undefined ? undefined : new Response(hit);
+      },
+      async put(url, response) {
+        edgeStore.set(String(url), await response.text());
+      },
+      async delete(url) {
+        edgeStore.delete(String(url));
+      }
+    }
+  };
+
+  const { sqlite, d1 } = createMemoryDb();
+  const PK = "answer:r6c-offload";
+  const PK_MD = "answer:r6c-md";
+  seedContent(sqlite, PK_MD);
+
+  const target = {
+    ...makeTursoTarget("r6c-ext", "https://r6c-ext.example.com"),
+    syncScopes: ["contents"],
+    storageRole: "offload"
+  };
+  sqlite.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
+    .run("external_storage_targets", JSON.stringify([target]), NOW_ISO);
+
+  const store = new Map([[auth.R2_EXTERNAL_TARGETS_KEY, JSON.stringify([target])]]);
+  const bucket = {
+    async head(key) {
+      const value = store.get(key);
+      return value === undefined ? null : { size: value.length };
+    },
+    async get(key) {
+      const value = store.get(key);
+      return value === undefined ? null : { httpEtag: `"${key}"`, async text() { return value; } };
+    },
+    async put(key, value) {
+      store.set(key, String(value));
+    },
+    async delete(key) {
+      store.delete(key);
+    }
+  };
+
+  // 内存 SQLite 充当远程 Turso：建表由 ensureRemoteCommentSchema 完成，正文写入/回读都走它
+  const remote = new Database(":memory:");
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (!String(url).startsWith("https://r6c-ext.example.com")) {
+      throw new Error(`unexpected fetch in r6c offload test: ${url}`);
+    }
+    const body = JSON.parse(String(init.body));
+    const results = [];
+    for (const req of body.requests) {
+      if (req.type === "close") {
+        results.push({ type: "ok", response: { type: "close" } });
+        continue;
+      }
+      const args = (req.stmt.args || []).map(arg => {
+        if (!arg || arg.type === "null") return null;
+        if (arg.type === "integer" || arg.type === "float") return Number(arg.value);
+        return String(arg.value);
+      });
+      const statement = remote.prepare(req.stmt.sql);
+      if (statement.reader) {
+        const cols = statement.columns().map(col => ({ name: col.name }));
+        const rows = statement.all(...args).map(row => cols.map(col => tursoCell(row[col.name])));
+        results.push({
+          type: "ok",
+          response: { type: "execute", result: { cols, rows, affected_row_count: 0, last_insert_rowid: null } }
+        });
+      } else {
+        const info = statement.run(...args);
+        results.push({
+          type: "ok",
+          response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes, last_insert_rowid: null } }
+        });
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ results }), text: async () => "" };
+  };
+
+  const env = { DB: d1, BUCKET: bucket, API_SECRET: "r6c-secret", ALLOWED_ORIGIN: "https://app.example" };
+  const waitUntil = [];
+  const executionCtx = { waitUntil: p => waitUntil.push(p) };
+  const ingestUrl = "https://app.example/api/ingest/content";
+  const body = {
+    sourceType: "answer",
+    sourceId: "r6c-offload",
+    title: "T",
+    sourceUrl: "https://www.zhihu.com/question/1/answer/r6c-offload",
+    contentHtml: "<p>offloaded body</p>"
+  };
+  const postContent = payload =>
+    runWithDb(d1, () =>
+      ingest.ingestRoutes.__call(
+        "POST",
+        "/content",
+        { headers: { authorization: "Bearer r6c-secret" }, url: ingestUrl, executionCtx, body: payload },
+        env
+      )
+    );
+  const callDetail = pk =>
+    runWithDb(d1, () =>
+      workerModules.contentsRoute.contentRoutes.__call(
+        "GET",
+        "/:pk",
+        { params: { pk }, url: `https://app.example/api/contents/${encodeURIComponent(pk)}` },
+        env
+      )
+    );
+
+  try {
+    // 1) 正常入库：正文落外部扩容库，主 R2 不再写正文
+    const first = await postContent(body);
+    assert.equal(first.status, 200);
+    assert.equal(first.body.offloadedTo, "r6c-ext", "正文应写入外部扩容库");
+    const row = sqlite.prepare(`SELECT content_hash FROM contents WHERE pk = ?`).get(PK);
+    const htmlKey = `html/${PK}/${row.content_hash}`;
+    const legacyKey = `html/${PK}`;
+    assert.equal(store.has(htmlKey), false, "offload 成功后主 R2 不应再写正文");
+
+    // 2) 模拟主 R2 遗留的同 hash 坏对象 + 边缘缓存里的旧正文（历史损坏修复场景）
+    store.set(htmlKey, "<p>corrupt main r2</p>");
+    edgeStore.set(`https://app.example/${encodeURIComponent(htmlKey)}`, "<p>corrupt main r2</p>");
+    edgeStore.set(`https://app.example/${encodeURIComponent(legacyKey)}`, "<p>stale legacy</p>");
+
+    // 3) 强制重写：必须清理主 R2 遗留对象并失效两层缓存，否则详情页永远读到旧/坏正文
+    const repair = await postContent({ ...body, forceRewriteBody: true });
+    assert.equal(repair.status, 200);
+    assert.equal(
+      store.has(htmlKey),
+      false,
+      "forceRewriteBody 必须删除主 R2 遗留的同 hash 对象，否则它会永久遮蔽外部库新正文"
+    );
+    assert.equal(
+      edgeStore.has(`https://app.example/${encodeURIComponent(htmlKey)}`),
+      false,
+      "必须失效主 R2 正文 key 的边缘缓存"
+    );
+    assert.equal(
+      edgeStore.has(`https://app.example/${encodeURIComponent(legacyKey)}`),
+      false,
+      "必须一并失效历史旧 key html/{pk} 的边缘缓存"
+    );
+
+    // 4) 详情页必须读到外部库新正文
+    const detail = await callDetail(PK);
+    assert.equal(detail.body.content.content_html, "<p>offloaded body</p>", "详情页必须读到外部库新正文");
+
+    // 5) md/{pk}/{hash} 为 0 字节时必须继续回退 md/{pk}
+    store.set(`md/${PK_MD}/h`, "");
+    store.set(`md/${PK_MD}`, "legacy markdown");
+    const mdDetail = await callDetail(PK_MD);
+    assert.equal(mdDetail.body.content.content_md, "legacy markdown", "0 字节 md/{pk}/{hash} 不得阻断 md/{pk} 回退");
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalCaches === undefined) delete globalThis.caches;
+    else globalThis.caches = originalCaches;
+    auth.invalidateExternalTargetsCache();
+    auth.resetRemoteSchemaCache();
+    await Promise.allSettled(waitUntil);
+  }
+});

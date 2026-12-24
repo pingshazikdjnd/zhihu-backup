@@ -3665,9 +3665,18 @@ export async function probeIncompleteLiveRoot(
   const withDatabaseContext = <T>(fn: () => Promise<T>): Promise<T> =>
     dbContext.getStore() === database ? fn() : dbContext.run(database, fn);
 
-  const offloadTargets = bucket
-    ? await withDatabaseContext(() => listReadableCommentOffloadTargets(bucket)).catch(() => [])
-    : [];
+  // 外部库配置读取失败（双源全失败或单边失败）时目标列表可能残缺：
+  // 既不能把残缺列表当成「没有外部库」直接走主 D1 单条探测，也不能凭它判定整篇已收敛，
+  // 必须直接返回 unknown，由调用方回退逐行统计（绝不写出 has_incomplete_roots = false）。
+  const discovery = bucket
+    ? await withDatabaseContext(() => listReadableCommentOffloadTargetsWithStatus(bucket)).catch(() => ({
+        targets: [] as ExternalStorageTarget[],
+        failed: true,
+        partialFailure: true
+      }))
+    : { targets: [] as ExternalStorageTarget[], failed: false, partialFailure: false };
+  if (discovery.failed || discovery.partialFailure) return "unknown";
+  const offloadTargets = discovery.targets;
 
   // 未启用外部扩容库：保持原有单条探测，零额外开销。
   if (offloadTargets.length === 0) {
@@ -3888,9 +3897,12 @@ export async function getChildCommentsDetailed(
     const offloadTargets = offloadRes.targets;
     for (const target of offloadTargets) {
       const blob = await readRemoteChildBlob(target, rootId);
-      // 外部库 complete=true 是权威快照：即使 children 为空也直接返回 []，绝不回退主 R2 / D1 复活未归档旧行
+      // 外部库 complete=true 是权威快照：即使 children 为空也直接返回 []，绝不回退主 R2 / D1 复活未归档旧行。
+      // 但「命中快照」不等于「读取全程健康」：配置源失败（offloadRes.failed / partialFailure）
+      // 或前置外部库读取失败都已置 r2ReadFailed，此时返回的旧 blob 可能只是迁移前副本，
+      // 必须与本函数其余出口一样透传 degraded，由路由下发 no-store 禁止写进边缘缓存。
       if (blob.status === "ok" && (blob.complete || blob.children.length > 0)) {
-        return { data: blob.children, degraded: false };
+        return { data: blob.children, degraded: r2ReadFailed };
       }
       if (blob.status === "error") r2ReadFailed = true;
       // blob 缺失、读取失败或是不完整空快照时，回查外部库扁平子评论行兼容历史写入
