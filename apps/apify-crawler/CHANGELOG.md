@@ -1,5 +1,11 @@
 # apify-crawler
 
+## 0.1.6
+
+### Patch Changes
+
+- fix(crawler): harden 131 lock retention, comment convergence, cleanHtml, and env credentials (4/6) (#19)
+
 ## 0.1.5
 
 ### Patch Changes
