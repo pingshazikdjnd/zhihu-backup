@@ -110,6 +110,27 @@ function readEnvFile(file) {
   return out;
 }
 
+function readWranglerVar(filePath, key) {
+  if (!fs.existsSync(filePath)) return "";
+  const text = fs.readFileSync(filePath, "utf8");
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const k = line.slice(0, eq).trim();
+    if (k !== key) continue;
+    // 引号值与行尾 # 注释必须分开解析：
+    // ZHIHU_USERNAME = "token" # comment 不得把注释算进 API 路径里的用户名
+    const rawValue = line.slice(eq + 1).trim();
+    const match = rawValue.match(/^(?:"([^"]*)"|'([^']*)'|([^#\s]+))(?:\s*#.*)?$/);
+    if (!match) continue;
+    const val = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+    if (val) return val;
+  }
+  return "";
+}
+
 function resolveCookieAndUser(d1) {
   const envMain = readEnvFile(path.join(ROOT, ".env"));
   const envLocal = readEnvFile(path.join(ROOT, ".env.local"));
@@ -123,12 +144,21 @@ function resolveCookieAndUser(d1) {
     const row = d1.prepare("SELECT value FROM app_settings WHERE key = 'zhihu_cookie'").get();
     cookie = String(row?.value || "").trim();
   }
-  const username =
+  let username =
     String(process.env.ZHIHU_USERNAME || "").trim() ||
     String(envMain.get("ZHIHU_USERNAME") || "").trim() ||
     String(envLocal.get("ZHIHU_USERNAME") || "").trim() ||
-    String(devVars.get("ZHIHU_USERNAME") || "").trim() ||
-    "yang-xu-heng-94";
+    String(devVars.get("ZHIHU_USERNAME") || "").trim();
+  if (!username) {
+    const userRow = d1.prepare("SELECT value FROM app_settings WHERE key = 'zhihu_username'").get();
+    username = String(userRow?.value || "").trim();
+  }
+  if (!username) {
+    username = readWranglerVar(path.join(WORKER_DIR, "wrangler.toml"), "ZHIHU_USERNAME");
+  }
+  if (!username) {
+    throw new Error("未找到 ZHIHU_USERNAME（请检查环境变量、.env.local、D1 app_settings 或 apps/worker/wrangler.toml）");
+  }
 
   const secretCandidates = [
     String(process.env.API_SECRET || "").trim(),
@@ -207,13 +237,52 @@ function isUpvotesTargetTruncated(target, cleanedHtml) {
 
 const toIsoOrNull = (sec) => (sec ? new Date(sec * 1000).toISOString() : "");
 
+function resolveZhihuApiUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed, "https://www.zhihu.com");
+    if (parsed.protocol !== "https:") return "";
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "zhihu.com" && !host.endsWith(".zhihu.com")) return "";
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
+
+function sanitizeCookieHeader(rawCookie) {
+  const pairs = String(rawCookie || "")
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const kept = [];
+  for (const pair of pairs) {
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1).trim();
+    if (!name || name === "BEC" || /[\x00-\x1f\x7f]/.test(name + value)) continue;
+    kept.push(`${name}=${value}`);
+  }
+  return kept.join("; ");
+}
+
 async function zhihuFetchJson(url, cookie, { allow404 = false, label = "zhihu" } = {}) {
+  const safeUrl = resolveZhihuApiUrl(url);
+  if (!safeUrl) {
+    throw new Error(`${label} 拒绝非知乎 HTTPS 地址`);
+  }
+  const cleanCookie = sanitizeCookieHeader(cookie);
+
   for (let attempt = 0; attempt < 3; attempt++) {
     let res;
     try {
-      res = await fetch(url, {
+      res = await fetch(safeUrl, {
+        redirect: "manual",
         headers: {
-          cookie,
+          cookie: cleanCookie,
           "user-agent": UA,
           accept: "application/json, text/plain, */*"
         },
@@ -228,10 +297,16 @@ async function zhihuFetchJson(url, cookie, { allow404 = false, label = "zhihu" }
       throw new Error(`${label} 网络失败`);
     }
 
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`${label} 拒绝重定向 HTTP ${res.status}`);
+    }
     if (res.status === 404 && allow404) {
+      await res.body?.cancel().catch(() => {});
       return { status: 404, json: null };
     }
     if (res.status === 401) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`${label} 返回 401（Cookie 已失效）`);
     }
     if (res.status === 403 || res.status === 429 || res.status >= 500) {
@@ -246,10 +321,21 @@ async function zhihuFetchJson(url, cookie, { allow404 = false, label = "zhihu" }
       throw new Error(`${label} HTTP ${res.status}${has40352 ? " (40352)" : ""}`);
     }
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`${label} HTTP ${res.status}`);
     }
-    const json = await res.json();
-    return { status: res.status, json };
+    try {
+      const json = await res.json();
+      return { status: res.status, json };
+    } catch {
+      await res.body?.cancel().catch(() => {});
+      if (attempt < 2) {
+        log(`[risk] ${label} HTTP ${res.status} 返回非 JSON（疑似风控 HTML 页），冷却 30s 后重试`);
+        await sleep(30_000);
+        continue;
+      }
+      throw new Error(`${label} 返回非 JSON 响应`);
+    }
   }
   throw new Error(`${label} 重试耗尽`);
 }
@@ -349,23 +435,116 @@ function loadProgress() {
       return JSON.parse(fs.readFileSync(PROGRESS_PATH, "utf8"));
     }
   } catch {
+    /* 主文件损坏（copyFileSync 降级覆写时被强杀/断电）：回退 .bak */
+  }
+  try {
+    if (fs.existsSync(`${PROGRESS_PATH}.bak`)) {
+      const backup = JSON.parse(fs.readFileSync(`${PROGRESS_PATH}.bak`, "utf8"));
+      console.warn(`⚠️ ${PROGRESS_PATH} 读取/解析失败，已从备份 ${PROGRESS_PATH}.bak 恢复断点`);
+      return backup;
+    }
+  } catch {
     /* ignore */
   }
   return { checkedTruncatedPks: [], repairedHtmlPks: [], updatedAt: null };
 }
 
+/** Windows 上文件被杀毒/索引短暂占用时 rename 会 EPERM/EACCES/EBUSY，同步阻塞等待 */
+function sleepSync(ms) {
+  if (!(ms > 0)) return;
+  // 非忙等阻塞：Atomics.wait 在主线程同样可用，避免空转烧 CPU
+  if (typeof SharedArrayBuffer !== "undefined" && typeof Atomics?.wait === "function") {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    return;
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) { /* 阻塞等待：saveProgress 是同步函数 */ }
+}
+
 function saveProgress(progress) {
   fs.mkdirSync(path.dirname(PROGRESS_PATH), { recursive: true });
   progress.updatedAt = new Date().toISOString();
-  fs.writeFileSync(PROGRESS_PATH, JSON.stringify(progress, null, 2), "utf8");
+  const tmpPath = `${PROGRESS_PATH}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(progress, null, 2), "utf8");
+  // 短重试（最多 5 次、间隔 50ms）：一次检查点写入被占用不应中止长时间修复任务
+  const maxAttempts = 5;
+  let lastErr = null;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(tmpPath, PROGRESS_PATH);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxAttempts) break;
+      sleepSync(50);
+    }
+  }
+  const code = lastErr?.code;
+  if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
+    // 仍被占用：降级为拷贝覆盖。copyFileSync 不是原子替换，强杀/断电可能留下半截 JSON，
+    // 因此覆盖前先留存上一份完整检查点（.bak），loadProgress 解析失败时据此恢复；
+    // copyFileSync 抛错时也要清掉临时文件
+    try {
+      if (fs.existsSync(PROGRESS_PATH)) {
+        // 只有主文件本身是合法 JSON 时才允许覆盖 .bak：主文件已损坏时覆盖会把唯一可恢复的
+        // 检查点也换成坏数据，loadProgress 的 .bak 回退就彻底失效了
+        let mainIsValidJson = false;
+        try {
+          JSON.parse(fs.readFileSync(PROGRESS_PATH, "utf8"));
+          mainIsValidJson = true;
+        } catch {
+          mainIsValidJson = false;
+        }
+        if (mainIsValidJson) {
+          try {
+            fs.copyFileSync(PROGRESS_PATH, `${PROGRESS_PATH}.bak`);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      fs.copyFileSync(tmpPath, PROGRESS_PATH);
+      return;
+    } finally {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  // 最终失败出口同样清理已创建的 tmpPath，避免残留 .tmp.<pid>
+  try {
+    fs.rmSync(tmpPath, { force: true });
+  } catch {
+    /* ignore */
+  }
+  throw lastErr;
 }
 
 function scanCandidates(d1, r2, blobDir) {
-  const stmtObj = r2.prepare("SELECT blob_id FROM _mf_objects WHERE key = ?");
+  const stmtObj = r2.prepare("SELECT blob_id, size FROM _mf_objects WHERE key = ?");
+  const hasValidBlob = (row) => {
+    if (!row?.blob_id) return false;
+    try {
+      const st = fs.statSync(path.join(blobDir, row.blob_id));
+      if (!st.isFile() || st.size <= 0) return false;
+      // 磁盘 blob 与 _mf_objects.size 不一致 = 截断/损坏：必须判为无效，
+      // 否则残缺正文会一直被当成「已有正文」，永远不触发 forceRewriteBody 补采。
+      // 仅 NULL 视为「未知」；0 / 负数 / 非安全整数（畸形值）一律严格比对。
+      if (row.size != null) {
+        const expectedSize = Number(row.size);
+        if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || st.size !== expectedSize) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const readR2Html = (pk, hash) => {
     let row = stmtObj.get(`html/${pk}/${hash}`);
-    if (!row) row = stmtObj.get(`html/${pk}`);
-    if (!row?.blob_id) return null;
+    if (!hasValidBlob(row)) row = stmtObj.get(`html/${pk}`);
+    if (!hasValidBlob(row)) return null;
     try {
       return fs.readFileSync(path.join(blobDir, row.blob_id), "utf8");
     } catch {
@@ -381,8 +560,8 @@ function scanCandidates(d1, r2, blobDir) {
     .all(EMPTY_SHA256);
   const missingHtml = [];
   for (const row of allNonEmpty) {
-    const hasExact = stmtObj.get(`html/${row.pk}/${row.content_hash}`);
-    const hasLegacy = stmtObj.get(`html/${row.pk}`);
+    const hasExact = hasValidBlob(stmtObj.get(`html/${row.pk}/${row.content_hash}`));
+    const hasLegacy = hasValidBlob(stmtObj.get(`html/${row.pk}`));
     if (!hasExact && !hasLegacy) {
       missingHtml.push(row);
     }
@@ -491,7 +670,9 @@ async function main() {
         continue;
       }
       const payload = buildContentPayloadFromDetail(row.source_type, row.source_id, detail);
-      await postWorker("/ingest/content", payload, secret);
+      // 候选包含「对象记录仍在但 blob 丢失/为空」：远端正文未变时必须强制重写，
+      // 否则 putIfAbsent 命中已有（空）对象会静默跳过，误记为已补回
+      await postWorker("/ingest/content", { ...payload, forceRewriteBody: true }, secret);
       ok += 1;
       progress.repairedHtmlPks.push(row.pk);
       saveProgress(progress);
@@ -539,7 +720,7 @@ async function main() {
   // Task 3: 增量重扫第 5 轮头部（覆盖 2026-11-12 之后新增赞同，保持跳过 pin）
   if (runTask("incremental")) {
     log("[task:incremental] 开始增量扫描赞同动态头部（保持跳过 pin）...");
-    let nextUrl = `https://www.zhihu.com/api/v3/moments/${username}/activities?limit=20`;
+    let nextUrl = `https://www.zhihu.com/api/v3/moments/${encodeURIComponent(username)}/activities?limit=20`;
     let page = 0;
     let consecutiveExisting = 0;
     let newUpvotes = 0;
@@ -594,7 +775,14 @@ async function main() {
       }
 
       if (stop || json?.paging?.is_end) break;
-      nextUrl = json?.paging?.next || "";
+      const rawNext = json?.paging?.next;
+      if (rawNext) {
+        const safeNext = resolveZhihuApiUrl(rawNext);
+        if (!safeNext) throw new Error("incremental 拒绝非知乎 paging.next 地址");
+        nextUrl = safeNext;
+      } else {
+        nextUrl = "";
+      }
     }
     log(`[task:incremental] 完成：翻页 ${page} 页，新增赞同 ${newUpvotes} 条（其中触发全文回源 ${truncatedFixed} 条），跳过 pin ${skippedPin} 条`);
   }
@@ -604,7 +792,7 @@ async function main() {
     log("[task:nov2024] 开始从 2024-12-01T05:00:00Z 游标局部复核 2024-11 赞同区间...");
     const START_OFFSET = Date.parse("2024-12-01T05:00:00Z"); // 1733029200000
     const STOP_SEC = Date.parse("2024-10-31T00:00:00Z") / 1000;
-    let nextUrl = `https://www.zhihu.com/api/v3/moments/${username}/activities?offset=${START_OFFSET}&limit=20`;
+    let nextUrl = `https://www.zhihu.com/api/v3/moments/${encodeURIComponent(username)}/activities?offset=${START_OFFSET}&limit=20`;
     let page = 0;
     let seenActivities = 0;
     let novTotalUpvotes = 0;
@@ -657,7 +845,14 @@ async function main() {
       }
 
       if (json?.paging?.is_end) break;
-      nextUrl = json?.paging?.next || "";
+      const rawNext = json?.paging?.next;
+      if (rawNext) {
+        const safeNext = resolveZhihuApiUrl(rawNext);
+        if (!safeNext) throw new Error("nov2024 拒绝非知乎 paging.next 地址");
+        nextUrl = safeNext;
+      } else {
+        nextUrl = "";
+      }
     }
     log(
       `[task:nov2024] 复核完成：共扫 ${page} 页 / ${seenActivities} 条动态，` +

@@ -30,6 +30,7 @@ const WORKER_DIR = path.join(ROOT, "apps", "worker");
 const D1_STATE_DIR = path.join(WORKER_DIR, ".wrangler", "state", "v3", "d1", "miniflare-D1DatabaseObject");
 const R2_STATE_ROOT = path.join(WORKER_DIR, ".wrangler", "state", "v3", "r2");
 const R2_DB_DIR = path.join(R2_STATE_ROOT, "miniflare-R2BucketObject");
+const LOCK_PATH = path.join(ROOT, "logs", "download-images-direct.lock");
 
 const IMAGE_KEY_PREFIX = "images/";
 const IMAGE_OBJECT_KEY_RE = /^images\/[a-f0-9]{64}\.[a-z0-9]{2,5}$/;
@@ -51,6 +52,17 @@ const CONTENT_TYPE_BY_EXT = {
   heic: "image/heic",
   heif: "image/heif"
 };
+
+const SAFE_INLINE_IMAGE_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+  "image/bmp",
+  "image/heic",
+  "image/heif"
+]);
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -137,6 +149,65 @@ function assertNoWorkerdRunning() {
   }
 }
 
+let instanceLockToken = "";
+let instanceLockAcquired = false;
+
+function acquireInstanceLock() {
+  fs.mkdirSync(path.dirname(LOCK_PATH), { recursive: true });
+  const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    fs.writeFileSync(
+      LOCK_PATH,
+      JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token }),
+      { encoding: "utf8", flag: "wx" }
+    );
+    instanceLockToken = token;
+    instanceLockAcquired = true;
+  } catch (err) {
+    if (err?.code !== "EEXIST") throw err;
+    let prev = null;
+    let alive = false;
+    try {
+      prev = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
+      if (prev?.pid && prev.pid !== process.pid) {
+        try {
+          process.kill(prev.pid, 0);
+          alive = true;
+        } catch (killErr) {
+          if (killErr?.code !== "ESRCH") alive = true;
+        }
+      } else if (prev?.pid === process.pid) {
+        alive = true;
+      }
+    } catch {
+      prev = null;
+    }
+    if (prev && alive) {
+      throw new Error(`已有 download-images-direct 进程正在运行 (PID=${prev.pid}, 启动于 ${prev.startedAt ?? "未知"})`);
+    }
+    const detail = prev
+      ? `PID=${prev.pid ?? "未知"}, 启动于 ${prev.startedAt ?? "未知"}（进程已不存活）`
+      : "锁文件内容损坏或不可读";
+    throw new Error(
+      `检测到已有锁文件 (${detail})，为防并发直写 Miniflare SQLite 不自动删除；请确认无任务后手动删除: ${LOCK_PATH}`
+    );
+  }
+}
+
+function releaseInstanceLock() {
+  if (!instanceLockAcquired) return;
+  instanceLockAcquired = false;
+  const token = instanceLockToken;
+  instanceLockToken = "";
+  try {
+    const data = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
+    if (!data || data.pid !== process.pid || !token || data.token !== token) return;
+    fs.rmSync(LOCK_PATH, { force: true });
+  } catch {
+    /* ignore */
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 生产等价工具函数（与 apps/worker/src/services/images.ts 一致）
 // ---------------------------------------------------------------------------
@@ -156,6 +227,16 @@ function contentTypeForImageName(name) {
   const dot = name.lastIndexOf(".");
   if (dot < 0) return "application/octet-stream";
   return CONTENT_TYPE_BY_EXT[name.slice(dot + 1).toLowerCase()] ?? "application/octet-stream";
+}
+
+function normalizeStoredImageContentType(contentType, ext) {
+  const base = String(contentType || "").split(";")[0].trim().toLowerCase();
+  const mapped = base === "image/jpg" || base === "image/pjpeg" ? "image/jpeg" : base;
+  if (SAFE_INLINE_IMAGE_TYPES.has(mapped)) return mapped;
+  // 扩展名回退同样必须过白名单：CONTENT_TYPE_BY_EXT 含 image/svg+xml 等危险类型，
+  // 直接回退会绕过 SAFE_INLINE_IMAGE_TYPES 白名单，让 SVG 内联渲染（XSS 面）
+  const fallback = CONTENT_TYPE_BY_EXT[ext];
+  return fallback && SAFE_INLINE_IMAGE_TYPES.has(fallback) ? fallback : "application/octet-stream";
 }
 
 function applySizeVariant(url, quality) {
@@ -272,11 +353,36 @@ async function readResponseWithLimit(res, maxBytes) {
   return { ok: true, buffer: Buffer.concat(chunks, total) };
 }
 
-async function fetchSingleCandidate(url, timeoutMs) {
+// 停机中止：信号到来时立即打断在途 fetch（图床挂起时否则只能干等 --timeout-ms），
+// 且被中止的下载绝不能记为 failed（会污染 D1 状态并触发无谓重试）
+const shutdownController = new AbortController();
+
+/**
+ * 组合「每请求超时」与「停机」两个信号。
+ * 现代运行时直接用 AbortSignal.any；缺失时手动 race —— 绝不能只回退到停机信号，
+ * 否则挂起的图片请求会忽略 --timeout-ms 永久占用 worker。
+ */
+function composeRequestSignal(timeoutMs) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([timeoutSignal, shutdownController.signal]);
+  }
+  const controller = new AbortController();
+  const onTimeout = () => controller.abort(timeoutSignal.reason);
+  const onShutdown = () => controller.abort(shutdownController.signal.reason);
+  if (timeoutSignal.aborted) onTimeout();
+  else timeoutSignal.addEventListener("abort", onTimeout, { once: true });
+  if (shutdownController.signal.aborted) onShutdown();
+  else shutdownController.signal.addEventListener("abort", onShutdown, { once: true });
+  return controller.signal;
+}
+
+async function fetchSingleCandidate(url, timeoutMs, expectedExt = "") {
+  const signal = composeRequestSignal(timeoutMs);
   let res;
   try {
     res = await fetch(url, {
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
       redirect: "manual",
       headers: {
         accept: "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5"
@@ -284,7 +390,12 @@ async function fetchSingleCandidate(url, timeoutMs) {
     });
   } catch (err) {
     const code = err?.cause?.code || err?.name || "fetch_error";
-    return { ok: false, transient: true, reason: `network ${code}` };
+    return {
+      ok: false,
+      transient: true,
+      aborted: shutdownController.signal.aborted,
+      reason: `network ${code}`
+    };
   }
 
   if (res.status >= 300 && res.status < 400) {
@@ -314,16 +425,39 @@ async function fetchSingleCandidate(url, timeoutMs) {
     }
     return { ok: false, transient: false, reason: `non-image content-type: ${contentType}` };
   }
+  let urlExt = "";
+  try {
+    const match = new URL(url).pathname.match(/\.([a-z0-9]+)$/i);
+    urlExt = match ? match[1].toLowerCase() : "";
+  } catch {
+    /* ignore */
+  }
+  const targetExt = String(expectedExt || urlExt).toLowerCase();
+  if (contentType === "image/svg+xml" && targetExt !== "svg") {
+    try {
+      await res.body?.cancel();
+    } catch {
+      /* ignore */
+    }
+    return { ok: false, transient: false, reason: `rejected image/svg+xml for .${targetExt || "unknown"}` };
+  }
 
   const body = await readResponseWithLimit(res, MAX_IMAGE_BYTES);
   if (!body.ok) {
-    return { ok: false, transient: false, reason: body.reason };
+    return {
+      ok: false,
+      transient: shutdownController.signal.aborted,
+      aborted: shutdownController.signal.aborted,
+      reason: body.reason
+    };
   }
 
   return { ok: true, buffer: body.buffer, contentType };
 }
 
 async function downloadGroupImage(group, quality, timeoutMs) {
+  const dot = String(group.objectKey || "").lastIndexOf(".");
+  const expectedExt = dot >= 0 ? group.objectKey.slice(dot + 1).toLowerCase() : "";
   let lastReason = "download failed";
   for (const sourceUrl of group.urls) {
     if (!isZhihuImageUrl(sourceUrl)) {
@@ -333,10 +467,13 @@ async function downloadGroupImage(group, quality, timeoutMs) {
     const variantUrl = applySizeVariant(sourceUrl, quality);
     const candidates = variantUrl === sourceUrl ? [sourceUrl] : [variantUrl, sourceUrl];
     for (const candidate of candidates) {
-      let attempt = await fetchSingleCandidate(candidate, timeoutMs);
+      let attempt = await fetchSingleCandidate(candidate, timeoutMs, expectedExt);
+      // 停机中止：跳过重试与剩余候选，立即把「已中止」透传给调用方
+      if (attempt.aborted) return { ok: false, aborted: true, reason: attempt.reason };
       if (!attempt.ok && attempt.transient) {
         await sleep(500);
-        attempt = await fetchSingleCandidate(candidate, timeoutMs);
+        attempt = await fetchSingleCandidate(candidate, timeoutMs, expectedExt);
+        if (attempt.aborted) return { ok: false, aborted: true, reason: attempt.reason };
       }
       if (attempt.ok) {
         return {
@@ -376,7 +513,9 @@ function writeBlobAtomic(blobDir, blobId, buffer) {
 
 function buildR2Row(objectKey, blobId, buffer, contentType, quality, sourceUrl) {
   const objectName = objectKey.slice(IMAGE_KEY_PREFIX.length);
-  const resolvedType = contentType || contentTypeForImageName(objectName);
+  const dot = objectName.lastIndexOf(".");
+  const ext = dot >= 0 ? objectName.slice(dot + 1).toLowerCase() : "";
+  const resolvedType = normalizeStoredImageContentType(contentType, ext);
   return {
     key: objectKey,
     blob_id: blobId,
@@ -429,16 +568,34 @@ async function main() {
 
   if (!opts.dryRun) {
     assertNoWorkerdRunning();
+    acquireInstanceLock();
   }
 
-  const d1 = new Database(d1Path, opts.dryRun ? { readonly: true, fileMustExist: true, timeout: 10_000 } : { fileMustExist: true, timeout: 10_000 });
-  const r2 = new Database(r2Path, opts.dryRun ? { readonly: true, fileMustExist: true, timeout: 10_000 } : { fileMustExist: true, timeout: 10_000 });
-  if (opts.dryRun) {
-    d1.pragma("query_only = ON");
-    r2.pragma("query_only = ON");
-  }
+  let d1;
+  let r2;
+  let stopRequested = false;
+  let stopSignal = "";
+  const onStopSignal = (sig) => {
+    if (stopRequested) return;
+    stopRequested = true;
+    stopSignal = sig;
+    log(`[signal] 收到 ${sig}，等待在途图片处理并刷盘后安全退出...`);
+    // 立即中止在途 fetch（图床挂起时否则只能干等 --timeout-ms）
+    shutdownController.abort();
+  };
+  // process.on（而非 once）：停机刷盘 / 等子进程期间收到二次信号时，Node 默认行为会直接强杀本进程，
+  // 导致锁与临时目录残留；处理函数内已有 stopRequested 幂等守卫，finally 也有对应 process.off。
+  process.on("SIGINT", onStopSignal);
+  process.on("SIGTERM", onStopSignal);
+  if (process.platform !== "win32") process.on("SIGHUP", onStopSignal);
 
   try {
+    d1 = new Database(d1Path, opts.dryRun ? { readonly: true, fileMustExist: true, timeout: 10_000 } : { fileMustExist: true, timeout: 10_000 });
+    r2 = new Database(r2Path, opts.dryRun ? { readonly: true, fileMustExist: true, timeout: 10_000 } : { fileMustExist: true, timeout: 10_000 });
+    if (opts.dryRun) {
+      d1.pragma("query_only = ON");
+      r2.pragma("query_only = ON");
+    }
     const quality = readImageQuality(d1, r2, blobDir);
     const staleBefore = new Date(Date.now() - PROCESSING_STALE_MS).toISOString();
     const whereClause = opts.retryFailed
@@ -545,15 +702,18 @@ async function main() {
     const FLUSH_BATCH_SIZE = 20;
 
     function flushPendingCommits() {
+      // 先复制再提交，成功后才清空：R2 事务抛错时待写项必须保留，
+      // 否则本批对象行会被丢弃而 D1 仍把它们核销成 done。
       if (pendingR2Commits.length > 0) {
-        const items = pendingR2Commits.splice(0, pendingR2Commits.length);
+        const items = pendingR2Commits.slice();
         const txR2 = r2.transaction((rows) => {
           for (const r of rows) stmtPutR2.run(r);
         });
         txR2(items);
+        pendingR2Commits.length = 0;
       }
       if (pendingD1Commits.length > 0) {
-        const items = pendingD1Commits.splice(0, pendingD1Commits.length);
+        const items = pendingD1Commits.slice();
         const txD1 = d1.transaction((ops) => {
           for (const op of ops) {
             for (const t of op.tasks) {
@@ -569,6 +729,7 @@ async function main() {
           }
         });
         txD1(items);
+        pendingD1Commits.length = 0;
       }
     }
 
@@ -583,67 +744,93 @@ async function main() {
     const failureReasons = new Map();
     const startedAt = Date.now();
 
+    let firstWorkerError = null;
     async function worker() {
-      for (;;) {
-        const idx = cursor;
-        cursor += 1;
-        if (idx >= targetGroups.length) return;
+      try {
+        for (;;) {
+          if (stopRequested) return;
+          const idx = cursor;
+          cursor += 1;
+          if (idx >= targetGroups.length) return;
 
-        const group = targetGroups[idx];
-        const res = await downloadGroupImage(group, quality, opts.timeoutMs);
-        const now = new Date().toISOString();
+          const group = targetGroups[idx];
+          const res = await downloadGroupImage(group, quality, opts.timeoutMs);
+          if (firstWorkerError) return;
+          // 停机中止的下载绝不能写入 pendingD1Commits 记为 failed（否则污染 D1 状态并触发无谓重试）
+          if (res.aborted || (stopRequested && !res.ok)) return;
+          const now = new Date().toISOString();
 
-        if (res.ok) {
-          const blobId = buildBlobId();
-          writeBlobAtomic(blobDir, blobId, res.buffer);
-          const r2Row = buildR2Row(
-            group.objectKey,
-            blobId,
-            res.buffer,
-            res.contentType,
-            quality,
-            res.sourceUrl
-          );
-          pendingR2Commits.push(r2Row);
-          pendingD1Commits.push({ ok: true, tasks: group.tasks, now });
-          succeededObjects += 1;
-          succeededRows += group.tasks.length;
-          downloadedBytes += res.buffer.byteLength;
-          if (sampleKeys.length < 15) {
-            sampleKeys.push({
-              key: group.objectKey,
-              size: r2Row.size,
-              etag: r2Row.etag,
-              http_metadata: r2Row.http_metadata
-            });
+          if (res.ok) {
+            const blobId = buildBlobId();
+            writeBlobAtomic(blobDir, blobId, res.buffer);
+            const r2Row = buildR2Row(
+              group.objectKey,
+              blobId,
+              res.buffer,
+              res.contentType,
+              quality,
+              res.sourceUrl
+            );
+            pendingR2Commits.push(r2Row);
+            pendingD1Commits.push({ ok: true, tasks: group.tasks, now });
+            succeededObjects += 1;
+            succeededRows += group.tasks.length;
+            downloadedBytes += res.buffer.byteLength;
+            if (sampleKeys.length < 15) {
+              sampleKeys.push({
+                key: group.objectKey,
+                size: r2Row.size,
+                etag: r2Row.etag,
+                http_metadata: r2Row.http_metadata
+              });
+            }
+          } else {
+            const reason = String(res.reason || "download failed").slice(0, 500);
+            pendingD1Commits.push({ ok: false, tasks: group.tasks, reason, now });
+            failedObjects += 1;
+            failedRows += group.tasks.length;
+            failureReasons.set(reason, (failureReasons.get(reason) || 0) + 1);
           }
-        } else {
-          const reason = String(res.reason || "download failed").slice(0, 500);
-          pendingD1Commits.push({ ok: false, tasks: group.tasks, reason, now });
-          failedObjects += 1;
-          failedRows += group.tasks.length;
-          failureReasons.set(reason, (failureReasons.get(reason) || 0) + 1);
-        }
 
-        processedObjects += 1;
-        if (pendingR2Commits.length >= FLUSH_BATCH_SIZE || pendingD1Commits.length >= FLUSH_BATCH_SIZE) {
-          flushPendingCommits();
+          processedObjects += 1;
+          if (pendingR2Commits.length >= FLUSH_BATCH_SIZE || pendingD1Commits.length >= FLUSH_BATCH_SIZE) {
+            flushPendingCommits();
+          }
+          if (processedObjects % 500 === 0 || processedObjects === targetGroups.length) {
+            const elapsedSec = Math.max(1, (Date.now() - startedAt) / 1000);
+            const rate = (processedObjects / elapsedSec).toFixed(1);
+            const mb = (downloadedBytes / (1024 * 1024)).toFixed(2);
+            log(
+              `[progress] ${processedObjects}/${targetGroups.length} 对象 | 成功 ${succeededObjects} (${succeededRows}行) | ` +
+                `失败 ${failedObjects} (${failedRows}行) | ${mb} MB | ${rate} obj/s`
+            );
+          }
         }
-        if (processedObjects % 500 === 0 || processedObjects === targetGroups.length) {
-          const elapsedSec = Math.max(1, (Date.now() - startedAt) / 1000);
-          const rate = (processedObjects / elapsedSec).toFixed(1);
-          const mb = (downloadedBytes / (1024 * 1024)).toFixed(2);
-          log(
-            `[progress] ${processedObjects}/${targetGroups.length} 对象 | 成功 ${succeededObjects} (${succeededRows}行) | ` +
-              `失败 ${failedObjects} (${failedRows}行) | ${mb} MB | ${rate} obj/s`
-          );
-        }
+      } catch (err) {
+        stopRequested = true;
+        if (!firstWorkerError) firstWorkerError = err;
+        throw err;
       }
     }
 
     const workers = Array.from({ length: Math.min(opts.concurrency, targetGroups.length) }, () => worker());
-    await Promise.all(workers);
-    flushPendingCommits();
+    const workerResults = await Promise.allSettled(workers);
+    for (const r of workerResults) {
+      if (r.status === "rejected" && !firstWorkerError) {
+        firstWorkerError = r.reason;
+      }
+    }
+    // 有 worker 错误时不再收尾提交：R2 可能已失败，避免把未落盘对象的任务行标成 done。
+    if (!firstWorkerError) {
+      try {
+        flushPendingCommits();
+      } catch (flushErr) {
+        if (!firstWorkerError) firstWorkerError = flushErr;
+      }
+    }
+    if (firstWorkerError) {
+      throw firstWorkerError;
+    }
 
     const statusRows = d1.prepare("SELECT status, COUNT(*) AS c FROM image_tasks GROUP BY status").all();
     log(`[summary] 本轮完成：成功 ${succeededObjects} 对象 / ${succeededRows} 行，失败 ${failedObjects} 对象 / ${failedRows} 行`);
@@ -661,9 +848,26 @@ async function main() {
         .slice(0, 10);
       log(`[failures] 失败原因统计：${JSON.stringify(topReasons)}`);
     }
+    if (stopSignal) {
+      process.exitCode = stopSignal === "SIGTERM" ? 143 : stopSignal === "SIGHUP" ? 129 : 130;
+    }
   } finally {
-    d1.close();
-    r2.close();
+    process.off("SIGINT", onStopSignal);
+    process.off("SIGTERM", onStopSignal);
+    if (process.platform !== "win32") process.off("SIGHUP", onStopSignal);
+    try {
+      d1?.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      r2?.close();
+    } catch {
+      /* ignore */
+    }
+    if (!opts.dryRun) {
+      releaseInstanceLock();
+    }
   }
 }
 

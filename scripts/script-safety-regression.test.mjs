@@ -963,18 +963,14 @@ test("图片身份规则与 Worker 生产实现逐字等价（常量/正则/扩�
   const identityChain = '.replace(/^\\/+/, "").replace(/_\\d+w(?=\\.[^./]+$)/i, "")';
   const extMatch = "pathname.match(/\\.([a-z0-9]+)$/i)";
   const jpegRule = 'ext === "jpeg" ? "jpg" : ext';
-  // 生产实现已增强为兼容数字/十六进制字符引用（&#38; / &#038; / &#x26;）；本地脚本将在后续 PR 6 同步
   const ampRule = 'src.trim().replace(/&(?:amp|#0*38|#x0*26);/gi, "&")';
-  const ampRuleLocal = 'src.trim().replace(/&amp;/gi, "&")';
   const imgTagRe = "const tagRe = /<img\\b[^>]*>/gi;";
   const imgSrcAttrRe = `const srcAttrRe = /\\ssrc\\s*=\\s*(?:"([^"]*)"|'([^']*)')/i;`;
   const hostRule = 'host === "zhimg.com" || host.endsWith(".zhimg.com")';
-  for (const snippet of [identityChain, extMatch, jpegRule, imgTagRe, imgSrcAttrRe, hostRule]) {
+  for (const snippet of [identityChain, extMatch, jpegRule, ampRule, imgTagRe, imgSrcAttrRe, hostRule]) {
     assert.ok(imagesProductionSrc.includes(snippet), `生产图片规则缺少预期片段：${snippet}`);
     assert.ok(repairImagesSrc.includes(snippet), `本地脚本必须沿用生产片段：${snippet}`);
   }
-  assert.ok(imagesProductionSrc.includes(ampRule), "生产图片规则必须兼容 &#38; / &#x26; 数字字符引用");
-  assert.ok(repairImagesSrc.includes(ampRuleLocal), "本地脚本仍沿用 &amp; 还原规则");
   assert.ok(imagesProductionSrc.includes('parsed.protocol !== "https:"'));
   assert.ok(repairImagesSrc.includes('parsed.protocol !== "https:"'));
 
@@ -2466,6 +2462,8 @@ test("[M4] repair-local-images 在服务端钳制 limit=12 时连续消费 25 �
     const ctx = vm.createContext({
       opts: { imageBatchSize: 20, imageMaxBatches: 0 },
       IMAGE_BATCH_TIMEOUT_MS: 5000,
+      // 模块级信号状态：consumeImageBatches 循环会检查 stopRequested
+      stopRequested: false,
       log() {},
       localRequest: async (pathname, init) => {
         const res = await fetch(`http://127.0.0.1:${port}${pathname}`, init);
@@ -2492,7 +2490,7 @@ test("[M8][M9][M15] local-sync 代理透传与双向强杀等待、run-comment-r
 
   // M9: run-comment-repair 启动中登记 startingWorkerProc 并在失败/信号时停进程组，非 Windows 监听并解绑 SIGHUP
   const repairCommentsSrc = readScript("scripts/run-comment-repair.mjs");
-  assert.match(repairCommentsSrc, /if \(process\.platform !== "win32"\) process\.once\("SIGHUP", handleSignal\)/);
+  assert.match(repairCommentsSrc, /if \(process\.platform !== "win32"\) process\.on\("SIGHUP", handleSignal\)/);
   assert.match(repairCommentsSrc, /if \(process\.platform !== "win32"\) process\.off\("SIGHUP", handleSignal\)/);
   assert.match(repairCommentsSrc, /if \(startingWorkerProc\)/);
 
@@ -2744,6 +2742,7 @@ test("[AUDIT-8] run-comment-repair 收到 SIGTERM/SIGHUP 时先停止并等待�
     CRAWLER_STOP_TIMEOUT_MS: 500,
     CRAWLER_FORCE_KILL_WAIT_MS: 100,
     INPUT_JSON_PATH: "fake-input.json",
+    LOCK_PATH: "fake-repair.lock",
     activeCrawlerChild: fakeChild,
     signalCleanupPromise: null,
     cleaningUp: false,
@@ -2758,15 +2757,15 @@ test("[AUDIT-8] run-comment-repair 收到 SIGTERM/SIGHUP 时先停止并等待�
   });
   // 提取 handleSignal 函数体并放到隔离上下文中驱动 SIGTERM 与 SIGHUP
   const handleStart = repairCommentsSrc.indexOf("  const handleSignal = (signal) => {");
-  const handleEnd = repairCommentsSrc.indexOf('  process.once("SIGINT", handleSignal);', handleStart);
+  const handleEnd = repairCommentsSrc.indexOf('  process.on("SIGINT", handleSignal);', handleStart);
   assert.ok(handleStart >= 0 && handleEnd > handleStart);
   const handleSrc = repairCommentsSrc.slice(handleStart, handleEnd);
   vm.runInContext(`${stopFnSrc}\n${handleSrc}\nglobalThis.__handleSignal = handleSignal;`, sigCtx);
 
   sigCtx.__handleSignal("SIGTERM");
   await sigCtx.signalCleanupPromise;
-  assert.equal(exitedCode, 130);
-  assert.deepEqual(events, ["crawler.kill:SIGTERM", "crawler.close", "saveProgress", "rmInput", "cleanupWorker", "releaseLock", "exit:130"]);
+  assert.equal(exitedCode, 143, "SIGTERM 必须以 143 退出");
+  assert.deepEqual(events, ["crawler.kill:SIGTERM", "crawler.close", "saveProgress", "rmInput", "cleanupWorker", "releaseLock", "exit:143"]);
 
   // 同时验证 SIGHUP 走同一路径
   const eventsHup = [];
@@ -2791,6 +2790,7 @@ test("[AUDIT-8] run-comment-repair 收到 SIGTERM/SIGHUP 时先停止并等待�
     CRAWLER_STOP_TIMEOUT_MS: 500,
     CRAWLER_FORCE_KILL_WAIT_MS: 100,
     INPUT_JSON_PATH: "fake-input.json",
+    LOCK_PATH: "fake-repair.lock",
     activeCrawlerChild: fakeChildHup,
     signalCleanupPromise: null,
     cleaningUp: false,
@@ -2806,7 +2806,7 @@ test("[AUDIT-8] run-comment-repair 收到 SIGTERM/SIGHUP 时先停止并等待�
   vm.runInContext(`${stopFnSrc}\n${handleSrc}\nglobalThis.__handleSignal = handleSignal;`, hupCtx);
   hupCtx.__handleSignal("SIGHUP");
   await hupCtx.signalCleanupPromise;
-  assert.deepEqual(eventsHup, ["crawler.kill:SIGTERM", "crawler.close", "rmInput", "cleanupWorker", "releaseLock", "exit:130"]);
+  assert.deepEqual(eventsHup, ["crawler.kill:SIGTERM", "crawler.close", "rmInput", "cleanupWorker", "releaseLock", "exit:129"]);
 });
 
 test("[AUDIT-9] local-sync 在强杀或子进程退出码 131 时不释放云端锁，正常排空退出 130 时释放", async () => {
@@ -3007,6 +3007,7 @@ test("[AUDIT-10] repair-local-images 在 retry > 0 时短暂退避并继续消�
   const ctx = vm.createContext({
     opts: { imageBatchSize: 10, imageMaxBatches: 0 },
     IMAGE_BATCH_TIMEOUT_MS: 5000,
+    stopRequested: false,
     process: { env: { REPAIR_IMAGE_RETRY_BACKOFF_MS: "25" } },
     setTimeout: (fn, ms) => { delays.push(ms); return setTimeout(fn, ms); },
     log() {},
@@ -3032,6 +3033,7 @@ test("[AUDIT-10] repair-local-images 在 retry > 0 时短暂退避并继续消�
   const ctxB = vm.createContext({
     opts: { imageBatchSize: 10, imageMaxBatches: 2 },
     IMAGE_BATCH_TIMEOUT_MS: 5000,
+    stopRequested: false,
     process: { env: { REPAIR_IMAGE_RETRY_BACKOFF_MS: "   " } },
     setTimeout: (fn, ms) => { delaysB.push(ms); return setTimeout(fn, 0); },
     log() {},

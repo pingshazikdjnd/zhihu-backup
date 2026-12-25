@@ -157,7 +157,7 @@ function extensionFromUrl(url) {
  * 还原 &amp;、补协议相对地址的 https:、只放行知乎图床 https 地址。
  */
 function toFetchableUrl(src) {
-  const decoded = src.trim().replace(/&amp;/gi, "&");
+  const decoded = src.trim().replace(/&(?:amp|#0*38|#x0*26);/gi, "&");
   if (!decoded) return null;
 
   const absolute = decoded.startsWith("//") ? `https:${decoded}` : decoded;
@@ -494,6 +494,54 @@ function readImageTaskStatusCounts(db) {
 // ---------------------------------------------------------------------------
 // 子进程 / 本地 Worker 鉴权
 // ---------------------------------------------------------------------------
+// 收到信号时不能在 onSignal 里同步 process.exit()：那会跳过 main 的 finally
+// （r2.close() / 卸载信号监听 / 清理临时 SQL 目录），并让在途的 wrangler 子进程失管、
+// 在父进程退出后继续写本地 D1。这里改为记录停止意图 + 异步停子进程。
+let activeChild = null;
+let stopRequested = false;
+let signalExitCode = 0;
+// 停机中止：信号到来时立即打断在途 fetch（否则挂起的 /ingest/image-batch 要干等 180s 超时，
+// 持久 process.on 监听下二次信号也救不了）。fetchJson 通过 AbortSignal.any 合并超时与停机信号。
+const shutdownController = new AbortController();
+
+function isChildExited(child) {
+  return !child || child.exitCode !== null || child.signalCode !== null;
+}
+
+/** 停止在途子进程：SIGTERM → 超时 SIGKILL → 等 close（再兜底一小段，避免关闭被挂死） */
+function stopActiveChild(timeoutMs = 5_000, forceKillWaitMs = 2_000) {
+  const child = activeChild;
+  if (isChildExited(child)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    let forceKillTimer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (forceKillTimer) clearTimeout(forceKillTimer);
+      child.off?.("close", finish);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (isChildExited(child)) {
+        finish();
+        return;
+      }
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      forceKillTimer = setTimeout(finish, forceKillWaitMs);
+      forceKillTimer.unref?.();
+    }, timeoutMs);
+    timer.unref?.();
+    child.once?.("close", finish);
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      finish();
+    }
+  });
+}
+
 function runChild(command, args, { cwd, env, silent = false, maxCapture = 256 * 1024 } = {}) {
   return new Promise((resolve) => {
     const child = spawn(command, args, {
@@ -501,6 +549,7 @@ function runChild(command, args, { cwd, env, silent = false, maxCapture = 256 * 
       env: { ...process.env, ...(env || {}) },
       stdio: ["pipe", "pipe", "pipe"]
     });
+    activeChild = child;
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => {
@@ -514,10 +563,24 @@ function runChild(command, args, { cwd, env, silent = false, maxCapture = 256 * 
       if (!silent) process.stderr.write(text);
     });
     child.on("error", (err) => {
-      resolve({ code: 1, stdout, stderr: stderr + String(err?.message || err) });
+      if (activeChild === child) activeChild = null;
+      resolve({ code: 1, signal: null, stdout, stderr: stderr + String(err?.message || err) });
     });
-    child.on("close", (code) => {
-      resolve({ code: code ?? 0, stdout, stderr });
+    child.on("close", (code, signal) => {
+      if (activeChild === child) activeChild = null;
+      // 被信号终止时 code 为 null：绝不能按 code ?? 0 当成写入成功，
+      // 否则停止流程会把未完成的分块计为已提交
+      const exitCode =
+        code !== null && code !== undefined
+          ? code
+          : signal === "SIGTERM"
+            ? 143
+            : signal === "SIGKILL"
+              ? 137
+              : signal
+                ? 130
+                : 1;
+      resolve({ code: exitCode, signal: signal || null, stdout, stderr });
     });
     try {
       child.stdin.write("y\n");
@@ -586,10 +649,32 @@ function secretCandidates() {
   return out;
 }
 
+/**
+ * 组合「每请求超时」与「停机」两个信号。
+ * 现代运行时直接用 AbortSignal.any；缺失时手动 race —— 绝不能只回退到停机信号，
+ * 否则挂起的 /ingest/image-batch 请求会忽略超时永久占用 worker。
+ */
+function composeRequestSignal(timeoutMs) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([timeoutSignal, shutdownController.signal]);
+  }
+  const controller = new AbortController();
+  const onTimeout = () => controller.abort(timeoutSignal.reason);
+  const onShutdown = () => controller.abort(shutdownController.signal.reason);
+  if (timeoutSignal.aborted) onTimeout();
+  else timeoutSignal.addEventListener("abort", onTimeout, { once: true });
+  if (shutdownController.signal.aborted) onShutdown();
+  else shutdownController.signal.addEventListener("abort", onShutdown, { once: true });
+  return controller.signal;
+}
+
 async function fetchJson(url, init = {}, timeoutMs = 30_000) {
+  // 合并超时与停机信号：信号到来时立即中止在途请求，而不是干等 180s 超时
+  const signal = composeRequestSignal(timeoutMs);
   const res = await fetch(url, {
     ...init,
-    signal: AbortSignal.timeout(timeoutMs)
+    signal
   });
   const text = await res.text().catch(() => "");
   let json = null;
@@ -756,7 +841,7 @@ function printScanSummary(totals) {
 // 写库：幂等 INSERT OR IGNORE（wrangler 本地 SQL，绝不触碰远端）
 // ---------------------------------------------------------------------------
 function sqlLiteral(value) {
-  return `'${String(value).replace(/'/g, "''")}'`;
+  return `'${String(value ?? "").replace(/\u0000/g, "").replace(/'/g, "''")}'`;
 }
 
 async function insertImageTasks(tasks, tempDir) {
@@ -765,8 +850,13 @@ async function insertImageTasks(tasks, tempDir) {
   if (!bin) throw new Error("找不到 wrangler：请先在仓库根目录执行 pnpm install");
 
   const now = new Date().toISOString();
+  const maxBusyRetries = 3;
   let submitted = 0;
-  for (let i = 0; i < tasks.length; i += IMAGE_TASK_INSERT_CHUNK) {
+  outer: for (let i = 0; i < tasks.length; i += IMAGE_TASK_INSERT_CHUNK) {
+    if (stopRequested) {
+      log(`[signal] 已请求停止，中止入队（已提交 ${submitted}/${tasks.length}）`);
+      break;
+    }
     const chunk = tasks.slice(i, i + IMAGE_TASK_INSERT_CHUNK);
     const sqlPath = path.join(tempDir, `image-tasks-${Math.floor(i / IMAGE_TASK_INSERT_CHUNK) + 1}.sql`);
     // 与生产 enqueueImageTasks 的新插行完全一致：pending / attempts=0 / 同一时间戳
@@ -782,12 +872,32 @@ async function insertImageTasks(tasks, tempDir) {
     try {
       fs.writeFileSync(sqlPath, sql, { encoding: "utf8", mode: 0o600 });
       // silent：SQL 文件里有带签名的图片外链，wrangler 输出不回显到控制台
-      const result = await runChild(
-        process.execPath,
-        [bin, "d1", "execute", DB_NAME, "--local", "--yes", `--file=${sqlPath}`],
-        { cwd: WORKER_DIR, silent: true }
-      );
-      if (result.code !== 0) {
+      for (let attempt = 0; ; attempt++) {
+        // 每次重试启动前都要检查停止状态：退避等待期间收到信号时 activeChild 已为空，
+        // 不检查就会在等待结束后再拉起一个写本地 D1 的子进程
+        if (stopRequested) {
+          log("[signal] 已请求停止，中止重试入队");
+          break outer;
+        }
+        const result = await runChild(
+          process.execPath,
+          [bin, "d1", "execute", DB_NAME, "--local", "--yes", `--file=${sqlPath}`],
+          { cwd: WORKER_DIR, silent: true }
+        );
+        // 只有正常退出码 0（且非信号终止）才算写入成功
+        if (result.code === 0 && !result.signal) break;
+        if (stopRequested) {
+          log("[signal] 已请求停止，中止在途写入");
+          break outer;
+        }
+        const errText = `${result.stderr || ""}\n${result.stdout || ""}`;
+        const isBusy = /SQLITE_BUSY|database is locked/i.test(errText);
+        if (isBusy && attempt < maxBusyRetries) {
+          const waitMs = 500 * (attempt + 1);
+          log(`[enqueue] 检测到 SQLITE_BUSY，等待 ${waitMs}ms 后重试 (${attempt + 1}/${maxBusyRetries})...`);
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+          continue;
+        }
         const detail = String(result.stderr || "").replace(/\s+/g, " ").slice(0, 300);
         throw new Error(
           `本地 D1 写入 image_tasks 失败（退出码 ${result.code}）${detail ? `: ${detail}` : ""}`
@@ -815,22 +925,44 @@ async function consumeImageBatches(secret) {
   let done = 0;
   let failed = 0;
   let retry = 0;
+  let consecutiveZeroDone = 0;
 
   for (;;) {
+    if (stopRequested) {
+      log("[signal] 已请求停止，中止消费");
+      break;
+    }
     if (opts.imageMaxBatches > 0 && batches >= opts.imageMaxBatches) {
       log(`[consume] 已达到 --image-max-batches=${opts.imageMaxBatches}，停止消费`);
       break;
     }
-    const { res, json } = await localRequest(
-      "/ingest/image-batch",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ limit: opts.imageBatchSize })
-      },
-      secret.value,
-      IMAGE_BATCH_TIMEOUT_MS
-    );
+    const { res, json } = await (async () => {
+      try {
+        return await localRequest(
+          "/ingest/image-batch",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ limit: opts.imageBatchSize })
+          },
+          secret.value,
+          IMAGE_BATCH_TIMEOUT_MS
+        );
+      } catch (err) {
+        // 停机中止在途请求：按优雅停止处理（走 finally 关 r2 / 删 tempDir / 保留 signalExitCode），
+        // 绝不当作致命错误抛出
+        if (stopRequested) {
+          log("[signal] 收到停止信号，已中止在途消费请求");
+          return null;
+        }
+        throw err;
+      }
+    })();
+    if (!res) break;
+    if (stopRequested) {
+      log("[signal] 已请求停止，中止消费");
+      break;
+    }
     if (!res.ok) {
       const reason = json && typeof json.error === "string" ? `: ${json.error}` : "";
       throw new Error(`/ingest/image-batch 失败（HTTP ${res.status}）${reason}`);
@@ -847,16 +979,26 @@ async function consumeImageBatches(secret) {
     );
 
     // 终止条件（缺一不可地避免死循环）：
-    // 1) 队列已空；2) 本批一张都没成功（失败/重试）→ 立即停，避免连续打图床；
+    // 1) 队列已空；2) 全批均为临时重试（done=0 且 retry>0 且 failed=0）或连续 3 批无成功下载；
     // 3) 达到 --image-max-batches 上限（循环开头判断）。
-    // 不按 one.claimed < opts.imageBatchSize 早停，避免服务端钳制上限或并发领取短批时误退出。
+    // 单批全部永久 404（failed=claimed, retry=0）时继续消费后续队列，不因一批死链阻断其余有效任务。
     if (one.claimed === 0) {
       log("[consume] 队列已空，停止消费");
       break;
     }
     if (one.done === 0) {
-      log("[consume] 本批无成功下载（全部失败/重试），停止消费，避免连续打图床");
-      break;
+      consecutiveZeroDone += 1;
+      if (one.retry > 0 && one.failed === 0) {
+        log("[consume] 本批全部为临时重试（无成功下载），停止消费，避免连续打图床");
+        break;
+      }
+      if (consecutiveZeroDone >= 3) {
+        log("[consume] 连续 3 批无成功下载，停止消费，避免连续打图床");
+        break;
+      }
+      log(`[consume] 本批无成功下载（永久失败 ${one.failed}/${one.claimed}，连续第 ${consecutiveZeroDone} 批），继续消费后续批次`);
+    } else {
+      consecutiveZeroDone = 0;
     }
     if (one.retry > 0 && (opts.imageMaxBatches === 0 || batches < opts.imageMaxBatches)) {
       const rawBackoff = typeof process !== "undefined" ? process.env?.REPAIR_IMAGE_RETRY_BACKOFF_MS : undefined;
@@ -946,6 +1088,33 @@ async function main() {
   );
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "zhihu-image-repair-"));
+  let cleanedTempDir = false;
+  const cleanupTempDir = () => {
+    if (cleanedTempDir) return;
+    cleanedTempDir = true;
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  };
+  const onSignal = (sig) => {
+    if (stopRequested) return;
+    stopRequested = true;
+    signalExitCode = sig === "SIGTERM" ? 143 : sig === "SIGHUP" ? 129 : 130;
+    log(`[signal] 收到 ${sig}，正在停止在途子进程并等待清理完成...`);
+    // 立即中止在途 fetch（/ingest/image-batch 最长 180s），否则只能干等超时
+    shutdownController.abort();
+    // 不在这里同步 process.exit()：必须让 main 走完 finally
+    // （r2.close() / 卸载信号监听 / cleanupTempDir()），并等在途 wrangler 子进程退出。
+    void stopActiveChild();
+  };
+  // process.on（而非 once）：停机刷盘 / 等子进程期间收到二次信号时，Node 默认行为会直接强杀本进程，
+  // 导致锁与临时目录残留；处理函数内已有 stopRequested 幂等守卫，finally 也有对应 process.off。
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  if (process.platform !== "win32") process.on("SIGHUP", onSignal);
+
   let r2 = null;
   try {
     r2 = openLocalR2();
@@ -971,6 +1140,8 @@ async function main() {
     } else {
       log("[enqueue] 没有需要新入队的图片任务");
     }
+    // 入队期间收到信号：直接返回走 finally，不再继续消费（信号退出码由 finally 保留）
+    if (stopRequested) return;
 
     if (opts.imageScanOnly) {
       log("[scan-only] 已入队，未调用 /ingest/image-batch");
@@ -982,16 +1153,20 @@ async function main() {
     await consumeImageBatches(secret);
     reportRemaining();
   } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    if (process.platform !== "win32") process.off("SIGHUP", onSignal);
     if (r2) r2.close();
-    try {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    } catch {
-      /* ignore */
+    cleanupTempDir();
+    // 资源清理结束后再按信号退出码退出：--image-scan-only / --dry-run 或信号提前 return 都必须保留
+    if (signalExitCode) {
+      process.exitCode = signalExitCode;
     }
   }
 }
 
 main().catch((err) => {
   console.error(`[fatal] 图片补采失败: ${err?.message || err}`);
-  process.exitCode = 1;
+  // 已收到信号时保持信号退出码（清理流程已完成），否则按失败退出
+  process.exitCode = signalExitCode || 1;
 });
