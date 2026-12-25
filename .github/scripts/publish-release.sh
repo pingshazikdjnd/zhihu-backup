@@ -22,10 +22,15 @@ lookup_state() {
   fi
   if ! raw=$(printf '%s\n' "$api_json" | jq -s -r --arg tag "$tag" '
     ([.[] | .[] | select(.tag_name == $tag)]) as $matches |
+    ($matches | map(select(.draft == true) | .id | tostring) | join(" ")) as $draft_ids |
     if ($matches | any(.draft == false)) then
-      "published"
-    elif ($matches | any(.draft == true)) then
-      "draft:" + (($matches | map(select(.draft == true) | .id | tostring) | join(" ")))
+      if ($draft_ids | length) > 0 then
+        "published:" + $draft_ids
+      else
+        "published"
+      end
+    elif ($draft_ids | length) > 0 then
+      "draft:" + $draft_ids
     else
       "none"
     end
@@ -40,6 +45,16 @@ for attempt in 1 2; do
   state=$(lookup_state)
   case "$state" in
     published)
+      echo "Release $tag is already published; skipping."
+      exit 0
+      ;;
+    published:*)
+      # 正式 Release 已发布但同 tag 仍残留草稿（重跑/中断），先清完草稿再安全退出
+      draft_ids=${state#published:}
+      for draft_id in $draft_ids; do
+        echo "Removing leftover draft release for already-published $tag (id: $draft_id)."
+        gh api -X DELETE "repos/{owner}/{repo}/releases/${draft_id}"
+      done
       echo "Release $tag is already published; skipping."
       exit 0
       ;;

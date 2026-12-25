@@ -47,11 +47,13 @@ test("[AUDIT-R5] CI/CD 发版阻断修复与 Node 22 / --yes 对齐", async () =
   const ciYmlSrc = read(".github/workflows/ci.yml");
   const workerPkgJson = JSON.parse(read("apps/worker/package.json"));
 
-  // 1) publish-release.sh 通过 release ID 删除 draft（全部残留草稿），不再对 draft 调 gh release delete
+  // 1) publish-release.sh 通过 release ID 删除 draft（全部残留草稿，含已发布同 tag 残留草稿），不再对 draft 调 gh release delete
   assert.match(
     publishShSrc,
-    /"draft:" \+ \(\(\$matches \| map\(select\(\.draft == true\) \| \.id \| tostring\) \| join\(" "\)\)\)/
+    /\(\$matches \| map\(select\(\.draft == true\) \| \.id \| tostring\) \| join\(" "\)\) as \$draft_ids/
   );
+  assert.match(publishShSrc, /"published:" \+ \$draft_ids/);
+  assert.match(publishShSrc, /"draft:" \+ \$draft_ids/);
   assert.match(publishShSrc, /for draft_id in \$draft_ids; do/);
   assert.match(publishShSrc, /gh api -X DELETE "repos\/\{owner\}\/\{repo\}\/releases\/\$\{draft_id\}"/);
   assert.doesNotMatch(publishShSrc, /gh release delete/);
@@ -109,21 +111,32 @@ test("[AUDIT-R5] CI/CD 发版阻断修复与 Node 22 / --yes 对齐", async () =
           encoding: "utf8",
           env: { ...process.env, INPUT_TAG: tag, REF_NAME: refName, FULL_REF: fullRef, GITHUB_OUTPUT: outFile }
         });
-        return { status: r.status, output: fs.readFileSync(outFile, "utf8"), stderr: r.stderr || "" };
+        return {
+          status: r.status,
+          output: fs.readFileSync(outFile, "utf8"),
+          stdout: r.stdout || "",
+          stderr: r.stderr || ""
+        };
       };
       const lfInjected = runStep("v0.1.2\nref=refs/heads/evil");
       assert.notEqual(lfInjected.status, 0, "含 LF 的 tag 必须被拒绝");
       assert.equal(lfInjected.output, "", "被拒绝时不得向 GITHUB_OUTPUT 写入任何记录");
-      assert.doesNotMatch(lfInjected.stderr, /refs\/heads\/evil/, "错误提示不得回显注入内容");
+      assert.doesNotMatch(lfInjected.stdout + lfInjected.stderr, /refs\/heads\/evil/, "错误提示不得回显注入内容");
       const crInjected = runStep("v0.1.2\rref=refs/heads/evil");
       assert.notEqual(crInjected.status, 0, "含 CR 的 tag 必须被拒绝");
       assert.equal(crInjected.output, "");
+      assert.doesNotMatch(crInjected.stdout + crInjected.stderr, /refs\/heads\/evil/, "CR 注入不得回显");
+      const badInject = runStep("v0.1.2 --inject");
+      assert.notEqual(badInject.status, 0, "带空格/额外参数必须被拒绝");
+      assert.doesNotMatch(badInject.stdout + badInject.stderr, /--inject/, "格式错误输入不得回显");
       assert.notEqual(runStep("main").status, 0, "非 v 开头语义化版本必须被拒绝");
-      assert.notEqual(runStep("v0.1.2 --inject").status, 0, "带空格/额外参数必须被拒绝");
       const okTag = runStep("v0.1.2");
       assert.equal(okTag.status, 0, `合法 tag 应通过: ${okTag.stderr}`);
       assert.match(okTag.output, /tag=v0\.1\.2/);
       assert.match(okTag.output, /ref=refs\/tags\/v0\.1\.2/);
+      const buildMetaTag = runStep("v0.1.2+build.7");
+      assert.equal(buildMetaTag.status, 0, `含 SemVer build metadata 的 tag 应通过: ${buildMetaTag.stderr}`);
+      assert.match(buildMetaTag.output, /tag=v0\.1\.2\+build\.7/);
       const tagPush = runStep("", "refs/tags/v0.1.5", "v0.1.5");
       assert.equal(tagPush.status, 0, "tag push 应沿用 ref_name");
       assert.match(tagPush.output, /ref=refs\/tags\/v0\.1\.5/);
@@ -140,6 +153,11 @@ test("[AUDIT-R5] CI/CD 发版阻断修复与 Node 22 / --yes 对齐", async () =
     fs.writeFileSync(scriptCopy, syncVerSrc, "utf8");
     const missingLock = cpMod.spawnSync(process.execPath, [scriptCopy], { cwd: tmpDir, encoding: "utf8" });
     assert.notEqual(missingLock.status, 0, "缺少 package-lock.json 时 sync-version 必须非零退出");
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(tmpDir, "package.json"), "utf8")).version,
+      "0.0.1",
+      "fail-fast 时不得提前改写根 package.json"
+    );
     assert.match(missingLock.stderr, /package-lock\.json/);
     assert.match(missingLock.stderr, /npm --prefix apps\/apify-crawler install --package-lock-only/);
     // 补齐锁文件后应正常同步版本
@@ -282,11 +300,12 @@ test("[AUDIT-R5D] deploy.yml 历史 tag 跳过固定分支 Pages Hook", async ()
 test("[AUDIT-R9-5] publish-release.sh：同 tag 多个残留草稿必须全部删除后再发布", async () => {
   const sh = fs.readFileSync(path.join(ROOT, ".github", "scripts", "publish-release.sh"), "utf8").replace(/\r\n/g, "\n");
 
-  // 1) 源码契约：lookup_state 返回全部草稿 ID，主循环逐个删除
+  // 1) 源码契约：lookup_state 返回全部草稿 ID（含 published:* 与 draft:*），主循环逐个删除
   assert.match(
     sh,
-    /"draft:" \+ \(\(\$matches \| map\(select\(\.draft == true\) \| \.id \| tostring\) \| join\(" "\)\)\)/
+    /\(\$matches \| map\(select\(\.draft == true\) \| \.id \| tostring\) \| join\(" "\)\) as \$draft_ids/
   );
+  assert.match(sh, /draft_ids=\$\{state#published:\}/);
   assert.match(sh, /draft_ids=\$\{state#draft:\}/);
   assert.match(sh, /for draft_id in \$draft_ids; do/);
 
@@ -331,9 +350,6 @@ test("[AUDIT-R9-5] publish-release.sh：同 tag 多个残留草稿必须全部�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
-
-// ---------------------------------------------------------------------------
-// [AUDIT-R10] 第十二轮：无 AbortSignal.any 的运行时必须同时保留每请求超时与停机中止
 
 test("[CI] ci.yml 自动发现全部 scripts/*-regression.test.mjs", () => {
   const ciYml = read(".github/workflows/ci.yml");
