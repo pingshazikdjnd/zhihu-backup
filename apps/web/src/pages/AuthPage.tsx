@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api.js";
+import { clearAllStores } from "../lib/store.js";
 import {
   ALL_CFG_SECTIONS,
   DEFAULT_CFG,
@@ -115,6 +116,12 @@ export default function AuthPage() {
   const cfgInitRef = useRef(false);
   const dirtySectionsRef = useRef<Set<CfgSection>>(new Set());
   const aliveRef = useRef(true);
+  const targetsReqSeqRef = useRef(0);
+  const statusReqSeqRef = useRef(0);
+  // 轮询防重入：仍在执行的同类读取不得被新一轮轮询作废，
+  // 否则慢网（单次 > 8s）下每轮递增序号会把上一轮成功响应全部丢弃，状态/目标永远初始化不了
+  const targetsInFlightRef = useRef(false);
+  const statusInFlightRef = useRef(false);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [savingCfg, setSavingCfg] = useState(false);
   const [cfgMsg, setCfgMsg] = useState<{ section: CfgSection; type: "ok" | "err"; text: string } | null>(null);
@@ -161,20 +168,34 @@ export default function AuthPage() {
   const [targetActionMsg, setTargetActionMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [testingTargetId, setTestingTargetId] = useState<string | null>(null);
 
-  const loadTargets = () => {
+  const loadTargets = (opts?: { skipIfInFlight?: boolean }) => {
+    // 自动轮询跳过仍在执行的同类读取；主动操作（首次加载/保存/删除/清除密码）仍强制刷新
+    if (opts?.skipIfInFlight && targetsInFlightRef.current) return;
+    const seq = ++targetsReqSeqRef.current;
+    targetsInFlightRef.current = true;
     setLoadingTargets(true);
     api<{ targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets")
       .then(res => {
+        if (!aliveRef.current || seq !== targetsReqSeqRef.current) return;
         setTargets(res.targets || []);
       })
       .catch(() => {})
-      .finally(() => setLoadingTargets(false));
+      .finally(() => {
+        if (aliveRef.current && seq === targetsReqSeqRef.current) {
+          targetsInFlightRef.current = false;
+          setLoadingTargets(false);
+        }
+      });
   };
 
-  const load = (syncForm = false) => {
-    loadTargets();
+  const load = (syncForm = false, opts?: { skipIfInFlight?: boolean }) => {
+    loadTargets(opts);
+    if (opts?.skipIfInFlight && statusInFlightRef.current) return;
+    const seq = ++statusReqSeqRef.current;
+    statusInFlightRef.current = true;
     api<ZhihuStatus>("/api/auth/zhihu-status")
       .then(s => {
+        if (!aliveRef.current || seq !== statusReqSeqRef.current) return;
         setStatus(s);
         setNeedToken(!!s.writeTokenRequired);
         // 首次初始化或显式同步表单时，仅回写当前未处于脏状态的分区；
@@ -185,7 +206,12 @@ export default function AuthPage() {
           cfgInitRef.current = true;
         }
       })
-      .catch(() => setStatus(null));
+      .catch(() => {})
+      .finally(() => {
+        if (aliveRef.current && seq === statusReqSeqRef.current) {
+          statusInFlightRef.current = false;
+        }
+      });
   };
 
   // 所有修改同步策略的入口都走这里，按修改字段自动标记对应分区为脏状态
@@ -208,7 +234,10 @@ export default function AuthPage() {
     aliveRef.current = true;
     load(true);
     loadStats();
-    const t = setInterval(() => load(false), 8000);
+    const t = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      load(false, { skipIfInFlight: true });
+    }, 8000);
     return () => {
       aliveRef.current = false;
       clearInterval(t);
@@ -271,6 +300,15 @@ export default function AuthPage() {
     tokenRef.current = "";
     safeRemoveStorage("cookie_write_token");
     safeRemoveStorage("zhihu_write_token");
+    clearAllStores();
+    // 作废本页在途的状态/目标请求：清除口令后旧响应不得再回写
+    statusReqSeqRef.current++;
+    targetsReqSeqRef.current++;
+    // 作废在途读取时同步复位 in-flight 标记与加载态：
+    // 否则被作废请求的 finally 不会执行，页面会一直停在「加载外部存储列表中…」
+    targetsInFlightRef.current = false;
+    statusInFlightRef.current = false;
+    setLoadingTargets(false);
     setToken("");
     setTokenMsg({ type: "ok", text: "已清除本浏览器保存的操作密码。" });
   };
@@ -403,7 +441,7 @@ export default function AuthPage() {
     try {
       await api("/api/auth/write-token", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: buildHeaders(curPwd),
         body: JSON.stringify({
           currentToken: curPwd,
           newToken: nextPwd
@@ -531,6 +569,12 @@ export default function AuthPage() {
         })
       });
       persistTokenIfUnchanged(reqToken);
+      targetsReqSeqRef.current++;
+      // 这里只作废旧读取、不再发起新读取：必须同步复位 in-flight 标记，
+      // 否则被作废请求的 finally 不会清标记，后续轮询会被永久跳过
+      targetsInFlightRef.current = false;
+      // 被作废请求的 finally 同样不会清加载态：必须同步复位，否则页面停在「加载外部存储列表中…」
+      setLoadingTargets(false);
       setTargets(res.targets || []);
       setTargetActionMsg({ type: "ok", text: "外部存储源保存成功！" });
       clearResetTimer();
@@ -637,6 +681,7 @@ export default function AuthPage() {
         })
       });
       persistTokenIfUnchanged(reqToken);
+      targetsReqSeqRef.current++;
       setTargets(res.targets || []);
       load(false);
     } catch (e: any) {
@@ -658,6 +703,7 @@ export default function AuthPage() {
         body: JSON.stringify({ id: t.id })
       });
       persistTokenIfUnchanged(reqToken);
+      targetsReqSeqRef.current++;
       setTargets(res.targets || []);
       if (editingTargetId === t.id) resetTargetForm();
       load(false);

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { api } from "../lib/api.js";
+import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { formatDateTimeZh, formatSourceType } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
 import { collectionsStore } from "../lib/store.js";
@@ -70,6 +71,7 @@ function CollectionDetail({ id }: { id: string }) {
   const aliveRef = useRef(true);
   const reqSeqRef = useRef(0);
   const loadingMoreRef = useRef(false);
+  const restoredScrollRef = useRef(false);
   const pendingSortRef = useRef<"time" | "vote" | null>(null);
   pendingSortRef.current = pendingSort;
   const visibleCountRef = useRef(visibleCount);
@@ -84,6 +86,7 @@ function CollectionDetail({ id }: { id: string }) {
     return () => {
       aliveRef.current = false;
       reqSeqRef.current++;
+      loadingMoreRef.current = false;
     };
   }, []);
 
@@ -96,6 +99,7 @@ function CollectionDetail({ id }: { id: string }) {
   // 详情接口按 is_removed ASC, [voteup_count DESC,] last_seen_at DESC, id DESC 返回；
   // 已加载子集维持同等稳定排序，已移除条目始终沉底
   const rawItems: CollectionItem[] = Array.isArray(detail?.items) ? detail.items : [];
+
   const sortedItems = [...rawItems].sort((a: CollectionItem, b: CollectionItem) => {
     const removedDiff = (a.is_removed ? 1 : 0) - (b.is_removed ? 1 : 0);
     if (removedDiff !== 0) return removedDiff;
@@ -303,8 +307,15 @@ function CollectionDetail({ id }: { id: string }) {
   }, [id, retryKey]);
 
   useEffect(() => {
-    if (cached.scrollPosition > 0 && detail) {
-      setTimeout(() => window.scrollTo(0, cached.scrollPosition), 0);
+    let scrollTimer: ReturnType<typeof setTimeout> | null = null;
+    if (!restoredScrollRef.current && cached.scrollPosition > 0 && detail) {
+      scrollTimer = setTimeout(() => {
+        scrollTimer = null;
+        // 标记必须放在回调内：StrictMode 首轮 cleanup 会取消这个定时器，
+        // 若在外层置 true，第二轮 setup 就再也不会恢复缓存的滚动位置。
+        restoredScrollRef.current = true;
+        window.scrollTo(0, cached.scrollPosition);
+      }, 0);
     }
     const handleScroll = () => {
       if (collectionsStore[id]) {
@@ -322,7 +333,10 @@ function CollectionDetail({ id }: { id: string }) {
       }
     };
     window.addEventListener('scroll', handleScroll, { passive: true });
-    return () => window.removeEventListener('scroll', handleScroll);
+    return () => {
+      if (scrollTimer !== null) clearTimeout(scrollTimer);
+      window.removeEventListener('scroll', handleScroll);
+    };
   }, [id, rawItems.length, hasMorePages, loadMore, loadMoreError]);
 
   if (!detail?.collection) {
@@ -330,6 +344,7 @@ function CollectionDetail({ id }: { id: string }) {
       return (
         <div className="loading-state">
           <p style={{ marginBottom: 12 }}>{loadError}</p>
+          <ReadAuthNotice error={loadError} />
           <button
             onClick={() => { setLoadError(""); setRetryKey(k => k + 1); }}
             style={{ padding: "8px 20px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}

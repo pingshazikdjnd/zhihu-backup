@@ -3,7 +3,8 @@ import { Link, useParams } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { formatDateZh } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
-import { isStoreFresh, questionsStore } from "../lib/store.js";
+import { appendUniqueByKey, isStoreFresh, questionsStore } from "../lib/store.js";
+import ReadAuthNotice from "../components/ReadAuthNotice.js";
 
 type QuestionRow = {
   question_id: string;
@@ -50,6 +51,7 @@ function QuestionList() {
   const [rows, setRows] = useState<QuestionRow[]>(questionsStore.list);
   const [page, setPage] = useState(questionsStore.page);
   const [total, setTotal] = useState<number | null>(questionsStore.total);
+  const [hasMore, setHasMore] = useState(questionsStore.hasMore);
   const [qInput, setQInput] = useState(questionsStore.q);
   const [activeQ, setActiveQ] = useState(questionsStore.q);
   const [isLoading, setIsLoading] = useState(false);
@@ -78,6 +80,8 @@ function QuestionList() {
   const fetchPage = async (p: number, queryStr = activeQ) => {
     const seq = ++reqIdRef.current;
     const committedQ = queryStr.trim();
+    // 分页耗尽标记只在请求成功后更新：请求前提前复位会让「刷新/搜索失败」时
+    // 旧列表重新冒出「加载更多」，点下去只会请求没有数据的下一页
     setIsLoading(true);
     setError("");
     try {
@@ -85,12 +89,12 @@ function QuestionList() {
       if (committedQ) qs.set("q", committedQ);
       const res = await api<{ data: QuestionRow[]; total?: number }>(`/api/questions?${qs.toString()}`);
       if (!aliveRef.current || seq !== reqIdRef.current) return;
-      const nextRows = p === 1 ? res.data : [...questionsStore.list, ...res.data];
+      const nextRows = p === 1 ? res.data : appendUniqueByKey(questionsStore.list, res.data, x => x.question_id);
       questionsStore.list = nextRows;
 
       setRows(prev => {
         if (!aliveRef.current || seq !== reqIdRef.current) return prev;
-        return p === 1 ? res.data : [...prev, ...res.data];
+        return p === 1 ? res.data : appendUniqueByKey(prev, res.data, x => x.question_id);
       });
       setPage(p);
       setActiveQ(committedQ);
@@ -103,6 +107,12 @@ function QuestionList() {
         setTotal(res.total);
         questionsStore.total = res.total;
       }
+      // 分页是否耗尽按响应原始条数 + total 判定，不能看去重后的列表长度：
+      // 同步后旧问题可能前移，第二页只返回第一页已有的问题，去重后长度不变但 total 更大，
+      // 继续按 rows.length < total 判断会无限请求空页
+      const nextHasMore = res.data.length >= 50 && (typeof res.total !== "number" || p * 50 < res.total);
+      setHasMore(nextHasMore);
+      questionsStore.hasMore = nextHasMore;
     } catch (e: any) {
       if (!aliveRef.current || seq !== reqIdRef.current) return;
       setError(e?.message || "问题列表加载失败");
@@ -139,7 +149,12 @@ function QuestionList() {
 
   return (
     <div>
-      {error && <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14 }}>{error}</div>}
+      {error && (
+        <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14 }}>
+          {error}
+          <ReadAuthNotice error={error} />
+        </div>
+      )}
 
       <div className="card" style={{ marginBottom: 10, padding: "14px 18px" }}>
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
@@ -206,7 +221,7 @@ function QuestionList() {
             {activeQ ? `未找到包含「${activeQ}」的问题` : "还没有可整理的内容——先让同步抓一轮赞同和收藏"}
           </p>
         )}
-        {!isLoading && rows.length > 0 && total !== null && rows.length < total && (
+        {!isLoading && rows.length > 0 && hasMore && (
           <button
             className="btn-primary"
             style={{ display: "block", margin: "10px auto" }}
@@ -229,8 +244,12 @@ function QuestionDetail({ questionId }: { questionId: string }) {
 
   useEffect(() => {
     const entry = questionsStore.detailCache[questionId];
+    let scrollTimer: ReturnType<typeof setTimeout> | null = null;
     if (entry?.scrollPosition) {
-      setTimeout(() => window.scrollTo(0, entry.scrollPosition), 0);
+      scrollTimer = setTimeout(() => {
+        scrollTimer = null;
+        window.scrollTo(0, entry.scrollPosition);
+      }, 0);
     } else {
       window.scrollTo(0, 0);
     }
@@ -240,7 +259,10 @@ function QuestionDetail({ questionId }: { questionId: string }) {
       }
     };
     window.addEventListener("scroll", handleScroll, { passive: true });
-    return () => window.removeEventListener("scroll", handleScroll);
+    return () => {
+      if (scrollTimer !== null) clearTimeout(scrollTimer);
+      window.removeEventListener("scroll", handleScroll);
+    };
   }, [questionId]);
 
   useEffect(() => {
@@ -278,6 +300,8 @@ function QuestionDetail({ questionId }: { questionId: string }) {
       return (
         <div className="loading-state">
           <p style={{ marginBottom: 12 }}>{loadError}</p>
+          {/* 详情页 401 同样要给出私有读引导，让用户能跳到设置页验证 */}
+          <ReadAuthNotice error={loadError} />
           <button
             onClick={() => { setLoadError(""); setRetryKey(k => k + 1); }}
             style={{ padding: "8px 20px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}

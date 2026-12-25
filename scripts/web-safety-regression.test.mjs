@@ -20,7 +20,6 @@ const ROOT = path.resolve(__dirname, "..");
 function read(relPath) {
   return fs.readFileSync(path.join(ROOT, relPath), "utf8").replace(/\r\n/g, "\n");
 }
-
 /** 从 TS 源码中提取函数体（函数体本身必须是纯 JS，不含类型注解） */
 function extractFunctionBody(src, name) {
   const header = new RegExp(`function\\s+${name}\\s*\\(([^)]*)\\)`).exec(src);
@@ -356,7 +355,11 @@ test("RecommendPage：handleFindSimilar 有 catch/独立错误态/每 pk 序号"
   assert.match(recommendSrc, /catch \(err: any\) \{[\s\S]{0,200}setSimilarError/);
   assert.match(recommendSrc, /similarSeqRef\.current\[pk\] !== seq/);
   assert.match(recommendSrc, /prev === pk \? null : prev/, "finally 只能清当前 pk 的 loading");
-  assert.match(recommendSrc, /recommendStore\.similarCache = next/, "保留原有相似结果缓存行为");
+  assert.match(
+    recommendSrc,
+    /recommendStore\.similarCache\[pk\] = res\.data \|\| \[\];\s*\n\s*setSimilarMap\(prev => \(\{ \.\.\.prev, \[pk\]: res\.data \|\| \[\] \}\)\);/,
+    "store 写入必须在 updater 之外（updater 保持纯函数，StrictMode 双调用不重复写 store）"
+  );
   assert.match(recommendSrc, /similarError\[item\.pk\]/, "错误需要在页内可见");
 });
 
@@ -611,11 +614,13 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
     assert.match(src, /await assessContentRisk\(/, `${label} handleAiAssess 必须调用共享 assessContentRisk`);
   }
   assert.doesNotMatch(aiAssessSrc, /safeGetWriteToken/, "ai-assess.ts 首次请求不得自行读取 localStorage 口令");
+  assert.doesNotMatch(aiAssessSrc, /\bwindow\.prompt\b/, "ai-assess.ts 不得再使用明文 window.prompt");
+  assert.doesNotMatch(followingSrc, /\bwindow\.prompt\b/, "FollowingPage 不得再使用明文 window.prompt");
   assert.match(aiAssessSrc, /export function safeSetWriteToken\(/, "ai-assess.ts 必须导出 safeSetWriteToken");
   const aiLsCalls = aiAssessSrc.match(/\blocalStorage\.(getItem|setItem)/g) || [];
   assert.equal(aiLsCalls.length, 1, "ai-assess.ts 只允许在 safeSetWriteToken 中调用 localStorage.setItem");
   assert.match(aiAssessSrc, /if \(tokenStr && tokenStr\.trim\(\)\) headers\.authorization = `Bearer \$\{tokenStr\.trim\(\)\}`/);
-  assert.match(aiAssessSrc, /window\.prompt\("AI 风险鉴定需验证操作密码/);
+  assert.match(aiAssessSrc, /await requestWriteToken\("AI 风险鉴定需验证操作密码/);
   assert.match(aiAssessSrc, /if \(aiResults\[pk\] \|\| aiLoadingSetRef\.current\.has\(pk\)\) return;/, "assessContentRisk 必须拦截正在加载中的双击");
   assert.match(aiAssessSrc, /const trimmed = input\?\.trim\(\) \|\| "";\s*if \(!trimmed\)/, "ai-assess.ts prompt 必须拦截纯空格输入");
   assert.match(aiAssessSrc, /await callAssess\(\);/, "assessContentRisk 首次请求必须无参调用 callAssess()");
@@ -659,9 +664,9 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
     Response,
     window: {
       location: { origin: "https://pages.example" },
-      localStorage: lsMock,
-      prompt: () => promptQueue.shift() ?? null
+      localStorage: lsMock
     },
+    requestWriteToken: async () => promptQueue.shift() ?? null,
     localStorage: lsMock,
     fetch: async (url, init) => {
       const headersObj = Object.fromEntries(new Headers(init?.headers).entries());
@@ -731,6 +736,8 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
   const aiLoadingSet = new Set();
   let aiResultsVal = {};
   const alertMsgs = [];
+  // 代次：assessContentRisk 开头捕获、写入/弹窗前复核；clearAllStores 后旧响应不得回灌
+  let recGeneration = 0;
   let apiHandler = async (p, opts) => {
     const headersObj = Object.fromEntries(new Headers(opts?.headers).entries());
     fetchCalls.push({ url: p, headers: headersObj });
@@ -739,10 +746,11 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
   };
   const recCtx = vm.createContext({
     api: (p, opts) => apiHandler(p, opts),
-    window: { prompt: () => promptQueue.shift() ?? null },
+    requestWriteToken: async () => promptQueue.shift() ?? null,
     localStorage: lsMock,
     alert: msg => { alertMsgs.push(String(msg)); },
-    recommendStore: { aiCache: {} }
+    recommendStore: { aiCache: {} },
+    getStoreGeneration: () => recGeneration
   });
   vm.runInContext(
     `${aiAssessJs}\nglobalThis.__assessContentRisk = assessContentRisk;`,

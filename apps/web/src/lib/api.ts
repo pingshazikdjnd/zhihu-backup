@@ -142,6 +142,13 @@ function resolveWriteToken(): string {
   }
 }
 
+export function isReadAuthError(errOrMessage: unknown): boolean {
+  const msg = typeof errOrMessage === "string"
+    ? errOrMessage
+    : String((errOrMessage as any)?.message || errOrMessage || "");
+  return /^401\b/.test(msg.trim()) || /Read authentication required|"needToken"\s*:\s*true/i.test(msg);
+}
+
 export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   // 当 API_BASE 为空时，浏览器端会发起同源请求（例如 /api/...）。
   // 若不在浏览器环境（例如 Node/SSR/测试）或没有可用的同源环境且未配置 base，则报错。
@@ -201,7 +208,7 @@ export async function fetchRootComments(
 }
 
 export async function fetchChildComments(contentPk: string, rootId: string) {
-  return api<{ data: any[] }>(
+  return api<{ data: any[]; degraded?: boolean }>(
     `/api/contents/${encodeURIComponent(contentPk)}/comments/${encodeURIComponent(rootId)}/children`
   );
 }

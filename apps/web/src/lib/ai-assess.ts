@@ -1,6 +1,7 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { api } from "./api.js";
-import { recommendStore } from "./store.js";
+import { requestWriteToken } from "./password-prompt.js";
+import { getStoreGeneration, recommendStore } from "./store.js";
 
 export function safeSetWriteToken(token: string) {
   try {
@@ -33,6 +34,8 @@ export async function assessContentRisk({
   setAiResults,
   errorPrefix = "AI 风险鉴定失败"
 }: AssessContentRiskParams): Promise<void> {
+  // 代次隔离：清除口令（clearAllStores）之后，旧响应不得回灌 store、也不得再弹窗
+  const gen = getStoreGeneration();
   if (aiResults[pk] || aiLoadingSetRef.current.has(pk)) return;
   aiLoadingSetRef.current.add(pk);
   setAiLoadingPks(prev => ({ ...prev, [pk]: true }));
@@ -53,22 +56,28 @@ export async function assessContentRisk({
       const msg = String(err?.message || "");
       const needAuth = msg.startsWith("401") || (msg.startsWith("403") && !/Forbidden origin/i.test(msg));
       if (!needAuth) throw err;
-      const input = window.prompt("AI 风险鉴定需验证操作密码（验证后本浏览器自动记住）：", "");
+      // 清除口令后旧的 401/403 不得再弹密码框（否则用户会被过期请求打扰）
+      if (gen !== getStoreGeneration()) return;
+      const input = await requestWriteToken("AI 风险鉴定需验证操作密码（验证后本浏览器自动记住）：");
       const trimmed = input?.trim() || "";
       if (!trimmed) return;
+      // 等待用户输入期间口令可能已被清除：不得再发出带旧口令的重试请求
+      if (gen !== getStoreGeneration()) return;
       res = await callAssess(trimmed);
+      if (gen !== getStoreGeneration()) return;
       safeSetWriteToken(trimmed);
     }
+    if (gen !== getStoreGeneration()) return;
     if (res?.ai) {
-      setAiResults(prev => {
-        const next = { ...prev, [pk]: res.ai };
-        recommendStore.aiCache = next;
-        return next;
-      });
+      // store 写入必须在 updater 之外：updater 必须是纯函数（StrictMode 会双调用）
+      recommendStore.aiCache[pk] = res.ai;
+      setAiResults(prev => ({ ...prev, [pk]: res.ai }));
     } else {
+      if (gen !== getStoreGeneration()) return;
       alert(`${errorPrefix}: ${res?.error || res?.message || "AI 服务未返回有效鉴定结果，请稍后重试"}`);
     }
   } catch (err: any) {
+    if (gen !== getStoreGeneration()) return;
     alert(`${errorPrefix}: ${err?.message || err}`);
   } finally {
     aiLoadingSetRef.current.delete(pk);

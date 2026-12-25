@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib/api.js";
+import ReadAuthNotice from "../components/ReadAuthNotice.js";
 
 export default function ChangesPage() {
   const [items, setItems] = useState<any[]>([]);
@@ -35,6 +36,7 @@ export default function ChangesPage() {
       {error && (
         <div className="card" style={{ color: "#dc2626", fontSize: 14 }}>
           变更列表加载失败：{error}
+          <ReadAuthNotice error={error} />
         </div>
       )}
       <div className="tab-bar">

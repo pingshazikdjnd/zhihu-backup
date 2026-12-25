@@ -2,7 +2,8 @@ import { useEffect, useState, useRef, useCallback } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { formatDateZh, formatSourceType } from "../lib/format.js";
-import { allCollectionsStore, isStoreFresh } from "../lib/store.js";
+import { allCollectionsStore, appendUniqueByKey, isStoreFresh } from "../lib/store.js";
+import ReadAuthNotice from "../components/ReadAuthNotice.js";
 
 const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, '').substring(0, 150) + '...' : '';
 
@@ -41,14 +42,21 @@ export default function CollectionsPage() {
 
   // Scroll restoration
   useEffect(() => {
+    let scrollTimer: ReturnType<typeof setTimeout> | null = null;
     if (allCollectionsStore.scrollPosition > 0) {
-      setTimeout(() => window.scrollTo(0, allCollectionsStore.scrollPosition), 0);
+      scrollTimer = setTimeout(() => {
+        scrollTimer = null;
+        window.scrollTo(0, allCollectionsStore.scrollPosition);
+      }, 0);
     }
     const handleScroll = () => {
       allCollectionsStore.scrollPosition = window.scrollY;
     };
     window.addEventListener("scroll", handleScroll, { passive: true });
-    return () => window.removeEventListener("scroll", handleScroll);
+    return () => {
+      if (scrollTimer !== null) clearTimeout(scrollTimer);
+      window.removeEventListener("scroll", handleScroll);
+    };
   }, []);
 
   useEffect(() => {
@@ -104,7 +112,7 @@ export default function CollectionsPage() {
         allCollectionsStore.hasMoreItems = true;
       }
 
-      const nextItems = page === 1 ? res.data : [...allCollectionsStore.items, ...res.data];
+      const nextItems = page === 1 ? res.data : appendUniqueByKey(allCollectionsStore.items, res.data, x => x.id);
       allCollectionsStore.items = nextItems;
       allCollectionsStore.itemsPage = page;
       allCollectionsStore.itemsLoaded = true;
@@ -116,7 +124,7 @@ export default function CollectionsPage() {
 
       setItems(prev => {
         if (!aliveRef.current || seq !== itemsSeqRef.current) return prev;
-        return page === 1 ? res.data : [...prev, ...res.data];
+        return page === 1 ? res.data : appendUniqueByKey(prev, res.data, x => x.id);
       });
       setItemsLoaded(true);
       setItemsPage(page);
@@ -211,6 +219,7 @@ export default function CollectionsPage() {
           >
             点击重试
           </button>
+          <ReadAuthNotice error={error} />
         </div>
       )}
       <div className="tab-bar">
