@@ -504,6 +504,12 @@ test("[AUDIT-R5C] full-local-harvest：损坏/不可读锁一律视为持有绝�
     assert.equal(fs.existsSync(lockPath), false, "正常退出时必须释放自己的锁");
 
     // 3) stopActiveChild：close 触发 → exited:true；强杀后仍未退出 → exited:false
+    // VM 纯 mock 子进程不会维持事件循环句柄；屏蔽 timer.unref() 避免 Node 22 误判事件循环已空提前取消测试
+    const vmSetTimeout = (fn, ms, ...args) => {
+      const t = setTimeout(fn, ms, ...args);
+      return { __timer: t, unref() {} };
+    };
+    const vmClearTimeout = h => clearTimeout(h && h.__timer ? h.__timer : h);
     const makeChild = () => {
       const handlers = {};
       return {
@@ -525,7 +531,7 @@ test("[AUDIT-R5C] full-local-harvest：损坏/不可读锁一律视为持有绝�
         }
       };
     };
-    const stopCtx = vm.createContext({ setTimeout, clearTimeout });
+    const stopCtx = vm.createContext({ setTimeout: vmSetTimeout, clearTimeout: vmClearTimeout });
     vm.runInContext(
       `let activeChild = null;\n${stopSrc}\nglobalThis.__stop = stopActiveChild;\nglobalThis.__setChild = c => { activeChild = c; };`,
       stopCtx
@@ -813,9 +819,14 @@ test("[AUDIT-R7-1] local-sync：二次信号不重复清理；子进程未确认
     let releaseLocalLockCalls = 0;
     let rmCalls = 0;
     let exitCode = null;
+    const vmSetTimeout = (fn, ms, ...args) => {
+      const t = setTimeout(fn, ms, ...args);
+      return { __timer: t, unref() {} };
+    };
+    const vmClearTimeout = h => clearTimeout(h && h.__timer ? h.__timer : h);
     const ctx = vm.createContext({
-      setTimeout,
-      clearTimeout,
+      setTimeout: vmSetTimeout,
+      clearTimeout: vmClearTimeout,
       CRAWLER_STOP_TIMEOUT_MS: 20,
       PROXY_SHUTDOWN_TIMEOUT_MS: 20,
       FORCE_KILL_CLOSE_WAIT_MS: 10,
