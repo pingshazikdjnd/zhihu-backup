@@ -5,15 +5,23 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "要部署并发布的版本 tag（例如 v0.1.2）；在非 tag 分支手动触发时必填"
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 jobs:
   deploy:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     name: Deploy to Production
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+      ref: ${{ steps.target.outputs.ref }}
     concurrency:
       group: deploy-production
       cancel-in-progress: false
@@ -24,7 +32,39 @@ jobs:
       contents: read
 
     steps:
+      - name: Resolve target release tag
+        id: target
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+        run: |
+          TAG="${INPUT_TAG:-}"
+          if [ -z "$TAG" ] && [ "${FULL_REF#refs/tags/v}" != "$FULL_REF" ]; then
+            TAG="$REF_NAME"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "::error::手动触发 Deploy 请在分支/Tag 选择框切换至 v* tag，或填写 tag 参数（例如 v0.1.2）。"
+            exit 1
+          fi
+          # 换行可向 $GITHUB_OUTPUT 注入额外记录，必须在任何写输出之前拒绝。
+          if [[ "$TAG" == *$'\n'* || "$TAG" == *$'\r'* ]]; then
+            echo "::error::发布 tag 含有换行字符，已拒绝。"
+            exit 1
+          fi
+          # 严格单行语义化版本校验；错误信息不回显原始输入，避免回显注入内容。
+          TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'
+          if [[ ! "$TAG" =~ $TAG_RE ]]; then
+            echo "::error::发布 tag 必须是以 v 开头的语义化版本（例如 v0.1.2），已拒绝。"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.target.outputs.ref }}
 
       - name: Check Cloudflare deploy credentials
         id: cf-check
@@ -39,10 +79,10 @@ jobs:
             echo "::notice::未配置 CLOUDFLARE_API_TOKEN 或 CLOUDFLARE_ACCOUNT_ID，跳过 Cloudflare Worker 与 D1 部署。"
           fi
 
-      - if: steps.cf-check.outputs.enabled == 'true'
+      - if: steps.cf-check.outputs.enabled == 'true' || vars.APIFY_DEPLOY == 'true'
         uses: pnpm/action-setup@v4
 
-      - if: steps.cf-check.outputs.enabled == 'true'
+      - if: steps.cf-check.outputs.enabled == 'true' || vars.APIFY_DEPLOY == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -60,11 +100,30 @@ jobs:
         run: pnpm --filter worker run deploy
 
       - name: Trigger Cloudflare Pages deploy hook
+        shell: bash
         env:
           CF_PAGES_DEPLOY_HOOK: ${{ secrets.CF_PAGES_DEPLOY_HOOK }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if [ -z "$CF_PAGES_DEPLOY_HOOK" ]; then
             echo "::notice::未配置 CF_PAGES_DEPLOY_HOOK，已跳过手动触发（Pages 仍通过 Git 集成自动部署）。"
+            exit 0
+          fi
+          # 该 Hook 固定构建默认分支、不使用 runner 的 checkout：手动部署落后于默认分支的
+          # 历史 tag 时触发它会得到「旧 Worker + 新前端」的版本错配，因此先比对提交。
+          # fail-closed：读不到/解析不出默认分支 SHA 时同样跳过，绝不在无法确认一致时触发 Hook。
+          TARGET_SHA="$(git rev-parse HEAD)"
+          if ! DEFAULT_OUTPUT="$(git ls-remote origin "refs/heads/${DEFAULT_BRANCH}")"; then
+            echo "::warning::无法读取默认分支最新提交；为避免误触发默认分支新构建，已跳过 CF_PAGES_DEPLOY_HOOK。请核对当前 Cloudflare Pages 版本，必要时在控制台手动 Rollback。"
+            exit 0
+          fi
+          DEFAULT_SHA="$(printf '%s\n' "$DEFAULT_OUTPUT" | awk 'NR==1 {print $1}')"
+          if [ -z "$DEFAULT_SHA" ]; then
+            echo "::warning::无法解析默认分支最新提交；为避免误触发默认分支新构建，已跳过 CF_PAGES_DEPLOY_HOOK。请核对当前 Cloudflare Pages 版本，必要时在控制台手动 Rollback。"
+            exit 0
+          fi
+          if [ "$TARGET_SHA" != "$DEFAULT_SHA" ]; then
+            echo "::warning::目标 tag 指向的提交与默认分支最新提交不一致；已跳过固定构建默认分支的 CF_PAGES_DEPLOY_HOOK。注意：跳过 Hook 仅阻止触发新构建，不会切换当前线上 Pages，请核对当前前端版本并在必要时于 Cloudflare Pages 控制台手动执行 Rollback。"
             exit 0
           fi
           curl -fsS -X POST "$CF_PAGES_DEPLOY_HOOK"
@@ -83,26 +142,30 @@ jobs:
           npx --yes apify-cli@1.14.0 push
 
   github-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     name: Publish GitHub Release
     needs: deploy
     runs-on: ubuntu-latest
     concurrency:
-      group: release-${{ github.ref }}
+      group: release-${{ needs.deploy.outputs.ref }}
       cancel-in-progress: false
     permissions:
       contents: write
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.deploy.outputs.ref }}
 
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
 
       - name: Extract release notes
+        env:
+          TARGET_TAG: ${{ needs.deploy.outputs.tag }}
         run: |
-          node .github/scripts/release-notes.mjs "${GITHUB_REF_NAME#v}" \
+          node .github/scripts/release-notes.mjs "${TARGET_TAG#v}" \
             apps/worker/CHANGELOG.md \
             apps/web/CHANGELOG.md \
             apps/apify-crawler/CHANGELOG.md \
@@ -111,4 +174,5 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh .github/scripts/publish-release.sh "$GITHUB_REF_NAME" notes.md
+          TARGET_TAG: ${{ needs.deploy.outputs.tag }}
+        run: sh .github/scripts/publish-release.sh "$TARGET_TAG" notes.md
