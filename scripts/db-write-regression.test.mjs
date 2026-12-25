@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
@@ -19,8 +21,21 @@ const crawlerMainPath = path.join(repoRoot, "apps", "apify-crawler", "src", "mai
 
 const moduleUrlCache = new Map();
 
-function toDataUrl(source) {
-  return `data:text/javascript;base64,${Buffer.from(source, "utf8").toString("base64")}`;
+const tempModuleDir = mkdtempSync(path.join(os.tmpdir(), "zhihu-db-test-mods-"));
+process.on("exit", () => {
+  try {
+    rmSync(tempModuleDir, { recursive: true, force: true });
+  } catch { /* ignore */ }
+});
+
+function toDataUrl(source, hint = "mod") {
+  const hash = createHash("sha256").update(source).digest("hex").slice(0, 16);
+  const safeHint = String(hint).replace(/[^a-zA-Z0-9._-]/g, "_").slice(-40);
+  const filePath = path.join(tempModuleDir, `${hash}-${safeHint}.mjs`);
+  if (!existsSync(filePath)) {
+    writeFileSync(filePath, source, "utf8");
+  }
+  return pathToFileURL(filePath).href;
 }
 
 function resolveRelativeTs(spec, fromFile) {
@@ -84,7 +99,7 @@ async function moduleUrlFor(file, overrides = new Map(), cache = moduleUrlCache)
       specRe,
       (_match, prefix, quote, spec) => `${prefix}${quote}${replacements.get(spec)}${quote}`
     );
-    return toDataUrl(rewritten);
+    return toDataUrl(rewritten, path.basename(abs));
   })();
 
   cache.set(abs, promise);

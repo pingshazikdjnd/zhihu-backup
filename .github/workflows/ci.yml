@@ -17,7 +17,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
 
       - name: Install
@@ -42,7 +42,7 @@ jobs:
         run: pnpm --filter web build
 
       - name: Run regression tests
-        run: node --test scripts/db-write-regression.test.mjs scripts/script-safety-regression.test.mjs scripts/web-safety-regression.test.mjs
+        run: node --test scripts/*-regression.test.mjs
 
   # 端到端接口冒烟：起本地 Worker + 本地 D1，跑真实请求
   smoke:
@@ -54,7 +54,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
 
       - name: Install
@@ -65,6 +65,7 @@ jobs:
 
       - name: Apply local D1 migrations
         working-directory: apps/worker
+        # wrangler 3.x 的 d1 migrations apply 不支持 --yes（只有 d1 execute 支持），带上会直接报错
         run: pnpm exec wrangler d1 migrations apply zhihu-backup --local
 
       - name: Start worker and smoke test
