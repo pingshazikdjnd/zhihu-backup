@@ -2376,6 +2376,7 @@ test("[M2][M3] crawler hot 模式不传 partial:false、score 回退保留在 co
   incompleteSet = new Set();
   const hotScoreOutcome = await ctx.__syncHot({}, "article", "art-score-200", "full");
   assert.equal(hotScoreOutcome, "ok", "syncHotCommentsForContent score 回退且翻到 is_end 无失败时不再返回 failed 触发补采死循环");
+  assert.ok(postRootCalls.length > 0, "score 回退必须实际提交根评论批次");
   assert.equal(postRootCalls.every(c => c.opts?.partial === true && c.opts?.allRootIds === undefined), true, "score 回退仍必须全程 partial: true 且不做删除对账");
   assert.equal(incompleteSet.has("article:art-score-200"), false, "完整 score 回退无失败时不登记 commentSyncIncomplete");
 

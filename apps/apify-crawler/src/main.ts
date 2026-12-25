@@ -3976,13 +3976,15 @@ if (partialRisk && savedForTerminal > 0) {
   // 作为 run 终态状态消息输出（Actor.exit 会标记为 terminal），让控制台/本地脚本都能看到「部分被风控」
   finalStatusMessage = msg.slice(0, 200);
 }
-if (stats.failed > 0 || stats.zhihuRejected > 0 || stats.riskExhausted || stats.r2ThreadWrites > 0) {
+if (stats.failed > 0 || stats.zhihuRejected > 0 || stats.riskExhausted) {
   log.warning(
     `本轮完成：${repairSummary ? "补采" : "交付"} ${savedForTerminal} 条数据；Worker 入库失败 ${stats.failed} 次；` +
       `知乎侧请求失败 ${stats.zhihuRejected} 次（429/5xx/非 JSON/网络）；` +
       (stats.r2ThreadWrites > 0 ? `楼中楼线程写入 ${stats.r2ThreadWrites} 次；` : "") +
       `累计风控暂停 ${Math.round(stats.riskPauseMs / 1000)} 秒`
   );
+} else if (stats.r2ThreadWrites > 0) {
+  log.info(`本轮完成：${repairSummary ? "补采" : "交付"} ${savedForTerminal} 条数据；楼中楼线程写入 ${stats.r2ThreadWrites} 次`);
 }
 
 await releaseSyncLockBeforeExit({ status: "success", message: finalStatusMessage });

@@ -84,5 +84,5 @@
             "editor": "textfield"
         }
     },
-    "required": ["apiUrl", "zhihuUsername", "cookieString"]
+    "required": ["apiUrl", "zhihuUsername"]
 }
