@@ -57,7 +57,7 @@ export function trimRecordFifo<T>(
 
 export function createBoundedCache<T>(maxEntries = MAX_STORE_CACHE_ENTRIES): Record<string, T> {
   const limit = Number.isFinite(maxEntries) ? Math.floor(maxEntries) : MAX_STORE_CACHE_ENTRIES;
-  const target = {} as Record<string, T>;
+  const target = Object.create(null) as Record<string, T>;
   // Object.keys 对纯数字键（知乎 question/collection ID）按数值序排列，不是插入序：
   // 必须用 Set 单独维护真实插入顺序，FIFO 淘汰才不会误删最近的滚动/详情缓存。
   const order = new Set<string>();

@@ -63,6 +63,7 @@ export default function FollowingPage() {
 }
 
 async function postUserModeWithAuth(urlToken: string, syncMode: "default" | "full") {
+  const gen = getStoreGeneration();
   const doCall = (tokenStr?: string) => {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (tokenStr && tokenStr.trim()) headers.authorization = `Bearer ${tokenStr.trim()}`;
@@ -76,11 +77,15 @@ async function postUserModeWithAuth(urlToken: string, syncMode: "default" | "ful
     return await doCall();
   } catch (e: any) {
     if (String(e?.message || "").startsWith("401")) {
+      if (getStoreGeneration() !== gen) throw new Error("已取消密码验证");
       const input = await requestWriteToken("切换全量/精选备份模式需验证操作密码（验证后本浏览器自动记住）：");
+      if (getStoreGeneration() !== gen) throw new Error("已取消密码验证");
       const trimmed = input?.trim() || "";
       if (!trimmed) throw new Error("已取消密码验证");
       const res = await doCall(trimmed);
-      safeSetWriteToken(trimmed);
+      if (getStoreGeneration() === gen) {
+        safeSetWriteToken(trimmed);
+      }
       return res;
     }
     throw e;

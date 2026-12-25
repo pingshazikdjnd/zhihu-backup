@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api.js";
-import { clearAllStores } from "../lib/store.js";
+import { clearAllStores, getStoreGeneration } from "../lib/store.js";
 import {
   ALL_CFG_SECTIONS,
   DEFAULT_CFG,
@@ -436,6 +436,7 @@ export default function AuthPage() {
       return;
     }
 
+    const gen = getStoreGeneration();
     setSavingPwd(true);
     setPwdMsg(null);
     try {
@@ -447,14 +448,18 @@ export default function AuthPage() {
           newToken: nextPwd
         })
       });
-      tokenRef.current = nextPwd;
-      setToken(nextPwd);
-      safeSetStorage("cookie_write_token", nextPwd);
       setCurrentPwdInput("");
       setNewPwdInput("");
       setNeedToken(true);
-      setPwdMsg({ type: "ok", text: "新密码已保存生效，并已自动在本浏览器记住！" });
-      load(false);
+      if (getStoreGeneration() === gen) {
+        tokenRef.current = nextPwd;
+        setToken(nextPwd);
+        safeSetStorage("cookie_write_token", nextPwd);
+        setPwdMsg({ type: "ok", text: "新密码已保存生效，并已自动在本浏览器记住！" });
+        load(false);
+      } else {
+        setPwdMsg({ type: "ok", text: "新密码已保存生效（提交期间已清除本地口令，本次未自动记住）。" });
+      }
     } catch (e: any) {
       setPwdMsg({ type: "err", text: extractErrText(e, "修改密码失败") });
     } finally {

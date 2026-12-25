@@ -389,8 +389,9 @@ function CollectionDetail({ id }: { id: string }) {
           </button>
         </div>
         {sortError && (
-          <div style={{ marginTop: 8, color: "var(--zhihu-red)", fontSize: 13, display: "flex", alignItems: "center", gap: 10 }}>
+          <div style={{ marginTop: 8, color: "var(--zhihu-red)", fontSize: 13, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <span>{sortError.message}</span>
+            <ReadAuthNotice error={sortError.message} />
             <button
               type="button"
               onClick={() => handleSortChange(sortError.sort)}
@@ -442,6 +443,7 @@ function CollectionDetail({ id }: { id: string }) {
           ) : loadMoreError ? (
             <>
               <p style={{ marginBottom: 8 }}>{loadMoreError}</p>
+              <ReadAuthNotice error={loadMoreError} />
               <button
                 type="button"
                 onClick={loadMore}

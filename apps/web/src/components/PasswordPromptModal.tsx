@@ -140,6 +140,7 @@ export default function PasswordPromptModal() {
         role="dialog"
         aria-modal="true"
         aria-labelledby="password-prompt-title"
+        aria-describedby="password-prompt-desc"
         className="card"
         style={{
           width: "100%",
@@ -152,7 +153,7 @@ export default function PasswordPromptModal() {
         <h2 id="password-prompt-title" style={{ margin: "0 0 8px", fontSize: 16 }}>
           验证操作密码
         </h2>
-        <p style={{ margin: "0 0 12px", fontSize: 13, color: "var(--zhihu-meta)", lineHeight: 1.6 }}>
+        <p id="password-prompt-desc" style={{ margin: "0 0 12px", fontSize: 13, color: "var(--zhihu-meta)", lineHeight: 1.6 }}>
           {current.message}
         </p>
         <form onSubmit={handleSubmit}>

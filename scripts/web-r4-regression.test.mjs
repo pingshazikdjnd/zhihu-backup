@@ -519,8 +519,8 @@ test("[AUDIT-R5B] cubic 复审修复：store 纯数字键 FIFO / maxEntries=0、
   assert.match(followingSrc, /if \(gen !== getStoreGeneration\(\)\) return;/);
   assert.equal(
     (followingSrc.match(/const gen = getStoreGeneration\(\);/g) || []).length,
-    3,
-    "users/feed/详情三处请求都要记录 store 代次"
+    4,
+    "postUserModeWithAuth 与 users/feed/详情四处都要记录 store 代次"
   );
   assert.match(recommendSrc, /reqIdRef\.current\+\+;/, "RecommendPage 卸载必须作废在途请求");
   assert.match(recommendSrc, /similarSeqRef\.current\[pk\] \+= 1;/);

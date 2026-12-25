@@ -667,6 +667,7 @@ test("前端 P2-1 / P2-6 / P1-1 / P2-5 回归：跨源不外泄口令、同页�
       localStorage: lsMock
     },
     requestWriteToken: async () => promptQueue.shift() ?? null,
+    getStoreGeneration: () => 0,
     localStorage: lsMock,
     fetch: async (url, init) => {
       const headersObj = Object.fromEntries(new Headers(init?.headers).entries());

@@ -361,6 +361,7 @@ export default function RecommendPage() {
                   }}
                 >
                   找相似失败：{similarError[item.pk]}
+                  <ReadAuthNotice error={similarError[item.pk]} />
                 </div>
               )}
 
