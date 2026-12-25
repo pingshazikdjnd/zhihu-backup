@@ -1718,17 +1718,19 @@ export async function listRootCommentsPage(
 
   // 外部目标发现失败不能静默吞成「没有外部库」：那会让带游标的续扫退回 OFFSET 0，
   // 重复吐出首页并可能永久遮蔽后面的评论。必须记下来并按降级处理。
-  // 真实状态由 auth 的 listReadableCommentOffloadTargetsWithStatus 透出
-  // （D1 与 R2 配置读取同时失败即 failed），外层 catch 只作兜底。
+  // 真实状态由 auth 的 listReadableCommentOffloadTargetsWithStatus 透出：
+  // D1 与 R2 配置读取同时失败即 failed；只有一边配置源失败（partialFailure）时目标列表可能残缺，
+  // 同样必须按降级处理——否则会把不完整的根评论页当成健康结果返回，外层 catch 只作兜底。
   let targetDiscoveryFailed = false;
   let offloadTargets: ExternalStorageTarget[] = [];
   if (bucket) {
     const discovery = await listReadableCommentOffloadTargetsWithStatus(bucket).catch(() => ({
       targets: [] as ExternalStorageTarget[],
-      failed: true
+      failed: true,
+      partialFailure: true
     }));
     offloadTargets = discovery.targets;
-    targetDiscoveryFailed = discovery.failed;
+    targetDiscoveryFailed = discovery.failed || discovery.partialFailure;
   }
 
   // 1) 无外部扩容库：纯主 D1 原生 LIMIT/OFFSET，零额外开销。
@@ -1815,7 +1817,9 @@ export async function listRootCommentsPage(
   const consumedPerSource = new Array<number>(sources.length).fill(0);
   const pageEntries: RootMergeEntry[] = [];
   let skipRemaining = offset;
-  let anyRemoteFailed = false;
+  // 单边配置源故障（partialFailure）时目标列表可能残缺：即使各源本身查询成功，
+  // 也必须按降级处理（degraded + 保留 hasMore 重试 + 绝不签发可能跳过缺失外库的游标）
+  let anyRemoteFailed = targetDiscoveryFailed;
   let leftoverExists = false;
   let scanGuardHit = false;
   // 本轮推进到的最新有效安全水位：扫描护栏中途截断时据此产出可续扫游标
@@ -3661,9 +3665,18 @@ export async function probeIncompleteLiveRoot(
   const withDatabaseContext = <T>(fn: () => Promise<T>): Promise<T> =>
     dbContext.getStore() === database ? fn() : dbContext.run(database, fn);
 
-  const offloadTargets = bucket
-    ? await withDatabaseContext(() => listReadableCommentOffloadTargets(bucket)).catch(() => [])
-    : [];
+  // 外部库配置读取失败（双源全失败或单边失败）时目标列表可能残缺：
+  // 既不能把残缺列表当成「没有外部库」直接走主 D1 单条探测，也不能凭它判定整篇已收敛，
+  // 必须直接返回 unknown，由调用方回退逐行统计（绝不写出 has_incomplete_roots = false）。
+  const discovery = bucket
+    ? await withDatabaseContext(() => listReadableCommentOffloadTargetsWithStatus(bucket)).catch(() => ({
+        targets: [] as ExternalStorageTarget[],
+        failed: true,
+        partialFailure: true
+      }))
+    : { targets: [] as ExternalStorageTarget[], failed: false, partialFailure: false };
+  if (discovery.failed || discovery.partialFailure) return "unknown";
+  const offloadTargets = discovery.targets;
 
   // 未启用外部扩容库：保持原有单条探测，零额外开销。
   if (offloadTargets.length === 0) {
@@ -3854,17 +3867,50 @@ export async function getChildComments(
   database?: D1Database,
   opts?: { cacheOrigin?: string }
 ): Promise<ChildCommentRecord[]> {
+  // 保持原有签名与返回类型，兼容所有既有调用方与测试
+  return (await getChildCommentsDetailed(bucket, rootId, database, opts)).data;
+}
+
+/**
+ * 与 getChildComments 同源，但额外返回 degraded：
+ * R2/外部库读取失败、仅靠主 D1 历史行兜底时为 true，调用方据此禁止把结果写进边缘缓存。
+ */
+export async function getChildCommentsDetailed(
+  bucket: R2Bucket | undefined,
+  rootId: string,
+  database?: D1Database,
+  opts?: { cacheOrigin?: string }
+): Promise<{ data: ChildCommentRecord[]; degraded: boolean }> {
+  // R2 / 外部库读取失败（而非「确认没有」）必须与「空线程」区分：
+  // 全部读取路径都失败且 D1 回退为空时返回可重试错误，避免前端把降级空结果缓存成已加载。
+  let r2ReadFailed = false;
   if (bucket) {
-    const offloadTargets = await listReadableCommentOffloadTargets(bucket).catch(() => []);
+    // 外部目标配置读取失败（单边/全部读失败）同样属于「读取失败」：否则会把空目标列表
+    // 当成「没有外部库」，直接回退主 R2/D1 并把降级结果缓存成权威数据。
+    // partialFailure 覆盖「只有 D1 失败但 R2 没有配置对象」这种单边源失败。
+    const offloadRes = await listReadableCommentOffloadTargetsWithStatus(bucket).catch(() => ({
+      targets: [] as ExternalStorageTarget[],
+      failed: true,
+      partialFailure: true
+    }));
+    if (offloadRes.failed || offloadRes.partialFailure) r2ReadFailed = true;
+    const offloadTargets = offloadRes.targets;
     for (const target of offloadTargets) {
       const blob = await readRemoteChildBlob(target, rootId);
-      // 外部库 complete=true 是权威快照：即使 children 为空也直接返回 []，绝不回退主 R2 / D1 复活未归档旧行
+      // 外部库 complete=true 是权威快照：即使 children 为空也直接返回 []，绝不回退主 R2 / D1 复活未归档旧行。
+      // 但「命中快照」不等于「读取全程健康」：配置源失败（offloadRes.failed / partialFailure）
+      // 或前置外部库读取失败都已置 r2ReadFailed，此时返回的旧 blob 可能只是迁移前副本，
+      // 必须与本函数其余出口一样透传 degraded，由路由下发 no-store 禁止写进边缘缓存。
       if (blob.status === "ok" && (blob.complete || blob.children.length > 0)) {
-        return blob.children;
+        return { data: blob.children, degraded: r2ReadFailed };
       }
+      if (blob.status === "error") r2ReadFailed = true;
       // blob 缺失、读取失败或是不完整空快照时，回查外部库扁平子评论行兼容历史写入
-      const rowChildren = await readRemoteChildRows(target, rootId);
-      if (rowChildren.length > 0) return rowChildren;
+      const rowRes = await readRemoteChildRows(target, rootId);
+      // 外部库扁平行读取失败同样必须计入失败标记，否则「读失败 + 空结果」会被当成确认没有
+      if (rowRes.status === "error") r2ReadFailed = true;
+      // 故障后回退到的外部库旧扁平表同样不是权威快照，必须传出 degraded 禁缓存
+      if (rowRes.children.length > 0) return { data: rowRes.children, degraded: r2ReadFailed };
     }
 
     let threadHash = "";
@@ -3885,14 +3931,22 @@ export async function getChildComments(
     });
     if (stored.status === "ok" && (stored.complete || stored.children.length > 0)) {
       // 历史 R2 对象可能只有 img 没有 img_url：两个字段都补齐，前端读任一都能取到图
-      return stored.children.map(child => ({
-        ...child,
-        img_url: child.img_url || child.img || ""
-      }));
+      return {
+        data: stored.children.map(child => ({
+          ...child,
+          img_url: child.img_url || child.img || ""
+        })),
+        // 外部库读取失败后回退到的主 R2 迁移前旧快照同样必须标 degraded 禁缓存
+        degraded: r2ReadFailed
+      };
     }
+    if (stored.status === "error") r2ReadFailed = true;
   }
 
-  if (!database) return [];
+  if (!database) {
+    if (r2ReadFailed) throw new Error("child_comments_storage_unavailable");
+    return { data: [], degraded: false };
+  }
 
   const result = await database.prepare(`
     SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
@@ -3915,7 +3969,13 @@ export async function getChildComments(
     is_deleted: number;
   }>();
 
-  return (result.results ?? []).map(mapStoredChildRow);
+  const rows = result.results ?? [];
+  // D1 有历史行：仅当上层 R2/外部库发生过读取失败（r2ReadFailed=true）才标 degraded 禁缓存；
+  // 无故障的早期 D1 数据（R2 正常 missing）本身就是唯一完整权威数据，不应误标 degraded 造成无谓 no-store 与 D1 读放大
+  if (rows.length > 0) return { data: rows.map(mapStoredChildRow), degraded: r2ReadFailed };
+  // D1 回退为空且 R2/外部库读取失败：不能伪装成「确认没有子评论」
+  if (r2ReadFailed) throw new Error("child_comments_storage_unavailable");
+  return { data: [], degraded: false };
 }
 
 /** 外部库 child_comment_blobs.payload_json → StoredChildThread（与 R2 对象同构，保留 complete 权威标记） */
@@ -3952,7 +4012,7 @@ async function readRemoteChildBlob(
 async function readRemoteChildRows(
   target: ExternalStorageTarget,
   rootId: string
-): Promise<ChildCommentRecord[]> {
+): Promise<{ status: "ok" | "error"; children: ChildCommentRecord[] }> {
   try {
     const result = await executeRemoteSql(target, `
       SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
@@ -3961,10 +4021,10 @@ async function readRemoteChildRows(
       WHERE parent_comment_id = ?
       ORDER BY first_seen_at ASC
     `, [rootId]);
-    return result.rows.map(mapRemoteChildRow);
+    return { status: "ok", children: result.rows.map(mapRemoteChildRow) };
   } catch (err) {
     console.warn(`[comments] 外部扩容库读取子评论行失败 (${target.name}):`, err);
-    return [];
+    return { status: "error", children: [] };
   }
 }
 

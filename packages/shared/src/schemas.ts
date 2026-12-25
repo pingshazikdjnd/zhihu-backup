@@ -52,7 +52,10 @@ export const IngestContentSchema = z.object({
   isLabeled: NullableOptionalBool,
   labelInfo: NullableStringToEmpty,
   createdTime: NullableStringToEmpty,
-  updatedTime: NullableStringToEmpty
+  updatedTime: NullableStringToEmpty,
+  // 修复损坏 blob 用：即使远端正文未变也强制重写 R2 正文，
+  // 不复用 offload 副本、也不因 putIfAbsent 命中已有对象而跳过
+  forceRewriteBody: z.boolean().optional()
 });
 
 export const IngestCommentSchema = z.object({
