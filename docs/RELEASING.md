@@ -90,6 +90,8 @@ gh secret set RELEASE_APP_PRIVATE_KEY -R pingshazikdjnd/zhihu-backup < "<私钥.
 4. **（可选）Pages 部署联动 `CF_PAGES_DEPLOY_HOOK`**：
    - 当前 Pages 默认通过 Cloudflare Git 集成随 `main` 自动部署，因此未配置此项时会跳过且不影响流程。
    - 如果希望前端仅在审批发版后与 Worker 同步上线：前往 Cloudflare Pages 项目 **Settings → Builds & deployments** 关闭 `main` 分支的自动生产构建，然后在 **Deploy hooks** 新建一个指向 `main` 分支的 Hook URL，写入 `production` 环境 secret `CF_PAGES_DEPLOY_HOOK`。
+   - **版本错配保护（只阻止误触发，不会自动切换线上 Pages）**：该 Hook 固定构建默认分支、不使用 runner 的 checkout，因此 `deploy.yml` 在触发前会比对「目标 tag 的提交」与「默认分支最新提交」；两者不一致时（例如手动部署落后于默认分支的历史 tag），或读不到 / 解析不出默认分支 SHA 时（fail-closed，避免网络抖动误触发默认分支的新构建），都会跳过触发并输出 warning。
+     - **注意**：跳过 Hook 只阻止「触发默认分支的新构建」，**不会切换当前线上 Pages**。若 Worker 已在更早的步骤完成部署，跳过后仍可能出现「旧 Worker + 新前端」或「新 Worker + 旧前端」的错配——操作者必须核对当前 Cloudflare Pages 版本，并在必要时在 Cloudflare Pages 控制台对对应历史部署手动执行 **Rollback** 恢复一致。
 5. **（可选）云端 Apify Actor 同步**：
    - 当前项目默认停用云端 Apify 定时任务（`crons = []`），因此默认不会推送 Apify。
    - 如需恢复自动推送，在 `production` 环境 secret 添加 `APIFY_TOKEN`，并在仓库或环境 **Variables** 中添加 `APIFY_DEPLOY` = `true`。

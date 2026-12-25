@@ -227,7 +227,7 @@ pnpm --filter apify-crawler exec tsc --noEmit
 pnpm --filter web build
 
 # 3) 全部回归测试（DB 写入/分流/图片状态机、脚本安全边界、前端安全头与竞态）
-node --test scripts/db-write-regression.test.mjs scripts/script-safety-regression.test.mjs scripts/web-safety-regression.test.mjs
+node --test scripts/*-regression.test.mjs
 
 # 4) 端到端接口冒烟测试（先在 8788 端口启动带 API_SECRET=test-secret 的本地 Worker，或传 BASE_URL）
 bash scripts/smoke-test.sh
