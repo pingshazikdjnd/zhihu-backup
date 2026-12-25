@@ -20,15 +20,25 @@ lookup_state() {
     echo "::error::Failed to query GitHub releases for $tag" >&2
     return 1
   fi
-  if ! raw=$(printf '%s\n' "$api_json" | jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag) | .draft'); then
+  if ! raw=$(printf '%s\n' "$api_json" | jq -s -r --arg tag "$tag" '
+    ([.[] | .[] | select(.tag_name == $tag)]) as $matches |
+    ($matches | map(select(.draft == true) | .id | tostring) | join(" ")) as $draft_ids |
+    if ($matches | any(.draft == false)) then
+      if ($draft_ids | length) > 0 then
+        "published:" + $draft_ids
+      else
+        "published"
+      end
+    elif ($draft_ids | length) > 0 then
+      "draft:" + $draft_ids
+    else
+      "none"
+    end
+  '); then
     echo "::error::Failed to parse GitHub releases for $tag" >&2
     return 1
   fi
-  case "$raw" in
-    *false*) echo "published" ;;
-    *true*) echo "draft" ;;
-    *) echo "none" ;;
-  esac
+  printf '%s\n' "$raw"
 }
 
 for attempt in 1 2; do
@@ -38,9 +48,23 @@ for attempt in 1 2; do
       echo "Release $tag is already published; skipping."
       exit 0
       ;;
-    draft)
-      echo "Removing leftover draft release for $tag."
-      gh release delete "$tag" --yes
+    published:*)
+      # 正式 Release 已发布但同 tag 仍残留草稿（重跑/中断），先清完草稿再安全退出
+      draft_ids=${state#published:}
+      for draft_id in $draft_ids; do
+        echo "Removing leftover draft release for already-published $tag (id: $draft_id)."
+        gh api -X DELETE "repos/{owner}/{repo}/releases/${draft_id}"
+      done
+      echo "Release $tag is already published; skipping."
+      exit 0
+      ;;
+    draft:*)
+      # 同 tag 可能残留多个草稿（重跑/中断），必须一次清干净，否则 gh release create 会失败
+      draft_ids=${state#draft:}
+      for draft_id in $draft_ids; do
+        echo "Removing leftover draft release for $tag (id: $draft_id)."
+        gh api -X DELETE "repos/{owner}/{repo}/releases/${draft_id}"
+      done
       ;;
   esac
 
