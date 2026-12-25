@@ -325,7 +325,6 @@ export async function getCollectionDetail(
     FROM collection_items
     WHERE collection_id = ?
   `).get<{ total: number; active_count: number | null; removed_count: number | null }>(collectionId);
-
   const total = Number(countsRow?.total ?? 0);
   const activeCount = Number(countsRow?.active_count ?? 0);
   const removedCount = Number(countsRow?.removed_count ?? 0);
@@ -355,7 +354,7 @@ export async function getCollectionDetail(
     LIMIT 20
   `).all(collectionId);
 
-  const hasMore = offset + items.length < total;
+  const hasMore = items.length > 0 && offset + items.length < total;
 
   return {
     collection,

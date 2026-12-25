@@ -204,6 +204,23 @@ function writeMemory(r2Key: string, bucket: R2Bucket, text: string, ttlSeconds: 
 }
 
 /**
+ * 缓存内容是否允许继续被复用。
+ * 命中内存/边缘缓存时同样要校验：修复前写入的 0 字节空正文可能已被缓存一年，
+ * 不校验就会继续返回旧空值；抛错一律按「不可信」处理。
+ */
+async function isCacheTextValid(
+  text: string,
+  validateForCache?: R2EdgeCacheOptions["validateForCache"]
+): Promise<boolean> {
+  if (!validateForCache) return true;
+  try {
+    return Boolean(await validateForCache(text));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 读 R2 文本，优先命中内存 Map 与 caches.default。
  * 命中缓存时不会产生任何 R2 `bucket.get`（Class B）调用。
  */
@@ -221,7 +238,11 @@ export async function getR2TextWithEdgeCache(
   const memKey = memoryCacheKey(r2Key, opts.cacheVersion);
 
   const fromMemory = readMemory(memKey, bucket);
-  if (fromMemory !== null) return fromMemory;
+  if (fromMemory !== null) {
+    if (await isCacheTextValid(fromMemory, opts.validateForCache)) return fromMemory;
+    // 旧的无效条目（例如修复前缓存的空正文）必须驱逐并穿透回源，否则会被继续返回一年
+    evictMemory(memKey);
+  }
 
   const cacheUrl = edgeCacheUrl(r2Key, opts);
   const edge = getDefaultCache();
@@ -230,11 +251,19 @@ export async function getR2TextWithEdgeCache(
       const hit = await edge.match(cacheUrl);
       if (hit) {
         const text = await hit.text();
-        const remainingTtl = computeRemainingEdgeTtl(hit, ttlSeconds);
-        if (remainingTtl > 0) {
-          writeMemory(memKey, bucket, text, remainingTtl);
+        if (await isCacheTextValid(text, opts.validateForCache)) {
+          const remainingTtl = computeRemainingEdgeTtl(hit, ttlSeconds);
+          if (remainingTtl > 0) {
+            writeMemory(memKey, bucket, text, remainingTtl);
+          }
+          return text;
         }
-        return text;
+        // 边缘条目无效：静默删除后穿透回源，让 R2 最新内容覆盖两层缓存（跨机房自愈）
+        try {
+          await (edge as any).delete?.(cacheUrl);
+        } catch {
+          // 删除失败只影响自愈速度，绝不能阻塞回源
+        }
       }
     } catch {
       // 边缘缓存不可用时继续回源 R2，读取路径绝不能因此失败
@@ -245,15 +274,7 @@ export async function getR2TextWithEdgeCache(
   if (!obj) return null;
   const text = await obj.text();
 
-  if (opts.validateForCache) {
-    let valid = false;
-    try {
-      valid = Boolean(await opts.validateForCache(text));
-    } catch {
-      valid = false;
-    }
-    if (!valid) return text;
-  }
+  if (!(await isCacheTextValid(text, opts.validateForCache))) return text;
 
   writeMemory(memKey, bucket, text, ttlSeconds);
 

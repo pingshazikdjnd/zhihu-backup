@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { getContentDetail, listContents } from "../services/contents.js";
 import {
-  getChildComments,
+  getChildCommentsDetailed,
   probeIncompleteLiveRoot,
   listComments,
   listRootCommentsPage,
@@ -10,7 +10,7 @@ import {
 } from "../services/comments.js";
 import {
   isLocalDevRequest,
-  listReadableCommentOffloadTargets,
+  listReadableCommentOffloadTargetsWithStatus,
   listReadableContentOffloadTargets,
   localDevContext,
   readOffloadedContentHtml,
@@ -83,10 +83,18 @@ contentRoutes.get("/:pk", async c => {
 
     if (c.env.BUCKET) {
       // 带 content_hash 的正文对象不可变：边缘缓存一年（immutable）
+      // validateForCache：0 字节空正文不得进 1 年 immutable 缓存，否则修复脚本重写后
+      // 详情页仍会一直返回缓存里的空正文
       const hashedHtml = hash
-        ? await getR2TextWithEdgeCache(c.env.BUCKET, `html/${pk}/${hash}`, { immutable: true, cacheOrigin })
+        ? await getR2TextWithEdgeCache(c.env.BUCKET, `html/${pk}/${hash}`, {
+            immutable: true,
+            cacheOrigin,
+            validateForCache: text => text.length > 0
+          })
         : null;
-      if (hashedHtml !== null) {
+      // ingest 只写非空 HTML：0 字节损坏对象返回 "" 时不得置 htmlFound，
+      // 否则会阻断向外部扩容库 / 旧 key html/{pk} / md/ 的回退
+      if (hashedHtml) {
         detail.content.content_html = hashedHtml;
         htmlFound = true;
       }
@@ -105,8 +113,13 @@ contentRoutes.get("/:pk", async c => {
 
     // 外部扩容库仍未命中时再回落主 R2 旧 key html/{pk}（兼容历史未加 hash 数据）
     if (!htmlFound && c.env.BUCKET) {
-      const legacyHtml = await getR2TextWithEdgeCache(c.env.BUCKET, `html/${pk}`, { ttlSeconds: 3600, cacheOrigin });
-      if (legacyHtml !== null) {
+      const legacyHtml = await getR2TextWithEdgeCache(c.env.BUCKET, `html/${pk}`, {
+        ttlSeconds: 3600,
+        cacheOrigin,
+        validateForCache: text => text.length > 0
+      });
+      // 同上：0 字节旧 key 对象不得阻断 md/ 回退
+      if (legacyHtml) {
         detail.content.content_html = legacyHtml;
         htmlFound = true;
       }
@@ -115,9 +128,17 @@ contentRoutes.get("/:pk", async c => {
     // 详情页渲染只用 HTML：HTML 命中时 md/ 读取必然 miss（旧通道从不写 md/），
     // 跳过可以省掉 2 次 R2 Class B 读取
     if (!htmlFound && c.env.BUCKET) {
-      let mdObj = hash ? await c.env.BUCKET.get(`md/${pk}/${hash}`) : null;
-      if (!mdObj) mdObj = await c.env.BUCKET.get(`md/${pk}`);
-      if (mdObj) detail.content.content_md = await mdObj.text();
+      // 与 html/ 同一套判定：按文本非空判断，0 字节损坏对象不得阻断向旧 key md/{pk} 的回退
+      let mdText = "";
+      if (hash) {
+        const hashedMd = await c.env.BUCKET.get(`md/${pk}/${hash}`);
+        if (hashedMd) mdText = await hashedMd.text();
+      }
+      if (!mdText) {
+        const legacyMd = await c.env.BUCKET.get(`md/${pk}`);
+        if (legacyMd) mdText = await legacyMd.text();
+      }
+      if (mdText) detail.content.content_md = mdText;
     }
   }
   return c.json(detail);
@@ -166,16 +187,25 @@ contentRoutes.get("/:pk/root-comments", async c => {
           Number(row.needs_thread_retry ?? 0) === 1 ||
           (Number(row.child_count ?? 0) > 0 && Number(row.is_complete ?? 0) === 0)
       );
-      const offloadTargets = c.env.BUCKET
-        ? await listReadableCommentOffloadTargets(c.env.BUCKET).catch(() => [])
-        : [];
+      // 外部库配置读取失败（双源或单边）时本页目标列表可能残缺，probeIncompleteLiveRoot 也只会给出
+      // unknown；此时绝不签发 has_incomplete_roots = false，否则会把「配置源故障导致的残缺」当成
+      // 「整篇已收敛」，让爬虫永久跳过剩余待重试线程。
+      const discovery = c.env.BUCKET
+        ? await listReadableCommentOffloadTargetsWithStatus(c.env.BUCKET).catch(() => ({
+            targets: [] as ExternalStorageTarget[],
+            failed: true,
+            partialFailure: true
+          }))
+        : { targets: [] as ExternalStorageTarget[], failed: false, partialFailure: false };
+      const offloadTargets = discovery.targets;
+      const discoveryUnreliable = degraded === true || discovery.failed || discovery.partialFailure;
       if (offloadTargets.length === 0 && pageHasIncomplete) {
         body.has_incomplete_roots = true;
       } else {
         const probeResult = await probeIncompleteLiveRoot(c.env.DB, pk, c.env.BUCKET);
         if (probeResult === "incomplete") {
           body.has_incomplete_roots = true;
-        } else if (probeResult === "complete") {
+        } else if (probeResult === "complete" && !discoveryUnreliable) {
           body.has_incomplete_roots = offloadTargets.length > 0 ? false : pageHasIncomplete;
         } else if (pageHasIncomplete) {
           body.has_incomplete_roots = true;
@@ -192,10 +222,25 @@ contentRoutes.get("/:pk/comments/:rootId/children", async c => {
   return localDevContext.run(isLocalDevRequest(c), async () => {
     const rootId = c.req.param("rootId");
     const cacheOrigin = resolveEdgeCacheOrigin(c.req.url, c.env.ALLOWED_ORIGIN);
-    // 楼中楼的更新由 /ingest/comments-by-root 写 R2 后立即 purge 边缘缓存；
-    // 这里 30s 的短缓存只吸收「展开/收起」抖动与并发重复点击。
-    c.header("Cache-Control", "public, max-age=30, stale-while-revalidate=300");
-    return c.json({ data: await getChildComments(c.env.BUCKET, rootId, c.env.DB, { cacheOrigin }) });
+    try {
+      const result = await getChildCommentsDetailed(c.env.BUCKET, rootId, c.env.DB, { cacheOrigin });
+      if (result.degraded) {
+        // R2/外部库读取失败、只靠主 D1 历史行兜底：降级结果不完整，绝不能进边缘缓存，
+        // 否则陈旧/缺失的回复会在 stale 窗口内继续对外服务
+        c.header("Cache-Control", "no-store");
+        return c.json({ data: result.data, degraded: true });
+      }
+      // 楼中楼的更新由 /ingest/comments-by-root 写 R2 后立即 purge 边缘缓存；
+      // 这里 30s 的短缓存只吸收「展开/收起」抖动与并发重复点击。
+      // 必须等读取成功后再设置缓存头：瞬时故障绝不能被缓存进边缘。
+      c.header("Cache-Control", "public, max-age=30, stale-while-revalidate=300");
+      return c.json({ data: result.data });
+    } catch {
+      // R2/外部库读取失败且 D1 无历史行：返回可重试的 503，
+      // 既不缓存故障结果，也不让前端把降级空数组当成「已加载」
+      c.header("Cache-Control", "no-store");
+      return c.json({ error: "child_comments_storage_unavailable" }, 503);
+    }
   });
 });
 

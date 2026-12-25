@@ -40,7 +40,7 @@ import {
 import { acquireSyncLock, releaseSyncLock, renewSyncLockThrottled } from "./sync.js";
 import { requireSecret } from "../middleware/require-secret.js";
 import { db, dbContext } from "../db.js";
-import { resolveEdgeCacheOrigins } from "../utils/r2-cache.js";
+import { purgeR2EdgeCache, resolveEdgeCacheOrigins } from "../utils/r2-cache.js";
 import { isValidZhihuCursorUrl, normalizeFallbackZc0Cookie } from "../utils/zhihu.js";
 import type { Bindings } from "../types.js";
 
@@ -380,6 +380,9 @@ ingestRoutes.post("/content", async c => {
     ? await prepareContentImages(htmlToStore)
     : { html: htmlToStore, tasks: [] as PreparedImageTask[] };
   const storedHtml = prepared.html;
+  // 修复损坏 blob 用：远端正文未变但本地 R2 对象丢失/为空时，必须强制重写正文，
+  // 不能复用 offload 副本，也不能因 putIfAbsent 命中已有对象而跳过
+  const forceRewriteBody = parsed.data.forceRewriteBody === true;
 
   // 先落内容寻址存储（html/{pk}/{hash} 与 md/{pk}/{hash}），再切 D1 指针，
   // 避免 R2 写入失败时 D1 已更新 content_hash 留下悬空快照与虚假变更事件。
@@ -398,12 +401,25 @@ ingestRoutes.post("/content", async c => {
       const contentOffload = await resolveActiveOffloadTarget(c.env.BUCKET, "contents", targetPolicy).catch(() => null);
       if (contentOffload) {
         try {
-          const alreadyOffloaded = isSameContentHash
+          const alreadyOffloaded = !forceRewriteBody && isSameContentHash
             ? await hasOffloadedContentHtml(contentOffload, pk, targetHash, targetPolicy).catch(() => false)
             : false;
           if (!alreadyOffloaded) {
             await ensureRemoteCommentSchema(contentOffload, targetPolicy);
             await putOffloadedContentHtml(contentOffload, pk, targetHash, storedHtml, targetPolicy);
+            // 正文已落到外部库，但详情页优先读主 R2 html/{pk}/{hash}（1 年 immutable 边缘缓存）：
+            // 主 R2 遗留的同 hash 旧/坏对象会永久遮蔽外部库新正文，forceRewriteBody 修复脚本等于白跑。
+            // 因此这里必须清理主 R2 遗留对象并失效两层缓存（进程内 + 边缘）。
+            if (forceRewriteBody) {
+              // 删除失败绝不能吞：主 R2 遗留的同 hash 旧/坏对象会永久遮蔽外部库新正文。
+              // 抛出后由外层 catch 把 htmlOffloadedTo 置回 null，降级走下方主 R2 putIfAbsent
+              // （forceRewriteBody 直接覆盖同 key 并 purge 缓存）；主 R2 同样不可写时向上抛错，
+              // 由路由返回 500 供修复脚本重试，绝不假成功。
+              await bucket.delete(`html/${pk}/${targetHash}`);
+            }
+            const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+            await purgeR2EdgeCache(`html/${pk}/${targetHash}`, { cacheOrigins });
+            await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins });
           }
           htmlOffloadedTo = contentOffload.name;
         } catch (err) {
@@ -415,17 +431,31 @@ ingestRoutes.post("/content", async c => {
     }
 
     const putIfAbsent = async (key: string, body: string, contentType: string, kind: string) => {
-      const existing = await bucket.head(key).catch(() => null);
-      if (existing) return false;
+      // 强制重写：跳过 head 探测直接覆盖；非强制路径也要防 0 字节空对象挡住重写
+      const existing = forceRewriteBody ? null : await bucket.head(key).catch(() => null);
+      if (existing && existing.size > 0) return false;
       await bucket.put(key, body, {
         httpMetadata: { contentType },
         customMetadata: { pk, kind }
       });
+      // 只有 html 正文会进边缘缓存（详情页按 content_hash 走 1 年 immutable 缓存）：
+      // 写入/覆盖后必须立刻失效两层缓存，只写 R2 不 purge 会让「已读到的空正文/旧正文」
+      // 继续被返回，修复脚本等于白跑。md/ 对象详情页直接走 bucket.get、从不进边缘缓存，
+      // 不需要 purge，省掉每次带 Markdown 入库的额外子请求。
+      if (kind === "html") {
+        const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+        await purgeR2EdgeCache(key, { cacheOrigins });
+      }
       return true;
     };
 
     if (storedHtml && !htmlOffloadedTo) {
-      await putIfAbsent(`html/${pk}/${targetHash}`, storedHtml, "text/html; charset=utf-8", "html");
+      const wroteHtml = await putIfAbsent(`html/${pk}/${targetHash}`, storedHtml, "text/html; charset=utf-8", "html");
+      if (wroteHtml) {
+        // 历史旧 key（无 hash）也可能被详情页回落读取：同一篇正文覆盖后一并失效
+        const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+        await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins });
+      }
     }
     if (mdToStore) {
       await putIfAbsent(`md/${pk}/${targetHash}`, mdToStore, "text/plain; charset=utf-8", "md");
