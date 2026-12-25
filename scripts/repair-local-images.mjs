@@ -157,7 +157,7 @@ function extensionFromUrl(url) {
  * 还原 &amp;、补协议相对地址的 https:、只放行知乎图床 https 地址。
  */
 function toFetchableUrl(src) {
-  const decoded = src.trim().replace(/&amp;/gi, "&");
+  const decoded = src.trim().replace(/&(?:amp|#0*38|#x0*26);/gi, "&");
   if (!decoded) return null;
 
   const absolute = decoded.startsWith("//") ? `https:${decoded}` : decoded;

@@ -963,18 +963,14 @@ test("图片身份规则与 Worker 生产实现逐字等价（常量/正则/扩�
   const identityChain = '.replace(/^\\/+/, "").replace(/_\\d+w(?=\\.[^./]+$)/i, "")';
   const extMatch = "pathname.match(/\\.([a-z0-9]+)$/i)";
   const jpegRule = 'ext === "jpeg" ? "jpg" : ext';
-  // 生产实现已增强为兼容数字/十六进制字符引用（&#38; / &#038; / &#x26;）；本地脚本将在后续 PR 6 同步
   const ampRule = 'src.trim().replace(/&(?:amp|#0*38|#x0*26);/gi, "&")';
-  const ampRuleLocal = 'src.trim().replace(/&amp;/gi, "&")';
   const imgTagRe = "const tagRe = /<img\\b[^>]*>/gi;";
   const imgSrcAttrRe = `const srcAttrRe = /\\ssrc\\s*=\\s*(?:"([^"]*)"|'([^']*)')/i;`;
   const hostRule = 'host === "zhimg.com" || host.endsWith(".zhimg.com")';
-  for (const snippet of [identityChain, extMatch, jpegRule, imgTagRe, imgSrcAttrRe, hostRule]) {
+  for (const snippet of [identityChain, extMatch, jpegRule, ampRule, imgTagRe, imgSrcAttrRe, hostRule]) {
     assert.ok(imagesProductionSrc.includes(snippet), `生产图片规则缺少预期片段：${snippet}`);
     assert.ok(repairImagesSrc.includes(snippet), `本地脚本必须沿用生产片段：${snippet}`);
   }
-  assert.ok(imagesProductionSrc.includes(ampRule), "生产图片规则必须兼容 &#38; / &#x26; 数字字符引用");
-  assert.ok(repairImagesSrc.includes(ampRuleLocal), "本地脚本仍沿用 &amp; 还原规则");
   assert.ok(imagesProductionSrc.includes('parsed.protocol !== "https:"'));
   assert.ok(repairImagesSrc.includes('parsed.protocol !== "https:"'));
 
