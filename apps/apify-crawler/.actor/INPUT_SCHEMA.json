@@ -7,8 +7,8 @@
             "title": "Run Type",
             "type": "string",
             "description": "What to synchronize",
-            "enum": ["all", "answers", "articles", "collections", "upvotes", "following", "following-list"],
-            "enumTitles": ["Sync All", "Sync Answers", "Sync My Articles", "Sync Collections", "Sync Upvotes", "Sync Following", "Sync Following List Only"],
+            "enum": ["all", "answers", "articles", "collections", "upvotes", "following", "following-list", "repair-comments"],
+            "enumTitles": ["Sync All", "Sync Answers", "Sync My Articles", "Sync Collections", "Sync Upvotes", "Sync Following", "Sync Following List Only", "Repair Truncated Comments"],
             "default": "all"
         },
         "isFast": {
@@ -34,7 +34,8 @@
             "title": "Zhihu Cookie String",
             "type": "string",
             "description": "Your full Zhihu cookie string (including z_c0)",
-            "editor": "textarea"
+            "editor": "textarea",
+            "isSecret": true
         },
         "apiSecret": {
             "title": "Ingest API Secret",
@@ -65,6 +66,15 @@
             "title": "Followed Users Progress",
             "type": "object",
             "description": "Per-followed-user resume offsets and history flags injected by Worker",
+            "editor": "json"
+        },
+        "repairTargets": {
+            "title": "Repair Comment Targets",
+            "type": "array",
+            "items": {
+                "type": "string"
+            },
+            "description": "Content primary keys (e.g. answer:123, article:456) to re-crawl in repair-comments mode",
             "editor": "json"
         },
         "syncOwnerId": {
