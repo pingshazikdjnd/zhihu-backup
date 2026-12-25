@@ -1,6 +1,7 @@
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import type { ReactNode } from "react";
 import { useState, useEffect, useRef, type FormEvent } from "react";
+import PasswordPromptModal from "./PasswordPromptModal.js";
 
 export default function Layout({ children }: { children: ReactNode }) {
   const [searchKw, setSearchKw] = useState("");
@@ -127,6 +128,7 @@ export default function Layout({ children }: { children: ReactNode }) {
           {children}
         </div>
       </main>
+      <PasswordPromptModal />
     </div>
   );
 }

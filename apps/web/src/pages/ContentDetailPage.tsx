@@ -5,6 +5,7 @@ import { formatDateTimeZh, formatSourceType } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
 import { sanitizeHtml } from "../lib/sanitize.js";
 import CommentTree from "../components/CommentTree.js";
+import ReadAuthNotice from "../components/ReadAuthNotice.js";
 
 const fmtNum = (n: any) => {
   const num = Number(n) || 0;
@@ -95,25 +96,45 @@ export default function ContentDetailPage() {
   // 需要手动刷新时用页面上的按钮。
 
   useEffect(() => {
-    if (comments.length > 0 && window.location.hash) {
-      const id = window.location.hash.slice(1);
-      let attempts = 0;
-      
-      const tryScroll = () => {
-        const el = document.getElementById(id);
-        if (el) {
-          el.scrollIntoView({ behavior: "smooth", block: "center" });
-          el.style.backgroundColor = "rgba(5, 109, 232, 0.08)";
-          el.style.transition = "background-color 0.5s";
-          setTimeout(() => { el.style.backgroundColor = "transparent"; }, 2000);
-        } else if (attempts < 20) {
-          attempts++;
-          setTimeout(tryScroll, 100);
-        }
-      };
-      
-      setTimeout(tryScroll, 300);
-    }
+    if (comments.length === 0 || !window.location.hash) return;
+    const id = window.location.hash.slice(1);
+    if (!id.startsWith("comment-")) return;
+    let cancelled = false;
+    let attempts = 0;
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+
+    const scheduleTimer = (fn: () => void, ms: number) => {
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        if (!cancelled) fn();
+      }, ms);
+      timers.add(timer);
+    };
+
+    const tryScroll = () => {
+      if (cancelled) return;
+      const el = document.getElementById(id);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.style.backgroundColor = "rgba(5, 109, 232, 0.08)";
+        el.style.transition = "background-color 0.5s";
+        scheduleTimer(() => {
+          el.style.backgroundColor = "transparent";
+        }, 2000);
+      } else if (attempts < 20) {
+        attempts++;
+        scheduleTimer(tryScroll, 100);
+      }
+    };
+
+    scheduleTimer(tryScroll, 300);
+    return () => {
+      cancelled = true;
+      for (const timer of timers) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
   }, [comments]);
 
   if (loading) return <div className="loading-state">加载中…</div>;
@@ -121,6 +142,7 @@ export default function ContentDetailPage() {
     return (
       <div className="card" style={{ color: "#dc2626", fontSize: 14 }}>
         内容加载失败：{error}
+        <ReadAuthNotice error={error} />
       </div>
     );
   }

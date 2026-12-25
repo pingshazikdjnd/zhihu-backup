@@ -2,7 +2,8 @@ import { useEffect, useState, useRef, useCallback } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { formatDateZh, formatSourceType } from "../lib/format.js";
-import { contentsStore, isStoreFresh } from "../lib/store.js";
+import { appendUniqueByKey, contentsStore, isStoreFresh } from "../lib/store.js";
+import ReadAuthNotice from "../components/ReadAuthNotice.js";
 
 const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, '').substring(0, 150) + '...' : '';
 
@@ -55,6 +56,8 @@ export default function ContentsPage() {
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sortByRef = useRef<"time" | "vote">(sortBy);
   sortByRef.current = sortBy;
+  const fetchAnswersRef = useRef<(page: number, sort?: "time" | "vote") => Promise<void>>(async () => {});
+  const fetchUpvotesRef = useRef<(page: number, sort?: "time" | "vote") => Promise<void>>(async () => {});
   const inSearch = keyword.trim() !== "" || searchResults !== null;
 
   const clearSearchTimer = useCallback(() => {
@@ -172,9 +175,9 @@ export default function ContentsPage() {
       // 若在搜索态下切换过排序，普通列表缓存已被清空；退出搜索态后自动按当前排序补拉第 1 页
       if (!inFlightRef.current) {
         if (activeTabRef.current === "answers" && contentsStore.answersData.length === 0) {
-          fetchAnswers(1, sortByRef.current);
+          fetchAnswersRef.current(1, sortByRef.current);
         } else if (activeTabRef.current === "upvotes" && contentsStore.upvotesData.length === 0) {
-          fetchUpvotes(1, sortByRef.current);
+          fetchUpvotesRef.current(1, sortByRef.current);
         }
       }
       return;
@@ -188,14 +191,21 @@ export default function ContentsPage() {
 
   // Scroll position save and restore
   useEffect(() => {
+    let scrollTimer: ReturnType<typeof setTimeout> | null = null;
     if (contentsStore.scrollPosition > 0) {
-      setTimeout(() => window.scrollTo(0, contentsStore.scrollPosition), 0);
+      scrollTimer = setTimeout(() => {
+        scrollTimer = null;
+        window.scrollTo(0, contentsStore.scrollPosition);
+      }, 0);
     }
     const handleScroll = () => {
       contentsStore.scrollPosition = window.scrollY;
     };
     window.addEventListener("scroll", handleScroll, { passive: true });
-    return () => window.removeEventListener("scroll", handleScroll);
+    return () => {
+      if (scrollTimer !== null) clearTimeout(scrollTimer);
+      window.removeEventListener("scroll", handleScroll);
+    };
   }, []);
 
   useEffect(() => {
@@ -241,7 +251,7 @@ export default function ContentsPage() {
         contentsStore.hasMoreAnswers = true;
       }
 
-      const nextAnswers = page === 1 ? myAnswers : [...contentsStore.answersData, ...myAnswers];
+      const nextAnswers = page === 1 ? myAnswers : appendUniqueByKey(contentsStore.answersData, myAnswers, x => x.pk);
       contentsStore.answersData = nextAnswers;
       contentsStore.answersPage = page;
       if (page === 1) {
@@ -251,7 +261,7 @@ export default function ContentsPage() {
 
       setAnswersData(prev => {
         if (!isCurrentRequest(seq, answersReqRef, "answers")) return prev;
-        return page === 1 ? myAnswers : [...prev, ...myAnswers];
+        return page === 1 ? myAnswers : appendUniqueByKey(prev, myAnswers, x => x.pk);
       });
 
       setAnswersPage(page);
@@ -285,7 +295,7 @@ export default function ContentsPage() {
         contentsStore.hasMoreUpvotes = true;
       }
 
-      const nextUpvotes = page === 1 ? res.data : [...contentsStore.upvotesData, ...res.data];
+      const nextUpvotes = page === 1 ? res.data : appendUniqueByKey(contentsStore.upvotesData, res.data, x => x.pk);
       contentsStore.upvotesData = nextUpvotes;
       contentsStore.upvotesPage = page;
       if (page === 1) {
@@ -295,7 +305,8 @@ export default function ContentsPage() {
 
       setUpvotesData(prev => {
         if (!isCurrentRequest(seq, upvotesReqRef, "upvotes")) return prev;
-        return page === 1 ? res.data : [...prev, ...res.data];
+        // 渲染态与缓存同样去重：否则重叠分页会渲染出重复卡片
+        return page === 1 ? res.data : appendUniqueByKey(prev, res.data, x => x.pk);
       });
 
       setUpvotesPage(page);
@@ -311,6 +322,8 @@ export default function ContentsPage() {
       }
     }
   };
+  fetchAnswersRef.current = fetchAnswers;
+  fetchUpvotesRef.current = fetchUpvotes;
 
   // 切 tab 时作废旧 tab 在途请求，并复位列表 loading，避免旧请求的 finally 永远清不到新 tab；
   // 若当前处于搜索态，点击任一 Tab（包括当前已激活的 Tab）都立即清空搜索并回到正常 Tab 列表视图
@@ -496,6 +509,7 @@ export default function ContentsPage() {
           >
             点击重试
           </button>
+          <ReadAuthNotice error={error} />
         </div>
       )}
       <div className="tab-bar" style={{ justifyContent: "space-between" }}>
@@ -538,6 +552,8 @@ export default function ContentsPage() {
           >
             点击重试
           </button>
+          {/* 搜索模式下的 401 同样要给出私有读引导 */}
+          <ReadAuthNotice error={searchError} />
         </div>
       )}
 

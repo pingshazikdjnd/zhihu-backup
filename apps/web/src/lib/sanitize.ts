@@ -12,7 +12,7 @@ const CONFIG = {
     "table", "thead", "tbody", "tr", "th", "td", "hr",
     "figure", "figcaption", "span", "div", "sub", "sup"
   ],
-  ALLOWED_ATTR: ["href", "src", "alt", "title", "class", "colspan", "rowspan", "target", "rel", "referrerpolicy"],
+  ALLOWED_ATTR: ["href", "src", "alt", "title", "colspan", "rowspan", "target", "rel", "referrerpolicy"],
   // 显式禁掉，双保险
   FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "style", "srcset"],
   ALLOW_DATA_ATTR: false,
@@ -27,6 +27,18 @@ let hookInstalled = false;
 if (!hookInstalled) {
   DOMPurify.addHook("afterSanitizeAttributes", (node: Element) => {
     if (node.tagName === "IMG") {
+      const src = (node.getAttribute("src") || "").trim();
+      // 协议相对地址（//picx.zhimg.com/a）是图片管线明确支持的既有形态：
+      // 先归一化为 https: 再走白名单校验，避免把存量/未本地化图片整片删掉。
+      const normalizedSrc = /^\/\/[^/\s]/.test(src) ? `https:${src}` : src;
+      if (normalizedSrc !== src) {
+        node.setAttribute("src", normalizedSrc);
+      }
+      const isSafeImgSrc =
+        /^https?:\/\//i.test(normalizedSrc) || normalizedSrc.startsWith("/api/images/");
+      if (!isSafeImgSrc) {
+        node.removeAttribute("src");
+      }
       node.setAttribute("referrerpolicy", "no-referrer");
     }
     if (node.tagName === "A") {

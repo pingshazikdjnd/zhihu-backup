@@ -116,19 +116,26 @@ function LegacyCommentTreeView({ comments }: { comments: LegacyCommentItem[] }) 
       map.get(key)!.push(c);
     }
 
+    const MAX_LEGACY_COMMENT_DEPTH = 20;
     const result: { item: LegacyCommentItem; depth: number }[] = [];
+    const visited = new Set<string>();
     function traverse(parentId: string | null, depth: number) {
+      if (depth > MAX_LEGACY_COMMENT_DEPTH) return;
       const list = map.get(parentId) || [];
       for (const item of list) {
+        if (visited.has(item.id)) continue;
+        visited.add(item.id);
         result.push({ item, depth });
         traverse(item.id, depth + 1);
       }
     }
     traverse(null, 0);
 
-    const inTree = new Set(result.map(r => r.item.id));
     for (const c of comments) {
-      if (!inTree.has(c.id)) result.push({ item: c, depth: 0 });
+      if (!visited.has(c.id)) {
+        visited.add(c.id);
+        result.push({ item: c, depth: 0 });
+      }
     }
     return result;
   }, [comments]);
@@ -189,18 +196,60 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
   // 当前已展示的子评论条数（展开后分批递增）
   const [visibleChildCount, setVisibleChildCount] = useState(INITIAL_CHILD_COUNT);
 
+  const aliveRef = useRef(true);
+  const inFlightRef = useRef(false);
+  const loadedRef = useRef(false);
+  const loadSeqRef = useRef(0);
+  const loadedCommentIdRef = useRef(comment.id);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      loadSeqRef.current++;
+      inFlightRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (loadedCommentIdRef.current !== comment.id) {
+      loadedCommentIdRef.current = comment.id;
+      loadSeqRef.current++;
+      inFlightRef.current = false;
+      loadedRef.current = false;
+      setExpanded(false);
+      setChildren([]);
+      setLoading(false);
+      setLoadError("");
+      setVisibleChildCount(INITIAL_CHILD_COUNT);
+    }
+  }, [comment.id]);
+
   const childCount = comment.child_count || 0;
 
   const loadChildren = async () => {
+    if (inFlightRef.current) return;
+    const reqCommentId = comment.id;
+    const reqSeq = ++loadSeqRef.current;
+    inFlightRef.current = true;
     setLoading(true);
     setLoadError("");
     try {
-      const res = await fetchChildComments(contentPk, comment.id);
+      const res = await fetchChildComments(contentPk, reqCommentId);
+      if (!aliveRef.current || reqSeq !== loadSeqRef.current || reqCommentId !== loadedCommentIdRef.current) return;
       setChildren(res.data || []);
+      // 降级结果（R2/外部库读取失败、只有 D1 历史行）不锁死重试：下次展开仍会重新拉取
+      if (!res.degraded) loadedRef.current = true;
     } catch (e: any) {
+      if (!aliveRef.current || reqSeq !== loadSeqRef.current || reqCommentId !== loadedCommentIdRef.current) return;
       setLoadError(e?.message || "加载回复失败");
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current) {
+        inFlightRef.current = false;
+      }
+      if (aliveRef.current && reqSeq === loadSeqRef.current && reqCommentId === loadedCommentIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -215,8 +264,9 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
     setExpanded(true);
     // 每次展开都从首批条数开始
     setVisibleChildCount(INITIAL_CHILD_COUNT);
-    // 已经拉取过子评论则直接展开
-    if (children.length > 0) return;
+    // 已经拉取过（含空楼中楼）或请求在途时不再重复请求；
+    // 降级返回的非空历史行不置 loadedRef，收起再展开必须能真正重试拉取完整楼中楼
+    if (loadedRef.current || inFlightRef.current) return;
 
     loadChildren();
   };
