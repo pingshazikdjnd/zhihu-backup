@@ -203,45 +203,108 @@ function scanCandidates(d1) {
   return { totalMatched: rows.length, skippedAlreadyComplete, targets };
 }
 
+function normalizeProgress(parsed) {
+  return {
+    updatedAt: parsed?.updatedAt || null,
+    completedPks: Array.isArray(parsed?.completedPks) ? parsed.completedPks : [],
+    skippedClosedPks: Array.isArray(parsed?.skippedClosedPks) ? parsed.skippedClosedPks : [],
+    skippedPks: Array.isArray(parsed?.skippedPks) ? parsed.skippedPks : [],
+    stats: {
+      batchesRun: Number(parsed?.stats?.batchesRun || 0),
+      cooldowns: Number(parsed?.stats?.cooldowns || 0)
+    }
+  };
+}
+
+function emptyProgress() {
+  return {
+    updatedAt: null,
+    completedPks: [],
+    skippedClosedPks: [],
+    skippedPks: [],
+    stats: { batchesRun: 0, cooldowns: 0 }
+  };
+}
+
 function loadProgress() {
   if (opts.resetProgress || !fs.existsSync(PROGRESS_PATH)) {
-    return {
-      updatedAt: null,
-      completedPks: [],
-      skippedClosedPks: [],
-      skippedPks: [],
-      stats: { batchesRun: 0, cooldowns: 0 }
-    };
+    return emptyProgress();
   }
   try {
-    const parsed = JSON.parse(fs.readFileSync(PROGRESS_PATH, "utf8"));
-    return {
-      updatedAt: parsed?.updatedAt || null,
-      completedPks: Array.isArray(parsed?.completedPks) ? parsed.completedPks : [],
-      skippedClosedPks: Array.isArray(parsed?.skippedClosedPks) ? parsed.skippedClosedPks : [],
-      skippedPks: Array.isArray(parsed?.skippedPks) ? parsed.skippedPks : [],
-      stats: {
-        batchesRun: Number(parsed?.stats?.batchesRun || 0),
-        cooldowns: Number(parsed?.stats?.cooldowns || 0)
-      }
-    };
+    return normalizeProgress(JSON.parse(fs.readFileSync(PROGRESS_PATH, "utf8")));
   } catch {
-    return {
-      updatedAt: null,
-      completedPks: [],
-      skippedClosedPks: [],
-      skippedPks: [],
-      stats: { batchesRun: 0, cooldowns: 0 }
-    };
+    // 主文件损坏（copyFileSync 降级覆写时被强杀/断电）：回退 .bak 恢复已完成进度，
+    // 否则会把已完成的补采全部重跑一遍
+    try {
+      const backup = JSON.parse(fs.readFileSync(`${PROGRESS_PATH}.bak`, "utf8"));
+      console.warn(`⚠️ ${PROGRESS_PATH} 读取/解析失败，已从备份 ${PROGRESS_PATH}.bak 恢复断点`);
+      return normalizeProgress(backup);
+    } catch {
+      return emptyProgress();
+    }
   }
+}
+
+/** Windows 上文件被杀毒/索引短暂占用时 rename 会 EPERM/EACCES/EBUSY，同步阻塞等待 */
+function sleepSync(ms) {
+  if (!(ms > 0)) return;
+  // 非忙等阻塞：Atomics.wait 在主线程同样可用，避免空转烧 CPU
+  if (typeof SharedArrayBuffer !== "undefined" && typeof Atomics?.wait === "function") {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    return;
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) { /* 阻塞等待：saveProgress 是同步函数 */ }
 }
 
 function saveProgress(progress) {
   fs.mkdirSync(path.dirname(PROGRESS_PATH), { recursive: true });
   progress.updatedAt = new Date().toISOString();
-  const tmpPath = `${PROGRESS_PATH}.tmp`;
+  // 临时名带 pid：并发/重入时不会互相覆盖同一份 .tmp
+  const tmpPath = `${PROGRESS_PATH}.tmp.${process.pid}`;
   fs.writeFileSync(tmpPath, JSON.stringify(progress, null, 2), "utf8");
-  fs.renameSync(tmpPath, PROGRESS_PATH);
+  // 短重试（最多 5 次、间隔 50ms）：一次检查点写入被占用不应中止长时间修复任务
+  const maxAttempts = 5;
+  let lastErr = null;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(tmpPath, PROGRESS_PATH);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxAttempts) break;
+      sleepSync(50);
+    }
+  }
+  const code = lastErr?.code;
+  if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
+    // 仍被占用：降级为拷贝覆盖。copyFileSync 不是原子替换，强杀/断电可能留下半截 JSON，
+    // 因此覆盖前先留存上一份完整检查点（.bak），loadProgress 解析失败时据此恢复；
+    // 无论成败都清掉临时文件
+    try {
+      if (fs.existsSync(PROGRESS_PATH)) {
+        // 只有主文件本身是合法 JSON 时才允许覆盖 .bak：主文件已损坏时覆盖会把唯一可恢复的
+        // 检查点也换成坏数据，loadProgress 的 .bak 回退就彻底失效了
+        let mainIsValidJson = false;
+        try {
+          JSON.parse(fs.readFileSync(PROGRESS_PATH, "utf8"));
+          mainIsValidJson = true;
+        } catch {
+          mainIsValidJson = false;
+        }
+        if (mainIsValidJson) {
+          try { fs.copyFileSync(PROGRESS_PATH, `${PROGRESS_PATH}.bak`); } catch { /* ignore */ }
+        }
+      }
+      fs.copyFileSync(tmpPath, PROGRESS_PATH);
+      return;
+    } finally {
+      try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    }
+  }
+  // 最终失败出口同样清理临时文件，避免残留 .tmp.<pid>
+  try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+  throw lastErr;
 }
 
 function isPortFree(port) {
@@ -263,18 +326,24 @@ async function pickWorkerPort(startPort) {
 async function startLocalWorker(port, onSpawn) {
   const proc = spawn(process.execPath, [WRANGLER_BIN, "dev", "--local", "--port", String(port)], {
     cwd: WORKER_DIR,
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["ignore", "ignore", "pipe"],
     detached: process.platform !== "win32"
   });
   if (typeof onSpawn === "function") onSpawn(proc);
   let dead = false;
   let exitCode = null;
   let errTail = "";
+  const onProcError = (err) => {
+    dead = true;
+    errTail = (errTail + `\nspawn error: ${err?.message || err}`).slice(-3000);
+  };
+  if (typeof proc.once === "function") proc.once("error", onProcError);
+  else proc.on?.("error", onProcError);
   proc.on("exit", (code) => {
     dead = true;
     exitCode = code;
   });
-  proc.stderr.on("data", (d) => {
+  proc.stderr?.on("data", (d) => {
     errTail = (errTail + d.toString()).slice(-3000);
   });
 
@@ -319,32 +388,38 @@ function stopLocalWorker(proc) {
 
 function stopCrawlerChild(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) {
-    return Promise.resolve();
+    return Promise.resolve({ exited: true });
   }
   return new Promise((resolve) => {
     let done = false;
     let forceKillTimer = null;
-    const finish = () => {
+    // exited 只有在「确认子进程已退出」时才为 true：close 触发，或退出状态已落定。
+    // 强杀后仍无 close 一律按未退出处理（可能变孤儿仍在写库），调用方据此保留锁。
+    const finish = (exited = false) => {
       if (done) return;
       done = true;
       clearTimeout(stopTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
-      child.off?.("close", finish);
-      resolve();
+      child.off?.("close", onChildClose);
+      resolve({ exited });
     };
+    const onChildClose = () => finish(true);
     const stopTimer = setTimeout(() => {
       if (child.exitCode !== null || child.signalCode !== null) {
-        finish();
+        finish(true);
         return;
       }
       try { child.kill("SIGKILL"); } catch {}
-      forceKillTimer = setTimeout(finish, CRAWLER_FORCE_KILL_WAIT_MS);
+      forceKillTimer = setTimeout(() => {
+        // 二次核验：强杀后退出状态仍未落定 → 未确认退出
+        finish(child.exitCode !== null || child.signalCode !== null);
+      }, CRAWLER_FORCE_KILL_WAIT_MS);
     }, CRAWLER_STOP_TIMEOUT_MS);
-    child.once?.("close", finish);
+    child.once?.("close", onChildClose);
     try {
       child.kill("SIGTERM");
     } catch {
-      finish();
+      finish(child.exitCode !== null || child.signalCode !== null);
     }
   });
 }
@@ -387,6 +462,7 @@ function isCaptchaBlockText(text) {
 async function verifyCookieValid(cookie) {
   try {
     const res = await fetch("https://www.zhihu.com/api/v4/me", {
+      redirect: "manual",
       headers: {
         cookie,
         "user-agent":
@@ -395,9 +471,10 @@ async function verifyCookieValid(cookie) {
       },
       signal: AbortSignal.timeout(10_000)
     });
-    return { status: res.status, valid: res.status === 200 };
+    await res.body?.cancel().catch(() => {});
+    return { status: res.status, valid: res.status === 200, networkError: false };
   } catch {
-    return { status: 0, valid: true };
+    return { status: 0, valid: false, networkError: true };
   }
 }
 
@@ -407,27 +484,56 @@ function runCrawlerBatch(batchPks, { baseUrl, secret, username, cookie, onItemDo
     runType: "repair-comments",
     isFast: false,
     apiUrl: baseUrl,
-    apiSecret: secret,
     zhihuUsername: username,
-    cookieString: cookie,
+    // 明文凭据（apiSecret / cookieString）不再落盘 INPUT.json：Windows NTFS 继承 ACL 下
+    // chmod 0o600 无效，改由下方子进程 env（API_SECRET / ZHIHU_COOKIE）内存传递
     repairTargets: batchPks
   };
-  fs.writeFileSync(INPUT_JSON_PATH, JSON.stringify(payload, null, 2), "utf8");
+  // 旧 INPUT.json 可能是 0644：writeFileSync 的 mode 不会收紧已存在文件的权限，
+  // 必须先删掉再写，并在写后显式 chmod（凭据已移除，仍保持最小权限）。
+  try {
+    fs.rmSync(INPUT_JSON_PATH, { force: true });
+  } catch {}
+  fs.writeFileSync(INPUT_JSON_PATH, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(INPUT_JSON_PATH, 0o600);
+  } catch {}
 
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [CRAWLER_ENTRY], {
-      cwd: ROOT,
-      env: {
-        ...process.env,
-        API_URL: baseUrl,
-        WORKER_URL: baseUrl,
-        API_SECRET: secret,
-        UNLIMITED_LOCAL_WRITES: "1",
-        APIFY_LOCAL_STORAGE_DIR: STORAGE_DIR,
-        CRAWLEE_STORAGE_DIR: STORAGE_DIR
-      },
-      stdio: ["pipe", "pipe", "pipe"]
-    });
+    const cleanupInput = () => {
+      try {
+        fs.rmSync(INPUT_JSON_PATH, { force: true });
+      } catch {}
+    };
+    let child;
+    try {
+      child = spawn(process.execPath, [CRAWLER_ENTRY], {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          API_URL: baseUrl,
+          WORKER_URL: baseUrl,
+          API_SECRET: secret,
+          // 明文 cookie 只走环境变量（内存传递），不再写入 INPUT.json
+          ZHIHU_COOKIE: cookie,
+          UNLIMITED_LOCAL_WRITES: "1",
+          APIFY_LOCAL_STORAGE_DIR: STORAGE_DIR,
+          CRAWLEE_STORAGE_DIR: STORAGE_DIR
+        },
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+    } catch (err) {
+      cleanupInput();
+      resolve({
+        code: 1,
+        tail: `[spawn-error] ${err?.message || err}`,
+        completedOrder: [],
+        closedOrder: [],
+        warnedPks: new Set(),
+        haltedByRisk: false
+      });
+      return;
+    }
     if (typeof onSpawn === "function") onSpawn(child);
 
     let allText = "";
@@ -438,6 +544,7 @@ function runCrawlerBatch(batchPks, { baseUrl, secret, username, cookie, onItemDo
     let haltedByRisk = false;
     let stdoutBuf = "";
     let stderrBuf = "";
+    let settled = false;
 
     const handleLine = (line) => {
       if (!haltedByRisk && isRiskText(line)) {
@@ -482,45 +589,57 @@ function runCrawlerBatch(batchPks, { baseUrl, secret, username, cookie, onItemDo
       for (const line of lines) handleLine(line);
     };
 
-    child.stdout.on("data", (d) => processLines(d.toString(), process.stdout, false));
-    child.stderr.on("data", (d) => processLines(d.toString(), process.stderr, true));
-    child.on("close", (code) => {
+    const finishBatch = (code, spawnErr = "") => {
+      if (settled) return;
+      settled = true;
       if (stdoutBuf) handleLine(stdoutBuf);
       if (stderrBuf) handleLine(stderrBuf);
-      try {
-        fs.rmSync(INPUT_JSON_PATH, { force: true });
-      } catch {}
+      cleanupInput();
+      const tail = spawnErr
+        ? `${allText}${allText ? "\n" : ""}[spawn-error] ${spawnErr}`.slice(-256 * 1024)
+        : allText;
       resolve({
         code: code ?? 1,
-        tail: allText,
+        tail,
         completedOrder,
         closedOrder,
         warnedPks,
         haltedByRisk: haltedByRisk || code === 2
       });
+    };
+
+    child.stdout?.on("data", (d) => processLines(d.toString(), process.stdout, false));
+    child.stderr?.on("data", (d) => processLines(d.toString(), process.stderr, true));
+    if (typeof child.once === "function") {
+      child.once("error", (err) => finishBatch(1, err?.message || String(err)));
+    } else {
+      child.on?.("error", (err) => finishBatch(1, err?.message || String(err)));
+    }
+    child.on("close", (code) => {
+      finishBatch(code ?? 1);
     });
   });
 }
 
 let lockToken = "";
+let lockAcquired = false;
 
 function acquireLock() {
   fs.mkdirSync(path.dirname(LOCK_PATH), { recursive: true });
   lockToken = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  const writeAtomic = () => {
+  try {
     fs.writeFileSync(
       LOCK_PATH,
       JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token: lockToken }),
       { encoding: "utf8", flag: "wx" }
     );
-  };
-  try {
-    writeAtomic();
+    lockAcquired = true;
   } catch (err) {
     if (err?.code !== "EEXIST") throw err;
+    let prev = null;
     let alive = false;
     try {
-      const prev = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
+      prev = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
       if (prev?.pid && prev.pid !== process.pid) {
         try {
           process.kill(prev.pid, 0);
@@ -528,20 +647,27 @@ function acquireLock() {
         } catch (killErr) {
           if (killErr?.code !== "ESRCH") alive = true;
         }
-        if (alive) {
-          throw new Error(`已有评论补采进程正在运行 (PID=${prev.pid})`);
-        }
+      } else if (prev?.pid === process.pid) {
+        alive = true;
       }
-    } catch (readErr) {
-      if (readErr?.message?.includes("正在运行")) throw readErr;
+    } catch {
+      prev = null;
     }
-    // 确认前进程已死后删旧锁再用 wx 原子重建，防止多进程并发穿透
-    fs.rmSync(LOCK_PATH, { force: true });
-    writeAtomic();
+    if (prev && alive) {
+      throw new Error(`已有评论补采进程正在运行 (PID=${prev.pid}, 启动于 ${prev.startedAt ?? "未知"})`);
+    }
+    const detail = prev
+      ? `PID=${prev.pid ?? "未知"}, 启动于 ${prev.startedAt ?? "未知"}（进程已不存活）`
+      : "锁文件内容损坏或不可读";
+    throw new Error(
+      `检测到已有评论补采锁文件 (${detail})，为防并发删活锁竞态不自动删除；请确认无进程运行后手动删除: ${LOCK_PATH}`
+    );
   }
 }
 
 function releaseLock() {
+  if (!lockAcquired) return;
+  lockAcquired = false;
   try {
     const data = JSON.parse(fs.readFileSync(LOCK_PATH, "utf8"));
     if (!data || data.pid !== process.pid || !lockToken || data.token !== lockToken) return;
@@ -645,8 +771,10 @@ async function main() {
     signalCleanupPromise = (async () => {
       log(`[signal] 收到 ${signal}，正在停止活动爬虫并保存断点、清理 INPUT.json、Worker 与锁...`);
       const childToStop = activeCrawlerChild;
+      let crawlerExited = true;
       if (childToStop) {
-        await stopCrawlerChild(childToStop);
+        const outcome = await stopCrawlerChild(childToStop);
+        crawlerExited = outcome?.exited === true;
         if (activeCrawlerChild === childToStop) activeCrawlerChild = null;
       }
       try {
@@ -656,13 +784,21 @@ async function main() {
         fs.rmSync(INPUT_JSON_PATH, { force: true });
       } catch {}
       cleanupWorker();
-      releaseLock();
-      process.exit(130);
+      // fail-closed：只有确认爬虫已退出才释放锁，否则保留锁文件交由人工确认后删除，
+      // 避免下一次补采与仍在写库的爬虫并发
+      if (crawlerExited) {
+        releaseLock();
+      } else {
+        log(`[signal] 爬虫未确认退出：保留锁文件 ${LOCK_PATH}，请确认进程已结束后手动删除再重试`);
+      }
+      process.exit(signal === "SIGTERM" ? 143 : signal === "SIGHUP" ? 129 : 130);
     })();
   };
-  process.once("SIGINT", handleSignal);
-  process.once("SIGTERM", handleSignal);
-  if (process.platform !== "win32") process.once("SIGHUP", handleSignal);
+  // process.on（而非 once）：等待爬虫退出/刷盘期间收到二次信号时，Node 默认行为会直接强杀本进程，
+  // 导致锁与 INPUT.json 残留；handleSignal 内已有 cleaningUp 幂等守卫，finally 也有对应 process.off。
+  process.on("SIGINT", handleSignal);
+  process.on("SIGTERM", handleSignal);
+  if (process.platform !== "win32") process.on("SIGHUP", handleSignal);
 
   const markItemDone = (kind, pk) => {
     if (kind === "closed") {
@@ -743,11 +879,26 @@ async function main() {
 
       if (isAuthFailText(result.tail)) {
         const chk = await verifyCookieValid(creds.cookie);
-        if (chk.status === 401) {
+        // 三态判定：
+        // 1) 401 或 3xx（登录重定向）→ Cookie 已失效，保存断点并停机；
+        // 2) HTTP 200（chk.valid）→ 判定 Cookie 有效，按风控冷却处理；
+        // 3) 其余（网络异常 / 403 / 429 / 5xx）→ 探测受限，不得声称 Cookie 有效。
+        if (chk.status === 401 || (chk.status >= 300 && chk.status < 400)) {
           saveProgress(progress);
-          throw new Error("知乎 /api/v4/me 返回 401，Cookie 已失效，停止补采（已保存最新断点）");
+          throw new Error(
+            `知乎 /api/v4/me 返回 HTTP ${chk.status}（401 或登录重定向），Cookie 已失效，停止补采（已保存最新断点）`
+          );
         }
-        log(`[auth-check] 出现认证告警但 /api/v4/me 返回 HTTP ${chk.status}，Cookie 仍有效，按风控冷却处理`);
+        if (chk.valid) {
+          log("[auth-check] 出现认证告警但 /api/v4/me 返回 HTTP 200，Cookie 仍有效，按风控冷却处理");
+        } else if (chk.networkError) {
+          log("[auth-check] 出现认证告警但 /api/v4/me 探测网络异常，暂不判定 Cookie 有效，按风控冷却处理");
+        } else {
+          log(
+            `[auth-check] 出现认证告警且 /api/v4/me 返回 HTTP ${chk.status}（探测受限/疑似风控），` +
+              `不判定 Cookie 有效，按风控冷却处理`
+          );
+        }
       }
 
       const riskHit = result.haltedByRisk || result.code !== 0;
