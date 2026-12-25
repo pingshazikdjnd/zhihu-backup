@@ -60,7 +60,14 @@ const PROXY_SHUTDOWN_TIMEOUT_MS = resolveTimeoutMs(
   DEFAULT_PROXY_SHUTDOWN_TIMEOUT_MS
 );
 const CRAWLER_LOCK_RETAINED_EXIT_CODE = 131;
+// 代理自重启链路专用：内层（代理子进程）在孙进程未确认退出时以 132 退出，
+// 外层父进程据此同时保留本地单实例锁与云端锁——只透传 130 会丢失「未确认退出」状态，
+// 外层会误删本地锁，让下一次同步与仍在跑的孙进程重叠。
+const LOCAL_LOCK_RETAINED_EXIT_CODE = 132;
 let retainCloudLockOnExit = false;
+// 子进程未确认退出（或代理父进程被强杀，其孙进程可能仍在写库）时置 true：
+// 本地单实例锁必须保留，否则下一次同步会与仍在跑的子进程重叠双写。
+let retainLocalLockOnExit = false;
 const SUPPORTS_USE_ENV_PROXY = Boolean(process.allowedNodeEnvironmentFlags?.has("--use-env-proxy"));
 
 function disconnectIpcSafely() {
@@ -217,9 +224,13 @@ async function runMain() {
   fs.rmSync(INPUT_JSON_PATH, { force: true });
 
   let activeChild = null;
+  // 当前在途子进程类型：tsc 编译 / crawler 爬虫 / proxy 代理自重启。
+  // Windows 保留云锁策略只针对爬虫：编译进程及时关闭后应正常释放云端锁。
+  let activeChildKind = null;
   let signalHandled = false;
   let forceKilledChild = false;
   retainCloudLockOnExit = false;
+  retainLocalLockOnExit = false;
   const shouldRetainCloudLock = () => forceKilledChild || retainCloudLockOnExit;
   const handleSignal = async signal => {
     if (signalHandled) return;
@@ -232,17 +243,20 @@ async function runMain() {
         let done = false;
         let forceKillTimer = null;
         let killedByForce = false;
-        const finish = (exitCode = null, sig = null) => {
+        // exited 只有在「确认子进程已退出」时才为 true：close 事件触发，或轮询到
+        // exitCode / signalCode 已非 null。强杀后仍无 close 一律按未退出处理（可能变孤儿）。
+        const finish = (exitCode = null, sig = null, exited = false) => {
           if (done) return;
           done = true;
           clearTimeout(timer);
           if (forceKillTimer) clearTimeout(forceKillTimer);
-          childToStop.off("close", finish);
-          resolve({ killedByForce, exitCode, signal: sig });
+          childToStop.off("close", onChildClose);
+          resolve({ killedByForce, exitCode, signal: sig, exited });
         };
+        const onChildClose = (code, sig) => finish(code ?? null, sig ?? null, true);
         const timer = setTimeout(() => {
           if (childToStop.exitCode !== null || childToStop.signalCode !== null) {
-            finish(childToStop.exitCode, childToStop.signalCode);
+            finish(childToStop.exitCode, childToStop.signalCode, true);
             return;
           }
           // 无论代理父进程还是直接子进程，超时后均先强杀并等待 close（带保底）再清理锁
@@ -251,15 +265,30 @@ async function runMain() {
           retainCloudLockOnExit = true;
           try { childToStop.kill("SIGKILL"); } catch { /* ignore */ }
           forceKillTimer = setTimeout(() => {
-            finish(null, "SIGKILL");
+            // 二次核验：强杀后仍未收到 close 时，只有退出状态确实已落定才算退出
+            const confirmed = childToStop.exitCode !== null || childToStop.signalCode !== null;
+            finish(childToStop.exitCode, childToStop.signalCode ?? "SIGKILL", confirmed);
           }, FORCE_KILL_CLOSE_WAIT_MS);
         }, isProxyParent ? PROXY_SHUTDOWN_TIMEOUT_MS : CRAWLER_STOP_TIMEOUT_MS);
-        childToStop.once("close", finish);
+        childToStop.once("close", onChildClose);
         if (!isProxyParent) {
-          try {
-            childToStop.kill("SIGTERM");
-          } catch {
-            finish(null);
+          let sent = false;
+          if (childToStop.connected && typeof childToStop.send === "function") {
+            try {
+              childToStop.send({ type: "graceful-shutdown", signal });
+              sent = true;
+            } catch { /* ignore */ }
+          }
+          if (!sent) {
+            if (process.platform === "win32" && activeChildKind === "crawler") {
+              forceKilledChild = true;
+              retainCloudLockOnExit = true;
+            }
+            try {
+              childToStop.kill("SIGTERM");
+            } catch {
+              finish(null);
+            }
           }
         } else {
           // 代理父进程发 IPC 软退出消息前先检 childToStop.connected；若已断开仅非 Windows 回退 SIGTERM
@@ -286,6 +315,17 @@ async function runMain() {
       ) {
         retainCloudLockOnExit = true;
       }
+      // 代理自重启链路：内层以 132 退出表示「孙进程未确认退出」，外层必须同时保留两把锁
+      if (childOutcome?.exitCode === LOCAL_LOCK_RETAINED_EXIT_CODE) {
+        retainLocalLockOnExit = true;
+        retainCloudLockOnExit = true;
+      }
+      // 本地单实例锁的保护口径与 full-local-harvest.mjs 对齐：
+      // - 子进程未确认退出（强杀后仍无 close / 退出状态未落定）→ 可能仍在写库，必须保留锁；
+      // - 代理父进程被强杀 → 其孙进程（真正爬虫）可能仍存活，同样必须保留锁。
+      if (!childOutcome?.exited || (isProxyParent && childOutcome?.killedByForce)) {
+        retainLocalLockOnExit = true;
+      }
     }
     try { fs.rmSync(INPUT_JSON_PATH, { force: true }); } catch { /* ignore */ }
     if (shouldRetainCloudLock()) {
@@ -293,17 +333,29 @@ async function runMain() {
     } else if (emergencyReleaseCloudLock) {
       try { await emergencyReleaseCloudLock(); } catch { /* ignore */ }
     }
-    if (ownsLocalLock) releaseLocalLock();
+    if (retainLocalLockOnExit) {
+      console.warn("⚠️ 子进程未确认退出或代理父进程被强杀：保留本地单实例锁文件，请确认相关进程已结束后手动删除该锁再重试，避免两次同步重叠。");
+    } else if (ownsLocalLock) {
+      releaseLocalLock();
+    }
     disconnectIpcSafely();
-    process.exit(130);
+    process.exit(
+      retainLocalLockOnExit
+        ? LOCAL_LOCK_RETAINED_EXIT_CODE
+        : shouldRetainCloudLock()
+          ? CRAWLER_LOCK_RETAINED_EXIT_CODE
+          : 130
+    );
   };
   const onGracefulShutdownMessage = msg => {
     if (msg && msg.type === "graceful-shutdown") {
       void handleSignal(msg.signal || "SIGTERM");
     }
   };
-  process.once("SIGINT", handleSignal);
-  process.once("SIGTERM", handleSignal);
+  // process.on（而非 once）：等待子进程优雅退出期间若收到二次信号，Node 默认行为会直接强杀本进程，
+  // 导致 INPUT.json 明文凭据残留、子进程变孤儿。handleSignal 内已有 signalHandled 幂等守卫。
+  process.on("SIGINT", handleSignal);
+  process.on("SIGTERM", handleSignal);
   process.on("message", onGracefulShutdownMessage);
 
   try {
@@ -333,9 +385,27 @@ async function runMain() {
             }
           );
           activeChild = child;
-          child.on("close", (exitCode, sig) => {
+          activeChildKind = "proxy";
+          let childSettled = false;
+          child.once("error", err => {
+            if (childSettled) return;
+            childSettled = true;
             activeChild = null;
+            activeChildKind = null;
+            console.error(`❌ 代理引导子进程启动失败: ${err?.message || err}`);
+            resolve(1);
+          });
+          child.on("close", (exitCode, sig) => {
+            if (childSettled) return;
+            childSettled = true;
+            activeChild = null;
+            activeChildKind = null;
             if (exitCode === CRAWLER_LOCK_RETAINED_EXIT_CODE || sig === "SIGKILL") {
+              retainCloudLockOnExit = true;
+            }
+            // 内层以 132 退出：孙进程未确认退出，外层不得删本地锁，也不得放云锁
+            if (exitCode === LOCAL_LOCK_RETAINED_EXIT_CODE) {
+              retainLocalLockOnExit = true;
               retainCloudLockOnExit = true;
             }
             resolve(exitCode !== null ? exitCode : (sig ? 130 : 1));
@@ -508,9 +578,14 @@ async function runMain() {
       return;
     }
 
+    const safeCursorLog = upvotesCursor
+      ? String(upvotesCursor)
+          .replace(/([?&]session=)[^&\s"']+/gi, "$1[REDACTED]")
+          .replace(/\bz_c0=[^;&\s"']+/gi, "z_c0=[REDACTED]")
+      : "";
     console.log(`✅ 账号: ${zhihuUsername}`);
     console.log(`✅ 模式: runType=${runType}, isFast=${isFast}`);
-    console.log(`✅ 赞同断点游标: ${upvotesCursor ? upvotesCursor : "无（日常增量/从头扫描）"}`);
+    console.log(`✅ 赞同断点游标: ${safeCursorLog ? safeCursorLog : "无（日常增量/从头扫描）"}`);
     console.log(`✅ 全量备份关注答主数: ${fullModeUsers.length} 人`);
 
     // 4. 准备 Apify 本地存储目录并写入 INPUT.json
@@ -520,9 +595,9 @@ async function runMain() {
       runType,
       isFast,
       apiUrl,
-      apiSecret,
       zhihuUsername,
-      cookieString,
+      // 明文凭据（apiSecret / cookieString）绝不再落盘：Windows 上 chmod 0o600 不保护 NTFS 继承 ACL，
+      // 改为只通过子进程 env（API_SECRET / ZHIHU_COOKIE）内存传递，爬虫侧与 syncOwnerId 同一模式
       // 同步租约持有者：爬虫 post() 会把它写进 x-sync-owner 头，Worker 自动续租
       ...(cloudLockAcquired ? { syncOwnerId } : {}),
       ...(upvotesCursor ? { upvotesCursor } : {}),
@@ -535,11 +610,15 @@ async function runMain() {
     // 内层 try/finally 覆盖所有出口（正常结束 / --dry-run / 编译失败 / 异常中断），
     // 保证运行结束后磁盘上不残留凭据。
     try {
+      // 先删旧文件再写：writeFileSync 的 mode 只在新建时生效，覆写既有文件不会收紧权限
+      try { fs.rmSync(INPUT_JSON_PATH, { force: true }); } catch { /* ignore */ }
       fs.writeFileSync(
         INPUT_JSON_PATH,
         JSON.stringify(inputPayload, null, 2),
-        "utf8"
+        { encoding: "utf8", mode: 0o600 }
       );
+      // 明文凭据文件：写后再次显式收紧权限，绝不沿用旧文件的宽松 mode
+      try { fs.chmodSync(INPUT_JSON_PATH, 0o600); } catch { /* ignore */ }
 
       // 5. 编译 apps/apify-crawler 确保 dist/main.js 为最新代码
       const tscBin = path.join(CRAWLER_DIR, "node_modules", "typescript", "bin", "tsc");
@@ -547,8 +626,21 @@ async function runMain() {
         const buildCode = await new Promise(resolve => {
           const p = spawn(process.execPath, [tscBin], { cwd: CRAWLER_DIR, stdio: "inherit" });
           activeChild = p;
-          p.on("close", (c, sig) => {
+          activeChildKind = "tsc";
+          let buildSettled = false;
+          p.once("error", err => {
+            if (buildSettled) return;
+            buildSettled = true;
             activeChild = null;
+            activeChildKind = null;
+            console.error(`❌ 启动 tsc 编译进程失败: ${err?.message || err}`);
+            resolve(1);
+          });
+          p.on("close", (c, sig) => {
+            if (buildSettled) return;
+            buildSettled = true;
+            activeChild = null;
+            activeChildKind = null;
             resolve(c !== null ? c : (sig ? 130 : 1));
           });
         });
@@ -572,24 +664,41 @@ async function runMain() {
       if (signalHandled) return;
       console.log("🚀 开始本地同步（Playwright 直连知乎 + 自动写入云端 D1/R2，零 Apify 额度消耗）...\n");
       const hasHttpsProxy = Boolean(process.env.HTTPS_PROXY);
+      const crawlerEnv = {
+        ...process.env,
+        NODE_USE_ENV_PROXY: hasHttpsProxy ? "1" : (process.env.NODE_USE_ENV_PROXY || ""),
+        // 双保险：即使 Actor input schema 剥离未知字段，环境变量也能把租约持有者带到爬虫
+        ...(cloudLockAcquired ? { SYNC_OWNER_ID: syncOwnerId } : {}),
+        // 明文凭据只走环境变量（内存传递），不再写入 INPUT.json
+        API_SECRET: apiSecret,
+        ZHIHU_COOKIE: cookieString,
+        APIFY_LOCAL_STORAGE_DIR: STORAGE_DIR,
+        CRAWLEE_STORAGE_DIR: STORAGE_DIR
+      };
       const useEnvProxy = Boolean(hasHttpsProxy && SUPPORTS_USE_ENV_PROXY);
       const nodeArgs = useEnvProxy ? ["--use-env-proxy", "dist/main.js"] : ["dist/main.js"];
       const code = await new Promise(resolve => {
         const runProc = spawn(process.execPath, nodeArgs, {
           cwd: CRAWLER_DIR,
-          stdio: "inherit",
-          env: {
-            ...process.env,
-            NODE_USE_ENV_PROXY: hasHttpsProxy ? "1" : (process.env.NODE_USE_ENV_PROXY || ""),
-            // 双保险：即使 Actor input schema 剥离未知字段，环境变量也能把租约持有者带到爬虫
-            ...(cloudLockAcquired ? { SYNC_OWNER_ID: syncOwnerId } : {}),
-            APIFY_LOCAL_STORAGE_DIR: STORAGE_DIR,
-            CRAWLEE_STORAGE_DIR: STORAGE_DIR
-          }
+          stdio: ["inherit", "inherit", "inherit", "ipc"],
+          env: crawlerEnv
         });
         activeChild = runProc;
-        runProc.on("close", (c, sig) => {
+        activeChildKind = "crawler";
+        let runSettled = false;
+        runProc.once("error", err => {
+          if (runSettled) return;
+          runSettled = true;
           activeChild = null;
+          activeChildKind = null;
+          console.error(`❌ 启动爬虫进程失败: ${err?.message || err}`);
+          resolve(1);
+        });
+        runProc.on("close", (c, sig) => {
+          if (runSettled) return;
+          runSettled = true;
+          activeChild = null;
+          activeChildKind = null;
           if (c === CRAWLER_LOCK_RETAINED_EXIT_CODE || sig === "SIGKILL") {
             retainCloudLockOnExit = true;
           }
@@ -644,7 +753,8 @@ async function main() {
   try {
     await runMain();
   } finally {
-    if (lockState.owned) releaseLocalLock();
+    // 子进程未确认退出 / 代理父进程被强杀时保留本地锁，交由人工确认后手动删除
+    if (lockState.owned && !retainLocalLockOnExit) releaseLocalLock();
   }
 }
 

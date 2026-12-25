@@ -751,7 +751,7 @@ test("local-sync 在拿锁前不做任何网络/输入/编译操作，且不自�
   assert.match(localSyncSrc, /flag: "wx"/, "本地锁必须用 wx 原子创建");
   assert.match(localSyncSrc, /err\?\.code === "EEXIST"/);
   assert.match(localSyncSrc, /__LOCAL_SYNC_LOCK_INHERITED/);
-  assert.match(localSyncSrc, /if \(lockState\.owned\) releaseLocalLock\(\);/);
+  assert.match(localSyncSrc, /if \(lockState\.owned && !retainLocalLockOnExit\) releaseLocalLock\(\);/);
   assert.ok(!localSyncSrc.includes("if (lockWritten) {"), "旧的内层锁释放必须移除");
 
   // 不得再保留 rename/quarantine/恢复式自动接管；EEXIST 后只读诊断
@@ -1252,11 +1252,16 @@ test("upload / local-sync / repair-comments / download-images 安全回归", () 
   assert.match(uploadSrc, /flushChunk\(\);\s*\/\/[^\n]*\n\s*pendingText = rowSql;\s*pendingBytes =/);
 
   // 2) local-sync runMain 内注册 SIGINT/SIGTERM 清理并在 finally 解绑；等待子进程退出并先放云锁再放本地锁
-  assert.match(localSyncSrc, /process\.once\("SIGINT", handleSignal\)/);
-  assert.match(localSyncSrc, /process\.once\("SIGTERM", handleSignal\)/);
+  //    必须用 process.on：等待子进程优雅退出期间收到二次信号时，once 已注销会让 Node 直接强杀本进程
+  assert.match(localSyncSrc, /process\.on\("SIGINT", handleSignal\)/);
+  assert.match(localSyncSrc, /process\.on\("SIGTERM", handleSignal\)/);
+  assert.doesNotMatch(localSyncSrc, /process\.once\("SIGINT", handleSignal\)/);
   assert.match(localSyncSrc, /process\.off\("SIGINT", handleSignal\)/);
-  assert.match(localSyncSrc, /childToStop\.once\("close", finish\)/);
-  assert.match(localSyncSrc, /await emergencyReleaseCloudLock\(\)[\s\S]{0,120}if \(ownsLocalLock\) releaseLocalLock\(\)/);
+  assert.match(localSyncSrc, /childToStop\.once\("close", onChildClose\)/);
+  assert.match(
+    localSyncSrc,
+    /await emergencyReleaseCloudLock\(\)[\s\S]{0,600}else if \(ownsLocalLock\) \{\s*\n\s*releaseLocalLock\(\);/
+  );
   assert.match(localSyncSrc, /spawn\(process\.execPath, \[tscBin\][\s\S]{0,120}activeChild = p;/);
 
   // 3) run-comment-repair 分离 stdout/stderr 行缓冲并解析显式 status 标签
@@ -1893,6 +1898,7 @@ if (process.env.__LOCAL_SYNC_PROXY_BOOTSTRAPPED && process.env.__TEST_CHILD_SIGN
     path.join(distDir, "main.js"),
     `import fs from "node:fs";
      if (process.env.__TEST_CRAWLER_READY_FILE) fs.writeFileSync(process.env.__TEST_CRAWLER_READY_FILE, String(process.pid));
+     process.on("message", m => { if (m && m.type === "graceful-shutdown") process.exit(0); });
      setInterval(() => {}, 1000);`,
     "utf8"
   );
@@ -2045,9 +2051,13 @@ if (process.env.__LOCAL_SYNC_PROXY_BOOTSTRAPPED && process.env.__TEST_CHILD_SIGN
     const exitC = await waitForExit(spawnedProc);
     const elapsedC = Date.now() - tStartC;
     spawnedProc = null;
-    assert.equal(exitC, 130);
+    assert.equal(exitC, 132, "代理父进程被强杀（孙进程未确认退出）必须以 LOCAL_LOCK_RETAINED_EXIT_CODE 退出");
     assert.ok(elapsedC >= 200 && elapsedC < 2000, `超时强杀应落在 200..2000ms 区间而非自然退出或长时间卡死，实际=${elapsedC}ms`);
-    assert.equal(fs.existsSync(lockFile), false, "超时强杀 wait close 后必须清理 .local-sync.lock");
+    assert.equal(
+      fs.existsSync(lockFile),
+      true,
+      "代理父进程被强杀时必须保留 .local-sync.lock（其孙进程可能仍在写库），由人工确认后手动删除"
+    );
   } finally {
     hangRelease = false;
     for (const res of openReleaseResponses) {
@@ -2878,7 +2888,7 @@ test("[AUDIT-9] local-sync 在强杀或子进程退出码 131 时不释放云端
 
   // 3) 跨平台确定性验证 handleSignal 分支：SIGKILL 强杀 / 子进程退出 131 / 子进程正常排空退出 130
   const sigStart = localSyncSrc.indexOf("  let activeChild = null;");
-  const sigEnd = localSyncSrc.indexOf('  process.once("SIGINT", handleSignal);', sigStart);
+  const sigEnd = localSyncSrc.indexOf('  process.on("SIGINT", handleSignal);', sigStart);
   assert.ok(sigStart >= 0 && sigEnd > sigStart, "应能定位 local-sync handleSignal 代码段");
   const sigSnippet = localSyncSrc.slice(sigStart, sigEnd);
 
@@ -2910,7 +2920,9 @@ test("[AUDIT-9] local-sync 在强杀或子进程退出码 131 时不释放云端
       PROXY_SHUTDOWN_TIMEOUT_MS: 40,
       FORCE_KILL_CLOSE_WAIT_MS: 20,
       CRAWLER_LOCK_RETAINED_EXIT_CODE: 131,
+      LOCAL_LOCK_RETAINED_EXIT_CODE: 132,
       retainCloudLockOnExit: false,
+      retainLocalLockOnExit: false,
       INPUT_JSON_PATH: "fake-input.json",
       ownsLocalLock: true,
       console: { log() {}, warn() {}, error() {} },
@@ -2943,7 +2955,7 @@ test("[AUDIT-9] local-sync 在强杀或子进程退出码 131 时不释放云端
   assert.deepEqual(resKill.kills, ["SIGTERM", "SIGKILL"]);
   assert.equal(resKill.retained, true);
   assert.equal(resKill.relCalls, 0, "触发 SIGKILL 强杀子进程后绝不可释放云端锁");
-  assert.equal(resKill.exitCodeSeen, 130);
+  assert.equal(resKill.exitCodeSeen, 131, "保留云端锁时必须以 131 退出，让外层父进程识别");
 
   // 3b) 子进程收到 SIGTERM 后自身放弃放锁并以 131 退出 → 跳过释放云端锁
   const res131 = await runSignalScenario({
@@ -2954,7 +2966,7 @@ test("[AUDIT-9] local-sync 在强杀或子进程退出码 131 时不释放云端
   assert.deepEqual(res131.kills, ["SIGTERM"]);
   assert.equal(res131.retained, true);
   assert.equal(res131.relCalls, 0, "子进程返回 131 保留云端锁时绝不可释放云端锁");
-  assert.equal(res131.exitCodeSeen, 130);
+  assert.equal(res131.exitCodeSeen, 131, "保留云端锁时必须以 131 退出");
 
   // 3c) 子进程收到 SIGTERM 后正常排空并以 130 退出 → 正常释放云端锁
   const res130 = await runSignalScenario({

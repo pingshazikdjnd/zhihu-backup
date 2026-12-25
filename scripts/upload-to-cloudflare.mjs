@@ -70,6 +70,7 @@ const BUCKET_NAME = "zhihu-backup-storage";
 const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 
 const MAX_STATEMENT_BYTES = 90 * 1024; // D1 单条 SQL 上限 100 KB，留 10 KB 余量
+const MAX_SINGLE_STATEMENT_HARD_BYTES = 98 * 1024; // D1 单条单行语句硬上限校验（接近 100 KB 时显式阻断）
 const D1_FREE_DAILY_WRITES = 100_000;  // D1 免费计划每日写入行数
 const D1_FREE_DB_LIMIT = 500 * 1024 ** 2; // D1 免费计划单库上限 500 MB
 
@@ -133,6 +134,26 @@ function shouldExportAppSetting(key) {
   return APP_SETTINGS_EXPORT_KEYS.includes(String(key));
 }
 
+const R2_PRESERVED_EXACT_KEYS = [
+  "meta/external_storage_targets.json",
+  "meta/sync_config.json"
+];
+const R2_PRESERVED_PREFIXES = [
+  "meta/ai-budget/",
+  "meta/ai-fail/"
+];
+
+/**
+ * R2 远端运行态保留规则（与 D1 APP_SETTINGS_PRESERVE_ON_WIPE 对齐）：
+ * 保护线上外部存储密钥、同步配置及 AI 预算/冷却对象，上云清空时跳过删除，导出清单时同步排除。
+ */
+function isPreservedRemoteR2Key(key) {
+  const k = String(key || "");
+  if (!k) return false;
+  if (R2_PRESERVED_EXACT_KEYS.includes(k)) return true;
+  return R2_PRESERVED_PREFIXES.some((prefix) => k.startsWith(prefix));
+}
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -144,6 +165,7 @@ const opts = {
   confirmWipeRemote: false,
   skipR2Wipe: false,
   forceWipe: false,
+  allowMissingBlobs: false,
   json: false,
   help: false,
   concurrency: 16,
@@ -158,6 +180,7 @@ for (const arg of argv) {
   else if (arg === "--confirm-wipe-remote") opts.confirmWipeRemote = true;
   else if (arg === "--skip-r2-wipe") opts.skipR2Wipe = true;
   else if (arg === "--force-wipe") opts.forceWipe = true;
+  else if (arg === "--allow-missing-blobs") opts.allowMissingBlobs = true;
   else if (arg === "--json") opts.json = true;
   else if (arg === "--help" || arg === "-h") opts.help = true;
   else if (arg.startsWith("--concurrency=")) opts.concurrency = Math.max(1, Math.min(64, Number(arg.split("=")[1]) || 16));
@@ -184,6 +207,7 @@ if (opts.help) {
   --chunk-mb=5       分片最大 MB
   --skip-r2-wipe     跳过清空线上 R2（无 API 凭据时）
   --force-wipe       已有进度也强制重新清空线上（危险）
+  --allow-missing-blobs  --export-only 存在缺失 blob 时仍生成 bundle（默认 fail-closed 退出 1）
   --json             预检 JSON 输出
 `);
   process.exit(0);
@@ -372,11 +396,19 @@ function readTableEstimates(db) {
 function readR2Summary(db) {
   const rows = safeAll(db, "SELECT key, size FROM _mf_objects");
   const summary = {
-    totalCount: rows.length,
+    totalCount: 0,
     totalBytes: 0,
-    prefixes: {}
+    prefixes: {},
+    skippedPreservedCount: 0
   };
   for (const row of rows) {
+    // 与 --export-only 清单口径一致：受保护的远端运行态对象不会被导出，
+    // 预检也不得把它们计入待上传数量/容量/耗时。
+    if (isPreservedRemoteR2Key(row.key)) {
+      summary.skippedPreservedCount += 1;
+      continue;
+    }
+    summary.totalCount += 1;
     summary.totalBytes += row.size;
     const prefix = String(row.key).split("/")[0] || "(none)";
     if (!summary.prefixes[prefix]) summary.prefixes[prefix] = { count: 0, bytes: 0 };
@@ -397,7 +429,7 @@ if (opts.dryRun) {
   const totalRows = tables.reduce((a, t) => a + t.rows, 0);
   const estimatedSqlBytes = tables.reduce((a, t) => a + t.estimatedSqlBytes, 0);
   const estimatedChunks = tables.reduce((a, t) => a + t.estimatedChunks, 0);
-  const r2Summary = r2 ? readR2Summary(r2) : { totalCount: 0, totalBytes: 0, prefixes: {} };
+  const r2Summary = r2 ? readR2Summary(r2) : { totalCount: 0, totalBytes: 0, prefixes: {}, skippedPreservedCount: 0 };
 
   const pageSize = d1.pragma("page_size", { simple: true }) || 0;
   const pageCount = d1.pragma("page_count", { simple: true }) || 0;
@@ -551,6 +583,30 @@ if (opts.dryRun) {
 // ---------------------------------------------------------------------------
 // 模式二：本地打包导出
 // ---------------------------------------------------------------------------
+/**
+ * 删除本轮 --export-only 生成的 bundle 产物（清单 / 清空 SQL / 元信息 / 分片 SQL）。
+ * 导出中途失败时调用：否则下一次 --execute-remote 会把本轮不完整的 D1 分片
+ * 与上一轮的 R2 清单 / 清空 SQL 混用。
+ */
+function cleanupExportArtifacts() {
+  for (const f of [MANIFEST_PATH, WIPE_SQL_PATH, BUNDLE_META_PATH]) {
+    try {
+      fs.rmSync(f, { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    if (fs.existsSync(CHUNK_DIR)) {
+      for (const f of fs.readdirSync(CHUNK_DIR)) {
+        if (f.endsWith(".sql")) fs.rmSync(path.join(CHUNK_DIR, f), { force: true });
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 if (opts.exportOnly) {
   const startedAt = Date.now();
   fs.mkdirSync(BUNDLE_DIR, { recursive: true });
@@ -562,9 +618,54 @@ if (opts.exportOnly) {
   }
   fs.rmSync(PROGRESS_PATH, { force: true });
   fs.rmSync(R2_DONE_LOG, { force: true });
+  // 上一轮的清单 / 清空 SQL / 元信息同样必须先删：导出中途失败时不得残留旧产物
+  fs.rmSync(MANIFEST_PATH, { force: true });
+  fs.rmSync(WIPE_SQL_PATH, { force: true });
+  fs.rmSync(BUNDLE_META_PATH, { force: true });
+
+  // 任意失败路径（抛错 / process.exit）都清掉本轮半截产物；整套 bundle 写完才放行
+  let exportSucceeded = false;
+  process.on("exit", () => {
+    if (!exportSucceeded) cleanupExportArtifacts();
+  });
 
   const d1 = openReadonly(d1File.file);
-  const r2 = openReadonly(r2File.file);
+  const r2 = r2File ? openReadonly(r2File.file) : null;
+
+  // Ctrl+C / SIGTERM 时 process.on("exit") 不会被触发（未注册信号监听时 Node 直接退出），
+  // 必须显式收尾：关库、清掉本轮半截产物，再以 130 / 143 退出，避免留下残缺 bundle
+  const onExportSignal = signal => {
+    try {
+      d1.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (r2) r2.close();
+    } catch {
+      /* ignore */
+    }
+    cleanupExportArtifacts();
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  };
+  const onExportSigint = () => onExportSignal("SIGINT");
+  const onExportSigterm = () => onExportSignal("SIGTERM");
+  process.once("SIGINT", onExportSigint);
+  process.once("SIGTERM", onExportSigterm);
+
+  if (!r2) {
+    // 缺本地 R2 时禁止生成空清单：后续 --execute-remote 会清空线上全部非保护对象，
+    // 却不会上传任何替代对象。
+    cleanupExportArtifacts();
+    console.error("[FATAL] 找不到本地 R2 Miniflare SQLite：不能生成空 R2 清单。");
+    console.error(`        请确认本地 R2 状态目录存在后重试：${R2_STATE_DIR}`);
+    try {
+      d1.close();
+    } catch {
+      /* ignore */
+    }
+    process.exit(1);
+  }
 
   console.log("");
   console.log("=".repeat(74));
@@ -629,6 +730,13 @@ if (opts.exportOnly) {
     return {
       addRow(valuesSql) {
         const rowSql = `(${valuesSql})`;
+        const singleRowBytes = Buffer.byteLength(prefix) + Buffer.byteLength(rowSql) + 1;
+        if (singleRowBytes > MAX_SINGLE_STATEMENT_HARD_BYTES) {
+          // 错误信息只保留表名与字节数：把行内容写进终端/CI 日志会泄露评论与正文。
+          throw new Error(
+            `表 ${table} 存在单行 INSERT 超过 D1 100 KB 上限的记录（${singleRowBytes} B > ${MAX_SINGLE_STATEMENT_HARD_BYTES} B）`
+          );
+        }
         let pendingText = stmtText + (stmtRows ? ",\n  " : "") + rowSql;
         let pendingBytes = Buffer.byteLength(prefix) + Buffer.byteLength(pendingText) + 1;
 
@@ -693,8 +801,10 @@ if (opts.exportOnly) {
       /* ignore */
     }
     console.error(`[FATAL] 导出 D1 失败：${err?.message || err}`);
+    // 前序 chunk 已写出：必须清掉本轮半截产物，避免与下一次 --execute-remote 混用
+    cleanupExportArtifacts();
     d1.close();
-    r2.close();
+    if (r2) r2.close();
     process.exit(1);
   }
 
@@ -719,21 +829,51 @@ if (opts.exportOnly) {
   atomicWrite(WIPE_SQL_PATH, wipeLines.join("\n"));
 
   // R2 清单（零拷贝）
-  const manifestRows = safeAll(
-    r2,
-    "SELECT key, blob_id, size, etag, http_metadata FROM _mf_objects ORDER BY key"
-  );
+  const manifestRows = r2
+    ? safeAll(
+        r2,
+        "SELECT key, blob_id, size, etag, http_metadata FROM _mf_objects ORDER BY key"
+      )
+    : [];
   const manifestLines = [];
   const missingBlobs = [];
+  let skippedPreservedR2 = 0;
   let manifestBytes = 0;
   const prefixSummary = {};
   for (const row of manifestRows) {
-    const blobPath = path.join(R2_BLOB_DIR, row.blob_id || "");
+    if (isPreservedRemoteR2Key(row.key)) {
+      skippedPreservedR2 += 1;
+      continue;
+    }
+    const blobId = typeof row.blob_id === "string" ? row.blob_id.trim() : "";
+    if (!blobId) {
+      missingBlobs.push({ key: row.key, blobId: row.blob_id ?? null });
+      continue;
+    }
+    const blobPath = path.join(R2_BLOB_DIR, blobId);
     let diskSize = -1;
     try {
-      diskSize = fs.statSync(blobPath).size;
+      const st = fs.statSync(blobPath);
+      // 磁盘 blob 与 _mf_objects.size 不一致 = 截断/损坏：绝不能进清单，
+      // 否则 --execute-remote 会用残缺对象覆盖线上唯一副本。
+      // 仅 NULL 视为「未知」；0 / 负数 / 非安全整数（畸形值）一律严格比对。
+      const expectedSize = row.size == null ? null : Number(row.size);
+      const badSize =
+        expectedSize !== null &&
+        (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || st.size !== expectedSize);
+      if (!st.isFile() || badSize) {
+        missingBlobs.push({
+          key: row.key,
+          blobId,
+          reason: !st.isFile() ? "not_a_file" : "size_mismatch",
+          expectedSize: Number.isSafeInteger(expectedSize) ? expectedSize : row.size,
+          diskSize: st.size
+        });
+        continue;
+      }
+      diskSize = st.size;
     } catch {
-      missingBlobs.push({ key: row.key, blobId: row.blob_id });
+      missingBlobs.push({ key: row.key, blobId });
       continue;
     }
     let contentType = "application/octet-stream";
@@ -757,11 +897,34 @@ if (opts.exportOnly) {
     prefixSummary[prefix].count += 1;
     prefixSummary[prefix].bytes += diskSize;
   }
+  // 半残 bundle 绝不能放行：--execute-remote 会先清空线上 R2，而缺失的 blob 永远不会被补传，
+  // 等于把线上唯一副本删掉。默认 fail-closed：清理本轮产物并以 1 退出，
+  // 只有显式 --allow-missing-blobs（确认这些对象可以放弃）才允许继续。
+  if (missingBlobs.length > 0 && !opts.allowMissingBlobs) {
+    console.error(`[FATAL] ${fmtInt(missingBlobs.length)} 个 _mf_objects 记录的 blob 文件缺失或大小不匹配（疑似截断/损坏），禁止生成半残 bundle：`);
+    for (const m of missingBlobs.slice(0, 8)) {
+      console.error(`    - ${m.key}${m.reason === "size_mismatch" ? `（声明 ${m.expectedSize} 字节 / 磁盘 ${m.diskSize} 字节）` : ""}`);
+    }
+    if (missingBlobs.length > 8) console.error(`    …… 另有 ${fmtInt(missingBlobs.length - 8)} 条`);
+    console.error("        确认这些对象可以放弃后，可加 --allow-missing-blobs 强制放行（清单仍会排除它们）。");
+    cleanupExportArtifacts();
+    try {
+      d1.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (r2) r2.close();
+    } catch {
+      /* ignore */
+    }
+    process.exit(1);
+  }
   atomicWrite(MANIFEST_PATH, manifestLines.join("\n") + (manifestLines.length ? "\n" : ""));
 
   const meta = {
     generatedAt: new Date().toISOString(),
-    source: { d1Path: d1File.file, r2Path: r2File.file, r2BlobDir: R2_BLOB_DIR },
+    source: { d1Path: d1File.file, r2Path: r2File ? r2File.file : null, r2BlobDir: R2_BLOB_DIR },
     d1: {
       tables: chunkMeta.length
         ? [...new Set(chunkMeta.map((c) => c.table))].map((table) => ({
@@ -778,15 +941,21 @@ if (opts.exportOnly) {
       count: manifestLines.length,
       bytes: manifestBytes,
       prefixes: prefixSummary,
+      skippedPreserved: skippedPreservedR2,
       missingBlobs
     },
     wipeSql: WIPE_SQL_PATH,
     note: "R2 清单不复制 blob，直接指向本地 blobs/<blob_id>；上传前请确认后台扒取已完全结束"
   };
   atomicWrite(BUNDLE_META_PATH, JSON.stringify(meta, null, 2));
+  // 整套 bundle（分片 SQL / 清空 SQL / R2 清单 / 元信息）已完整落盘，放行退出清理
+  exportSucceeded = true;
+  // 导出已完成：注销信号监听，避免后续收尾阶段被 Ctrl+C 误清理已完整落盘的 bundle
+  process.off("SIGINT", onExportSigint);
+  process.off("SIGTERM", onExportSigterm);
 
   d1.close();
-  r2.close();
+  if (r2) r2.close();
 
   console.log(`  D1 分片：${fmtInt(chunkMeta.length)} 个，${fmtInt(exportedRows)} 行，SQL 约 ${fmtBytes(exportedBytes)}`);
   for (const line of meta.d1.tables) {
@@ -797,9 +966,14 @@ if (opts.exportOnly) {
   for (const [prefix, v] of Object.entries(prefixSummary).sort((a, b) => b[1].count - a[1].count)) {
     console.log(`    ${prefix.padEnd(16)} ${fmtInt(v.count).padStart(8)} 个  ${fmtBytes(v.bytes)}`);
   }
+  if (skippedPreservedR2 > 0) {
+    console.log(`  R2 运行态保护：已排除 ${fmtInt(skippedPreservedR2)} 个本地配置/预算对象（不覆盖线上运行态）`);
+  }
   if (missingBlobs.length) {
-    console.log(`  [WARN] ${fmtInt(missingBlobs.length)} 个 _mf_objects 记录的 blob 文件缺失，已从清单排除：`);
-    for (const m of missingBlobs.slice(0, 8)) console.log(`    - ${m.key}`);
+    console.log(`  [WARN] ${fmtInt(missingBlobs.length)} 个 _mf_objects 记录的 blob 文件缺失或大小不匹配（疑似截断/损坏），已从清单排除：`);
+    for (const m of missingBlobs.slice(0, 8)) {
+      console.log(`    - ${m.key}${m.reason === "size_mismatch" ? `（声明 ${m.expectedSize} 字节 / 磁盘 ${m.diskSize} 字节）` : ""}`);
+    }
   }
   console.log("");
   console.log(`完成，用时 ${fmtDuration((Date.now() - startedAt) / 1000)}。`);
@@ -845,6 +1019,7 @@ function runWrangler(args, { timeoutMs = 10 * 60 * 1000 } = {}) {
     const child = spawn(process.execPath, [WRANGLER_BIN, ...args], {
       cwd: WORKER_DIR,
       env: wranglerEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true
     });
     let stdout = "";
@@ -883,12 +1058,28 @@ async function withRetry(fn, { attempts = 3, label = "operation", baseDelayMs = 
       lastErr = err;
       if (err?.fatal) break;
       if (attempt >= attempts) break;
-      const delay = baseDelayMs * 2 ** (attempt - 1);
-      console.warn(`  [RETRY] ${label} 第 ${attempt} 次失败：${shortErr(err)}；${Math.round(delay / 1000)} 秒后重试`);
+      const expDelay = baseDelayMs * 2 ** (attempt - 1);
+      const retryAfterMs = Number(err?.retryAfterMs);
+      const delay = Number.isFinite(retryAfterMs) && retryAfterMs >= 0 ? retryAfterMs : expDelay;
+      console.warn(`  [RETRY] ${label} 第 ${attempt} 次失败：${shortErr(err)}；${Math.max(1, Math.round(delay / 1000))} 秒后重试`);
       await sleep(delay);
     }
   }
   throw lastErr;
+}
+
+function parseRetryAfterMs(headerVal, fallbackMs = 5000) {
+  const raw = typeof headerVal === "string" ? headerVal.trim() : "";
+  if (!raw) return fallbackMs;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(120_000, Math.round(seconds * 1000));
+  }
+  const at = Date.parse(raw);
+  if (Number.isFinite(at)) {
+    return Math.max(0, Math.min(120_000, at - Date.now()));
+  }
+  return fallbackMs;
 }
 
 function shortErr(err) {
@@ -910,10 +1101,20 @@ async function cfApi(method, apiPath, { body, contentType, timeoutMs = 120000 } 
         signal: AbortSignal.timeout(timeoutMs)
       });
       if (res.status === 429) {
-        const retryAfter = Number(res.headers.get("retry-after") || 5);
-        throw new Error(`HTTP 429 限流，retry-after=${retryAfter}s`);
+        const retryHeader = res.headers?.get?.("retry-after") || "";
+        const retryAfterMs = parseRetryAfterMs(retryHeader, 5000);
+        await res.body?.cancel?.().catch(() => {});
+        const err = new Error(`HTTP 429 限流，retry-after=${Math.round(retryAfterMs / 1000)}s`);
+        err.retryAfterMs = retryAfterMs;
+        throw err;
       }
-      if (res.status >= 500) throw new Error(`HTTP ${res.status} 服务端错误`);
+      if (res.status >= 500) {
+        const retryHeader = res.headers?.get?.("retry-after") || "";
+        await res.body?.cancel?.().catch(() => {});
+        const err = new Error(`HTTP ${res.status} 服务端错误`);
+        if (retryHeader) err.retryAfterMs = parseRetryAfterMs(retryHeader, 1200);
+        throw err;
+      }
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         const err = new Error(`HTTP ${res.status}: ${text.slice(0, 400)}`);
@@ -1196,7 +1397,8 @@ if (shouldWipe) {
   }
   saveProgress(true);
 
-  // A1. 确保线上 schema 已到 0004
+  // A1. 确保线上 schema 已到最新迁移
+  // wrangler 3.x 的 d1 migrations apply 不支持 --yes（严格参数解析会直接拒绝），该版本非交互环境默认确认迁移
   console.log("  A1. wrangler d1 migrations apply --remote ...");
   const mig = await withRetry(
     async () => {
@@ -1212,6 +1414,13 @@ if (shouldWipe) {
 
   // A2. 清空线上 R2 旧对象
   if (!opts.skipR2Wipe) {
+    // 防呆：空清单意味着清空线上全部非保护对象后不会补任何替代对象，必须中止。
+    if (manifest.length === 0 && !opts.skipR2Wipe) {
+      throw new Error(
+        "R2 清单为空：清空线上 R2 后不会上传任何替代对象。请重新执行 --export-only 生成清单，" +
+          "或显式追加 --skip-r2-wipe。"
+      );
+    }
     if (!HAS_API) {
       throw new Error(
         "清空线上 R2 需要 CF_ACCOUNT_ID + CF_API_TOKEN：wrangler 3 没有 r2 object list，无法枚举旧对象。\n" +
@@ -1219,8 +1428,14 @@ if (shouldWipe) {
       );
     }
     console.log("  A2. 枚举并删除线上 R2 旧对象 ...");
-    const remote = await listRemoteObjects("");
-    console.log(`     线上现有 ${fmtInt(remote.length)} 个对象，开始删除（并发 ${CONCURRENCY}）...`);
+    const remoteAll = await listRemoteObjects("");
+    const remote = remoteAll.filter((obj) => !isPreservedRemoteR2Key(obj?.key));
+    const skippedProtected = remoteAll.length - remote.length;
+    console.log(
+      `     线上现有 ${fmtInt(remoteAll.length)} 个对象，将删除 ${fmtInt(remote.length)} 个` +
+        (skippedProtected > 0 ? `（跳过受保护运行态 ${fmtInt(skippedProtected)} 个）` : "") +
+        `（并发 ${CONCURRENCY}）...`
+    );
     let deleted = 0;
     let deleteFailed = 0;
     await runPool(remote, CONCURRENCY, async (obj) => {
