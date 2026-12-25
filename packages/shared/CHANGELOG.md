@@ -1,5 +1,11 @@
 # shared
 
+## 0.1.6
+
+### Patch Changes
+
+- fix(worker,shared): harden R2 cache validation, forceRewriteBody, and degraded propagation (2/6) (#17)
+
 ## 0.1.5
 
 ### Patch Changes

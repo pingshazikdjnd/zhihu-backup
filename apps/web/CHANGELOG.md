@@ -1,5 +1,11 @@
 # web
 
+## 0.1.6
+
+### Patch Changes
+
+- fix(web): replace window.prompt with modal and harden store/auth/comment races (3/6) (#18)
+
 ## 0.1.5
 
 ### Patch Changes
