@@ -1277,11 +1277,11 @@ test("[P0-2][P1-8][P2-3][P2-4][P2-7] crawler/main.ts 与补抓脚本安全回归
   const crawlerSrc = readScript("apps/apify-crawler/src/main.ts").replace(/\r\n/g, "\n");
   const gapRepairSrc = readScript("scripts/repair-upvotes-and-gaps.mjs");
 
-  // P0-2：runScraperBody 与 syncHotCommentsForContent 子评论遇「已关闭评论」只置 chClosed=true，绝不置 chIsEnd=true
+  // P0-2 / 4A P0-2：runScraperBody 与 syncHotCommentsForContent 子评论遇闭评/报错绝不置 chIsEnd=true，且严格仅凭 !chClosed && !childFailed && chIsEnd 判定 childrenComplete
   assert.equal(
-    (crawlerSrc.match(/childrenComplete = !chClosed && \(chIsEnd \|\| children\.length >= childCount\);/g) || []).length,
+    (crawlerSrc.match(/childrenComplete = !chClosed && !childFailed && chIsEnd;/g) || []).length,
     2,
-    "runScraperBody 与 syncHotCommentsForContent 必须统一使用 !chClosed 门控 childrenComplete"
+    "runScraperBody 与 syncHotCommentsForContent 必须统一使用 !chClosed && !childFailed && chIsEnd 门控 childrenComplete"
   );
   assert.ok(
     !/if\s*\(\/已关闭评论\/\.test\(errMsg\)\)\s*\{\s*console\.log\([^\n]*子评论[^\n]*\);\s*chIsEnd = true;/m.test(crawlerSrc),
@@ -1603,6 +1603,7 @@ test("[P0-1][P1-4] crawler score 回退不触发全量删对账，畸形响应�
   }).outputText;
 
   const fnCode = [
+    extractFunction(crawlerJs, "resolveZhihuApiUrl"),
     extractFunction(crawlerJs, "explicitCommentCount"),
     extractFunction(crawlerJs, "pickCommentImageUrl"),
     extractFunction(crawlerJs, "normalizeCommentImage"),
@@ -1823,6 +1824,9 @@ test("[P1-7][P2-9] local-sync 代理 IPC 软停/等 close 再放锁/幂等、cra
     apiSecret: "sec",
     syncLockReleasePromise: null,
     syncLockSkippedOnAbort: false,
+    lastUncertainIngestWriteAt: 0,
+    UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS: 60_000,
+    console: { warn() {} },
     fetch: () => {
       fetchCalls++;
       return new Promise(r => { resolveFetch = r; });
@@ -2171,6 +2175,12 @@ test("[M1] crawler 中止停写、排空在途写入后再放锁，并在途挂�
       const pendingBrowserLaunches = new Set();
       let stopAndReleasePromise = null;
       let syncLockSkippedOnAbort = false;
+      let lastUncertainIngestWriteAt = 0;
+      const UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS = 60_000;
+      const markUncertainIngestWrite = () => {
+        lastUncertainIngestWriteAt = Date.now();
+        if (abortRequested) syncLockSkippedOnAbort = true;
+      };
     `;
     vm.runInContext(
       `${patchedPrefix}\n${fnCode}\nglobalThis.__stop = stopWorkAndReleaseSyncLock;\nglobalThis.__post = post;\nglobalThis.__postRoots = postCommentsByRoot;\nglobalThis.__getStats = () => stats;\nglobalThis.__getAbortReq = () => abortRequested;\nglobalThis.__getSkipped = () => syncLockSkippedOnAbort;\nglobalThis.__activeBrowsers = activeBrowsers;\nglobalThis.__pendingLaunches = pendingBrowserLaunches;`,
@@ -2241,6 +2251,7 @@ test("[M2][M3] crawler hot 模式不传 partial:false、score 回退保留在 co
   }).outputText;
 
   const fnCode = [
+    extractFunction(crawlerJs, "resolveZhihuApiUrl"),
     extractFunction(crawlerJs, "explicitCommentCount"),
     extractFunction(crawlerJs, "pickCommentImageUrl"),
     extractFunction(crawlerJs, "normalizeCommentImage"),
@@ -2330,7 +2341,10 @@ test("[M2][M3] crawler hot 模式不传 partial:false、score 回退保留在 co
   assert.equal(postRootCalls.length, 1);
   assert.equal(postRootCalls[0].opts.partial, true, "hot 模式绝不允许提交 partial: false");
 
-  // 2) M2: full 模式 score 回退抓满 200 根后，两条链路都必须把 contentPk 保留在 commentSyncIncomplete
+  // 2) M2: full 模式 score 回退抓满 200 根后：
+  //    - runScraperBody 与 syncHotCommentsForContent 收尾严格对齐：完整翻到 is_end、无失败、
+  //      无楼中楼页数截断时不再登记 commentSyncIncomplete（避免补采死循环）；
+  //    - syncHotCommentsForContent 在完整翻到 is_end 无失败时保持 partial: true 不做删除对账，但不再置 failed 引发补采死循环
   sandbox.cfg.commentsMyAnswers = "full";
   postRootCalls = [];
   incompleteSet = new Set();
@@ -2356,12 +2370,19 @@ test("[M2][M3] crawler hot 模式不传 partial:false、score 回退保留在 co
     };
   };
   await ctx.__run({});
-  assert.equal(incompleteSet.has("answer:ans-score-200"), true, "runScraperBody score 回退必须保留在 commentSyncIncomplete");
+  assert.equal(
+    incompleteSet.has("answer:ans-score-200"),
+    false,
+    "runScraperBody score 回退完整翻到 is_end 且无失败/无楼中楼页数截断时不得登记 commentSyncIncomplete（与 syncHotCommentsForContent 对齐）"
+  );
 
+  postRootCalls = [];
   incompleteSet = new Set();
   const hotScoreOutcome = await ctx.__syncHot({}, "article", "art-score-200", "full");
-  assert.equal(hotScoreOutcome, "failed");
-  assert.equal(incompleteSet.has("article:art-score-200"), true, "syncHotCommentsForContent score 回退必须保留在 commentSyncIncomplete");
+  assert.equal(hotScoreOutcome, "ok", "syncHotCommentsForContent score 回退且翻到 is_end 无失败时不再返回 failed 触发补采死循环");
+  assert.ok(postRootCalls.length > 0, "score 回退必须实际提交根评论批次");
+  assert.equal(postRootCalls.every(c => c.opts?.partial === true && c.opts?.allRootIds === undefined), true, "score 回退仍必须全程 partial: true 且不做删除对账");
+  assert.equal(incompleteSet.has("article:art-score-200"), false, "完整 score 回退无失败时不登记 commentSyncIncomplete");
 
   // 3) M3: syncHotCommentsForContent full 模式首页空页二次确认（非 0 预期或未知预期时）
   postRootCalls = [];
@@ -2540,6 +2561,7 @@ test("[PR2-2][PR2-5] fetchStoredCommentState 带 live_only=1；缺失 comment_co
 
   // 2) VM 行为验证：explicitCommentCount、fetchStoredCommentState(?live_only=1) 与 syncHotCommentsForContent(undefined) 二次确认
   const fnCode = [
+    extractFunction(crawlerJs, "resolveZhihuApiUrl"),
     extractFunction(crawlerJs, "explicitCommentCount"),
     extractFunction(crawlerJs, "isStoredRootCommentRow"),
     extractFunction(crawlerJs, "shouldSyncComments"),
@@ -3025,6 +3047,7 @@ test("[AUDIT-10] repair-local-images 在 retry > 0 时短暂退避并继续消�
   }).outputText;
 
   const runBodyCode = [
+    extractFunction(crawlerJs, "resolveZhihuApiUrl"),
     extractFunction(crawlerJs, "explicitCommentCount"),
     extractFunction(crawlerJs, "pickCommentImageUrl"),
     extractFunction(crawlerJs, "normalizeCommentImage"),
@@ -3352,6 +3375,8 @@ test("releaseSyncLockBeforeExit 在 syncLockSkippedOnAbort=true 时直接 0 次 
     let abortRequested = true;
     let syncLockSkippedOnAbort = false;
     let abortSignalHandled = false;
+    let lastUncertainIngestWriteAt = 0;
+    const UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS = 60_000;
   `;
 
   vm.runInContext(
@@ -3498,6 +3523,9 @@ test("[AUDIT-R1-PR9] releaseSyncLockBeforeExit 透传 status/message 且 worker 
     apiSecret: "sec",
     syncLockSkippedOnAbort: false,
     syncLockReleasePromise: null,
+    lastUncertainIngestWriteAt: 0,
+    UNCERTAIN_INGEST_WRITE_LOCK_HOLD_MS: 60_000,
+    console: { warn() {} },
     fetch: async (_url, init = {}) => {
       capturedPayloads.push(JSON.parse(String(init.body)));
       return { ok: true, json: async () => ({ ok: true }) };

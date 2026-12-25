@@ -186,6 +186,9 @@ function computePauseMs(retryAfterMs: number | null, random: () => number): numb
 function safeText(value: unknown): string {
     return String(value ?? "")
         .replace(/([?&]session=)[^&\s"']+/gi, "$1[REDACTED]")
+        // 只脱敏到 ;/&/空白为止：吞掉整段查询串会抹掉 code=106 等风控诊断标记
+        .replace(/\bz_c0=[^;&\s"']+/gi, "z_c0=[REDACTED]")
+        .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
         .replace(/[\r\n\t]+/g, " ")
         .slice(0, 180);
 }
