@@ -245,9 +245,9 @@ export function isZhihuImageUrl(url: string): boolean {
  * - 已经是站内路径（/api/images/...）、data:、blob: 等一律跳过，避免二次处理和重复下载。
  */
 function toFetchableUrl(src: string): string | null {
-  // 兼容历史已入库 HTML 里的数字/十六进制字符引用（&#38; / &#x26;），
+  // 兼容历史已入库 HTML 里的数字/十六进制字符引用（&#38; / &#038; / &#x26;），
   // 否则签名 query 里的 & 会被当成字面量带进请求导致 404
-  const decoded = src.trim().replace(/&(?:amp|#38|#x0*26);/gi, "&");
+  const decoded = src.trim().replace(/&(?:amp|#0*38|#x0*26);/gi, "&");
   if (!decoded) return null;
 
   const absolute = decoded.startsWith("//") ? `https:${decoded}` : decoded;

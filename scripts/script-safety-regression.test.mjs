@@ -963,8 +963,8 @@ test("图片身份规则与 Worker 生产实现逐字等价（常量/正则/扩�
   const identityChain = '.replace(/^\\/+/, "").replace(/_\\d+w(?=\\.[^./]+$)/i, "")';
   const extMatch = "pathname.match(/\\.([a-z0-9]+)$/i)";
   const jpegRule = 'ext === "jpeg" ? "jpg" : ext';
-  // 生产实现已增强为兼容数字/十六进制字符引用（&#38; / &#x26;）；本地脚本仍沿用旧规则
-  const ampRule = 'src.trim().replace(/&(?:amp|#38|#x0*26);/gi, "&")';
+  // 生产实现已增强为兼容数字/十六进制字符引用（&#38; / &#038; / &#x26;）；本地脚本将在后续 PR 6 同步
+  const ampRule = 'src.trim().replace(/&(?:amp|#0*38|#x0*26);/gi, "&")';
   const ampRuleLocal = 'src.trim().replace(/&amp;/gi, "&")';
   const imgTagRe = "const tagRe = /<img\\b[^>]*>/gi;";
   const imgSrcAttrRe = `const srcAttrRe = /\\ssrc\\s*=\\s*(?:"([^"]*)"|'([^']*)')/i;`;

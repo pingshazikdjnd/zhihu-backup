@@ -16749,6 +16749,27 @@ test("[R5D] getChildComments：R2 读取失败且 D1 无历史行时抛可重试
   const empty = await runWithDb(d1, () => commentsModule.getChildComments(missingBucket, "r1", d1));
   assert.deepEqual(empty, [], "确认没有子评论时仍必须返回空数组");
 
+  // 2b) 路由真实行为：R2 读取失败且 D1 无历史行时必须返回 503 且带 Cache-Control: no-store
+  const sharedIndexUrl = await moduleUrlFor(sharedIndexPath);
+  const contentsRoutes = await loadTs(
+    path.join(workerSrc, "routes", "contents.ts"),
+    new Map([["hono", honoMockUrl], ["shared", sharedIndexUrl]])
+  );
+  const unavailableRes = await runWithDb(d1, () =>
+    contentsRoutes.contentRoutes.__call(
+      "GET",
+      "/:pk/comments/:rootId/children",
+      {
+        params: { pk: CONTENT_PK, rootId: "r1" },
+        url: "https://app.example/api/contents/x/comments/r1/children"
+      },
+      { DB: d1, BUCKET: failingBucket, ALLOWED_ORIGIN: "https://app.example" }
+    )
+  );
+  assert.equal(unavailableRes.status, 503, "R2 失败且无 D1 历史行时路由必须返回 503");
+  assert.equal(unavailableRes.headers["cache-control"], "no-store", "503 响应绝不能被缓存");
+  assert.equal(unavailableRes.body.error, "child_comments_storage_unavailable");
+
   // 3) 路由：降级结果必须 no-store + degraded 标记；非降级读取成功后才设置缓存头；失败返回 503 + no-store
   const contentsRouteSrc = readFileSync(path.join(workerSrc, "routes", "contents.ts"), "utf8").replace(/\r\n/g, "\n");
   const commentsSrc = readFileSync(path.join(workerSrc, "services", "comments.ts"), "utf8").replace(/\r\n/g, "\n");
@@ -18141,6 +18162,10 @@ test("[AUDIT-R8-3-Worker] images.ts toFetchableUrl 兼容数字/十六进制字�
     new URL("https://pic.zhimg.com/v2-abc.jpg?source=1&sig=xyz").toString()
   );
   assert.equal(
+    wCtx.__fetchable("https://pic.zhimg.com/v2-abc.jpg?source=1&#038;sig=xyz"),
+    new URL("https://pic.zhimg.com/v2-abc.jpg?source=1&sig=xyz").toString()
+  );
+  assert.equal(
     wCtx.__fetchable("https://pic.zhimg.com/v2-abc.jpg?source=1&#x26;sig=xyz"),
     new URL("https://pic.zhimg.com/v2-abc.jpg?source=1&sig=xyz").toString()
   );
@@ -18149,7 +18174,7 @@ test("[AUDIT-R8-3-Worker] images.ts toFetchableUrl 兼容数字/十六进制字�
     new URL("https://pic.zhimg.com/v2-abc.jpg?source=1&sig=xyz").toString()
   );
   assert.ok(
-    imagesSrc.includes('src.trim().replace(/&(?:amp|#38|#x0*26);/gi, "&")'),
-    "images.ts toFetchableUrl 必须兼容数字/十六进制字符引用"
+    imagesSrc.includes('src.trim().replace(/&(?:amp|#0*38|#x0*26);/gi, "&")'),
+    "images.ts toFetchableUrl 必须兼容数字/十六进制字符引用（含前导零）"
   );
 });
