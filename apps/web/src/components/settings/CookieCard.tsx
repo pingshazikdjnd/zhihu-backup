@@ -51,7 +51,9 @@ export default function CookieCard({
       )}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>🍪 知乎登录凭据（粘贴并更新 Cookie）</h3>
+        <div className="settings-card-head">
+          <h3>知乎登录凭据（Cookie）</h3>
+        </div>
 
         <div style={{ fontSize: 13, color: "var(--zhihu-meta)", lineHeight: 1.9, marginBottom: 14 }}>
           获取方式（30 秒）：
@@ -88,18 +90,18 @@ export default function CookieCard({
           }}
         />
 
-        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 14, flexWrap: "wrap" }}>
-          <button className="btn-primary" onClick={onSaveCookie} disabled={saving}>
-            {saving ? "保存中…" : "保存 Cookie"}
-          </button>
-          <button className="btn-ghost" onClick={onClearCookie}>
-            清除已保存
-          </button>
+        <div className="settings-card-footer">
           {msg && (
-            <span style={{ fontSize: 13, color: msg.type === "ok" ? "#16a34a" : "#dc2626" }}>
+            <span className="status-msg" style={{ color: msg.type === "ok" ? "var(--zhihu-green)" : "var(--zhihu-red)" }}>
               {msg.text}
             </span>
           )}
+          <button type="button" className="btn-ghost" onClick={onClearCookie}>
+            清除已保存
+          </button>
+          <button type="button" className="btn-primary" onClick={onSaveCookie} disabled={saving}>
+            {saving ? "保存中…" : "保存 Cookie"}
+          </button>
         </div>
       </div>
     </>

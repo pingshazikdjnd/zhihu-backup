@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { validateOutboundUrl } from "../../utils/ssrf.js";
 import type {
+  ExternalProviderType,
   ExternalStorageTarget,
   ExternalTargetUrlPolicy,
   RemoteSqlOptions,
@@ -29,14 +30,28 @@ export function parseCloudflareD1DatabaseId(
   return { accId, dbId };
 }
 
+/**
+ * 归一化外部存储 Endpoint：
+ * - Turso 控制台默认给出 `libsql://xxx.turso.io`，Hrana HTTP `/v2/pipeline` 需走 `https://`；
+ * - 跨账号 Cloudflare D1 留空时默认 `https://api.cloudflare.com`。
+ */
+export function normalizeExternalEndpointUrl(
+  provider: ExternalProviderType | undefined,
+  rawUrl: string | undefined
+): string {
+  const trimmed = String(rawUrl || "").trim();
+  if (provider === "cloudflare_d1" && !trimmed) return "https://api.cloudflare.com";
+  if (provider === "turso" && /^libsql:\/\//i.test(trimmed)) {
+    return trimmed.replace(/^libsql:\/\//i, "https://");
+  }
+  return trimmed;
+}
+
 export function validateExternalTargetEndpoint(
   target: ExternalStorageTarget,
   policy?: ExternalTargetUrlPolicy
 ): string | null {
-  const rawUrl =
-    target?.provider === "cloudflare_d1"
-      ? target.endpointUrl || "https://api.cloudflare.com"
-      : target?.endpointUrl || "";
+  const rawUrl = normalizeExternalEndpointUrl(target?.provider, target?.endpointUrl);
   if (!rawUrl) return "外部库连接地址为空";
   return validateOutboundUrl(rawUrl, {
     allowLocalLoopback: resolveEffectiveAllowLocalLoopback(policy),
@@ -158,7 +173,8 @@ async function executeTursoBatch(
   signal: AbortSignal,
   allowLocalLoopback = false
 ): Promise<RemoteSqlResult[]> {
-  const url = `${target.endpointUrl.replace(/\/+$/, "")}/v2/pipeline`;
+  const normalizedBase = normalizeExternalEndpointUrl("turso", target.endpointUrl).replace(/\/+$/, "");
+  const url = `${normalizedBase}/v2/pipeline`;
   const urlErr = validateOutboundUrl(url, { allowLocalLoopback, allowHttpPublic: false });
   if (urlErr) throw new Error(`Turso 请求地址不安全，已拦截：${urlErr}`);
   const res = await fetch(url, {
@@ -334,6 +350,8 @@ const REMOTE_SCHEMA_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_ext_comments_content ON comments(content_pk);`,
   `CREATE INDEX IF NOT EXISTS idx_ext_comments_parent ON comments(parent_comment_id);`,
+  // 根评论热度排序复合索引：避免 Turso/外部 D1 在翻页时全扫该篇所有评论（大幅降低 Turso 月度 row reads 消耗）
+  `CREATE INDEX IF NOT EXISTS idx_ext_comments_root_rank ON comments(content_pk, parent_comment_id, is_deleted, is_top DESC, is_featured DESC, likes DESC, id ASC);`,
   `CREATE TABLE IF NOT EXISTS comment_threads (
     root_id TEXT PRIMARY KEY,
     content_pk TEXT NOT NULL,
@@ -346,6 +364,7 @@ const REMOTE_SCHEMA_STATEMENTS: string[] = [
     synced_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_ext_comment_threads_content ON comment_threads(content_pk);`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_comment_threads_incomplete ON comment_threads(content_pk, is_complete, root_id);`,
   `CREATE TABLE IF NOT EXISTS child_comment_blobs (
     root_id TEXT PRIMARY KEY,
     content_pk TEXT NOT NULL,

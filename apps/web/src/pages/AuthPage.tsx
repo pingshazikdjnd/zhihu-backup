@@ -337,37 +337,50 @@ export default function AuthPage() {
 
   return (
     <div>
+      <div className="page-header">
+        <div className="page-header-main">
+          <h1 className="page-title">系统设置</h1>
+          <p className="page-subtitle">
+            管理访问凭据、评论与图片同步策略、AI 引擎及外部多云存储
+          </p>
+        </div>
+      </div>
+
       <div className="stat-grid">
         <div className="stat-card">
-          <div className="num" style={{ color: ok ? "#16a34a" : "#dc2626" }}>
+          <div className="label">知乎登录态</div>
+          <div className="num" style={{ color: ok ? "var(--zhihu-green)" : "var(--zhihu-red)", fontSize: 22 }}>
             {status ? (ok ? "已登录" : "未登录") : "…"}
           </div>
-          <div className="label">知乎登录态</div>
+          <div className="sub">凭据校验状态</div>
         </div>
         <div className="stat-card">
-          <div className="num">{status?.cookieCount ?? 0}</div>
           <div className="label">Cookie 项数</div>
+          <div className="num" style={{ fontSize: 22 }}>{status?.cookieCount ?? 0}</div>
+          <div className="sub">当前有效键值对</div>
         </div>
         <div className="stat-card">
-          <div className="num" style={{ fontSize: 18 }}>
-            {needToken ? "🔒 已加锁" : "🔓 未设锁"}
+          <div className="label">密码保护</div>
+          <div className="num" style={{ fontSize: 22, color: needToken ? "var(--zhihu-green)" : "var(--zhihu-meta)" }}>
+            {needToken ? "已加锁" : "未设锁"}
           </div>
-          <div className="label">设置与凭据密码保护</div>
+          <div className="sub">设置与凭据写保护</div>
         </div>
         <div className="stat-card">
-          <div className="num" style={{ fontSize: 15 }}>
+          <div className="label">Cookie 更新</div>
+          <div className="num" style={{ fontSize: 16 }}>
             {fmtTime(status?.updatedAt ?? null)}
           </div>
-          <div className="label">
-            Cookie 更新{typeof status?.ageHours === "number" ? `（${status.ageHours} 小时前）` : ""}
+          <div className="sub">
+            {typeof status?.ageHours === "number" ? `约 ${status.ageHours} 小时前` : "尚未更新"}
           </div>
         </div>
       </div>
 
-      <div className="card" style={{ borderLeft: "4px solid var(--zhihu-blue)" }}>
+      <div className="card">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
           <div>
-            <div style={{ fontSize: 15, fontWeight: 600 }}>🔑 管理员操作密码验证</div>
+            <div style={{ fontSize: 16, fontWeight: 600 }}>管理员操作密码验证</div>
             <div style={{ fontSize: 12, color: "var(--zhihu-meta)", marginTop: 4 }}>
               修改同步策略、切换全量备份或更新知乎 Cookie 均受此密码保护。输入一次点「记住密码」后本浏览器自动保存。
             </div>
@@ -408,7 +421,7 @@ export default function AuthPage() {
               onClick={() => setShowPwdPanel(v => !v)}
               style={{ padding: "7px 12px", fontSize: 13, color: "var(--zhihu-blue)", borderColor: "var(--zhihu-blue)" }}
             >
-              {showPwdPanel ? "收起改密" : "⚙️ 修改密码"}
+              {showPwdPanel ? "收起改密" : "修改密码"}
             </button>
           </div>
         </div>

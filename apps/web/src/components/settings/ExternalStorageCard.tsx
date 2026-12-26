@@ -129,6 +129,9 @@ export default function ExternalStorageCard({
 
     let endpoint = targetEndpoint.trim();
     if (targetProvider === "cloudflare_d1" && !endpoint) endpoint = "https://api.cloudflare.com";
+    if (targetProvider === "turso" && /^libsql:\/\//i.test(endpoint)) {
+      endpoint = endpoint.replace(/^libsql:\/\//i, "https://");
+    }
     if (!endpoint) return setTargetActionMsg({ type: "err", text: "请输入连接地址" });
     if (needToken && !token.trim()) {
       return setTargetActionMsg({ type: "err", text: "请在上方操作密码框中输入密码" });
@@ -287,35 +290,22 @@ export default function ExternalStorageCard({
 
   return (
     <div className="card">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 12 }}>
+      <div className="settings-card-head" style={{ alignItems: "flex-start" }}>
         <div>
-          <h3 style={{ margin: "0 0 6px 0", display: "flex", alignItems: "center", gap: 8 }}>
-            <span>🗄️ 外部数据库与多云存储扩展</span>
-            <span
-              style={{
-                fontSize: 12,
-                fontWeight: 500,
-                padding: "2px 8px",
-                borderRadius: 12,
-                background: "var(--zhihu-green-bg)",
-                color: "var(--zhihu-green)",
-                border: "1px solid var(--zhihu-green)"
-              }}
-            >
-              分流扩容 · 透明回读
-            </span>
+          <h3 style={{ margin: "0 0 6px 0" }}>
+            <span>外部数据库与多云存储扩展</span>
+            <span className="quiet-pill is-green">分流扩容 · 透明回读</span>
           </h3>
           <div style={{ fontSize: 13, color: "var(--zhihu-meta)", lineHeight: 1.6, maxWidth: 760 }}>
-            可挂载其他平台的免费数据库（Turso 9GB SQLite、跨账号 Cloudflare D1/R2、S3 对象存储等），把评论、楼中楼或正文<strong>真正分流</strong>到外部库，网页浏览时自动透明回源读取。
+            可挂载其他平台的免费数据库（Turso 5GB SQLite、跨账号 Cloudflare D1/R2、S3 对象存储等），把评论、楼中楼或正文<strong>真正分流</strong>到外部库，网页浏览时自动透明回源读取。
           </div>
         </div>
         <button
           type="button"
           className="btn-primary"
           onClick={openAddTargetForm}
-          style={{ padding: "7px 14px", fontSize: 13 }}
         >
-          ➕ 添加外部存储源
+          添加外部存储源
         </button>
       </div>
 
@@ -335,7 +325,7 @@ export default function ExternalStorageCard({
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ fontSize: 16 }}>🟢</span>
+          <span style={{ width: 8, height: 8, borderRadius: "50%", background: "var(--zhihu-green)", flexShrink: 0 }} aria-hidden="true" />
           <span>
             <strong>主存储状态：</strong>Cloudflare D1 (5GB) + R2 (10GB) 已绑定并正常运行
           </span>
@@ -348,7 +338,7 @@ export default function ExternalStorageCard({
       {showTargetForm && (
         <div style={{ marginTop: 16, padding: 16, borderRadius: 8, background: "var(--zhihu-surface-subtle)", border: "1px solid var(--zhihu-border)" }}>
           <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 14, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <span>{editingTargetId ? "✏️ 编辑外部存储源" : "➕ 添加外部数据库 / 存储源"}</span>
+            <span>{editingTargetId ? "编辑外部存储源" : "添加外部数据库 / 存储源"}</span>
             <button type="button" className="btn-ghost" onClick={resetTargetForm} style={{ padding: "3px 8px", fontSize: 12 }}>
               ✕ 取消
             </button>
@@ -367,7 +357,7 @@ export default function ExternalStorageCard({
                   if (p === "cloudflare_d1" && !targetEndpoint) setTargetEndpoint("https://api.cloudflare.com");
                 }}
               >
-                <option value="turso">Turso / LibSQL（SQLite 兼容云数据库 · 免费 9GB，推荐）</option>
+                <option value="turso">Turso / LibSQL（SQLite 兼容云数据库 · 免费 5GB，推荐）</option>
                 <option value="cloudflare_d1">Cloudflare D1 REST API（跨账号第二套 CF D1 数据库）</option>
                 <option value="supabase">Supabase / PostgreSQL（REST API 模式）</option>
                 <option value="s3_r2">S3 兼容对象存储（外部 R2 / Backblaze B2 / MinIO / 阿里云 OSS）</option>
@@ -394,7 +384,7 @@ export default function ExternalStorageCard({
                 type="text"
                 placeholder={
                   targetProvider === "turso"
-                    ? "https://your-db-org.turso.io"
+                    ? "https://your-db-org.turso.io（支持直接粘贴 libsql://...）"
                     : targetProvider === "cloudflare_d1"
                     ? "https://api.cloudflare.com（默认即可）"
                     : targetProvider === "supabase"
@@ -407,6 +397,11 @@ export default function ExternalStorageCard({
                 onChange={e => setTargetEndpoint(e.target.value)}
                 style={{ ...inputStyle, fontFamily: "ui-monospace, monospace" }}
               />
+              {targetProvider === "turso" && (
+                <div style={{ fontSize: 12, color: "var(--zhihu-meta)", marginTop: 4 }}>
+                  建库建议选 Tokyo (nrt) 或 Singapore (sin) 区域；免费额度 5GB，建议优先仅勾选「评论与楼中楼」分流。
+                </div>
+              )}
             </div>
 
             <div>
@@ -599,7 +594,7 @@ export default function ExternalStorageCard({
               fontSize: 13
             }}
           >
-            尚未添加任何外部存储目标。点击右上角「➕ 添加外部存储源」，即可挂载免费的 Turso 9GB 或第二套 D1/R2。
+            尚未添加任何外部存储目标。点击右上角「添加外部存储源」，即可挂载免费的 Turso 5GB 或第二套 D1/R2。
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>

@@ -150,7 +150,7 @@ export default function Layout({ children }: { children: ReactNode }) {
                 aria-controls="sync-info-panel"
                 onClick={() => setSyncInfoOpen(v => !v)}
               >
-                🔄 同步说明
+                同步说明
               </button>
               {syncInfoOpen && (
                 <div id="sync-info-panel" className="sync-dropdown-content open" role="region" aria-label="同步说明">

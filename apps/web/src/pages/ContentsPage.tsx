@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef, useCallback } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../lib/api.js";
-import { formatDateZh, formatSourceType } from "../lib/format.js";
+import { formatDateZh, formatSourceType, isDuplicateExcerpt, stripHtmlToText } from "../lib/format.js";
 import { appendUniqueByKey, contentsStore, isStoreFresh } from "../lib/store.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { FeedCardSkeleton } from "../components/Skeleton.js";
@@ -527,28 +527,40 @@ export default function ContentsPage() {
           <ReadAuthNotice error={error} />
         </div>
       )}
+      <div className="page-header">
+        <div className="page-header-main">
+          <h1 className="page-title">内容库</h1>
+          <p className="page-subtitle">
+            {searchResults !== null
+              ? `全文检索「${keyword.trim()}」· 命中 ${searchTotal} 条`
+              : activeTab === "answers"
+              ? `我的回答与创作归档${answersTotal !== null ? ` · 共 ${answersTotal} 篇` : ""}`
+              : "我赞同过的回答与文章"}
+          </p>
+        </div>
+        <div className="page-actions">
+          <button type="button" className="btn-ghost" onClick={handleRefresh} disabled={loadingVisible}>
+            ↻ 刷新
+          </button>
+        </div>
+      </div>
+
       <div className="tab-bar" style={{ justifyContent: "space-between" }}>
-        <div style={{ display: "flex", gap: 24, height: "100%" }}>
+        <div style={{ display: "flex", gap: 22, height: "100%" }}>
           <button className={`tab ${activeTab === "answers" ? "active" : ""}`} onClick={() => handleTabChange("answers")}>
-            我回答的内容{answersTotal !== null && <span style={{ marginLeft: 6, fontSize: 13, color: "var(--zhihu-meta)", fontWeight: 400 }}>{answersTotal}</span>}
+            我回答的内容{answersTotal !== null && <span style={{ marginLeft: 6, fontSize: 12, color: "var(--zhihu-meta)", fontWeight: 400 }}>{answersTotal}</span>}
           </button>
           <button className={`tab ${activeTab === "upvotes" ? "active" : ""}`} onClick={() => handleTabChange("upvotes")}>我赞同的内容</button>
         </div>
-        <div className="tab-right" style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          {searchResults !== null && (
-            <span style={{ fontSize: 13, color: "var(--zhihu-meta)" }}>命中 {searchTotal} 条</span>
-          )}
+        <div className="tab-right">
           <button type="button" className={`sort-chip ${sortBy === "time" ? "active" : ""}`} onClick={() => handleSortChange("time")} aria-pressed={sortBy === "time"}>最新</button>
           <button type="button" className={`sort-chip ${sortBy === "vote" ? "active" : ""}`} onClick={() => handleSortChange("vote")} aria-pressed={sortBy === "vote"}>赞数最多</button>
-          <button type="button" className="btn-ghost" onClick={handleRefresh} disabled={loadingVisible} style={{ padding: "4px 10px", fontSize: 12 }}>
-            ↻ 刷新
-          </button>
           <input
             type="search"
             className="search-input"
             value={keyword}
             onChange={e => applyKeyword(e.target.value)}
-            placeholder="全文搜索标题与正文…"
+            placeholder="搜索标题与正文…"
           />
         </div>
       </div>
@@ -582,39 +594,49 @@ export default function ContentsPage() {
             estimateHeight={168}
             className="cards"
             endSentinelRef={sortedItems.length > 0 ? lastElementRef : undefined}
-            renderItem={item => (
-              <Link
-                className="card"
-                to={`/contents/${encodeURIComponent(item.pk)}`}
-              >
-                {item.author_name && (
-                  <div className="card-author">
-                    {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
-                    <span className="author-name">{item.author_name}</span>
-                    {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
-                    {item.is_deleted === 1 && <span className="detail-tag red">已删除</span>}
+            renderItem={item => {
+              const titleText = item.title || item.question_title || item.pk;
+              const excerptText = item.excerpt && !isDuplicateExcerpt(titleText, item.excerpt)
+                ? stripHtmlToText(item.excerpt, 150)
+                : "";
+              const showAuthor = activeTab === "upvotes" || inSearch;
+              return (
+                <Link
+                  className="card"
+                  to={`/contents/${encodeURIComponent(item.pk)}`}
+                >
+                  {showAuthor && item.author_name && (
+                    <div className="card-author">
+                      {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
+                      <span className="author-name">{item.author_name}</span>
+                      {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
+                      {item.is_deleted === 1 && <span className="quiet-pill is-red">已删除</span>}
+                    </div>
+                  )}
+                  <h3>
+                    {titleText}
+                    {!showAuthor && item.is_deleted === 1 && (
+                      <span className="quiet-pill is-red" style={{ marginLeft: 8, verticalAlign: "middle" }}>已删除</span>
+                    )}
+                  </h3>
+                  {excerptText && <p className="card-excerpt">{excerptText}</p>}
+                  
+                  <div className="card-footer" style={{ gap: 16 }}>
+                    <span className="card-vote-pill">▲ {fmtNum(item.voteup_count)}</span>
+                    <span className="stat">评论 <span className="stat-num">{fmtNum(item.comment_count)}</span></span>
+                    <span className="stat">收藏 <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>
+                    {Number(item.visit_count) > 0 && <span className="stat">浏览 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
+                    {item.source_type && (
+                      <span className="quiet-pill">{formatSourceType(item.source_type)}</span>
+                    )}
+                    <span className="footer-right">
+                      {item.upvote_time ? "赞同于 " : (item.updated_time ? "编辑于 " : "")}
+                      {item.upvote_time ? parseDateStr(item.upvote_time) : parseDateStr(item.updated_time || item.last_seen_at)}
+                    </span>
                   </div>
-                )}
-                <h3>{item.title || item.question_title || item.pk}</h3>
-                {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
-                
-                <div className="card-footer">
-                  <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                    ▲ 赞同 <span className="stat-num">{fmtNum(item.voteup_count)}</span>
-                  </span>
-                  <span className="stat">💬 <span className="stat-num">{fmtNum(item.comment_count)}</span> 条评论</span>
-                  <span className="stat">⭐ <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>
-                  {Number(item.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
-                  <span className="stat" style={{ color: "var(--zhihu-meta)" }}>
-                    {formatSourceType(item.source_type)}
-                  </span>
-                  <span className="footer-right">
-                    {item.upvote_time ? "赞同于 " : (item.updated_time ? "编辑于 " : "")}
-                    {item.upvote_time ? parseDateStr(item.upvote_time) : parseDateStr(item.updated_time || item.last_seen_at)}
-                  </span>
-                </div>
-              </Link>
-            )}
+                </Link>
+              );
+            }}
           />
         )}
         {loadingVisible && sortedItems.length > 0 && <p className="loading-state">加载中...</p>}

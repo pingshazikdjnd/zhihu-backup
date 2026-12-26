@@ -35,3 +35,38 @@ export function formatSourceType(sourceType: string | null | undefined): string 
   if (sourceType === "pin") return "想法";
   return sourceType;
 }
+
+/** 去除字符串中的装饰性 Emoji/符号（保留后端字段原样，仅前端展示降噪） */
+export function stripLeadingEmoji(text: unknown): string {
+  return String(text ?? "")
+    .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]+/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** 清洗正文或变更摘要中的残留 HTML 标签（含末尾被截断的半截标签）与常见实体 */
+export function stripHtmlToText(raw: unknown, maxLen = 0): string {
+  const cleaned = String(raw ?? "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/<[a-z!/][^>]*$/i, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (maxLen > 0 && cleaned.length > maxLen) {
+    return `${cleaned.slice(0, maxLen)}…`;
+  }
+  return cleaned;
+}
+
+/** 判断摘要是否与标题高度重复（常见于「想法」条目） */
+export function isDuplicateExcerpt(title: unknown, excerpt: unknown): boolean {
+  const t = stripHtmlToText(title).replace(/[….\s]+$/g, "");
+  const e = stripHtmlToText(excerpt).replace(/[….\s]+$/g, "");
+  if (!t || !e) return false;
+  return e === t || (t.length >= 8 && e.startsWith(t) && e.length <= t.length + 6);
+}

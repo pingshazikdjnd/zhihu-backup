@@ -43,8 +43,8 @@ export default function SyncStrategyCards({
   return (
     <>
       <div className="card">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
-          <h3 style={{ margin: 0 }}>💬 评论抓取与同步策略设置</h3>
+        <div className="settings-card-head">
+          <h3>评论抓取与同步策略</h3>
           {cfg.updatedAt && (
             <span style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>
               上次保存：{fmtTime(cfg.updatedAt)}
@@ -160,20 +160,22 @@ export default function SyncStrategyCards({
           </div>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 18, flexWrap: "wrap" }}>
-          <button type="button" className="btn-primary" onClick={() => onSaveConfig("comments")} disabled={savingCfg}>
-            {savingCfg ? "保存中…" : "💾 保存同步与评论策略"}
-          </button>
+        <div className="settings-card-footer">
           {cfgMsg?.section === "comments" && (
-            <span style={{ fontSize: 13, color: cfgMsg.type === "ok" ? "#16a34a" : "#dc2626" }}>
+            <span className="status-msg" style={{ color: cfgMsg.type === "ok" ? "var(--zhihu-green)" : "var(--zhihu-red)" }}>
               {cfgMsg.text}
             </span>
           )}
+          <button type="button" className="btn-primary" onClick={() => onSaveConfig("comments")} disabled={savingCfg}>
+            {savingCfg ? "保存中…" : "保存同步与评论策略"}
+          </button>
         </div>
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>🖼️ 图片备份质量</h3>
+        <div className="settings-card-head">
+          <h3>图片备份质量</h3>
+        </div>
         <div style={{ fontSize: 13, color: "var(--zhihu-meta)", lineHeight: 1.7, marginBottom: 16 }}>
           正文配图在入库时会自动下载进 R2 备份。<strong>「高质量 / 省空间」</strong>会优先抓取知乎图床官方的
           <code> _1440w </code>/<code> _720w </code>尺寸版本，图床没有对应尺寸时自动回退原图。该设置<strong>只影响之后新下载的图片</strong>，已备份图片按内容哈希命中。
@@ -200,20 +202,22 @@ export default function SyncStrategyCards({
           </select>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 18, flexWrap: "wrap" }}>
-          <button type="button" className="btn-primary" onClick={() => onSaveConfig("image")} disabled={savingCfg}>
-            {savingCfg ? "保存中…" : "💾 保存图片备份质量"}
-          </button>
+        <div className="settings-card-footer">
           {cfgMsg?.section === "image" && (
-            <span style={{ fontSize: 13, color: cfgMsg.type === "ok" ? "#16a34a" : "#dc2626" }}>
+            <span className="status-msg" style={{ color: cfgMsg.type === "ok" ? "var(--zhihu-green)" : "var(--zhihu-red)" }}>
               {cfgMsg.text}
             </span>
           )}
+          <button type="button" className="btn-primary" onClick={() => onSaveConfig("image")} disabled={savingCfg}>
+            {savingCfg ? "保存中…" : "保存图片备份质量"}
+          </button>
         </div>
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>🤖 AI 引擎与系统扩展设置</h3>
+        <div className="settings-card-head">
+          <h3>AI 引擎与系统扩展</h3>
+        </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
             <div>
@@ -243,19 +247,8 @@ export default function SyncStrategyCards({
                   Workers AI 未绑定或调用失败时，自动改走这里配置的 OpenAI 兼容接口完成风险鉴定与关注答主复核；全部留空则读取环境变量 FALLBACK_AI_BASE_URL / FALLBACK_AI_API_KEY / FALLBACK_AI_MODEL。
                 </div>
               </div>
-              <span
-                style={{
-                  fontSize: 12,
-                  fontWeight: 500,
-                  padding: "2px 8px",
-                  borderRadius: 12,
-                  background: cfg.hasFallbackAiKey ? "var(--zhihu-green-bg)" : "var(--zhihu-surface-subtle)",
-                  color: cfg.hasFallbackAiKey ? "var(--zhihu-green)" : "var(--zhihu-meta)",
-                  border: `1px solid ${cfg.hasFallbackAiKey ? "var(--zhihu-green)" : "var(--zhihu-border)"}`,
-                  whiteSpace: "nowrap"
-                }}
-              >
-                {cfg.hasFallbackAiKey ? "🔑 已保存 Key（脱敏）" : "未配置 Key"}
+              <span className={`quiet-pill ${cfg.hasFallbackAiKey ? "is-green" : ""}`} style={{ whiteSpace: "nowrap" }}>
+                {cfg.hasFallbackAiKey ? "已保存 Key（脱敏）" : "未配置 Key"}
               </span>
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10, marginTop: 10 }}>
@@ -305,26 +298,24 @@ export default function SyncStrategyCards({
             </div>
           </div>
 
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, paddingTop: 10, borderTop: "1px dashed var(--zhihu-border-light, #e2e8f0)" }}>
-            <div>
-              <div style={{ fontWeight: 600, fontSize: 14 }}>赞同历史断点续传游标状态</div>
-              <div style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>
-                {status?.upvotesCursor
-                  ? `当前断点位于：${status.upvotesCursor}`
-                  : "当前无未完成断点（已全量追平或从头扫描）"}
-              </div>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-              {cfgMsg?.section === "ai" && (
-                <span style={{ fontSize: 13, color: cfgMsg.type === "ok" ? "#16a34a" : "#dc2626" }}>
-                  {cfgMsg.text}
-                </span>
-              )}
-              <button type="button" className="btn-secondary" onClick={() => onSaveConfig("ai")} disabled={savingCfg}>
-                {savingCfg ? "保存中…" : "保存 AI 与扩展设置"}
-              </button>
+          <div style={{ paddingTop: 10, borderTop: "1px dashed var(--zhihu-border-light)" }}>
+            <div style={{ fontWeight: 600, fontSize: 14 }}>赞同历史断点续传游标状态</div>
+            <div style={{ fontSize: 12, color: "var(--zhihu-meta)", marginTop: 2 }}>
+              {status?.upvotesCursor
+                ? `当前断点位于：${status.upvotesCursor}`
+                : "当前无未完成断点（已全量追平或从头扫描）"}
             </div>
           </div>
+        </div>
+        <div className="settings-card-footer">
+          {cfgMsg?.section === "ai" && (
+            <span className="status-msg" style={{ color: cfgMsg.type === "ok" ? "var(--zhihu-green)" : "var(--zhihu-red)" }}>
+              {cfgMsg.text}
+            </span>
+          )}
+          <button type="button" className="btn-primary" onClick={() => onSaveConfig("ai")} disabled={savingCfg}>
+            {savingCfg ? "保存中…" : "保存 AI 与扩展设置"}
+          </button>
         </div>
       </div>
     </>

@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { FeedCardSkeleton, StatGridSkeleton, TimelineSkeleton } from "../components/Skeleton.js";
 import { api, isReadAuthError } from "../lib/api.js";
-import { formatDateTimeZh, formatSourceType } from "../lib/format.js";
+import { formatDateTimeZh, formatSourceType, stripHtmlToText } from "../lib/format.js";
 import { dashboardStore, getStoreGeneration, isStoreFresh } from "../lib/store.js";
 
 function fmtStatNum(val: unknown): { display: string; full: string } {
@@ -223,22 +223,26 @@ export default function DashboardPage() {
 
   return (
     <div>
-      <div className="dash-header">
-        <h1 className="dash-title">
-          知识库概览
-          {updatedAt > 0 && (
-            <span className="dash-subtitle">更新于 {fmtTimeShort(updatedAt)}</span>
-          )}
-        </h1>
-        <button
-          type="button"
-          className="btn-ghost"
-          disabled={refreshing || (statsLoading && changesLoading && recentLoading)}
-          onClick={() => loadAll(true)}
-          style={{ padding: "5px 12px", fontSize: 13 }}
-        >
-          {refreshing ? "刷新中…" : "↻ 刷新"}
-        </button>
+      <div className="page-header">
+        <div className="page-header-main">
+          <h1 className="page-title">
+            知识库概览
+            {updatedAt > 0 && (
+              <span className="dash-subtitle">更新于 {fmtTimeShort(updatedAt)}</span>
+            )}
+          </h1>
+          <p className="page-subtitle">快速查看收录统计、最近更新内容与核心变更流水</p>
+        </div>
+        <div className="page-actions">
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={refreshing || (statsLoading && changesLoading && recentLoading)}
+            onClick={() => loadAll(true)}
+          >
+            {refreshing ? "刷新中…" : "↻ 刷新"}
+          </button>
+        </div>
       </div>
 
       {errorList.length > 0 && (
@@ -332,10 +336,11 @@ export default function DashboardPage() {
                   <ul className="timeline">
                     {group.items.map(item => {
                       const tone = getEventTone(item.event_type);
+                      const cleanSummary = stripHtmlToText(item.summary);
                       const rowBody = (
                         <>
                           <span className={`event-pill ${tone}`}>{item.event_type}</span>
-                          <span className="event-summary" title={item.summary}>{item.summary}</span>
+                          <span className="event-summary" title={cleanSummary}>{cleanSummary}</span>
                           <span className="event-time">{fmtTimeShort(item.created_at)}</span>
                         </>
                       );

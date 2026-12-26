@@ -28,16 +28,8 @@ const fmtDate = (val: any) => formatDateZh(val);
 function SourceTags({ upvoted, faved }: { upvoted: number; faved: number }) {
   return (
     <>
-      {upvoted > 0 && (
-        <span className="detail-tag" style={{ background: "var(--zhihu-blue-bg)", color: "var(--zhihu-blue)" }}>
-          赞同 {upvoted}
-        </span>
-      )}
-      {faved > 0 && (
-        <span className="detail-tag" style={{ background: "rgba(46,125,50,0.08)", color: "#2e7d32" }}>
-          收藏 {faved}
-        </span>
-      )}
+      {upvoted > 0 && <span className="stat">赞同 <span className="stat-num">{upvoted}</span></span>}
+      {faved > 0 && <span className="stat">收藏 <span className="stat-num">{faved}</span></span>}
     </>
   );
 }
@@ -158,43 +150,36 @@ function QuestionList() {
         </div>
       )}
 
-      <div className="card" style={{ marginBottom: 10, padding: "14px 18px" }}>
-        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-          <div>
-            <h1 style={{ fontSize: 18, margin: 0 }}>按问题整理</h1>
-            <p style={{ margin: "6px 0 0", color: "var(--zhihu-meta)", fontSize: 13 }}>
-              你赞同或收藏过的回答，按所属问题聚合{total !== null ? ` · 共 ${total} 个问题` : ""}
-            </p>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="btn-ghost"
-              onClick={handleRefresh}
-              disabled={isLoading}
-              style={{ padding: "5px 10px", fontSize: 12 }}
-            >
-              ↻ 刷新
-            </button>
-            <form onSubmit={handleSearch} style={{ display: "flex", gap: 6, flex: "0 1 280px" }}>
-              <input
-                className="search-input"
-                type="search"
-                placeholder="搜索问题标题..."
-                value={qInput}
-                onChange={e => setQInput(e.target.value)}
-              />
-              {activeQ && (
-                <button
-                  type="button"
-                  onClick={handleClearSearch}
-                  style={{ padding: "6px 10px", border: "1px solid var(--zhihu-border)", borderRadius: 6, background: "var(--zhihu-card)", color: "var(--zhihu-text)", cursor: "pointer", fontSize: 13, whiteSpace: "nowrap" }}
-                >
-                  清除
-                </button>
-              )}
-            </form>
-          </div>
+      <div className="page-header">
+        <div className="page-header-main">
+          <h1 className="page-title">按问题整理</h1>
+          <p className="page-subtitle">
+            赞同或收藏过的回答按所属问题聚合{total !== null ? ` · 共 ${total.toLocaleString("zh-CN")} 个问题` : ""}
+          </p>
+        </div>
+        <div className="page-actions">
+          <form onSubmit={handleSearch} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <input
+              className="search-input"
+              type="search"
+              placeholder="搜索问题标题…"
+              value={qInput}
+              onChange={e => setQInput(e.target.value)}
+            />
+            {activeQ && (
+              <button type="button" className="btn-ghost" onClick={handleClearSearch}>
+                清除
+              </button>
+            )}
+          </form>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={handleRefresh}
+            disabled={isLoading}
+          >
+            ↻ 刷新
+          </button>
         </div>
       </div>
 
@@ -205,18 +190,17 @@ function QuestionList() {
           <VirtualList
             items={rows}
             getKey={q => String(q.question_id)}
-            estimateHeight={102}
+            estimateHeight={96}
             className="cards"
             renderItem={q => (
               <Link
                 className="card"
                 to={`/questions/${encodeURIComponent(q.question_id)}`}
+                style={{ padding: "14px 20px" }}
               >
-                <h3 style={{ marginBottom: 8 }}>{q.question_title || q.question_id}</h3>
-                <div className="card-footer">
-                  <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                    {fmtNum(q.answer_count)} 个回答
-                  </span>
+                <h3 style={{ marginBottom: 8, fontSize: 16 }}>{q.question_title || q.question_id}</h3>
+                <div className="card-footer" style={{ marginTop: 6, gap: 16 }}>
+                  <span className="quiet-pill is-blue">{fmtNum(q.answer_count)} 个回答</span>
                   <SourceTags upvoted={q.upvoted_count} faved={q.faved_count} />
                   <span className="footer-right">
                     {q.latest_time ? "最近 " : ""}{fmtDate(q.latest_time)}

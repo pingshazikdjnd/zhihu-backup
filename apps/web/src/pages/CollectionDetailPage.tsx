@@ -425,14 +425,12 @@ function CollectionDetail({ id }: { id: string }) {
             )}
             <h3>{item.title || item.content_pk}</h3>
             {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
-            <div className="card-footer">
-              <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                ▲ 赞同 <span className="stat-num">{fmtNum(item.voteup_count)}</span>
-              </span>
-              <span className="stat">💬 <span className="stat-num">{fmtNum(item.comment_count)}</span> 条评论</span>
-              {Number(item.favorite_count) > 0 && <span className="stat">⭐ <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>}
-              {Number(item.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
-              <span className="stat">{formatSourceType(item.source_type)}</span>
+            <div className="card-footer" style={{ gap: 16 }}>
+              <span className="card-vote-pill">▲ {fmtNum(item.voteup_count)}</span>
+              <span className="stat">评论 <span className="stat-num">{fmtNum(item.comment_count)}</span></span>
+              {Number(item.favorite_count) > 0 && <span className="stat">收藏 <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>}
+              {Number(item.visit_count) > 0 && <span className="stat">浏览 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
+              {item.source_type && <span className="quiet-pill">{formatSourceType(item.source_type)}</span>}
             </div>
           </Link>
         )}

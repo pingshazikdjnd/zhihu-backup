@@ -17,6 +17,7 @@ import {
   cancelResponseBodyQuietly,
   getExternalTargetsRaw,
   maskTargetForClient,
+  normalizeExternalEndpointUrl,
   normalizeOverflowThreshold,
   normalizeStorageRole,
   parseCloudflareD1DatabaseId,
@@ -449,9 +450,10 @@ function isSameOriginAndProvider(
   endpointUrl: string
 ): boolean {
   if (existing.provider !== provider) return false;
-  const existingEndpoint = existing.endpointUrl || (existing.provider === "cloudflare_d1" ? "https://api.cloudflare.com" : "");
+  const existingEndpoint = normalizeExternalEndpointUrl(existing.provider, existing.endpointUrl);
+  const nextEndpoint = normalizeExternalEndpointUrl(provider, endpointUrl);
   try {
-    return new URL(existingEndpoint).origin === new URL(endpointUrl).origin;
+    return new URL(existingEndpoint).origin === new URL(nextEndpoint).origin;
   } catch {
     return false;
   }
@@ -472,10 +474,9 @@ authRoutes.post("/external-targets", async c => {
   const provider = body.provider as ExternalProviderType;
   if (!VALID_PROVIDERS.has(provider)) return c.json({ error: "无效的外部存储类型" }, 400);
 
-  let endpointUrl = typeof body.endpointUrl === "string" ? body.endpointUrl.trim() : "";
-  if (provider === "cloudflare_d1" && !endpointUrl) endpointUrl = "https://api.cloudflare.com";
+  const endpointUrl = normalizeExternalEndpointUrl(provider, typeof body.endpointUrl === "string" ? body.endpointUrl : "");
   if (!endpointUrl || (!endpointUrl.startsWith("http://") && !endpointUrl.startsWith("https://"))) {
-    return c.json({ error: "连接地址必须是合法的 http:// 或 https:// URL" }, 400);
+    return c.json({ error: "连接地址必须是合法的 http://、https:// 或 Turso libsql:// URL" }, 400);
   }
   const urlError = validateExternalTargetUrl(c, endpointUrl);
   if (urlError) return c.json({ error: urlError }, 400);
@@ -620,16 +621,18 @@ authRoutes.post("/external-targets/test", async c => {
   const existing = targetId ? currentTargets.find(t => t.id === targetId) : undefined;
 
   const provider = body.provider || existing?.provider;
-  let endpointUrl = typeof body.endpointUrl === "string" ? body.endpointUrl.trim() : (existing?.endpointUrl || "");
+  const endpointUrl = normalizeExternalEndpointUrl(
+    provider,
+    typeof body.endpointUrl === "string" ? body.endpointUrl : existing?.endpointUrl
+  );
   const databaseId = typeof body.databaseId === "string" ? body.databaseId.trim() : (existing?.databaseId || "");
   const rawAuthToken = typeof body.authToken === "string" ? body.authToken.trim() : "";
 
-  if (provider === "cloudflare_d1" && !endpointUrl) endpointUrl = "https://api.cloudflare.com";
   if (!provider || !VALID_PROVIDERS.has(provider)) {
     return c.json({ ok: false, message: "请选择合法的外部存储类型" }, 400);
   }
   if (!endpointUrl || (!endpointUrl.startsWith("http://") && !endpointUrl.startsWith("https://"))) {
-    return c.json({ ok: false, message: "连接地址必须是合法的 http:// 或 https:// URL" }, 400);
+    return c.json({ ok: false, message: "连接地址必须是合法的 http://、https:// 或 Turso libsql:// URL" }, 400);
   }
 
   const sameOrigin = existing ? isSameOriginAndProvider(existing, provider, endpointUrl) : false;
@@ -660,9 +663,7 @@ authRoutes.post("/external-targets/test", async c => {
       updatedTarget = await runWithExternalTargetsCas(c.env.BUCKET, async (latestTargets, expectedUpdatedAt, expectedR2Etag, expectedR2UpdatedMs) => {
         const latestExisting = latestTargets.find(t => t.id === targetId);
         if (!latestExisting) return undefined;
-        const latestEndpoint =
-          latestExisting.endpointUrl ||
-          (latestExisting.provider === "cloudflare_d1" ? "https://api.cloudflare.com" : "");
+        const latestEndpoint = normalizeExternalEndpointUrl(latestExisting.provider, latestExisting.endpointUrl);
         const sameTestedConfig =
           latestExisting.provider === provider &&
           latestEndpoint === endpointUrl &&

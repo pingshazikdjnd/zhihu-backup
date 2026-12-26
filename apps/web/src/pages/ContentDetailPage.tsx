@@ -190,9 +190,9 @@ export default function ContentDetailPage() {
 
         <div className="action-bar">
           <span className="vote-btn">▲ 赞同 <span className="stat-num">{fmtNum(c.voteup_count)}</span></span>
-          <span className="stat">💬 <span className="stat-num">{fmtNum(c.comment_count)}</span> 条评论</span>
-          <span className="stat">⭐ <span className="stat-num">{fmtNum(c.favorite_count)}</span> 收藏</span>
-          {Number(c.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(c.visit_count)}</span> 浏览</span>}
+          <span className="stat">评论 <span className="stat-num">{fmtNum(c.comment_count)}</span></span>
+          <span className="stat">收藏 <span className="stat-num">{fmtNum(c.favorite_count)}</span></span>
+          {Number(c.visit_count) > 0 && <span className="stat">浏览 <span className="stat-num">{fmtNum(c.visit_count)}</span></span>}
         </div>
       </div>
 
@@ -214,8 +214,8 @@ export default function ContentDetailPage() {
       <div className="card">
         <div className="comment-section-title">
           <span>评论区</span>
-          <button className="btn-ghost" onClick={() => syncCommentsLive()}>
-            ℹ️ 如何刷新
+          <button className="btn-ghost" onClick={() => syncCommentsLive()} style={{ padding: "4px 10px", fontSize: 12 }}>
+            如何刷新
           </button>
           {syncMsg && <span style={{ fontSize: 13, color: "var(--zhihu-meta)", fontWeight: 400 }}>{syncMsg}</span>}
         </div>
