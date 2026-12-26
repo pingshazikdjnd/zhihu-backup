@@ -6,9 +6,26 @@ export type SettingsStats = {
   total_collection_items?: number | null;
 };
 
-export type ExternalProviderType = "turso" | "cloudflare_d1" | "supabase" | "s3_r2" | "webhook";
-export type ExternalSyncScope = "contents" | "comments" | "collections" | "upvotes";
+export type ExternalProviderType =
+  | "turso"
+  | "cloudflare_d1"
+  | "supabase"
+  | "backblaze_b2"
+  | "cloudflare_r2"
+  | "tigris"
+  | "s3_r2"
+  | "webhook";
+export type ExternalSyncScope = "contents" | "comments" | "images" | "collections" | "upvotes";
 export type ExternalStorageRole = "offload" | "overflow" | "mirror";
+
+export function isObjectStorageProvider(provider: ExternalProviderType): boolean {
+  return (
+    provider === "backblaze_b2" ||
+    provider === "cloudflare_r2" ||
+    provider === "tigris" ||
+    provider === "s3_r2"
+  );
+}
 
 export const DEFAULT_OVERFLOW_THRESHOLD_ROWS = 1_500_000;
 
@@ -22,6 +39,8 @@ export type ClientExternalStorageTarget = {
   overflowThresholdRows: number;
   endpointUrl: string;
   databaseId?: string;
+  accessKeyId?: string;
+  region?: string;
   hasToken: boolean;
   maskedToken: string;
   createdAt: string;

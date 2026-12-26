@@ -7,6 +7,7 @@ import {
   R2_EXTERNAL_TARGETS_KEY,
   VALID_PROVIDERS,
   VALID_SYNC_SCOPES,
+  isObjectStorageProvider,
   normalizeOverflowThreshold,
   normalizeStorageRole,
   type ExternalStorageTarget,
@@ -183,6 +184,8 @@ export async function readExternalTargetsWithVersion(
       overflowThresholdRows: normalizeOverflowThreshold(raw.overflowThresholdRows),
       endpointUrl: String(raw.endpointUrl || "").trim(),
       databaseId: raw.databaseId ? String(raw.databaseId).trim() : undefined,
+      accessKeyId: raw.accessKeyId ? String(raw.accessKeyId).trim() : undefined,
+      region: raw.region ? String(raw.region).trim() : undefined,
       authToken: raw.authToken ? String(raw.authToken).trim() : undefined,
       createdAt: raw.createdAt || new Date().toISOString(),
       updatedAt: raw.updatedAt || new Date().toISOString(),
@@ -492,7 +495,9 @@ async function getMainCommentRowCount(configVersion = ""): Promise<number> {
 
 export function supportsSyncOffload(target: ExternalStorageTarget, scope: ExternalSyncScope): boolean {
   const sqlite = target.provider === "turso" || target.provider === "cloudflare_d1";
-  if (scope === "contents") return sqlite || target.provider === "s3_r2";
+  const objStore = isObjectStorageProvider(target.provider);
+  if (scope === "images") return objStore;
+  if (scope === "contents") return sqlite || objStore;
   return scope === "comments" ? sqlite : false;
 }
 
@@ -575,8 +580,39 @@ export async function listReadableContentOffloadTargets(
     t.enabled &&
     Array.isArray(t.syncScopes) &&
     t.syncScopes.includes("contents") &&
-    (t.provider === "turso" || t.provider === "cloudflare_d1" || t.provider === "s3_r2") &&
+    (t.provider === "turso" || t.provider === "cloudflare_d1" || isObjectStorageProvider(t.provider)) &&
     (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror" &&
+    !validateExternalTargetEndpoint(t, policy)
+  );
+}
+
+/** 列出所有可读的外部对象存储图片目标（供 /api/images/* 在主 R2 未命中时透明回读） */
+export async function listReadableImageOffloadTargets(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget[]> {
+  const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
+  return targets.filter(t =>
+    t.enabled &&
+    Array.isArray(t.syncScopes) &&
+    t.syncScopes.includes("images") &&
+    isObjectStorageProvider(t.provider) &&
+    !validateExternalTargetEndpoint(t, policy)
+  );
+}
+
+/** 列出启用了图片镜像双写的外部对象存储目标 */
+export async function listImageMirrorTargets(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget[]> {
+  const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
+  return targets.filter(t =>
+    t.enabled &&
+    Array.isArray(t.syncScopes) &&
+    t.syncScopes.includes("images") &&
+    isObjectStorageProvider(t.provider) &&
+    (t.storageRole || DEFAULT_STORAGE_ROLE) === "mirror" &&
     !validateExternalTargetEndpoint(t, policy)
   );
 }

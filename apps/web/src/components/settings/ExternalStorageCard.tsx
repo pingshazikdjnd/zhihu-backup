@@ -5,6 +5,7 @@ import {
   extractErrText,
   fmtTime,
   inputStyle,
+  isObjectStorageProvider,
   labelStyle,
   selectStyle,
   type ClientExternalStorageTarget,
@@ -25,15 +26,19 @@ type Props = {
   onReloadStatus: () => void;
 };
 
-const PROVIDER_META: Record<ExternalProviderType, { name: string; icon: string }> = {
-  turso: { name: "Turso (LibSQL)", icon: "⚡" },
-  cloudflare_d1: { name: "跨账号 Cloudflare D1", icon: "☁️" },
-  supabase: { name: "Supabase Postgres", icon: "🐘" },
-  s3_r2: { name: "S3 / 外部 R2", icon: "📦" },
-  webhook: { name: "自定义 Webhook", icon: "🔗" }
+const PROVIDER_META: Record<ExternalProviderType, { name: string; tag: string }> = {
+  turso: { name: "Turso (LibSQL)", tag: "SQLite 数据库" },
+  cloudflare_d1: { name: "跨账号 Cloudflare D1", tag: "SQLite 数据库" },
+  supabase: { name: "Supabase Postgres", tag: "Postgres" },
+  backblaze_b2: { name: "Backblaze B2", tag: "10GB 对象存储" },
+  cloudflare_r2: { name: "外部 Cloudflare R2", tag: "10GB 对象存储" },
+  tigris: { name: "Tigris", tag: "5GB 对象存储" },
+  s3_r2: { name: "通用 S3 兼容存储", tag: "对象存储" },
+  webhook: { name: "自定义 Webhook", tag: "HTTP 镜像" }
 };
 
 const SCOPE_LABELS: Record<ExternalSyncScope, string> = {
+  images: "正文图片 (R2)",
   contents: "回答/文章",
   comments: "评论与楼中楼",
   collections: "收藏夹",
@@ -58,6 +63,8 @@ export default function ExternalStorageCard({
   const [targetProvider, setTargetProvider] = useState<ExternalProviderType>("turso");
   const [targetEndpoint, setTargetEndpoint] = useState("");
   const [targetDatabaseId, setTargetDatabaseId] = useState("");
+  const [targetAccessKeyId, setTargetAccessKeyId] = useState("");
+  const [targetRegion, setTargetRegion] = useState("");
   const [targetAuthToken, setTargetAuthToken] = useState("");
   const [targetSyncScopes, setTargetSyncScopes] = useState<ExternalSyncScope[]>(["contents", "comments"]);
   const [targetStorageRole, setTargetStorageRole] = useState<ExternalStorageRole>("offload");
@@ -85,6 +92,8 @@ export default function ExternalStorageCard({
     setTargetProvider("turso");
     setTargetEndpoint("");
     setTargetDatabaseId("");
+    setTargetAccessKeyId("");
+    setTargetRegion("");
     setTargetAuthToken("");
     setTargetSyncScopes(["contents", "comments"]);
     setTargetStorageRole("offload");
@@ -105,6 +114,8 @@ export default function ExternalStorageCard({
     setTargetProvider(t.provider);
     setTargetEndpoint(t.endpointUrl);
     setTargetDatabaseId(t.databaseId || "");
+    setTargetAccessKeyId(t.accessKeyId || "");
+    setTargetRegion(t.region || "");
     setTargetAuthToken("");
     setTargetSyncScopes(t.syncScopes || ["contents", "comments"]);
     setTargetStorageRole(t.storageRole || "offload");
@@ -129,10 +140,14 @@ export default function ExternalStorageCard({
 
     let endpoint = targetEndpoint.trim();
     if (targetProvider === "cloudflare_d1" && !endpoint) endpoint = "https://api.cloudflare.com";
+    if (targetProvider === "tigris" && !endpoint) endpoint = "https://fly.storage.tigris.dev";
     if (targetProvider === "turso" && /^libsql:\/\//i.test(endpoint)) {
       endpoint = endpoint.replace(/^libsql:\/\//i, "https://");
     }
     if (!endpoint) return setTargetActionMsg({ type: "err", text: "请输入连接地址" });
+    if (isObjectStorageProvider(targetProvider) && !targetDatabaseId.trim()) {
+      return setTargetActionMsg({ type: "err", text: "请填写 Bucket 名称" });
+    }
     if (needToken && !token.trim()) {
       return setTargetActionMsg({ type: "err", text: "请在上方操作密码框中输入密码" });
     }
@@ -158,6 +173,8 @@ export default function ExternalStorageCard({
           provider: targetProvider,
           endpointUrl: endpoint,
           databaseId: targetDatabaseId.trim() || undefined,
+          accessKeyId: targetAccessKeyId.trim() || undefined,
+          region: targetRegion.trim() || undefined,
           authToken: targetAuthToken.trim() || undefined,
           syncScopes: targetSyncScopes,
           storageRole: targetStorageRole,
@@ -204,6 +221,10 @@ export default function ExternalStorageCard({
       } else {
         let endpoint = targetEndpoint.trim();
         if (targetProvider === "cloudflare_d1" && !endpoint) endpoint = "https://api.cloudflare.com";
+        if (targetProvider === "tigris" && !endpoint) endpoint = "https://fly.storage.tigris.dev";
+        if (targetProvider === "turso" && /^libsql:\/\//i.test(endpoint)) {
+          endpoint = endpoint.replace(/^libsql:\/\//i, "https://");
+        }
         if (!endpoint) {
           setTargetActionMsg({ type: "err", text: "请输入连接地址后再测试" });
           return;
@@ -213,6 +234,8 @@ export default function ExternalStorageCard({
           provider: targetProvider,
           endpointUrl: endpoint,
           databaseId: targetDatabaseId.trim() || undefined,
+          accessKeyId: targetAccessKeyId.trim() || undefined,
+          region: targetRegion.trim() || undefined,
           authToken: targetAuthToken.trim() || undefined
         };
       }
@@ -257,6 +280,8 @@ export default function ExternalStorageCard({
           provider: t.provider,
           endpointUrl: t.endpointUrl,
           databaseId: t.databaseId,
+          accessKeyId: t.accessKeyId,
+          region: t.region,
           syncScopes: t.syncScopes,
           enabled: !t.enabled
         })
@@ -297,7 +322,7 @@ export default function ExternalStorageCard({
             <span className="quiet-pill is-green">分流扩容 · 透明回读</span>
           </h3>
           <div style={{ fontSize: 13, color: "var(--zhihu-meta)", lineHeight: 1.6, maxWidth: 760 }}>
-            可挂载其他平台的免费数据库（Turso 5GB SQLite、跨账号 Cloudflare D1/R2、S3 对象存储等），把评论、楼中楼或正文<strong>真正分流</strong>到外部库，网页浏览时自动透明回源读取。
+            可挂载免费数据库（Turso 5GB、跨账号 Cloudflare D1）扩充评论/正文库，或挂载免费对象存储（<strong>Backblaze B2 10GB / 外部 Cloudflare R2 10GB / Tigris 5GB</strong>）直接分流新增正文图片，主 R2 历史旧图冻结不动、浏览时自动透明回读。
           </div>
         </div>
         <button
@@ -354,14 +379,42 @@ export default function ExternalStorageCard({
                 onChange={e => {
                   const p = e.target.value as ExternalProviderType;
                   setTargetProvider(p);
-                  if (p === "cloudflare_d1" && !targetEndpoint) setTargetEndpoint("https://api.cloudflare.com");
+                  const isAutoDefault =
+                    !targetEndpoint ||
+                    targetEndpoint === "https://api.cloudflare.com" ||
+                    targetEndpoint === "https://fly.storage.tigris.dev";
+                  if (p === "cloudflare_d1" && isAutoDefault) {
+                    setTargetEndpoint("https://api.cloudflare.com");
+                  } else if (p === "tigris" && isAutoDefault) {
+                    setTargetEndpoint("https://fly.storage.tigris.dev");
+                  } else if (isAutoDefault) {
+                    setTargetEndpoint("");
+                  }
+                  if (!editingTargetId) {
+                    if (isObjectStorageProvider(p)) {
+                      setTargetSyncScopes(["images"]);
+                      setTargetStorageRole("offload");
+                    } else if (p === "turso" || p === "cloudflare_d1") {
+                      setTargetSyncScopes(["comments"]);
+                      setTargetStorageRole("offload");
+                    }
+                  }
                 }}
               >
-                <option value="turso">Turso / LibSQL（SQLite 兼容云数据库 · 免费 5GB，推荐）</option>
-                <option value="cloudflare_d1">Cloudflare D1 REST API（跨账号第二套 CF D1 数据库）</option>
-                <option value="supabase">Supabase / PostgreSQL（REST API 模式）</option>
-                <option value="s3_r2">S3 兼容对象存储（外部 R2 / Backblaze B2 / MinIO / 阿里云 OSS）</option>
-                <option value="webhook">自定义 Webhook / 自建同步镜像节点（HTTP Ingest 转发）</option>
+                <optgroup label="对象存储（扩充 R2 图片 / 正文空间）">
+                  <option value="backblaze_b2">Backblaze B2（免费 10GB · 免信用卡 · CF 带宽联盟免流量，推荐）</option>
+                  <option value="cloudflare_r2">外部 Cloudflare R2（跨账号免费 10GB · 无限出站流量）</option>
+                  <option value="tigris">Tigris 对象存储（免费 5GB · 免信用卡 · 全球边缘）</option>
+                  <option value="s3_r2">其他 S3 兼容存储（MinIO / RustFS / 阿里云 OSS / 自定义网关）</option>
+                </optgroup>
+                <optgroup label="关系数据库（扩充 D1 评论 / 正文库）">
+                  <option value="turso">Turso / LibSQL（SQLite 兼容云数据库 · 免费 5GB，推荐）</option>
+                  <option value="cloudflare_d1">Cloudflare D1 REST API（跨账号第二套 CF D1 数据库）</option>
+                  <option value="supabase">Supabase / PostgreSQL（REST API 模式）</option>
+                </optgroup>
+                <optgroup label="其他">
+                  <option value="webhook">自定义 Webhook / 自建同步镜像节点（HTTP Ingest 转发）</option>
+                </optgroup>
               </select>
             </div>
 
@@ -370,7 +423,11 @@ export default function ExternalStorageCard({
               <input
                 id="ext-target-name"
                 type="text"
-                placeholder="例如：备用 Turso 评论库 / 跨账号备份 D1"
+                placeholder={
+                  isObjectStorageProvider(targetProvider)
+                    ? "例如：Backblaze B2 图片扩展桶 / 二号 R2 图床"
+                    : "例如：备用 Turso 评论库 / 跨账号备份 D1"
+                }
                 value={targetName}
                 onChange={e => setTargetName(e.target.value)}
                 style={inputStyle}
@@ -389,8 +446,14 @@ export default function ExternalStorageCard({
                     ? "https://api.cloudflare.com（默认即可）"
                     : targetProvider === "supabase"
                     ? "https://your-project.supabase.co"
+                    : targetProvider === "backblaze_b2"
+                    ? "https://s3.us-west-004.backblazeb2.com（在 B2 Bucket 详情页复制 Endpoint）"
+                    : targetProvider === "cloudflare_r2"
+                    ? "https://<你的账号ID>.r2.cloudflarestorage.com"
+                    : targetProvider === "tigris"
+                    ? "https://fly.storage.tigris.dev（默认即可）"
                     : targetProvider === "s3_r2"
-                    ? "https://<account_id>.r2.cloudflarestorage.com 或 S3 Endpoint"
+                    ? "https://<endpoint-host>（S3 兼容 Endpoint）"
                     : "https://your-nas.example.com/api/webhook"
                 }
                 value={targetEndpoint}
@@ -402,14 +465,29 @@ export default function ExternalStorageCard({
                   建库建议选 Tokyo (nrt) 或 Singapore (sin) 区域；免费额度 5GB，建议优先仅勾选「评论与楼中楼」分流。
                 </div>
               )}
+              {targetProvider === "backblaze_b2" && (
+                <div style={{ fontSize: 12, color: "var(--zhihu-meta)", marginTop: 4 }}>
+                  在 Backblaze 控制台新建 Private Bucket → App Keys 创建密钥（拿到 keyID 与 applicationKey），Region 会自动从 Endpoint 提取。
+                </div>
+              )}
+              {targetProvider === "cloudflare_r2" && (
+                <div style={{ fontSize: 12, color: "var(--zhihu-meta)", marginTop: 4 }}>
+                  在第二个 Cloudflare 账号的 R2 → 管理 R2 API 令牌 → 创建「对象读与写」令牌，复制 Access Key ID 与 Secret Access Key。
+                </div>
+              )}
+              {targetProvider === "tigris" && (
+                <div style={{ fontSize: 12, color: "var(--zhihu-meta)", marginTop: 4 }}>
+                  Endpoint 默认 https://fly.storage.tigris.dev 即可；在 Tigris 控制台创建 Bucket 与 Access Keys（tid_ / tsec_）填入下方。
+                </div>
+              )}
             </div>
 
             <div>
               <label htmlFor="ext-target-db-id" style={labelStyle}>
                 {targetProvider === "cloudflare_d1"
                   ? "数据库标识 (AccountId/DatabaseId)"
-                  : targetProvider === "s3_r2"
-                  ? "Bucket 名称 (Bucket Name)"
+                  : isObjectStorageProvider(targetProvider)
+                  ? "Bucket 名称 (Bucket Name，必填)"
                   : "数据库标识 / 前缀 (可选)"}
               </label>
               <input
@@ -418,8 +496,8 @@ export default function ExternalStorageCard({
                 placeholder={
                   targetProvider === "cloudflare_d1"
                     ? "例如：4a9b.../d1-database-uuid"
-                    : targetProvider === "s3_r2"
-                    ? "例如：my-zhihu-backup"
+                    : isObjectStorageProvider(targetProvider)
+                    ? "例如：zhihu-images-ext"
                     : "可选，库名或前缀"
                 }
                 value={targetDatabaseId}
@@ -428,17 +506,71 @@ export default function ExternalStorageCard({
               />
             </div>
 
+            {isObjectStorageProvider(targetProvider) && (
+              <div>
+                <label htmlFor="ext-target-access-key" style={labelStyle}>
+                  {targetProvider === "backblaze_b2"
+                    ? "Access Key ID（B2 keyID）"
+                    : targetProvider === "tigris"
+                    ? "Access Key ID（tid_...）"
+                    : "Access Key ID（S3 SigV4 签名必填）"}
+                </label>
+                <input
+                  id="ext-target-access-key"
+                  type="text"
+                  placeholder={
+                    targetProvider === "backblaze_b2"
+                      ? "例如：004a1b2c3d4e5f0000000001"
+                      : targetProvider === "tigris"
+                      ? "例如：tid_xxxxxxxx"
+                      : "R2 / S3 Access Key ID（自定义 Bearer 网关可留空）"
+                  }
+                  value={targetAccessKeyId}
+                  onChange={e => setTargetAccessKeyId(e.target.value)}
+                  style={{ ...inputStyle, fontFamily: "ui-monospace, monospace" }}
+                />
+              </div>
+            )}
+
             <div>
-              <label htmlFor="ext-target-token" style={labelStyle}>访问凭据 / Token (Auth Token / Secret)</label>
+              <label htmlFor="ext-target-token" style={labelStyle}>
+                {targetProvider === "backblaze_b2"
+                  ? "Secret Access Key（B2 applicationKey）"
+                  : targetProvider === "tigris"
+                  ? "Secret Access Key（tsec_...）"
+                  : isObjectStorageProvider(targetProvider)
+                  ? "Secret Access Key（或 Bearer Token）"
+                  : "访问凭据 / Token (Auth Token / Secret)"}
+              </label>
               <input
                 id="ext-target-token"
                 type="password"
-                placeholder={editingTargetId ? "已保存密钥，留空则保持不变" : "Database Auth Token / CF API Token / Bearer Secret"}
+                placeholder={
+                  editingTargetId
+                    ? "已保存密钥，留空则保持不变"
+                    : isObjectStorageProvider(targetProvider)
+                    ? "S3 Secret Access Key（将加密脱敏保存）"
+                    : "Database Auth Token / CF API Token / Bearer Secret"
+                }
                 value={targetAuthToken}
                 onChange={e => setTargetAuthToken(e.target.value)}
                 style={inputStyle}
               />
             </div>
+
+            {isObjectStorageProvider(targetProvider) && (
+              <div>
+                <label htmlFor="ext-target-region" style={labelStyle}>Region 区域（可选）</label>
+                <input
+                  id="ext-target-region"
+                  type="text"
+                  placeholder="留空自动识别（B2 从 Endpoint 提取，R2 / Tigris 默认 auto）"
+                  value={targetRegion}
+                  onChange={e => setTargetRegion(e.target.value)}
+                  style={inputStyle}
+                />
+              </div>
+            )}
           </div>
 
           <div style={{ marginTop: 14 }}>
@@ -515,7 +647,7 @@ export default function ExternalStorageCard({
           <div style={{ marginTop: 14 }}>
             <div style={{ ...labelStyle, marginBottom: 6 }}>同步分流范围 (Sync Scopes)</div>
             <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
-              {(["contents", "comments", "collections", "upvotes"] as ExternalSyncScope[]).map(scope => (
+              {(["images", "contents", "comments", "collections", "upvotes"] as ExternalSyncScope[]).map(scope => (
                 <label key={scope} htmlFor={`ext-scope-${scope}`} style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, cursor: "pointer" }}>
                   <input
                     id={`ext-scope-${scope}`}
@@ -600,7 +732,7 @@ export default function ExternalStorageCard({
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             {targets.map(t => {
               const isTesting = testingTargetId === t.id;
-              const pInfo = PROVIDER_META[t.provider] || { name: t.provider, icon: "🗄️" };
+              const pInfo = PROVIDER_META[t.provider] || { name: t.provider, tag: "外部存储" };
               const roleInfo =
                 t.storageRole === "overflow"
                   ? {
@@ -628,7 +760,7 @@ export default function ExternalStorageCard({
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <span style={{ fontSize: 18 }}>{pInfo.icon}</span>
+                      <span className="quiet-pill">{pInfo.tag}</span>
                       <strong style={{ fontSize: 15 }}>{t.name}</strong>
                       <span style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>（{pInfo.name}）</span>
                       <span
@@ -681,8 +813,20 @@ export default function ExternalStorageCard({
                     </div>
                     {t.databaseId && (
                       <div>
-                        <strong>标识：</strong>
+                        <strong>{isObjectStorageProvider(t.provider) ? "Bucket：" : "标识："}</strong>
                         <code style={{ fontSize: 11, background: "var(--zhihu-code-bg)", padding: "2px 6px", borderRadius: 4 }}>{t.databaseId}</code>
+                      </div>
+                    )}
+                    {t.accessKeyId && (
+                      <div>
+                        <strong>Key ID：</strong>
+                        <code style={{ fontSize: 11, background: "var(--zhihu-code-bg)", padding: "2px 6px", borderRadius: 4 }}>{t.accessKeyId}</code>
+                      </div>
+                    )}
+                    {t.region && (
+                      <div>
+                        <strong>Region：</strong>
+                        <span>{t.region}</span>
                       </div>
                     )}
                     <div>

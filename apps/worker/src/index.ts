@@ -16,6 +16,7 @@ import { getActiveWriteToken, isLocalDevRequest, localDevContext } from "./route
 import { runAndRecord } from "./routes/sync.js";
 import { IMAGE_KEY_PREFIX, IMAGE_OBJECT_NAME_RE, SAFE_INLINE_IMAGE_TYPES, contentTypeForImageName, isZhihuImageUrl } from "./services/images.js";
 import { findImageFallbackUrl, processImageBatch, IMAGE_TASK_BATCH_DEFAULT_LIMIT } from "./services/image-tasks.js";
+import { getExternalObject, listReadableImageOffloadTargets } from "./services/external-storage/index.js";
 import type { Bindings } from "./types.js";
 
 const app = new Hono<{ Bindings: Bindings }>();
@@ -106,12 +107,37 @@ app.get("/api/images/*", async c => {
   // 严格校验对象名：只认 images/ 下的 sha256 文件，杜绝 ../ 之类穿越去读正文/评论对象
   if (!IMAGE_OBJECT_NAME_RE.test(name)) return c.json({ error: "not found" }, 404);
 
-  const object = await bucket.get(`${IMAGE_KEY_PREFIX}${name}`);
+  const objectKey = `${IMAGE_KEY_PREFIX}${name}`;
+  const object = await bucket.get(objectKey);
   if (!object) {
+    // 透明回读外部对象存储（Backblaze B2 / 外部 R2 / Tigris / S3）：
+    // 主 R2 冻结存历史旧图，新增图片落外部桶，浏览器无感统一经 /api/images/* 读取并享 1 年 immutable 缓存。
+    const allowLocalLoopback = isLocalDevRequest(c);
+    const extTargets = await listReadableImageOffloadTargets(bucket, { allowLocalLoopback }).catch(() => []);
+    for (const target of extTargets) {
+      const extObj = await getExternalObject(target, objectKey, { allowLocalLoopback }).catch(() => null);
+      if (extObj?.body) {
+        const headers = new Headers();
+        const rawMetaType = (extObj.contentType || "").split(";")[0].trim().toLowerCase();
+        const resolvedType = SAFE_INLINE_IMAGE_TYPES.has(rawMetaType)
+          ? rawMetaType
+          : contentTypeForImageName(name);
+        headers.set("content-type", resolvedType);
+        if (extObj.etag) headers.set("etag", extObj.etag);
+        headers.set("cache-control", "public, max-age=31536000, immutable");
+        headers.set("x-content-type-options", "nosniff");
+        headers.set("content-security-policy", "default-src 'none'; sandbox");
+        if (name.toLowerCase().endsWith(".svg") || !SAFE_INLINE_IMAGE_TYPES.has(resolvedType)) {
+          headers.set("content-disposition", "attachment");
+        }
+        return new Response(extObj.body, { headers });
+      }
+    }
+
     // 异步下载还没跑完（或已彻底失败）：回退到任务表里的原始知乎外链，
     // 与 P1 之前「下载失败保留外链」的可见行为一致，避免备份里出现死图。
     // 只允许重定向到知乎图床域名，防止任务表被写脏后变成开放重定向。
-    const fallback = await findImageFallbackUrl(`${IMAGE_KEY_PREFIX}${name}`).catch(() => null);
+    const fallback = await findImageFallbackUrl(objectKey).catch(() => null);
     if (fallback && isZhihuImageUrl(fallback)) {
       return new Response(null, {
         status: 302,

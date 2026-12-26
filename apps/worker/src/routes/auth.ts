@@ -16,6 +16,7 @@ import {
   VALID_SYNC_SCOPES,
   cancelResponseBodyQuietly,
   getExternalTargetsRaw,
+  isObjectStorageProvider,
   maskTargetForClient,
   normalizeExternalEndpointUrl,
   normalizeOverflowThreshold,
@@ -482,8 +483,13 @@ authRoutes.post("/external-targets", async c => {
   if (urlError) return c.json({ error: urlError }, 400);
 
   const databaseId = typeof body.databaseId === "string" ? body.databaseId.trim() : undefined;
+  const accessKeyId = typeof body.accessKeyId === "string" ? body.accessKeyId.trim() || undefined : undefined;
+  const region = typeof body.region === "string" ? body.region.trim() || undefined : undefined;
   if (provider === "cloudflare_d1" && !parseCloudflareD1DatabaseId(databaseId)) {
     return c.json({ error: "Cloudflare D1 数据库标识必须为合法的 AccountID/DatabaseID（十六进制或 UUID 格式）" }, 400);
+  }
+  if (isObjectStorageProvider(provider) && !databaseId) {
+    return c.json({ error: "对象存储必须填写 Bucket 名称" }, 400);
   }
 
   const rawAuthToken = typeof body.authToken === "string" ? body.authToken.trim() : undefined;
@@ -526,6 +532,8 @@ authRoutes.post("/external-targets", async c => {
           overflowThresholdRows,
           endpointUrl,
           databaseId,
+          accessKeyId,
+          region,
           authToken: finalToken,
           updatedAt: now
         };
@@ -547,6 +555,8 @@ authRoutes.post("/external-targets", async c => {
           overflowThresholdRows,
           endpointUrl,
           databaseId,
+          accessKeyId,
+          region,
           authToken: rawAuthToken || undefined,
           createdAt: now,
           updatedAt: now,
@@ -626,6 +636,12 @@ authRoutes.post("/external-targets/test", async c => {
     typeof body.endpointUrl === "string" ? body.endpointUrl : existing?.endpointUrl
   );
   const databaseId = typeof body.databaseId === "string" ? body.databaseId.trim() : (existing?.databaseId || "");
+  const accessKeyId = typeof (body as any).accessKeyId === "string"
+    ? (body as any).accessKeyId.trim()
+    : (existing?.accessKeyId || "");
+  const region = typeof (body as any).region === "string"
+    ? (body as any).region.trim()
+    : (existing?.region || "");
   const rawAuthToken = typeof body.authToken === "string" ? body.authToken.trim() : "";
 
   if (!provider || !VALID_PROVIDERS.has(provider)) {
@@ -647,11 +663,16 @@ authRoutes.post("/external-targets/test", async c => {
   if (provider === "cloudflare_d1" && !parseCloudflareD1DatabaseId(databaseId)) {
     return c.json({ ok: false, message: "请按 AccountID/DatabaseID 格式填写合法的数据库标识" }, 400);
   }
+  if (isObjectStorageProvider(provider) && !databaseId) {
+    return c.json({ ok: false, message: "请填写 Bucket 名称" }, 400);
+  }
 
   const { ok: testOk, message: safeMsg, latencyMs } = await probeExternalTarget({
     provider,
     endpointUrl,
     databaseId,
+    accessKeyId,
+    region,
     authToken,
     allowLocalLoopback: isLocalDevRequest(c)
   });

@@ -5,6 +5,13 @@ import {
   normalizeImageQuality,
   type ImageQuality
 } from "../routes/auth.js";
+import {
+  headExternalObject,
+  listImageMirrorTargets,
+  putExternalObject,
+  resolveActiveOffloadTarget,
+  type ExternalStorageTarget
+} from "./external-storage/index.js";
 
 /**
  * 正文图片本地化：把知乎图床（*.zhimg.com）的 <img src> 下载进 R2，
@@ -443,7 +450,9 @@ async function fetchImage(
   quality: ImageQuality,
   sourceUrl: string,
   signal?: AbortSignal,
-  slotToken: number | null = null
+  slotToken: number | null = null,
+  offloadTarget: ExternalStorageTarget | null = null,
+  mirrorTargets: ExternalStorageTarget[] = []
 ): Promise<{ ext: string } | null> {
   if (signal?.aborted) return null;
 
@@ -503,9 +512,15 @@ async function fetchImage(
     const key = `${IMAGE_KEY_PREFIX}${hash}.${ext}`;
 
     // urlExt 存在时调用方已 HEAD 过；无扩展名时这里补一次，命中就不必再消费响应体
-    if (!urlExt && (await bucket.head(key))) {
-      await cancelResponseBody(res);
-      return { ext };
+    if (!urlExt) {
+      const existsInMain = Boolean(await bucket.head(key).catch(() => null));
+      const existsInOffload = !existsInMain && offloadTarget
+        ? await headExternalObject(offloadTarget, key, undefined, controller.signal)
+        : false;
+      if (existsInMain || existsInOffload) {
+        await cancelResponseBody(res);
+        return { ext };
+      }
     }
 
     const storedContentType = normalizeStoredImageContentType(contentType, ext);
@@ -515,8 +530,44 @@ async function fetchImage(
       customMetadata: { kind: "image", quality, sourceUrl: sourceUrl.slice(0, 900) }
     };
 
+    // 若配置了外部对象存储（Backblaze B2 / 外部 R2 / Tigris / S3）分流或双写：
+    // 先在 MAX_IMAGE_BYTES 上限内读入内存字节，确保外部写入失败时可无损降级回写主 R2，且保证精确 Content-Length。
+    if (offloadTarget || mirrorTargets.length > 0) {
+      const buffered = await readBodyWithLimit(body, MAX_IMAGE_BYTES);
+      if (!buffered) {
+        warnImage(`download ${url} skipped: body empty or exceeds ${MAX_IMAGE_BYTES} bytes`);
+        return null;
+      }
+      renewImageSlot(slotToken);
+      if (offloadTarget) {
+        try {
+          await putExternalObject(offloadTarget, key, buffered, {
+            contentType: storedContentType,
+            contentLength: buffered.byteLength,
+            signal: controller.signal
+          });
+          return { ext };
+        } catch (err) {
+          warnImage(`offload image to ${offloadTarget.name} failed, fallback to main R2`, err);
+        }
+      }
+      await bucket.put(key, buffered, putOptions);
+      if (mirrorTargets.length > 0) {
+        await Promise.allSettled(
+          mirrorTargets.map(target =>
+            putExternalObject(target, key, buffered, {
+              contentType: storedContentType,
+              contentLength: buffered.byteLength,
+              signal: controller.signal
+            }).catch(err => warnImage(`mirror image to ${target.name} failed`, err))
+          )
+        );
+      }
+      return { ext };
+    }
+
     if (declaredLength > 0) {
-      // 已知长度：直接把网络流交给 R2，图片字节不进入 JS 堆
+      // 未配置外部对象存储且已知长度：保持原零堆内存流式直写主 R2
       renewImageSlot(slotToken);
       await bucket.put(key, body, putOptions);
       return { ext };
@@ -550,16 +601,27 @@ async function localizeOne(
   bucket: R2Bucket,
   quality: ImageQuality,
   signal?: AbortSignal,
-  slotToken: number | null = null
+  slotToken: number | null = null,
+  offloadTarget?: ExternalStorageTarget | null,
+  mirrorTargets?: ExternalStorageTarget[]
 ): Promise<string | null> {
   // 哈希吃归一化后的身份串而不是完整 URL：图床子域/签名/尺寸抖动不能换来新 key
   const hash = await sha256(imageIdentity(sourceUrl));
   const urlExt = extensionFromUrl(sourceUrl);
+  const resolvedOffload = offloadTarget !== undefined
+    ? offloadTarget
+    : await resolveActiveOffloadTarget(bucket, "images").catch(() => null);
+  const resolvedMirrors = mirrorTargets !== undefined
+    ? mirrorTargets
+    : await listImageMirrorTargets(bucket).catch(() => []);
 
-  // URL 自带扩展名时先 HEAD：已备份过的图直接复用，不产生下载流量
+  // URL 自带扩展名时先 HEAD：主 R2（历史旧图）或外部新桶已命中均直接复用，不产生下载流量
   if (urlExt) {
     const expectedKey = `${IMAGE_KEY_PREFIX}${hash}.${urlExt}`;
     if (await bucket.head(expectedKey)) return `${IMAGE_API_PREFIX}${hash}.${urlExt}`;
+    if (resolvedOffload && (await headExternalObject(resolvedOffload, expectedKey, undefined, signal))) {
+      return `${IMAGE_API_PREFIX}${hash}.${urlExt}`;
+    }
 
     // 历史对象兼容：P0 之前用 sha256(完整 URL) 做 key，现在改用归一化 pathname。
     // 同一图片的旧 key 若已存在，直接复用避免重复下载（旧对象成孤儿可后续清理）。
@@ -594,7 +656,18 @@ async function localizeOne(
     // 请求已取消就别再发起下一次尝试（变体失败后的原图回退也一并跳过）
     if (signal?.aborted) return null;
     renewImageSlot(slotToken);
-    const stored = await fetchImage(candidate, bucket, hash, urlExt, quality, sourceUrl, signal, slotToken);
+    const stored = await fetchImage(
+      candidate,
+      bucket,
+      hash,
+      urlExt,
+      quality,
+      sourceUrl,
+      signal,
+      slotToken,
+      resolvedOffload,
+      resolvedMirrors
+    );
     if (stored) return `${IMAGE_API_PREFIX}${hash}.${stored.ext}`;
     if (candidate !== sourceUrl) warnImage(`variant ${candidate} unavailable, fallback to original`);
   }

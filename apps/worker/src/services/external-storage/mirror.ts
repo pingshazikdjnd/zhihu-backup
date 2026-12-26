@@ -6,7 +6,12 @@ import {
   readRemoteResponseBody
 } from "./remote-sql.js";
 import { getExternalTargetsRaw, supportsSyncOffload } from "./store.js";
-import type { ExternalProviderType, ExternalSyncScope } from "./types.js";
+import { probeExternalObjectBucket, putExternalObject } from "./s3-client.js";
+import {
+  isObjectStorageProvider,
+  type ExternalProviderType,
+  type ExternalSyncScope
+} from "./types.js";
 
 const initializedMirrorTargets = new Set<string>();
 
@@ -202,22 +207,15 @@ export async function forwardToExternalTargets(
             if (!parsedWrite.ok) {
               console.warn(`[mirror:${t.name}] cloudflare_d1 write failed HTTP ${parsedWrite.status}: ${parsedWrite.errText.slice(0, 160)}`);
             }
-          } else if (t.provider === "s3_r2") {
+          } else if (isObjectStorageProvider(t.provider)) {
             const bucketName = (t.databaseId || "").trim().replace(/^\/+|\/+$/g, "");
             if (!bucketName) return;
-            const objectUrl = `${t.endpointUrl.replace(/\/+$/, "")}/${encodeURIComponent(bucketName)}/${encodeURIComponent(scope)}/${encodeURIComponent(entityKey)}.json`;
-            if (!validateDest(objectUrl, "s3_r2")) return;
-            const res = await fetch(objectUrl, {
-              method: "PUT",
-              redirect: "manual",
-              headers: {
-                "Content-Type": "application/json; charset=utf-8",
-                ...(t.authToken ? { Authorization: `Bearer ${t.authToken}` } : {})
-              },
-              body: payloadStr,
+            await putExternalObject(t, `${scope}/${entityKey}.json`, payloadStr, {
+              contentType: "application/json; charset=utf-8",
               signal: controller.signal
+            }).catch(err => {
+              console.warn(`[mirror:${t.name}] ${t.provider} write failed:`, err instanceof Error ? err.message : err);
             });
-            if (!res.ok) console.warn(`[mirror:${t.name}] s3_r2 HTTP ${res.status}`);
           } else if (t.provider === "supabase") {
             const supaUrl = `${t.endpointUrl.replace(/\/+$/, "")}/rest/v1/zhihu_backup_mirror?on_conflict=scope,entity_key`;
             if (!validateDest(supaUrl, "supabase")) return;
@@ -272,10 +270,20 @@ export async function probeExternalTarget(opts: {
   provider: ExternalProviderType;
   endpointUrl: string;
   databaseId?: string;
+  accessKeyId?: string;
+  region?: string;
   authToken?: string;
   allowLocalLoopback?: boolean;
 }): Promise<{ ok: boolean; message: string; latencyMs: number }> {
-  const { provider, endpointUrl, databaseId, authToken = "", allowLocalLoopback = false } = opts;
+  const {
+    provider,
+    endpointUrl,
+    databaseId,
+    accessKeyId = "",
+    region = "",
+    authToken = "",
+    allowLocalLoopback = false
+  } = opts;
   const startTime = Date.now();
   let testOk = false;
   let testMsg = "";
@@ -382,6 +390,28 @@ export async function probeExternalTarget(opts: {
         await cancelResponseBodyQuietly(res);
         testMsg = `Supabase 响应异常: ${res.status} ${text.slice(0, 100)}`;
       }
+    } else if (isObjectStorageProvider(provider)) {
+      const probeRes = await probeExternalObjectBucket(
+        {
+          id: "probe",
+          name: "probe",
+          provider,
+          enabled: true,
+          syncScopes: ["images"],
+          storageRole: "offload",
+          overflowThresholdRows: 1,
+          endpointUrl,
+          databaseId,
+          accessKeyId: accessKeyId || undefined,
+          region: region || undefined,
+          authToken: authToken || undefined,
+          createdAt: "",
+          updatedAt: ""
+        },
+        allowLocalLoopback
+      );
+      testOk = probeRes.ok;
+      testMsg = probeRes.message;
     } else {
       const reqHeaders: Record<string, string> = {};
       if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;

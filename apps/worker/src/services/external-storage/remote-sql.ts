@@ -1,20 +1,35 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { validateOutboundUrl } from "../../utils/ssrf.js";
-import type {
-  ExternalProviderType,
-  ExternalStorageTarget,
-  ExternalTargetUrlPolicy,
-  RemoteSqlOptions,
-  RemoteSqlResult,
-  RemoteSqlStatement
+import {
+  cancelResponseBodyQuietly,
+  localDevContext,
+  readRemoteResponseBody,
+  remoteAbortError,
+  resolveEffectiveAllowLocalLoopback,
+  withTimeoutAbort
+} from "./http-utils.js";
+import {
+  isObjectStorageProvider,
+  normalizeExternalEndpointUrl,
+  type ExternalStorageTarget,
+  type ExternalTargetUrlPolicy,
+  type RemoteSqlOptions,
+  type RemoteSqlResult,
+  type RemoteSqlStatement
 } from "./types.js";
+import {
+  getExternalObjectText,
+  headExternalObject,
+  putExternalObject
+} from "./s3-client.js";
 
-export const localDevContext = new AsyncLocalStorage<boolean>();
-
-export function resolveEffectiveAllowLocalLoopback(policy?: ExternalTargetUrlPolicy): boolean {
-  if (typeof policy?.allowLocalLoopback === "boolean") return policy.allowLocalLoopback;
-  return Boolean(localDevContext.getStore());
-}
+export {
+  cancelResponseBodyQuietly,
+  localDevContext,
+  normalizeExternalEndpointUrl,
+  readRemoteResponseBody,
+  resolveEffectiveAllowLocalLoopback,
+  withTimeoutAbort
+};
 
 export function parseCloudflareD1DatabaseId(
   databaseId: string | undefined
@@ -30,23 +45,6 @@ export function parseCloudflareD1DatabaseId(
   return { accId, dbId };
 }
 
-/**
- * 归一化外部存储 Endpoint：
- * - Turso 控制台默认给出 `libsql://xxx.turso.io`，Hrana HTTP `/v2/pipeline` 需走 `https://`；
- * - 跨账号 Cloudflare D1 留空时默认 `https://api.cloudflare.com`。
- */
-export function normalizeExternalEndpointUrl(
-  provider: ExternalProviderType | undefined,
-  rawUrl: string | undefined
-): string {
-  const trimmed = String(rawUrl || "").trim();
-  if (provider === "cloudflare_d1" && !trimmed) return "https://api.cloudflare.com";
-  if (provider === "turso" && /^libsql:\/\//i.test(trimmed)) {
-    return trimmed.replace(/^libsql:\/\//i, "https://");
-  }
-  return trimmed;
-}
-
 export function validateExternalTargetEndpoint(
   target: ExternalStorageTarget,
   policy?: ExternalTargetUrlPolicy
@@ -60,60 +58,6 @@ export function validateExternalTargetEndpoint(
 }
 
 const DEFAULT_REMOTE_SQL_TIMEOUT_MS = 10_000;
-const S3_OFFLOAD_TIMEOUT_MS = 9_000;
-
-function remoteAbortError(reason: unknown): Error {
-  if (reason instanceof Error) return reason;
-  if (typeof reason === "string" && reason) return new Error(reason);
-  return new Error("外部库 SQL 请求已中止");
-}
-
-export async function withTimeoutAbort<T>(
-  timeoutMs: number,
-  fn: (signal: AbortSignal) => Promise<T>
-): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fn(controller.signal);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-export async function cancelResponseBodyQuietly(res: Response | null | undefined): Promise<void> {
-  try {
-    await res?.body?.cancel?.();
-  } catch { /* ignore */ }
-}
-
-export async function readRemoteResponseBody<T>(
-  res: Response,
-  signal: AbortSignal,
-  read: () => Promise<T>
-): Promise<T> {
-  if (signal.aborted) {
-    await res.body?.cancel().catch(() => {});
-    throw remoteAbortError(signal.reason);
-  }
-  let rejectAbort: ((err: Error) => void) | null = null;
-  const aborted = new Promise<never>((_, reject) => {
-    rejectAbort = reject;
-  });
-  const onAbort = () => rejectAbort?.(remoteAbortError(signal.reason));
-  signal.addEventListener("abort", onAbort, { once: true });
-  const readPromise = read();
-  readPromise.catch(() => {});
-  try {
-    return await Promise.race([readPromise, aborted]);
-  } catch (err) {
-    res.body?.cancel().catch(() => {});
-    if (signal.aborted) throw remoteAbortError(signal.reason);
-    throw err;
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
-}
 
 function toTursoArg(p: unknown) {
   if (p === null || p === undefined) return { type: "null" };
@@ -483,29 +427,8 @@ export async function hasOffloadedContentHtml(
   policy?: ExternalTargetUrlPolicy
 ): Promise<boolean> {
   if (validateExternalTargetEndpoint(target, policy)) return false;
-  if (target.provider === "s3_r2") {
-    const base = s3OffloadBase(target);
-    if (!base) return false;
-    const objectUrl = `${base}/html/${encodeURIComponent(pk)}/${encodeURIComponent(hash || "latest")}`;
-    if (
-      validateOutboundUrl(objectUrl, {
-        allowLocalLoopback: resolveEffectiveAllowLocalLoopback(policy),
-        allowHttpPublic: false
-      })
-    ) {
-      return false;
-    }
-    return withTimeoutAbort(S3_OFFLOAD_TIMEOUT_MS, async signal => {
-      const res = await fetch(objectUrl, {
-        method: "HEAD",
-        redirect: "manual",
-        headers: target.authToken ? { Authorization: `Bearer ${target.authToken}` } : {},
-        signal
-      }).catch(() => null);
-      const ok = Boolean(res?.ok);
-      await cancelResponseBodyQuietly(res);
-      return ok;
-    });
+  if (isObjectStorageProvider(target.provider)) {
+    return await headExternalObject(target, `html/${pk}/${hash || "latest"}`, policy);
   }
 
   const hit = await queryVersionedWithLegacyFallback<boolean>(
@@ -527,28 +450,10 @@ export async function putOffloadedContentHtml(
 ): Promise<void> {
   const endpointErr = validateExternalTargetEndpoint(target, policy);
   if (endpointErr) throw new Error(`外部存储地址不安全，已拦截：${endpointErr}`);
-  if (target.provider === "s3_r2") {
-    const base = s3OffloadBase(target);
-    if (!base) throw new Error("S3 兼容存储需要填写 Bucket 名称");
-    const objectUrl = `${base}/html/${encodeURIComponent(pk)}/${encodeURIComponent(hash || "latest")}`;
-    const urlErr = validateOutboundUrl(objectUrl, {
-      allowLocalLoopback: resolveEffectiveAllowLocalLoopback(policy),
-      allowHttpPublic: false
-    });
-    if (urlErr) throw new Error(`S3 存储地址不安全，已拦截：${urlErr}`);
-    await withTimeoutAbort(S3_OFFLOAD_TIMEOUT_MS, async signal => {
-      const res = await fetch(objectUrl, {
-        method: "PUT",
-        redirect: "manual",
-        headers: {
-          "Content-Type": "text/html; charset=utf-8",
-          ...(target.authToken ? { Authorization: `Bearer ${target.authToken}` } : {})
-        },
-        body: html,
-        signal
-      });
-      await cancelResponseBodyQuietly(res);
-      if (!res.ok) throw new Error(`S3 PUT ${res.status}`);
+  if (isObjectStorageProvider(target.provider)) {
+    await putExternalObject(target, `html/${pk}/${hash || "latest"}`, html, {
+      contentType: "text/html; charset=utf-8",
+      policy
     });
     return;
   }
@@ -569,34 +474,10 @@ export async function readOffloadedContentHtml(
   policy?: ExternalTargetUrlPolicy
 ): Promise<string | null> {
   if (validateExternalTargetEndpoint(target, policy)) return null;
-  if (target.provider === "s3_r2") {
-    const base = s3OffloadBase(target);
-    if (!base) return null;
-    const candidates = hash
-      ? [`${base}/html/${encodeURIComponent(pk)}/${encodeURIComponent(hash)}`, `${base}/html/${encodeURIComponent(pk)}`]
-      : [`${base}/html/${encodeURIComponent(pk)}`];
-    for (const objectUrl of candidates) {
-      if (
-        validateOutboundUrl(objectUrl, {
-          allowLocalLoopback: resolveEffectiveAllowLocalLoopback(policy),
-          allowHttpPublic: false
-        })
-      ) {
-        continue;
-      }
-      const text = await withTimeoutAbort(S3_OFFLOAD_TIMEOUT_MS, async signal => {
-        const res = await fetch(objectUrl, {
-          redirect: "manual",
-          headers: target.authToken ? { Authorization: `Bearer ${target.authToken}` } : {},
-          signal
-        }).catch(() => null);
-        if (!res) return "";
-        if (!res.ok) {
-          await cancelResponseBodyQuietly(res);
-          return "";
-        }
-        return await readRemoteResponseBody(res, signal, () => res.text()).catch(() => "");
-      });
+  if (isObjectStorageProvider(target.provider)) {
+    const candidates = hash ? [`html/${pk}/${hash}`, `html/${pk}`] : [`html/${pk}`];
+    for (const key of candidates) {
+      const text = await getExternalObjectText(target, key, policy);
       if (text) return text;
     }
     return null;

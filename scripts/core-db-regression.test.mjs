@@ -705,3 +705,208 @@ test("Image route enforces path safety and SVG sandbox headers", async () => {
   assert.equal(svgRes.headers.get("content-security-policy"), "default-src 'none'; sandbox");
   assert.equal(svgRes.headers.get("content-disposition"), "attachment");
 });
+
+test("External object storage (Backblaze B2 / R2 / Tigris): SigV4 probe, image offload write, and transparent read-through", async () => {
+  const env = makeEnv();
+  const mockS3Objects = new Map();
+  const seenAuthHeaders = [];
+  let failNextPut = false;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    const method = (init.method || "GET").toUpperCase();
+    const headers = new Headers(init.headers);
+
+    // 模拟 Backblaze B2 S3 桶
+    if (url.startsWith("https://s3.us-west-004.backblazeb2.com/zhihu-img-ext")) {
+      const auth = headers.get("authorization") || "";
+      seenAuthHeaders.push({ method, url, auth, sha: headers.get("x-amz-content-sha256") || "" });
+      const parsed = new URL(url);
+      if (method === "GET" && parsed.searchParams.get("list-type") === "2") {
+        assert.match(auth, /^AWS4-HMAC-SHA256 Credential=004testkey\/\d{8}\/us-west-004\/s3\/aws4_request/);
+        return new Response("<ListBucketResult></ListBucketResult>", { status: 200 });
+      }
+      const key = parsed.pathname.replace(/^\/zhihu-img-ext\//, "");
+      if (method === "HEAD") {
+        return new Response(null, { status: mockS3Objects.has(key) ? 200 : 404 });
+      }
+      if (method === "PUT") {
+        if (failNextPut) {
+          failNextPut = false;
+          return new Response("Internal Error", { status: 500 });
+        }
+        const buf = new Uint8Array(await new Response(init.body).arrayBuffer());
+        mockS3Objects.set(key, {
+          bytes: buf,
+          contentType: headers.get("content-type") || "application/octet-stream",
+          etag: '"mock-b2-etag"'
+        });
+        return new Response(null, { status: 200 });
+      }
+      if (method === "GET") {
+        const stored = mockS3Objects.get(key);
+        if (!stored) return new Response("Not Found", { status: 404 });
+        return new Response(stored.bytes, {
+          status: 200,
+          headers: { "content-type": stored.contentType, etag: stored.etag }
+        });
+      }
+    }
+
+    // 模拟 Tigris S3 桶探测
+    if (url.startsWith("https://fly.storage.tigris.dev/zhihu-tigris")) {
+      const auth = headers.get("authorization") || "";
+      assert.match(auth, /^AWS4-HMAC-SHA256 Credential=tid_123\/\d{8}\/auto\/s3\/aws4_request/);
+      return new Response("<ListBucketResult></ListBucketResult>", { status: 200 });
+    }
+
+    // 模拟知乎图床图片下载
+    if (url.startsWith("https://picx.zhimg.com/")) {
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+      return new Response(pngBytes, {
+        status: 200,
+        headers: { "content-type": "image/png", "content-length": String(pngBytes.byteLength) }
+      });
+    }
+
+    return origFetch(input, init);
+  };
+
+  try {
+    // 1. 验证 Turso libsql:// 自动归一化保存
+    const tursoSave = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "Turso 测试库",
+        provider: "turso",
+        endpointUrl: "libsql://demo-user.turso.io",
+        authToken: "turso-jwt",
+        syncScopes: ["comments"],
+        storageRole: "offload",
+        enabled: false
+      })
+    );
+    assert.equal(tursoSave.status, 200);
+    const tursoBody = await tursoSave.json();
+    assert.equal(tursoBody.target.endpointUrl, "https://demo-user.turso.io");
+
+    // 2. 验证 Tigris 默认 Endpoint 与 auto Region 探测
+    const tigrisProbe = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", {
+        provider: "tigris",
+        endpointUrl: "",
+        databaseId: "zhihu-tigris",
+        accessKeyId: "tid_123",
+        authToken: "tsec_456"
+      })
+    );
+    assert.equal(tigrisProbe.status, 200);
+    const tigrisProbeBody = await tigrisProbe.json();
+    assert.equal(tigrisProbeBody.ok, true);
+    assert.match(tigrisProbeBody.message, /Region: auto/);
+
+    // 3. 保存 Backblaze B2 图片分流桶并探测连通性
+    const b2Save = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "Backblaze B2 图片桶",
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "zhihu-img-ext",
+        accessKeyId: "004testkey",
+        authToken: "K004testsecret",
+        syncScopes: ["images"],
+        storageRole: "offload",
+        enabled: true
+      })
+    );
+    assert.equal(b2Save.status, 200);
+    const b2Saved = await b2Save.json();
+    assert.equal(b2Saved.target.accessKeyId, "004testkey");
+
+    const b2Probe = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", { id: b2Saved.target.id })
+    );
+    assert.equal(b2Probe.status, 200);
+    const b2ProbeBody = await b2Probe.json();
+    assert.equal(b2ProbeBody.ok, true);
+    assert.match(b2ProbeBody.message, /Region: us-west-004/);
+
+    const callAndWait = async (pathname, init = {}) => {
+      const pending = [];
+      const req = new Request(`https://zhihu-backup.pages.dev${pathname}`, init);
+      const res = await workerEntry.default.fetch(req, env, {
+        waitUntil(p) {
+          pending.push(Promise.resolve(p));
+        }
+      });
+      await Promise.allSettled(pending);
+      return res;
+    };
+
+    // 4. 入库含知乎图片的正文（waitUntil 自动消费图片队列）-> 确认图片落入外部 B2 而非主 R2
+    const ingestRes = await callAndWait(
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "88001",
+        sourceUrl: "https://www.zhihu.com/question/88001/answer/88001",
+        title: "B2 图片分流测试",
+        contentHtml: `<p>测试图片</p><img src="https://picx.zhimg.com/v2-b2offloadtest.png" />`
+      })
+    );
+    assert.equal(ingestRes.status, 200);
+
+    // 若后台 drain 未覆盖完则补跑一次 batch（确保幂等且队列归零）
+    await callAndWait("/ingest/image-batch", authJson("test-secret", { limit: 10 }));
+
+    assert.equal(mockS3Objects.size, 1, "Image must be written to external B2 bucket");
+    const [storedKey] = Array.from(mockS3Objects.keys());
+    assert.match(storedKey, /^images\/[a-f0-9]{64}\.png$/);
+    assert.equal(await env.BUCKET.head(storedKey), null, "Main R2 must not store offloaded image");
+    assert.ok(
+      seenAuthHeaders.some(h => h.method === "PUT" && /^AWS4-HMAC-SHA256 /.test(h.auth) && h.sha === "UNSIGNED-PAYLOAD"),
+      "External PUT must carry AWS SigV4 UNSIGNED-PAYLOAD signature"
+    );
+
+    // 5. 浏览器经 /api/images/* 读取：主 R2 未命中时透明回读外部 B2
+    const imgName = storedKey.slice("images/".length);
+    const imgRes = await callAndWait(`/api/images/${imgName}`);
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get("content-type"), "image/png");
+    assert.equal(imgRes.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    const gotBytes = new Uint8Array(await imgRes.arrayBuffer());
+    assert.equal(gotBytes[0], 0x89);
+    assert.equal(gotBytes[1], 0x50);
+
+    // 6. 外部 B2 写入故障时，自动无损降级回写主 R2
+    failNextPut = true;
+    const ingestFallback = await callAndWait(
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "88002",
+        sourceUrl: "https://www.zhihu.com/question/88002/answer/88002",
+        title: "B2 故障降级测试",
+        contentHtml: `<p>降级</p><img src="https://picx.zhimg.com/v2-b2fallbacktest.png" />`
+      })
+    );
+    assert.equal(ingestFallback.status, 200);
+    await callAndWait("/ingest/image-batch", authJson("test-secret", { limit: 10 }));
+    assert.equal(mockS3Objects.size, 1, "Failed external PUT must not corrupt B2 map");
+    const fallbackTask = await env.DB.prepare(
+      `SELECT object_key, status FROM image_tasks WHERE content_pk = 'answer:88002'`
+    ).first();
+    assert.equal(fallbackTask?.status, "done");
+    assert.ok(await env.BUCKET.head(fallbackTask.object_key), "Failed external PUT must fall back to main R2");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
