@@ -2,15 +2,48 @@ import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import type { ReactNode } from "react";
 import { useState, useEffect, useRef, type FormEvent } from "react";
 import PasswordPromptModal from "./PasswordPromptModal.js";
+import {
+  cycleThemeMode,
+  getThemeMode,
+  resolveEffectiveTheme,
+  subscribeTheme,
+  type ThemeMode
+} from "../lib/theme.js";
+
+const THEME_LABEL: Record<ThemeMode, string> = {
+  auto: "主题：跟随系统（点击切换暗色）",
+  dark: "主题：深色模式（点击切换浅色）",
+  light: "主题：浅色模式（点击跟随系统）"
+};
 
 export default function Layout({ children }: { children: ReactNode }) {
   const [searchKw, setSearchKw] = useState("");
   const [syncInfoOpen, setSyncInfoOpen] = useState(false);
+  const [themeMode, setThemeModeState] = useState<ThemeMode>(() => getThemeMode());
   const syncMenuRef = useRef<HTMLDivElement | null>(null);
   const syncToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const navRef = useRef<HTMLElement | null>(null);
   const navigate = useNavigate();
   const location = useLocation();
+
+  useEffect(() => subscribeTheme(() => setThemeModeState(getThemeMode())), []);
+
+  // 按 "/" 快捷键聚焦全站搜索框
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) {
+        return;
+      }
+      e.preventDefault();
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   // 顶部搜索框跟随内容页 URL：内容页内搜索回写 ?q= 时这里同步显示，
   // 浏览器前进/后退切换关键词时输入框也不会残留旧值
@@ -60,13 +93,16 @@ export default function Layout({ children }: { children: ReactNode }) {
     navigate(kw ? `/contents?q=${encodeURIComponent(kw)}` : "/contents");
   };
 
+  const effectiveTheme = resolveEffectiveTheme(themeMode);
+  const themeIcon = themeMode === "auto" ? (effectiveTheme === "dark" ? "◐" : "◑") : themeMode === "dark" ? "☾" : "☀";
+
   return (
     <div className="layout">
       <header className="zhihu-header">
         <div className="zhihu-header-inner">
-          <h1 className="zhihu-logo">
+          <Link to="/" className="zhihu-logo" aria-label="返回概览首页">
             知乎<span>备份</span>
-          </h1>
+          </Link>
           <nav className="zhihu-nav" ref={navRef} aria-label="主导航">
             <NavLink to="/" end className={({ isActive }) => isActive ? "active" : ""}>概览</NavLink>
             <NavLink to="/recommend" className={({ isActive }) => isActive ? "active" : ""}>推荐</NavLink>
@@ -74,16 +110,18 @@ export default function Layout({ children }: { children: ReactNode }) {
             <NavLink to="/collections" className={({ isActive }) => isActive ? "active" : ""}>收藏夹</NavLink>
             <NavLink to="/questions" className={({ isActive }) => isActive ? "active" : ""}>问题</NavLink>
             <NavLink to="/following" className={({ isActive }) => isActive ? "active" : ""}>关注</NavLink>
+            <span className="nav-divider" aria-hidden="true" />
             <NavLink to="/changes" className={({ isActive }) => isActive ? "active" : ""}>变更</NavLink>
             <NavLink to="/settings" className={({ isActive }) => isActive ? "active" : ""}>设置</NavLink>
           </nav>
           <form className="header-search" role="search" onSubmit={submitSearch}>
             <input
+              ref={searchInputRef}
               type="search"
               className="header-search-input"
               value={searchKw}
               onChange={e => setSearchKw(e.target.value)}
-              placeholder="搜索知乎内容"
+              placeholder="搜索知乎内容 ( / )"
               aria-label="全站搜索"
             />
             <button type="submit" className="header-search-btn" aria-label="搜索">
@@ -94,6 +132,15 @@ export default function Layout({ children }: { children: ReactNode }) {
             </button>
           </form>
           <div className="header-actions" ref={syncMenuRef}>
+            <button
+              type="button"
+              className="theme-toggle-btn"
+              title={THEME_LABEL[themeMode]}
+              aria-label={THEME_LABEL[themeMode]}
+              onClick={() => setThemeModeState(cycleThemeMode())}
+            >
+              <span aria-hidden="true">{themeIcon}</span>
+            </button>
             <div className="sync-dropdown">
               <button
                 ref={syncToggleBtnRef}

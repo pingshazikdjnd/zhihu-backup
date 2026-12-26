@@ -4,6 +4,8 @@ import { api } from "../lib/api.js";
 import { formatDateZh, formatSourceType } from "../lib/format.js";
 import { allCollectionsStore, appendUniqueByKey, isStoreFresh } from "../lib/store.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
+import { FeedCardSkeleton } from "../components/Skeleton.js";
+import VirtualList from "../components/VirtualList.js";
 
 const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, '').substring(0, 150) + '...' : '';
 
@@ -278,56 +280,67 @@ export default function CollectionsPage() {
           </Link>
         ))}
 
-        {activeTab === "items" && items.map((item, index) => {
-          const isLast = index === items.length - 1;
-          const cardBody = (
-            <>
-              {item.author_name && (
-                <div className="card-author">
-                  {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
-                  <span className="author-name">{item.author_name}</span>
-                </div>
-              )}
-              <h3>{item.title || item.content_pk || "（内容编号缺失）"}</h3>
-              {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
-              
-              <div className="card-footer">
-                <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                  ▲ 赞同 <span className="stat-num">{fmtNum(item.voteup_count)}</span>
-                </span>
-                <span className="stat">💬 <span className="stat-num">{fmtNum(item.comment_count)}</span> 条评论</span>
-                <span className="stat">⭐ <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>
-                {Number(item.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
-                <span className="stat">{formatSourceType(item.source_type)}</span>
-                <span className="footer-right">
-                  {(() => {
-                    const formatted = formatDateZh(item.created_time);
-                    return formatted ? `收藏于 ${formatted}` : "收藏时间未知";
-                  })()}
-                </span>
-              </div>
-            </>
-          );
-          // content_pk 为空时不能拼出 /contents/null，降级成不可点击的普通卡片
-          return item.content_pk ? (
-            <Link 
-              className="card" 
-              key={`${item.id}-${index}`} 
-              to={`/contents/${encodeURIComponent(item.content_pk)}`}
-              ref={isLast ? lastElementRef : null}
-            >
-              {cardBody}
-            </Link>
+        {activeTab === "items" && (
+          isLoading && items.length === 0 ? (
+            <FeedCardSkeleton count={5} />
           ) : (
-            <div className="card" key={`${item.id}-${index}`} ref={isLast ? lastElementRef : null}>
-              {cardBody}
-            </div>
-          );
-        })}
+            <VirtualList
+              items={items}
+              getKey={(item, index) => `${item.id}-${index}`}
+              estimateHeight={168}
+              className="cards"
+              endSentinelRef={items.length > 0 ? lastElementRef : undefined}
+              renderItem={item => {
+                const cardBody = (
+                  <>
+                    {item.author_name && (
+                      <div className="card-author">
+                        {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
+                        <span className="author-name">{item.author_name}</span>
+                      </div>
+                    )}
+                    <h3>{item.title || item.content_pk || "（内容编号缺失）"}</h3>
+                    {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
+                    
+                    <div className="card-footer">
+                      <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
+                        ▲ 赞同 <span className="stat-num">{fmtNum(item.voteup_count)}</span>
+                      </span>
+                      <span className="stat">💬 <span className="stat-num">{fmtNum(item.comment_count)}</span> 条评论</span>
+                      <span className="stat">⭐ <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>
+                      {Number(item.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
+                      <span className="stat">{formatSourceType(item.source_type)}</span>
+                      <span className="footer-right">
+                        {(() => {
+                          const formatted = formatDateZh(item.created_time);
+                          return formatted ? `收藏于 ${formatted}` : "收藏时间未知";
+                        })()}
+                      </span>
+                    </div>
+                  </>
+                );
+                // content_pk 为空时不能拼出 /contents/null，降级成不可点击的普通卡片
+                return item.content_pk ? (
+                  <Link
+                    className="card"
+                    to={`/contents/${encodeURIComponent(item.content_pk)}`}
+                  >
+                    {cardBody}
+                  </Link>
+                ) : (
+                  <div className="card">
+                    {cardBody}
+                  </div>
+                );
+              }}
+            />
+          )
+        )}
 
-        {activeTab === "items" && isLoading && <p className="loading-state">加载中...</p>}
+        {activeTab === "items" && isLoading && items.length > 0 && <p className="loading-state">加载中...</p>}
         {activeTab === "items" && !isLoading && !error && itemsLoaded && items.length === 0 && <p className="empty-state">这里空空如也~</p>}
-        {activeTab === "collections" && collectionsLoading && <p className="loading-state">加载中...</p>}
+        {activeTab === "collections" && collectionsLoading && collections.length === 0 && <FeedCardSkeleton count={4} compact />}
+        {activeTab === "collections" && collectionsLoading && collections.length > 0 && <p className="loading-state">加载中...</p>}
         {activeTab === "collections" && !collectionsLoading && !error && collections.length === 0 && <p className="empty-state">还没有追踪任何收藏夹</p>}
       </div>
     </div>

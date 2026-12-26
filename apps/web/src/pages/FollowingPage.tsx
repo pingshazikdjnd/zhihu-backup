@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../lib/api.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
+import { DetailSkeleton, FeedCardSkeleton } from "../components/Skeleton.js";
+import VirtualList from "../components/VirtualList.js";
 import { assessContentRisk, safeSetWriteToken } from "../lib/ai-assess.js";
 import { requestWriteToken } from "../lib/password-prompt.js";
 import { formatDateZh } from "../lib/format.js";
@@ -451,93 +453,105 @@ function FollowingHome() {
 
       {activeTab === "users" && (
         <div className="cards">
-          {users.map(u => {
-            const isFull = u.sync_mode === "full";
-            const totalZhihu = (u.answer_count || 0) + (u.articles_count || 0);
-            return (
-              <div className="card" key={u.url_token} style={{ cursor: "default" }}>
-                <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                  <Link
-                    to={`/following/${encodeURIComponent(u.url_token)}`}
-                    style={{ display: "flex", alignItems: "center", gap: 12, textDecoration: "none", color: "inherit", flex: "1 1 240px" }}
-                  >
-                    {u.avatar_url && (
-                      <img
-                        src={u.avatar_url}
-                        alt=""
-                        referrerPolicy="no-referrer"
-                        style={{ width: 44, height: 44, borderRadius: "50%", objectFit: "cover", flexShrink: 0 }}
-                      />
-                    )}
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 16, color: "var(--zhihu-blue)" }}>
-                        {u.name}
-                      </div>
-                      {u.headline && (
-                        <div style={{ fontSize: 13, color: "var(--zhihu-meta)", marginTop: 2 }}>
-                          {u.headline}
+          {loading && users.length === 0 ? (
+            <FeedCardSkeleton count={5} />
+          ) : (
+            <VirtualList
+              items={users}
+              getKey={u => String(u.url_token)}
+              estimateHeight={132}
+              className="cards"
+              renderItem={u => {
+                const isFull = u.sync_mode === "full";
+                const totalZhihu = (u.answer_count || 0) + (u.articles_count || 0);
+                return (
+                  <div className="card" style={{ cursor: "default" }}>
+                    <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                      <Link
+                        to={`/following/${encodeURIComponent(u.url_token)}`}
+                        style={{ display: "flex", alignItems: "center", gap: 12, textDecoration: "none", color: "inherit", flex: "1 1 240px" }}
+                      >
+                        {u.avatar_url && (
+                          <img
+                            src={u.avatar_url}
+                            alt=""
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            decoding="async"
+                            style={{ width: 44, height: 44, borderRadius: "50%", objectFit: "cover", flexShrink: 0 }}
+                          />
+                        )}
+                        <div>
+                          <div style={{ fontWeight: 600, fontSize: 16, color: "var(--zhihu-blue)" }}>
+                            {u.name}
+                          </div>
+                          {u.headline && (
+                            <div style={{ fontSize: 13, color: "var(--zhihu-meta)", marginTop: 2 }}>
+                              {u.headline}
+                            </div>
+                          )}
                         </div>
-                      )}
+                      </Link>
+
+                      <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+                        <button
+                          type="button"
+                          disabled={togglingToken === u.url_token}
+                          onClick={() => handleToggleMode(u)}
+                          style={{
+                            padding: "6px 12px",
+                            borderRadius: 6,
+                            border: isFull ? "1px solid var(--zhihu-green)" : "1px solid var(--zhihu-border)",
+                            background: isFull ? "var(--zhihu-green-bg)" : "var(--zhihu-card)",
+                            color: isFull ? "var(--zhihu-green)" : "var(--zhihu-text)",
+                            fontSize: 12,
+                            fontWeight: 600,
+                            cursor: "pointer"
+                          }}
+                        >
+                          {togglingToken === u.url_token
+                            ? "切换中…"
+                            : isFull
+                            ? `✅ 已开启全量备份（共 ${totalZhihu} 篇）· 点击切回精选`
+                            : `开启全量备份（将抓取全部 ${totalZhihu} 篇）`}
+                        </button>
+                        <span style={{ fontSize: 11, color: "var(--zhihu-meta)" }}>
+                          {isFull
+                            ? `将备份该答主全部 ${u.answer_count} 回答 + ${u.articles_count} 文章`
+                            : `默认仅自动抢救高危易和谐与高质回答（知乎共 ${u.answer_count} 回答 / ${u.articles_count} 文章）`}
+                        </span>
+                      </div>
                     </div>
-                  </Link>
 
-                  <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
-                    <button
-                      type="button"
-                      disabled={togglingToken === u.url_token}
-                      onClick={() => handleToggleMode(u)}
-                      style={{
-                        padding: "6px 12px",
-                        borderRadius: 6,
-                        border: isFull ? "1px solid #16a34a" : "1px solid var(--zhihu-border, #d1d5db)",
-                        background: isFull ? "rgba(22,163,74,0.1)" : "#fff",
-                        color: isFull ? "#16a34a" : "var(--zhihu-text)",
-                        fontSize: 12,
-                        fontWeight: 600,
-                        cursor: "pointer"
-                      }}
-                    >
-                      {togglingToken === u.url_token
-                        ? "切换中…"
-                        : isFull
-                        ? `✅ 已开启全量备份（共 ${totalZhihu} 篇）· 点击切回精选`
-                        : `开启全量备份（将抓取全部 ${totalZhihu} 篇）`}
-                    </button>
-                    <span style={{ fontSize: 11, color: "var(--zhihu-meta)" }}>
-                      {isFull
-                        ? `将备份该答主全部 ${u.answer_count} 回答 + ${u.articles_count} 文章`
-                        : `默认仅自动抢救高危易和谐与高质回答（知乎共 ${u.answer_count} 回答 / ${u.articles_count} 文章）`}
-                    </span>
+                    <div className="card-footer" style={{ marginTop: 12 }}>
+                      <Link
+                        to={`/following/${encodeURIComponent(u.url_token)}`}
+                        className="stat"
+                        style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500, textDecoration: "none" }}
+                      >
+                        已备份 {u.backed_up_count} 篇 →
+                      </Link>
+                      {u.upvoted_count > 0 && (
+                        <span className="detail-tag" style={{ background: "var(--zhihu-blue-bg)", color: "var(--zhihu-blue)" }}>
+                          我赞同过 {u.upvoted_count} 篇
+                        </span>
+                      )}
+                      {u.faved_count > 0 && (
+                        <span className="detail-tag" style={{ background: "var(--zhihu-green-bg)", color: "var(--zhihu-green)" }}>
+                          我收藏过 {u.faved_count} 篇
+                        </span>
+                      )}
+                      <span className="footer-right">
+                        关注者 {fmtNum(u.follower_count)}
+                        {u.latest_content_time ? ` · 最近收录 ${fmtDate(u.latest_content_time)}` : ""}
+                      </span>
+                    </div>
                   </div>
-                </div>
-
-                <div className="card-footer" style={{ marginTop: 12 }}>
-                  <Link
-                    to={`/following/${encodeURIComponent(u.url_token)}`}
-                    className="stat"
-                    style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500, textDecoration: "none" }}
-                  >
-                    已备份 {u.backed_up_count} 篇 →
-                  </Link>
-                  {u.upvoted_count > 0 && (
-                    <span className="detail-tag" style={{ background: "var(--zhihu-blue-bg)", color: "var(--zhihu-blue)" }}>
-                      我赞同过 {u.upvoted_count} 篇
-                    </span>
-                  )}
-                  {u.faved_count > 0 && (
-                    <span className="detail-tag" style={{ background: "rgba(46,125,50,0.08)", color: "#2e7d32" }}>
-                      我收藏过 {u.faved_count} 篇
-                    </span>
-                  )}
-                  <span className="footer-right">
-                    关注者 {fmtNum(u.follower_count)}
-                    {u.latest_content_time ? ` · 最近收录 ${fmtDate(u.latest_content_time)}` : ""}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
-          {loading && <p className="loading-state">加载中...</p>}
+                );
+              }}
+            />
+          )}
+          {loading && users.length > 0 && <p className="loading-state">加载中...</p>}
           {!loading && users.length === 0 && (
             <p className="empty-state">暂无匹配的关注答主</p>
           )}
@@ -560,7 +574,7 @@ function FollowingHome() {
                   <Link className="card-main-link" to={`/contents/${encodeURIComponent(item.pk)}`}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
                       <div className="card-author" style={{ marginBottom: 0 }}>
-                        {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
+                        {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
                         <span className="author-name">{item.author_name}</span>
                         {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
                       </div>
@@ -633,7 +647,7 @@ function FollowingHome() {
                         padding: "2px 10px",
                         borderRadius: 4,
                         border: isDegraded ? "1px solid #ea580c" : "1px solid var(--zhihu-blue)",
-                        background: "#fff",
+                        background: "var(--zhihu-card)",
                         color: isDegraded ? "#c2410c" : "var(--zhihu-blue)",
                         fontSize: 12,
                         cursor: "pointer"
@@ -654,7 +668,8 @@ function FollowingHome() {
                 </article>
               );
             })}
-            {loading && <p className="loading-state">加载中...</p>}
+            {loading && currentList.length === 0 && <FeedCardSkeleton count={4} />}
+            {loading && currentList.length > 0 && <p className="loading-state">加载中...</p>}
             {currentHasMore && (
               <div style={{ textAlign: "center", padding: "12px 0" }}>
                 <button
@@ -797,7 +812,7 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   };
 
   if (!data?.user) {
-    if (loading) return <div className="loading-state">加载中...</div>;
+    if (loading) return <DetailSkeleton />;
     return (
       <div className="loading-state">
         <p style={{ marginBottom: 12 }}>{loadError || "未找到该答主"}</p>
@@ -842,6 +857,8 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
                 src={u.avatar_url}
                 alt=""
                 referrerPolicy="no-referrer"
+                loading="lazy"
+                decoding="async"
                 style={{ width: 56, height: 56, borderRadius: "50%", objectFit: "cover" }}
               />
             )}

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { api } from "../lib/api.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
+import { DetailSkeleton } from "../components/Skeleton.js";
+import VirtualList from "../components/VirtualList.js";
 import { formatDateTimeZh, formatSourceType } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
 import { collectionsStore } from "../lib/store.js";
@@ -354,7 +356,7 @@ function CollectionDetail({ id }: { id: string }) {
         </div>
       );
     }
-    return <div className="loading-state">加载中...</div>;
+    return <DetailSkeleton />;
   }
 
   return (
@@ -403,17 +405,21 @@ function CollectionDetail({ id }: { id: string }) {
         )}
       </div>
 
-      <div className="cards">
-        {sortedItems.slice(0, visibleCount).map((item: CollectionItem) => (
-          <Link className="card" key={item.id} to={`/contents/${encodeURIComponent(item.content_pk)}`}>
+      <VirtualList
+        items={sortedItems.slice(0, visibleCount)}
+        getKey={item => String(item.id)}
+        estimateHeight={162}
+        className="cards"
+        renderItem={(item: CollectionItem) => (
+          <Link className="card" to={`/contents/${encodeURIComponent(item.content_pk)}`}>
             {item.author_name && (
               <div className="card-author">
-                {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
+                {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
                 <span className="author-name">{item.author_name}</span>
                 {item.is_removed ? (
                   <span className="detail-tag red">已移除</span>
                 ) : (
-                  <span className="detail-tag" style={{ background: "rgba(46,125,50,0.08)", color: "#2e7d32" }}>仍在收藏夹</span>
+                  <span className="detail-tag" style={{ background: "var(--zhihu-green-bg)", color: "var(--zhihu-green)" }}>仍在收藏夹</span>
                 )}
               </div>
             )}
@@ -429,8 +435,8 @@ function CollectionDetail({ id }: { id: string }) {
               <span className="stat">{formatSourceType(item.source_type)}</span>
             </div>
           </Link>
-        ))}
-      </div>
+        )}
+      />
       {visibleCount < rawItems.length && (
         <div className="loading-state">向下滑动加载更多...</div>
       )}

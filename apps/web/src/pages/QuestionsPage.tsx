@@ -5,6 +5,8 @@ import { formatDateZh } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
 import { appendUniqueByKey, isStoreFresh, questionsStore } from "../lib/store.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
+import { DetailSkeleton, FeedCardSkeleton } from "../components/Skeleton.js";
+import VirtualList from "../components/VirtualList.js";
 
 type QuestionRow = {
   question_id: string;
@@ -186,7 +188,7 @@ function QuestionList() {
                 <button
                   type="button"
                   onClick={handleClearSearch}
-                  style={{ padding: "6px 10px", border: "1px solid var(--zhihu-border)", borderRadius: 6, background: "#fff", cursor: "pointer", fontSize: 13, whiteSpace: "nowrap" }}
+                  style={{ padding: "6px 10px", border: "1px solid var(--zhihu-border)", borderRadius: 6, background: "var(--zhihu-card)", color: "var(--zhihu-text)", cursor: "pointer", fontSize: 13, whiteSpace: "nowrap" }}
                 >
                   清除
                 </button>
@@ -197,25 +199,34 @@ function QuestionList() {
       </div>
 
       <div className="cards">
-        {rows.map(q => (
-          <Link
-            className="card"
-            key={q.question_id}
-            to={`/questions/${encodeURIComponent(q.question_id)}`}
-          >
-            <h3 style={{ marginBottom: 8 }}>{q.question_title || q.question_id}</h3>
-            <div className="card-footer">
-              <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                {fmtNum(q.answer_count)} 个回答
-              </span>
-              <SourceTags upvoted={q.upvoted_count} faved={q.faved_count} />
-              <span className="footer-right">
-                {q.latest_time ? "最近 " : ""}{fmtDate(q.latest_time)}
-              </span>
-            </div>
-          </Link>
-        ))}
-        {isLoading && <p className="loading-state">加载中...</p>}
+        {isLoading && rows.length === 0 ? (
+          <FeedCardSkeleton count={6} compact />
+        ) : (
+          <VirtualList
+            items={rows}
+            getKey={q => String(q.question_id)}
+            estimateHeight={102}
+            className="cards"
+            renderItem={q => (
+              <Link
+                className="card"
+                to={`/questions/${encodeURIComponent(q.question_id)}`}
+              >
+                <h3 style={{ marginBottom: 8 }}>{q.question_title || q.question_id}</h3>
+                <div className="card-footer">
+                  <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
+                    {fmtNum(q.answer_count)} 个回答
+                  </span>
+                  <SourceTags upvoted={q.upvoted_count} faved={q.faved_count} />
+                  <span className="footer-right">
+                    {q.latest_time ? "最近 " : ""}{fmtDate(q.latest_time)}
+                  </span>
+                </div>
+              </Link>
+            )}
+          />
+        )}
+        {isLoading && rows.length > 0 && <p className="loading-state">加载中...</p>}
         {!isLoading && rows.length === 0 && !error && (
           <p className="empty-state">
             {activeQ ? `未找到包含「${activeQ}」的问题` : "还没有可整理的内容——先让同步抓一轮赞同和收藏"}
@@ -311,7 +322,7 @@ function QuestionDetail({ questionId }: { questionId: string }) {
         </div>
       );
     }
-    return <div className="loading-state">加载中...</div>;
+    return <DetailSkeleton />;
   }
 
   const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, "").substring(0, 150) + "..." : "";
@@ -337,7 +348,7 @@ function QuestionDetail({ questionId }: { questionId: string }) {
             <Link className="card" key={a.pk} to={`/contents/${encodeURIComponent(a.pk)}`}>
               {a.author_name && (
                 <div className="card-author">
-                  {a.author_avatar && <img src={a.author_avatar} alt="" referrerPolicy="no-referrer" />}
+                  {a.author_avatar && <img src={a.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
                   <span className="author-name">{a.author_name}</span>
                   {a.author_headline && <span className="author-headline">{a.author_headline}</span>}
                 </div>

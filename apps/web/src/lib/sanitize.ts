@@ -12,7 +12,7 @@ const CONFIG = {
     "table", "thead", "tbody", "tr", "th", "td", "hr",
     "figure", "figcaption", "span", "div", "sub", "sup"
   ],
-  ALLOWED_ATTR: ["href", "src", "alt", "title", "colspan", "rowspan", "target", "rel", "referrerpolicy"],
+  ALLOWED_ATTR: ["href", "src", "alt", "title", "colspan", "rowspan", "target", "rel", "referrerpolicy", "loading", "decoding"],
   // 显式禁掉，双保险
   FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "style", "srcset"],
   ALLOW_DATA_ATTR: false,
@@ -40,6 +40,8 @@ if (!hookInstalled) {
         node.removeAttribute("src");
       }
       node.setAttribute("referrerpolicy", "no-referrer");
+      node.setAttribute("loading", "lazy");
+      node.setAttribute("decoding", "async");
     }
     if (node.tagName === "A") {
       const href = (node.getAttribute("href") || "").trim();

@@ -561,9 +561,11 @@ export async function listContents(params: { type?: string; q?: string; author?:
       ? `COALESCE(NULLIF(c.created_time, ''), NULLIF(c.updated_time, ''), '1970-01-01') DESC, CAST(c.source_id AS INTEGER) DESC`
       : `c.last_seen_at DESC`;
 
-  const totalRow = await db.prepare(`
-    SELECT count(*) as c FROM contents c ${where}
-  `).get(...values) as { c: number };
+  // 仅第 1 页或搜索态需要 total 计数；瀑布流翻页（page > 1 且非搜索）跳过冗余 COUNT(*) 全表扫描
+  const needTotal = page === 1 || Boolean(params.q);
+  const totalRow = needTotal
+    ? (await db.prepare(`SELECT count(*) as c FROM contents c ${where}`).get(...values) as { c: number })
+    : null;
 
   const rows = await db.prepare(`
     SELECT c.pk, c.source_type, c.source_id, c.title, c.question_title, c.source_url,
@@ -578,7 +580,7 @@ export async function listContents(params: { type?: string; q?: string; author?:
     LIMIT ${limit} OFFSET ${offset}
   `).all(...values);
 
-  return { rows, total: totalRow.c };
+  return { rows, total: totalRow?.c };
 }
 
 export async function getContentDetail(pk: string) {

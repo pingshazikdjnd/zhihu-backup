@@ -4,14 +4,19 @@ import { api } from "../lib/api.js";
 import { formatDateZh, formatSourceType } from "../lib/format.js";
 import { appendUniqueByKey, contentsStore, isStoreFresh } from "../lib/store.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
+import { FeedCardSkeleton } from "../components/Skeleton.js";
+import VirtualList from "../components/VirtualList.js";
 
 const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, '').substring(0, 150) + '...' : '';
 
 export default function ContentsPage() {
-  const [activeTab, setActiveTab] = useState<"answers" | "upvotes">(contentsStore.activeTab);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlTab = searchParams.get("tab");
+  const initialTab: "answers" | "upvotes" =
+    urlTab === "upvotes" ? "upvotes" : urlTab === "answers" ? "answers" : contentsStore.activeTab;
+  const [activeTab, setActiveTab] = useState<"answers" | "upvotes">(initialTab);
   const [sortBy, setSortBy] = useState<"time" | "vote">(contentsStore.sortBy);
 
-  const [searchParams, setSearchParams] = useSearchParams();
   const urlQ = searchParams.get("q") ?? "";
   // 记录本页自己写进 URL 的关键词：只有外部（顶部搜索框/前进后退）带来的 ?q= 才回灌输入框，
   // 否则用户输入中的空格会被 trim 后的 URL 值反向吞掉
@@ -76,6 +81,16 @@ export default function ContentsPage() {
     clearSearchTimer();
     searchSeqRef.current++;
   }, [clearSearchTimer]);
+
+  useEffect(() => {
+    if (urlTab === "upvotes" || urlTab === "answers") {
+      if (urlTab !== activeTabRef.current) {
+        activeTabRef.current = urlTab;
+        contentsStore.activeTab = urlTab;
+        setActiveTab(urlTab);
+      }
+    }
+  }, [urlTab]);
 
   // 顶部搜索框提交 / 浏览器前进后退导致 ?q= 变化时，同步到页内 keyword 触发搜索。
   // 本页自己回写的 URL 直接跳过，避免与输入框状态互相覆盖
@@ -438,7 +453,7 @@ export default function ContentsPage() {
   }, []);
 
   // Load more trigger
-  const lastElementRef = useCallback((node: HTMLAnchorElement | null) => {
+  const lastElementRef = useCallback((node: HTMLElement | null) => {
     // 节点卸载/切 tab 时断开观察器，避免旧哨兵继续触发请求
     if (!node) {
       observer.current?.disconnect();
@@ -558,45 +573,51 @@ export default function ContentsPage() {
       )}
 
       <div className="cards">
-        {sortedItems.map((item, index) => {
-          const isLast = index === sortedItems.length - 1;
-          return (
-            <Link 
-              className="card" 
-              key={`${item.pk}-${index}`} 
-              to={`/contents/${encodeURIComponent(item.pk)}`}
-              ref={isLast ? lastElementRef : null}
-            >
-              {item.author_name && (
-                <div className="card-author">
-                  {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
-                  <span className="author-name">{item.author_name}</span>
-                  {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
-                  {item.is_deleted === 1 && <span className="detail-tag red">已删除</span>}
+        {loadingVisible && sortedItems.length === 0 ? (
+          <FeedCardSkeleton count={5} />
+        ) : (
+          <VirtualList
+            items={sortedItems}
+            getKey={(item, index) => `${item.pk}-${index}`}
+            estimateHeight={168}
+            className="cards"
+            endSentinelRef={sortedItems.length > 0 ? lastElementRef : undefined}
+            renderItem={item => (
+              <Link
+                className="card"
+                to={`/contents/${encodeURIComponent(item.pk)}`}
+              >
+                {item.author_name && (
+                  <div className="card-author">
+                    {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
+                    <span className="author-name">{item.author_name}</span>
+                    {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
+                    {item.is_deleted === 1 && <span className="detail-tag red">已删除</span>}
+                  </div>
+                )}
+                <h3>{item.title || item.question_title || item.pk}</h3>
+                {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
+                
+                <div className="card-footer">
+                  <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
+                    ▲ 赞同 <span className="stat-num">{fmtNum(item.voteup_count)}</span>
+                  </span>
+                  <span className="stat">💬 <span className="stat-num">{fmtNum(item.comment_count)}</span> 条评论</span>
+                  <span className="stat">⭐ <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>
+                  {Number(item.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
+                  <span className="stat" style={{ color: "var(--zhihu-meta)" }}>
+                    {formatSourceType(item.source_type)}
+                  </span>
+                  <span className="footer-right">
+                    {item.upvote_time ? "赞同于 " : (item.updated_time ? "编辑于 " : "")}
+                    {item.upvote_time ? parseDateStr(item.upvote_time) : parseDateStr(item.updated_time || item.last_seen_at)}
+                  </span>
                 </div>
-              )}
-              <h3>{item.title || item.question_title || item.pk}</h3>
-              {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
-              
-              <div className="card-footer">
-                <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                  ▲ 赞同 <span className="stat-num">{fmtNum(item.voteup_count)}</span>
-                </span>
-                <span className="stat">💬 <span className="stat-num">{fmtNum(item.comment_count)}</span> 条评论</span>
-                <span className="stat">⭐ <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>
-                {Number(item.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
-                <span className="stat" style={{ color: "var(--zhihu-meta)" }}>
-                  {formatSourceType(item.source_type)}
-                </span>
-                <span className="footer-right">
-                  {item.upvote_time ? "赞同于 " : (item.updated_time ? "编辑于 " : "")}
-                  {item.upvote_time ? parseDateStr(item.upvote_time) : parseDateStr(item.updated_time || item.last_seen_at)}
-                </span>
-              </div>
-            </Link>
-          );
-        })}
-        {loadingVisible && <p className="loading-state">加载中...</p>}
+              </Link>
+            )}
+          />
+        )}
+        {loadingVisible && sortedItems.length > 0 && <p className="loading-state">加载中...</p>}
         {!loadingVisible && searchResults !== null && hasMoreSearch && (
           <div style={{ textAlign: "center", padding: "12px 0" }}>
             <button

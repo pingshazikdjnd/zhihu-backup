@@ -98,6 +98,13 @@ function clearRecord(record: Record<string, any>): void {
   }
 }
 
+export const dashboardStore = {
+  stats: null as any,
+  changes: [] as any[],
+  recent: [] as any[],
+  fetchedAt: 0
+};
+
 export const contentsStore = {
   answersData: [] as any[],
   upvotesData: [] as any[],
@@ -207,6 +214,11 @@ export const recommendStore = {
 export function clearAllStores(): void {
   // 代次自增：让所有在途请求的写回失效
   storeGeneration += 1;
+
+  dashboardStore.stats = null;
+  dashboardStore.changes = [];
+  dashboardStore.recent = [];
+  dashboardStore.fetchedAt = 0;
 
   contentsStore.answersData = [];
   contentsStore.upvotesData = [];

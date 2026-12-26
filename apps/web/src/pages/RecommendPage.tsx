@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib/api.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
+import { FeedCardSkeleton } from "../components/Skeleton.js";
 import { assessContentRisk } from "../lib/ai-assess.js";
 import { formatDateZh } from "../lib/format.js";
 import { getStoreGeneration, isStoreFresh, recommendStore } from "../lib/store.js";
@@ -265,7 +266,7 @@ export default function RecommendPage() {
 
                 {item.author_name && (
                   <div className="card-author">
-                    {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
+                    {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
                     <span className="author-name">{item.author_name}</span>
                     {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
                   </div>
@@ -387,7 +388,7 @@ export default function RecommendPage() {
                     padding: "2px 10px",
                     borderRadius: 4,
                     border: isDegraded ? "1px solid #ea580c" : "1px solid var(--zhihu-blue)",
-                    background: "#fff",
+                    background: "var(--zhihu-card)",
                     color: isDegraded ? "#c2410c" : "var(--zhihu-blue)",
                     fontSize: 12,
                     cursor: "pointer"
@@ -409,7 +410,7 @@ export default function RecommendPage() {
                     padding: "2px 10px",
                     borderRadius: 4,
                     border: "1px solid var(--zhihu-border, #cbd5e1)",
-                    background: "#fff",
+                    background: "var(--zhihu-card)",
                     color: "var(--zhihu-text)",
                     fontSize: 12,
                     cursor: "pointer"
@@ -424,7 +425,8 @@ export default function RecommendPage() {
             </article>
           );
         })}
-        {loading && <p className="loading-state">正在智能召回推荐内容...</p>}
+        {loading && items.length === 0 && <FeedCardSkeleton count={4} />}
+        {loading && items.length > 0 && <p className="loading-state">正在智能召回推荐内容...</p>}
         {!loading && !error && items.length === 0 && (
           <p className="empty-state">当前频道暂无推荐内容</p>
         )}

@@ -68,7 +68,10 @@ contentRoutes.get("/", async c => {
   const sort = c.req.query("sort");
   const page = parseInt(c.req.query("page") || "1", 10);
   const { rows, total } = await listContents({ type, q, author, sort, page });
-  return c.json({ data: rows, total });
+  if (c.env.READ_AUTH_REQUIRED !== "true") {
+    c.header("Cache-Control", "private, max-age=15, stale-while-revalidate=120");
+  }
+  return c.json(total === undefined ? { data: rows } : { data: rows, total });
 });
 
 contentRoutes.get("/:pk", async c => {

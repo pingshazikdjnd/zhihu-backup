@@ -6,6 +6,7 @@ import { useSafeBack } from "../lib/navigation.js";
 import { sanitizeHtml } from "../lib/sanitize.js";
 import CommentTree from "../components/CommentTree.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
+import { DetailSkeleton, TimelineSkeleton } from "../components/Skeleton.js";
 
 const fmtNum = (n: any) => {
   const num = Number(n) || 0;
@@ -137,7 +138,7 @@ export default function ContentDetailPage() {
     };
   }, [comments]);
 
-  if (loading) return <div className="loading-state">加载中…</div>;
+  if (loading) return <DetailSkeleton />;
   if (error) {
     return (
       <div className="card" style={{ color: "#dc2626", fontSize: 14 }}>
@@ -231,7 +232,9 @@ export default function ContentDetailPage() {
           </div>
         )}
         {commentLoading && comments.length === 0 && (
-          <p className="loading-state">评论加载中…</p>
+          <div style={{ marginTop: 12 }}>
+            <TimelineSkeleton count={4} />
+          </div>
         )}
         <CommentTree
           key={pk}

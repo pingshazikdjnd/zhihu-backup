@@ -150,7 +150,7 @@ function LegacyCommentTreeView({ comments }: { comments: LegacyCommentItem[] }) 
           style={depth > 0 ? { marginLeft: Math.min(depth, 4) * 18, paddingLeft: 12, borderLeft: "2px solid var(--zhihu-border-light)" } : undefined}
         >
           {item.author_avatar ? (
-            <img className="comment-avatar" src={item.author_avatar} alt="" referrerPolicy="no-referrer" />
+            <img className="comment-avatar" src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />
           ) : (
             <div className="comment-avatar-placeholder">?</div>
           )}
@@ -274,7 +274,7 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
   return (
     <div id={`comment-${comment.id}`} className={`comment ${comment.is_deleted ? "is-deleted" : ""}`}>
       {comment.author_avatar ? (
-        <img className="comment-avatar" src={comment.author_avatar} alt="" referrerPolicy="no-referrer" />
+        <img className="comment-avatar" src={comment.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />
       ) : (
         <div className="comment-avatar-placeholder">?</div>
       )}
@@ -300,6 +300,8 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
               src={comment.img_url}
               alt=""
               referrerPolicy="no-referrer"
+              loading="lazy"
+              decoding="async"
               style={{ maxWidth: "240px", maxHeight: "240px", borderRadius: "4px" }}
             />
           </div>
@@ -487,6 +489,8 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
                     src={child.authorAvatar}
                     alt=""
                     referrerPolicy="no-referrer"
+                    loading="lazy"
+                    decoding="async"
                     style={{ width: 24, height: 24 }}
                   />
                 ) : (
@@ -523,6 +527,8 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
                           src={childImg}
                           alt=""
                           referrerPolicy="no-referrer"
+                          loading="lazy"
+                          decoding="async"
                           style={{ maxWidth: "200px", maxHeight: "200px", borderRadius: "4px" }}
                         />
                       </div>

@@ -1,0 +1,581 @@
+import { db, dbContext } from "../../db.js";
+import { buildChangeStatement } from "../changes.js";
+import { sha256 } from "../../utils/hash.js";
+import { getR2TextWithEdgeCache } from "../../utils/r2-cache.js";
+import {
+  executeRemoteSql,
+  type ExternalStorageTarget
+} from "../external-storage/index.js";
+import type { IngestChildCommentInput } from "shared";
+
+export const BATCH_SIZE = 100;
+export const CHILD_THREAD_CACHE_TTL_SECONDS = 30;
+export const D1_MAX_SQL_PARAMS = 90;
+export const INACTIVE_REMOTE_PROBE_TIMEOUT_MS = 1500;
+export const CHILD_COMMENTS_PREFIX = "childcomments/";
+export const ROOT_BATCH_SIZE = 50;
+export const MAX_ROOT_COMMENT_OFFSET = 100_000;
+export const MAX_MULTI_SOURCE_MERGE_ROWS = 1_000;
+
+export type CommentsRootWriteEnv = {
+  BUCKET: R2Bucket;
+  DB: D1Database;
+  inactiveProbeTimeoutMs?: number;
+  cacheOrigins?: string[];
+};
+
+export type ExistingRootRow = {
+  id: string;
+  comment_hash: string;
+  is_deleted: number;
+  author_name: string | null;
+  author_avatar: string | null;
+  likes: number;
+  time_text: string | null;
+  location: string | null;
+  is_author: number;
+  is_top: number;
+  is_featured: number;
+  child_count: number;
+  /** 软删根的新鲜度判断用（与 deleted_at 取最大值），随根行一次 SELECT 取回，无额外查询 */
+  last_seen_at: string | null;
+  deleted_at: string | null;
+};
+
+export type ChildCommentRecord = Record<string, unknown> & { id: string; isDeleted?: boolean };
+
+/**
+ * R2 旧对象的读取结果三态：
+ * - ok：成功读到既有子评论（可参与归档合并）
+ * - missing：R2 404，确实没有旧对象，可以放心写入本次数据
+ * - error：读取/解析失败，状态未知——绝不能用本次不完整数据覆盖，
+ *   否则既有完整楼中楼会被半份数据冲掉（P0）
+ */
+export type StoredChildThread =
+  | { status: "ok"; children: ChildCommentRecord[]; complete: boolean }
+  | { status: "missing" }
+  | { status: "error" };
+
+/** 列表页直接展示的轻量回复预览（前 2 条子评论），前端打开详情前无需读 R2 */
+export type PreviewReply = {
+  id: string;
+  author: string;
+  beReplied: string | null;
+  content: string;
+  likes: number;
+  isAuthor: boolean;
+  isDeleted?: boolean;
+};
+
+/** comment_threads 里已有的线程索引行（快路径判断用） */
+export type ExistingThreadRow = {
+  root_id: string;
+  child_count: number;
+  is_complete: number;
+  thread_hash: string;
+  incoming_hash: string;
+  preview_json: string;
+  /** 收敛时间：命中「已确认收敛」快路径后按需刷新，防止非活跃库更晚的失败记录反复触发重抓 */
+  synced_at: string | null;
+};
+
+export type RootCommentRow = {
+  id: string;
+  content_pk: string;
+  author_name: string | null;
+  author_avatar: string | null;
+  be_replied: string | null;
+  content_md: string | null;
+  img_url: string | null;
+  time_text: string | null;
+  location: string | null;
+  likes: number;
+  is_author: number;
+  is_top: number;
+  is_featured: number;
+  is_deleted: number;
+  comment_hash: string;
+  first_seen_at: string;
+  last_seen_at: string;
+  child_count: number;
+  is_complete: number;
+  thread_synced_at: string | null;
+  /** 1 = 已存在线程索引但未完成（0 活回复归档/迁移失败遗留），爬虫据此强制重抓 */
+  needs_thread_retry?: number;
+  /** 原始预览字符串；对外返回前会转成 preview_replies 数组并去掉该字段 */
+  preview_json?: string | null;
+  preview_replies: PreviewReply[];
+};
+
+export function childCommentsKey(rootId: string) {
+  return `${CHILD_COMMENTS_PREFIX}${rootId}.json`;
+}
+
+export function clampInt(value: number | undefined, fallback: number, min: number, max: number) {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.min(Math.max(Math.trunc(value), min), max);
+}
+
+/** D1 单批语句数上限 50：超过就拆成多次 batch（每次 batch 计 1 个子请求） */
+export async function runBatchedStatements(database: D1Database, stmts: any[], size: number) {
+  for (let i = 0; i < stmts.length; i += size) {
+    await database.batch(stmts.slice(i, i + size));
+  }
+}
+
+export function normalizeChildComment(c: IngestChildCommentInput): ChildCommentRecord {
+  const img = c.img || c.imageUrl || "";
+  return {
+    id: c.id,
+    parentId: c.parentId,
+    author: c.author,
+    authorAvatar: c.authorAvatar ?? "",
+    beReplied: c.beReplied ?? null,
+    content: c.content,
+    img,
+    // 前端/历史数据只读 img_url，两个字段写同一个字符串，任一字段都能取到图
+    img_url: img,
+    time: c.time ?? "",
+    location: c.location ?? "",
+    likes: c.likes,
+    isAuthor: c.isAuthor ?? false
+  };
+}
+
+/** 同一 root 的子评论按 id 去重（翻页漂移会产生重复 id），后出现的覆盖先出现的 */
+export function normalizeChildren(children: IngestChildCommentInput[]): ChildCommentRecord[] {
+  const map = new Map<string, ChildCommentRecord>();
+  for (const child of children) {
+    if (!child || !child.id) continue;
+    map.set(child.id, normalizeChildComment(child));
+  }
+  return Array.from(map.values());
+}
+
+/**
+ * 防删归档合并子评论：
+ * - 已有子评论永久保留，绝不物理删除；
+ * - 本轮新抓到的子评论按 id 覆盖最新内容并清除 isDeleted 标记；
+ * - markMissingDeleted=true（本次抓全）时，原站不再返回的旧子评论标记 isDeleted: true；
+ * - markMissingDeleted=false（partial/闭评）时，旧子评论保持原样不误标删除。
+ */
+export function archiveMergeChildren(
+  existing: ChildCommentRecord[],
+  incoming: ChildCommentRecord[],
+  markMissingDeleted: boolean
+): ChildCommentRecord[] {
+  const incomingById = new Map<string, ChildCommentRecord>();
+  for (const child of incoming) {
+    if (child && typeof child.id === "string" && child.id) {
+      const { isDeleted: _omit, ...live } = child;
+      incomingById.set(child.id, live as ChildCommentRecord);
+    }
+  }
+  const merged = new Map<string, ChildCommentRecord>();
+  for (const prev of existing) {
+    if (!prev || typeof prev.id !== "string" || !prev.id) continue;
+    const updated = incomingById.get(prev.id);
+    if (updated) {
+      merged.set(prev.id, updated);
+    } else if (markMissingDeleted) {
+      merged.set(prev.id, prev.isDeleted === true ? prev : { ...prev, isDeleted: true });
+    } else {
+      merged.set(prev.id, prev);
+    }
+  }
+  for (const [id, child] of incomingById) {
+    if (!merged.has(id)) merged.set(id, child);
+  }
+  return Array.from(merged.values());
+}
+
+/**
+ * 合并多份「已落库」的子评论历史列表（迁移/双写过渡期的主库与外部库）。
+ *
+ * 与 archiveMergeChildren 不同，这里的每一份都是历史快照，没有任何一份代表现网最新状态，
+ * 因此只按 id 去重（后面的列表覆盖前面同 ID 记录），原样保留所选记录自身的 isDeleted，
+ * 绝不把已删回复洗成存活回复。
+ */
+export function mergeStoredChildrenLists(...lists: ChildCommentRecord[][]): ChildCommentRecord[] {
+  const merged = new Map<string, ChildCommentRecord>();
+  for (const list of lists) {
+    for (const child of list) {
+      if (!child || typeof child.id !== "string" || !child.id) continue;
+      merged.set(child.id, child);
+    }
+  }
+  return Array.from(merged.values());
+}
+
+export const PREVIEW_REPLY_LIMIT = 2;
+export const PREVIEW_CONTENT_LENGTH = 120;
+
+export function parseTimestampMs(value: unknown): number | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  let text = String(value).trim();
+  if (!text) return null;
+  text = text.replace(" ", "T");
+  if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) text = `${text}Z`;
+  const ms = Date.parse(text);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function maxTimestampMs(...values: unknown[]): number | null {
+  let latest: number | null = null;
+  for (const value of values) {
+    const ms = parseTimestampMs(value);
+    if (ms !== null && (latest === null || ms > latest)) latest = ms;
+  }
+  return latest;
+}
+
+export interface IncompleteRootRow {
+  id?: string | null;
+  root_last_seen_at?: string | null;
+  thread_synced_at?: string | null;
+  latest_child_seen_at?: string | null;
+}
+
+export interface SettledRootRow {
+  id?: string | null;
+  is_deleted?: number | null;
+  deleted_at?: string | null;
+  root_last_seen_at?: string | null;
+  is_complete?: number | null;
+  thread_synced_at?: string | null;
+}
+
+export function toPreviewReply(child: Record<string, unknown>): PreviewReply {
+  const content = typeof child.content === "string" ? child.content : "";
+  const likes = typeof child.likes === "number" ? child.likes : Number(child.likes ?? 0);
+  return {
+    id: typeof child.id === "string" ? child.id : String(child.id ?? ""),
+    author: typeof child.author === "string" ? child.author : "",
+    beReplied: typeof child.beReplied === "string" ? child.beReplied : null,
+    content: content.slice(0, PREVIEW_CONTENT_LENGTH),
+    likes: Number.isFinite(likes) ? likes : 0,
+    isAuthor: child.isAuthor === true,
+    ...(child.isDeleted === true ? { isDeleted: true } : {})
+  };
+}
+
+/** 列表页预览：只取前 2 条子评论（优先现存、不足时补已删归档），正文截断到 120 字 */
+export function buildPreviewReplies(children: ChildCommentRecord[]): PreviewReply[] {
+  const live = children.filter(c => c.isDeleted !== true);
+  const archived = children.filter(c => c.isDeleted === true);
+  return [...live, ...archived].slice(0, PREVIEW_REPLY_LIMIT).map(toPreviewReply);
+}
+
+/** 解析 comment_threads.preview_json；损坏/非数组按空预览处理（走 D1 兜底） */
+export function parsePreviewJson(raw: string | null | undefined): PreviewReply[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is ChildCommentRecord => !!item && typeof item === "object")
+      .map(toPreviewReply)
+      .filter(item => item.id !== "");
+  } catch {
+    return [];
+  }
+}
+
+export async function readStoredChildThread(
+  bucket: R2Bucket,
+  rootId: string,
+  options: { bypassCache?: boolean; threadHash?: string; cacheOrigin?: string } = {}
+): Promise<StoredChildThread> {
+  const key = childCommentsKey(rootId);
+  try {
+    // 写路径必须跳过进程内/边缘缓存直读 R2（强一致），避免跨 isolate 旧缓存覆盖新写入；
+    // 读路径若拿到 comment_threads.thread_hash 则使用版本化不可变缓存键，解决跨机房失效问题。
+    const expectedThreadHash = options.threadHash;
+    const text = options.bypassCache
+      ? await bucket.get(key).then(obj => (obj ? obj.text() : null))
+      : expectedThreadHash
+      ? await getR2TextWithEdgeCache(bucket, key, {
+          cacheVersion: expectedThreadHash,
+          immutable: true,
+          cacheOrigin: options.cacheOrigin,
+          validateForCache: async rawText => {
+            const parsed = JSON.parse(rawText) as { children?: unknown; complete?: unknown } | null;
+            if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.children)) {
+              return false;
+            }
+            const children = parsed.children.filter(
+              (c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string"
+            );
+            const actualHash = await sha256(JSON.stringify({ children, complete: parsed.complete === true }));
+            return actualHash === expectedThreadHash;
+          }
+        })
+      : await getR2TextWithEdgeCache(bucket, key, {
+          ttlSeconds: CHILD_THREAD_CACHE_TTL_SECONDS,
+          cacheOrigin: options.cacheOrigin
+        });
+    if (text === null) return { status: "missing" };
+    const parsed = JSON.parse(text) as { children?: unknown; complete?: unknown } | null;
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.children)) {
+      console.warn(`[comments] invalid R2 payload for ${key}`);
+      return { status: "error" };
+    }
+    return {
+      status: "ok",
+      children: parsed.children.filter(
+        (c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string"
+      ),
+      complete: parsed.complete === true
+    };
+  } catch (err) {
+    // 读取/解析失败不能当作「没有旧数据」：调用方必须跳过 PUT，避免覆盖既有楼中楼
+    console.warn(`[comments] failed to read R2 ${key}:`, err);
+    return { status: "error" };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 「已确认收敛但命中快路径」的按需刷新
+//
+// 场景：实际写入库里已有较早的完整快照（is_complete=1, synced_at=T1），非活跃库
+// 还残留更晚的失败记录（is_complete=0, synced_at=T2 > T1）。补抓回来的回复若与 T1
+// 完全一致，写路径会命中快路径直接跳过，synced_at 停留在 T1，hasIncompleteLiveRoot
+// 每轮都会再次判定未收敛 → 无休止全量重抓。
+// 因此只在「本轮已确认收敛」的快路径上按需探测非活跃库；若确有更晚的未完成活根
+// 时间戳，才在实际写入库执行一条轻量 UPDATE，把 synced_at（或已软删根的
+// last_seen_at）推过 T2。平时重复同步仍然 0 写入。
+// ---------------------------------------------------------------------------
+
+/** 与 hasIncompleteLiveRoot 完全一致的「未完成活根」判定条件（contentPk 占位符在前） */
+export const INCOMPLETE_LIVE_ROOT_WHERE_SQL = `
+    FROM comments c
+    LEFT JOIN comment_threads t ON t.root_id = c.id
+    WHERE c.content_pk = ? AND c.parent_comment_id IS NULL AND c.is_deleted = 0
+      AND (
+        (t.root_id IS NOT NULL AND COALESCE(t.is_complete, 0) = 0)
+        OR (
+          t.root_id IS NULL AND (
+            COALESCE(c.child_count, 0) > 0
+            OR EXISTS (
+              SELECT 1 FROM comments ch
+              WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0
+            )
+          )
+        )
+      )
+  `;
+
+/** 按 contentPk（可选限定候选根 ID）查询未完成活根及其新鲜度时间戳 */
+export function buildIncompleteLiveRootProbeSql(contentPk: string, ids: string[]) {
+  const useIdFilter = ids.length > 0 && ids.length <= D1_MAX_SQL_PARAMS - 1;
+  return {
+    sql: `
+      SELECT
+        c.id AS id,
+        c.last_seen_at AS root_last_seen_at,
+        t.synced_at AS thread_synced_at,
+        (
+          SELECT MAX(ch.last_seen_at)
+          FROM comments ch
+          WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0
+        ) AS latest_child_seen_at
+      ${INCOMPLETE_LIVE_ROOT_WHERE_SQL}
+      ${useIdFilter ? `AND c.id IN (${ids.map(() => "?").join(", ")})` : ""}
+    `,
+    params: useIdFilter ? [contentPk, ...ids] : [contentPk]
+  };
+}
+
+/** 汇总未完成活根；同一根出现在多个非活跃库时取最新状态，任一库时间未知则保持 null */
+export function mergeIncompleteRootTimestamps(
+  rows: IncompleteRootRow[],
+  unresolved: Map<string, number | null>
+): void {
+  for (const row of rows) {
+    const id = row.id == null ? "" : String(row.id);
+    if (!id) continue;
+    const ts = maxTimestampMs(row.root_last_seen_at, row.thread_synced_at, row.latest_child_seen_at);
+    if (!unresolved.has(id)) {
+      unresolved.set(id, ts);
+      continue;
+    }
+    const prev = unresolved.get(id) ?? null;
+    unresolved.set(id, prev === null || ts === null ? null : Math.max(prev, ts));
+  }
+}
+
+/** 探测非活跃库（主 D1 / 其他外部库）里的未完成活根；逐库隔离失败，绝不阻断当前写入 */
+export async function probeInactiveIncompleteTimestamps(args: {
+  contentPk: string;
+  ids: string[];
+  mainDatabase?: D1Database | null;
+  remoteTargets: ExternalStorageTarget[];
+  /** 短超时覆盖（单测用）；生产默认 INACTIVE_REMOTE_PROBE_TIMEOUT_MS */
+  probeTimeoutMs?: number;
+}): Promise<Map<string, number | null>> {
+  const inactiveIncomplete = new Map<string, number | null>();
+  if (args.ids.length === 0) return inactiveIncomplete;
+  const { sql, params } = buildIncompleteLiveRootProbeSql(args.contentPk, args.ids);
+  if (args.mainDatabase) {
+    try {
+      const { results } = await args.mainDatabase.prepare(sql).bind(...params).all<IncompleteRootRow>();
+      mergeIncompleteRootTimestamps(results ?? [], inactiveIncomplete);
+    } catch (err) {
+      console.warn("[comments] inactive incomplete probe failed (main D1):", err);
+    }
+  }
+  if (args.remoteTargets.length > 0) {
+    const timeoutMs = args.probeTimeoutMs ?? INACTIVE_REMOTE_PROBE_TIMEOUT_MS;
+    // 并发探测：同一批的总等待上限封顶为单次短超时，而不是 N × timeout。
+    // 单个目标超时/异常只记 warn 并跳过，绝不阻塞或中断主库/当前活跃库的后续提交。
+    const settled = await Promise.allSettled(
+      args.remoteTargets.map(target =>
+        executeRemoteSql(target, sql, params, { timeoutMs })
+      )
+    );
+    settled.forEach((outcome, index) => {
+      const target = args.remoteTargets[index];
+      if (outcome.status === "fulfilled") {
+        mergeIncompleteRootTimestamps(outcome.value.rows as IncompleteRootRow[], inactiveIncomplete);
+      } else {
+        console.warn(`[comments] inactive incomplete probe failed (${target.name || target.id}):`, outcome.reason);
+      }
+    });
+  }
+  return inactiveIncomplete;
+}
+
+export type InactiveRefreshPlan = {
+  threadRootIds: string[];
+  threadBumpIso: string;
+  deletedRootIds: string[];
+  deletedBumpIso: string;
+};
+
+/**
+ * 决定哪些「已确认收敛」的根需要把 synced_at 推过非活跃库的未完成时间戳，
+ * 以及哪些已软删根需要刷新 last_seen_at。只有确实更晚的未完成记录才进入计划。
+ */
+export function planInactiveIncompleteRefreshes(args: {
+  now: string;
+  confirmedFastPathRoots: Map<string, string | null>;
+  alreadyDeletedRoots: ExistingRootRow[];
+  inactiveIncomplete: Map<string, number | null>;
+}): InactiveRefreshPlan {
+  const parsedNow = Date.parse(args.now);
+  const baseNowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+
+  const threadRootIds: string[] = [];
+  let threadBumpMs = baseNowMs;
+  for (const [rootId, existingSyncedAt] of args.confirmedFastPathRoots) {
+    if (!args.inactiveIncomplete.has(rootId)) continue;
+    const incompleteTs = args.inactiveIncomplete.get(rootId) ?? null;
+    const existingMs = parseTimestampMs(existingSyncedAt);
+    // 与 hasIncompleteLiveRoot 的收敛判定完全对称：已有 synced_at 不旧于未完成记录时无需刷新
+    if (existingMs !== null && (incompleteTs === null || existingMs >= incompleteTs)) continue;
+    threadRootIds.push(rootId);
+    if (incompleteTs !== null) threadBumpMs = Math.max(threadBumpMs, incompleteTs);
+  }
+
+  const deletedRootIds: string[] = [];
+  let deletedBumpMs = baseNowMs;
+  for (const row of args.alreadyDeletedRoots) {
+    if (!row.id || !args.inactiveIncomplete.has(row.id)) continue;
+    const incompleteTs = args.inactiveIncomplete.get(row.id) ?? null;
+    // 软删根的收敛证据是 max(deleted_at, last_seen_at)，刷新时只推进 last_seen_at、保留 deleted_at
+    const freshness = maxTimestampMs(row.deleted_at, row.last_seen_at);
+    if (freshness !== null && (incompleteTs === null || freshness >= incompleteTs)) continue;
+    deletedRootIds.push(row.id);
+    if (incompleteTs !== null) deletedBumpMs = Math.max(deletedBumpMs, incompleteTs);
+  }
+
+  return {
+    threadRootIds,
+    threadBumpIso: new Date(threadBumpMs).toISOString(),
+    deletedRootIds,
+    deletedBumpIso: new Date(deletedBumpMs).toISOString()
+  };
+}
+
+/** 按 D1 单句绑定参数上限切分 ID 列表（时间戳占 1 个参数） */
+export function chunkIdsForUpdate(ids: string[]): string[][] {
+  const chunks: string[][] = [];
+  const maxIds = D1_MAX_SQL_PARAMS - 1;
+  for (let i = 0; i < ids.length; i += maxIds) chunks.push(ids.slice(i, i + maxIds));
+  return chunks;
+}
+
+export function buildRootChangeStatement(
+  database: D1Database,
+  eventType: "comment.added" | "comment.updated" | "comment.deleted",
+  rootId: string,
+  contentPk: string,
+  summary: string,
+  now: string
+) {
+  // 与 changes.ts 的评论 payload 裁剪保持一致：只存引用，不复制正文
+  return database.prepare(`
+    INSERT INTO change_events (
+      event_type, entity_type, entity_pk, content_pk, summary, payload_json, created_at
+    ) VALUES (?, 'comment', ?, ?, ?, ?, ?)
+  `).bind(
+    eventType,
+    rootId,
+    contentPk,
+    summary,
+    JSON.stringify({ commentId: rootId, contentPk }),
+    now
+  );
+}
+
+export type ChildSelectRow = {
+  id: string | null;
+  parent_comment_id: string | null;
+  author_name: string | null;
+  author_avatar: string | null;
+  be_replied: string | null;
+  content_md: string | null;
+  img_url: string | null;
+  time_text: string | null;
+  location: string | null;
+  likes: number | null;
+  is_author: number | null;
+  is_deleted?: number | null;
+};
+
+export function mapStoredChildRow(row: ChildSelectRow): ChildCommentRecord {
+  const img = row.img_url ?? "";
+  return {
+    id: String(row.id ?? ""),
+    parentId: row.parent_comment_id,
+    author: row.author_name ?? "",
+    authorAvatar: row.author_avatar ?? "",
+    beReplied: row.be_replied,
+    content: row.content_md ?? "",
+    img,
+    img_url: img,
+    time: row.time_text ?? "",
+    location: row.location ?? "",
+    likes: Number(row.likes ?? 0) || 0,
+    isAuthor: row.is_author === 1,
+    ...(row.is_deleted === 1 ? { isDeleted: true } : {})
+  };
+}
+
+/** 远程 D1/Turso 返回的是任意对象（列值已归一化为 string/number/null），这里只做形状收敛 */
+export function mapRemoteChildRow(row: Record<string, any>): ChildCommentRecord {
+  return mapStoredChildRow({
+    id: row.id == null ? null : String(row.id),
+    parent_comment_id: row.parent_comment_id == null ? null : String(row.parent_comment_id),
+    author_name: row.author_name == null ? null : String(row.author_name),
+    author_avatar: row.author_avatar == null ? null : String(row.author_avatar),
+    be_replied: row.be_replied == null ? null : String(row.be_replied),
+    content_md: row.content_md == null ? null : String(row.content_md),
+    img_url: row.img_url == null ? null : String(row.img_url),
+    time_text: row.time_text == null ? null : String(row.time_text),
+    location: row.location == null ? null : String(row.location),
+    likes: Number(row.likes ?? 0) || 0,
+    is_author: Number(row.is_author ?? 0) || 0,
+    is_deleted: Number(row.is_deleted ?? 0) || 0
+  });
+}
