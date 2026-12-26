@@ -2,6 +2,7 @@ import { validateOutboundUrl } from "../../utils/ssrf.js";
 import {
   cancelResponseBodyQuietly,
   readRemoteResponseBody,
+  redactSecret,
   resolveEffectiveAllowLocalLoopback
 } from "./http-utils.js";
 import {
@@ -138,12 +139,16 @@ export async function signS3Request(opts: {
   outHeaders.set("x-amz-date", amzDate);
   outHeaders.set("x-amz-content-sha256", payloadHash);
 
-  const canonicalHeadersMap: Array<[string, string]> = [
-    ["host", parsed.host],
-    ["x-amz-content-sha256", payloadHash],
-    ["x-amz-date", amzDate]
-  ];
-  const canonicalHeaders = canonicalHeadersMap.map(([k, v]) => `${k}:${v.trim()}\n`).join("");
+  // AWS SigV4 要求签名 host 及全部 x-amz-* 请求头（按小写头名字典序排列）
+  const canonicalHeadersMap: Array<[string, string]> = [["host", parsed.host]];
+  outHeaders.forEach((value, name) => {
+    const lower = name.toLowerCase();
+    if (lower.startsWith("x-amz-")) {
+      canonicalHeadersMap.push([lower, value.trim().replace(/\s+/g, " ")]);
+    }
+  });
+  canonicalHeadersMap.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const canonicalHeaders = canonicalHeadersMap.map(([k, v]) => `${k}:${v}\n`).join("");
   const signedHeaders = canonicalHeadersMap.map(([k]) => k).join(";");
 
   const canonicalRequest = [
@@ -349,7 +354,8 @@ export async function putExternalObject(
     });
     if (!res.ok) {
       const errText = await readRemoteResponseBody(res, signal, () => res.text()).catch(() => "");
-      throw new Error(`对象存储 PUT 失败 HTTP ${res.status}${errText ? `: ${errText.slice(0, 140)}` : ""}`);
+      const safeErr = redactSecret(redactSecret(errText.slice(0, 140), target.authToken), target.accessKeyId);
+      throw new Error(`对象存储 PUT 失败 HTTP ${res.status}${safeErr ? `: ${safeErr}` : ""}`);
     }
     await cancelResponseBodyQuietly(res);
   } finally {
@@ -388,9 +394,10 @@ export async function probeExternalObjectBucket(
     if (res.status === 404) {
       return { ok: false, message: `Bucket 不存在或 Endpoint 不匹配 (HTTP 404)` };
     }
+    const safeSnippet = redactSecret(redactSecret(text.slice(0, 120), target.authToken), target.accessKeyId);
     return {
       ok: false,
-      message: `对象存储返回 HTTP ${res.status}${text ? `: ${text.slice(0, 120)}` : ""}`
+      message: `对象存储返回 HTTP ${res.status}${safeSnippet ? `: ${safeSnippet}` : ""}`
     };
   } catch (err: any) {
     return {

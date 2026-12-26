@@ -3,6 +3,7 @@ import {
   cancelResponseBodyQuietly,
   localDevContext,
   readRemoteResponseBody,
+  redactSecret,
   remoteAbortError,
   resolveEffectiveAllowLocalLoopback,
   withTimeoutAbort
@@ -27,6 +28,7 @@ export {
   localDevContext,
   normalizeExternalEndpointUrl,
   readRemoteResponseBody,
+  redactSecret,
   resolveEffectiveAllowLocalLoopback,
   withTimeoutAbort
 };
@@ -61,8 +63,10 @@ const DEFAULT_REMOTE_SQL_TIMEOUT_MS = 10_000;
 
 function toTursoArg(p: unknown) {
   if (p === null || p === undefined) return { type: "null" };
+  if (typeof p === "bigint") return { type: "integer", value: p.toString() };
   if (typeof p === "number") {
-    return Number.isInteger(p)
+    if (!Number.isFinite(p)) return { type: "null" };
+    return Number.isSafeInteger(p)
       ? { type: "integer", value: String(p) }
       : { type: "float", value: p };
   }
@@ -146,7 +150,7 @@ async function executeTursoBatch(
     } catch (err) {
       if (signal.aborted) throw err;
     }
-    throw new Error(`Turso ${res.status}: ${text.slice(0, 180)}`);
+    throw new Error(`Turso ${res.status}: ${redactSecret(text.slice(0, 180), target.authToken)}`);
   }
   let json: any = null;
   try {
@@ -190,7 +194,7 @@ async function executeD1Statement(
     } catch (err) {
       if (signal.aborted) throw err;
     }
-    throw new Error(`Cloudflare D1 ${res.status}: ${text.slice(0, 180)}`);
+    throw new Error(`Cloudflare D1 ${res.status}: ${redactSecret(text.slice(0, 180), target.authToken)}`);
   }
   let json: any = null;
   try {
@@ -198,10 +202,12 @@ async function executeD1Statement(
   } catch (err) {
     if (signal.aborted) throw err;
   }
-  if (json?.success === false) {
-    throw new Error(`Cloudflare D1 错误: ${JSON.stringify(json?.errors || json).slice(0, 180)}`);
+  if (!json || typeof json !== "object" || json.success !== true || !Array.isArray(json.result)) {
+    throw new Error(
+      `Cloudflare D1 错误: ${redactSecret(JSON.stringify(json?.errors || json || "invalid JSON response").slice(0, 180), target.authToken)}`
+    );
   }
-  const first = json?.result?.[0];
+  const first = json.result[0];
   const rows = Array.isArray(first?.results) ? (first.results as Record<string, any>[]) : [];
   return { rows, changes: Number(first?.meta?.changes ?? 0) || 0 };
 }
@@ -294,8 +300,11 @@ const REMOTE_SCHEMA_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_ext_comments_content ON comments(content_pk);`,
   `CREATE INDEX IF NOT EXISTS idx_ext_comments_parent ON comments(parent_comment_id);`,
-  // 根评论热度排序复合索引：避免 Turso/外部 D1 在翻页时全扫该篇所有评论（大幅降低 Turso 月度 row reads 消耗）
+  // 根评论热度排序复合索引：精确匹配 ORDER BY is_top DESC, likes DESC, id DESC，
+  // 避免 Turso/外部 D1 在翻页时全扫该篇所有评论产生 TEMP B-TREE（大幅降低 Turso 月度 row reads 消耗）
   `CREATE INDEX IF NOT EXISTS idx_ext_comments_root_rank ON comments(content_pk, parent_comment_id, is_deleted, is_top DESC, is_featured DESC, likes DESC, id ASC);`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_comments_root_rank_v2 ON comments(content_pk, parent_comment_id, is_top DESC, likes DESC, id DESC);`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_comments_root_live_rank ON comments(content_pk, parent_comment_id, is_deleted, is_top DESC, likes DESC, id DESC);`,
   `CREATE TABLE IF NOT EXISTS comment_threads (
     root_id TEXT PRIMARY KEY,
     content_pk TEXT NOT NULL,
@@ -369,12 +378,6 @@ export function resetRemoteSchemaCache(): void {
   initializedSchemaTargets.clear();
   missingVersionedContentTableTargets.clear();
   remoteSchemaCacheGeneration += 1;
-}
-
-function s3OffloadBase(target: ExternalStorageTarget): string | null {
-  const bucketName = (target.databaseId || "").trim().replace(/^\/+|\/+$/g, "");
-  if (!bucketName) return null;
-  return `${target.endpointUrl.replace(/\/+$/, "")}/${encodeURIComponent(bucketName)}`;
 }
 
 /** 统一处理 content_blob_versions -> content_blobs -> 跨 isolate 重探的三段式查询 */
@@ -475,7 +478,7 @@ export async function readOffloadedContentHtml(
 ): Promise<string | null> {
   if (validateExternalTargetEndpoint(target, policy)) return null;
   if (isObjectStorageProvider(target.provider)) {
-    const candidates = hash ? [`html/${pk}/${hash}`, `html/${pk}`] : [`html/${pk}`];
+    const candidates = hash ? [`html/${pk}/${hash}`, `html/${pk}`] : [`html/${pk}/latest`, `html/${pk}`];
     for (const key of candidates) {
       const text = await getExternalObjectText(target, key, policy);
       if (text) return text;

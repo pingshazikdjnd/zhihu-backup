@@ -12,7 +12,8 @@ import { questionRoutes } from "./routes/questions.js";
 import { followingRoutes } from "./routes/following.js";
 import { recommendRoutes } from "./routes/recommend.js";
 import { dbContext } from "./db.js";
-import { getActiveWriteToken, isLocalDevRequest, localDevContext } from "./routes/auth.js";
+import { getActiveWriteToken, isLocalDevRequest, isOriginAllowed, localDevContext } from "./routes/auth.js";
+import { timingSafeEqualStr } from "./utils/hash.js";
 import { runAndRecord } from "./routes/sync.js";
 import { IMAGE_KEY_PREFIX, IMAGE_OBJECT_NAME_RE, SAFE_INLINE_IMAGE_TYPES, contentTypeForImageName, isZhihuImageUrl } from "./services/images.js";
 import { findImageFallbackUrl, processImageBatch, IMAGE_TASK_BATCH_DEFAULT_LIMIT } from "./services/image-tasks.js";
@@ -21,26 +22,11 @@ import type { Bindings } from "./types.js";
 
 const app = new Hono<{ Bindings: Bindings }>();
 
-// CORS：只放行配置的前端域名与本地开发地址。
-// 之前是 cors() 全开，任意网页都能跨域读库、触发同步任务。
+// CORS：与写接口复用同一套 Origin 校验（严格 URL 解析 + 单级 *.pages.dev + 本地开发限制）。
 app.use("*", cors({
   origin: (origin, c) => {
     if (!origin) return undefined;
-    const allowed = ((c.env as Bindings)?.ALLOWED_ORIGIN || "")
-      .split(",")
-      .map(s => s.trim())
-      .filter(Boolean);
-    if (allowed.includes(origin)) return origin;
-    // 允许配置的 *.pages.dev 主域名对应的 Cloudflare Pages 预览子域名（如 https://172f1bdd.zhihu-backup.pages.dev）
-    for (const item of allowed) {
-      if (item.startsWith("https://") && item.endsWith(".pages.dev")) {
-        const host = item.slice("https://".length);
-        if (origin.startsWith("https://") && origin.endsWith(`.${host}`)) return origin;
-      }
-    }
-    // 本地开发
-    if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return origin;
-    return undefined;
+    return isOriginAllowed(c, true, origin) ? origin : undefined;
   },
   allowMethods: ["GET", "POST", "OPTIONS"],
   allowHeaders: ["content-type", "authorization"],
@@ -83,10 +69,10 @@ app.use("/api/*", async (c, next) => {
 
   const auth = c.req.header("authorization") || "";
   if (auth.startsWith("Bearer ")) {
-    if (c.env.API_SECRET && auth === `Bearer ${c.env.API_SECRET}`) return next();
+    if (c.env.API_SECRET && (await timingSafeEqualStr(auth, `Bearer ${c.env.API_SECRET}`))) return next();
     try {
       const writeToken = await getActiveWriteToken(c);
-      if (writeToken && auth === `Bearer ${writeToken}`) return next();
+      if (writeToken && (await timingSafeEqualStr(auth, `Bearer ${writeToken}`))) return next();
     } catch {
       return c.json({ error: "Auth storage unavailable" }, 503);
     }

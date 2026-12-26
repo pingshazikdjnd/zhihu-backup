@@ -188,9 +188,18 @@ export default function AuthPage() {
     targetsReqSeqRef.current++;
     targetsInFlightRef.current = false;
     statusInFlightRef.current = false;
+    cfgInitRef.current = false;
+    dirtySectionsRef.current.clear();
     setLoadingTargets(false);
+    setTargets([]);
+    setStats(null);
+    setStatus(null);
+    setCfg(DEFAULT_CFG);
+    setFallbackKeyInput("");
+    setClearFallbackKey(false);
     setToken("");
     setTokenMsg({ type: "ok", text: "已清除本浏览器保存的操作密码。" });
+    load(true);
   };
 
   const saveConfig = async (section: CfgSection) => {
@@ -279,9 +288,12 @@ export default function AuthPage() {
   };
 
   const clearCookie = async () => {
+    if (saving) return;
     const reqToken = token.trim();
     if (needToken && !reqToken) return setMsg({ type: "err", text: "清除 Cookie 需要先输入操作密码" });
     if (!window.confirm("确定清除已保存的知乎 cookie？（环境变量里的不受影响）")) return;
+    setSaving(true);
+    setMsg(null);
     try {
       await api("/api/auth/zhihu-cookie/clear", { method: "POST", headers: buildHeaders(reqToken) });
       persistTokenIfUnchanged(reqToken);
@@ -289,6 +301,8 @@ export default function AuthPage() {
       load(false);
     } catch (e: any) {
       setMsg({ type: "err", text: extractErrText(e, "清除失败") });
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -427,7 +441,7 @@ export default function AuthPage() {
         </div>
 
         {tokenMsg && (
-          <div role="status" style={{ marginTop: 10, fontSize: 13, color: tokenMsg.type === "ok" ? "#16a34a" : "#dc2626" }}>
+          <div role="status" style={{ marginTop: 10, fontSize: 13, color: tokenMsg.type === "ok" ? "var(--zhihu-green)" : "var(--zhihu-red)" }}>
             {tokenMsg.text}
           </div>
         )}
@@ -438,9 +452,9 @@ export default function AuthPage() {
               marginTop: 12,
               padding: "10px 12px",
               borderRadius: 6,
-              background: "rgba(180, 83, 9, 0.08)",
-              border: "1px solid rgba(180, 83, 9, 0.35)",
-              color: "#b45309",
+              background: "var(--zhihu-orange-bg)",
+              border: "1px solid var(--zhihu-orange)",
+              color: "var(--zhihu-orange)",
               fontSize: 12.5,
               lineHeight: 1.8
             }}
@@ -450,7 +464,7 @@ export default function AuthPage() {
         )}
 
         {showPwdPanel && (
-          <div style={{ marginTop: 14, paddingTop: 14, borderTop: "1px dashed var(--zhihu-border-light, #e2e8f0)" }}>
+          <div style={{ marginTop: 14, paddingTop: 14, borderTop: "1px dashed var(--zhihu-border-light)" }}>
             <div style={{ fontSize: 13, color: "var(--zhihu-meta)", lineHeight: 1.7, marginBottom: 10 }}>
               • <strong>作用范围</strong>：锁定设置修改、全量开关、Cookie 更新与清除操作；日常浏览内容无需密码。
               <br />
@@ -465,7 +479,7 @@ export default function AuthPage() {
                   placeholder="当前密码"
                   value={currentPwdInput}
                   onChange={e => setCurrentPwdInput(e.target.value)}
-                  style={{ padding: "8px 12px", borderRadius: 6, border: "1px solid var(--zhihu-border)", fontSize: 13 }}
+                  style={{ padding: "8px 12px", borderRadius: 6, border: "1px solid var(--zhihu-border)", background: "var(--zhihu-input-bg)", color: "var(--zhihu-text)", fontSize: 13 }}
                 />
               )}
               <input
@@ -475,13 +489,13 @@ export default function AuthPage() {
                 placeholder="新密码（至少 8 位）"
                 value={newPwdInput}
                 onChange={e => setNewPwdInput(e.target.value)}
-                style={{ padding: "8px 12px", borderRadius: 6, border: "1px solid var(--zhihu-border)", fontSize: 13 }}
+                style={{ padding: "8px 12px", borderRadius: 6, border: "1px solid var(--zhihu-border)", background: "var(--zhihu-input-bg)", color: "var(--zhihu-text)", fontSize: 13 }}
               />
               <button className="btn-primary" onClick={saveNewPassword} disabled={savingPwd}>
                 {savingPwd ? "提交中…" : "保存新密码"}
               </button>
               {pwdMsg && (
-                <span style={{ fontSize: 13, color: pwdMsg.type === "ok" ? "#16a34a" : "#dc2626" }}>
+                <span style={{ fontSize: 13, color: pwdMsg.type === "ok" ? "var(--zhihu-green)" : "var(--zhihu-red)" }}>
                   {pwdMsg.text}
                 </span>
               )}

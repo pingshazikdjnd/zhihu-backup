@@ -43,11 +43,11 @@ export default function ContentDetailPage() {
   // 实时刷新统计数字已移除：云端 /sync-live 需要 Bearer 鉴权，
   // 且 CF 出站抓知乎不可用。统计由 Apify 同步时一并更新。
 
-  const loadRootComments = useCallback(async (reqId: number) => {
+  const loadRootComments = useCallback(async (reqId: number, signal?: AbortSignal) => {
     setCommentError("");
     setCommentLoading(true);
     try {
-      const res = await fetchRootComments(pk, { limit: 20, offset: 0 });
+      const res = await fetchRootComments(pk, { limit: 20, offset: 0, signal });
       if (requestIdRef.current !== reqId) return;
       setComments(res.data || []);
       setCommentsHasMore(typeof res.hasMore === "boolean" ? res.hasMore : undefined);
@@ -55,7 +55,7 @@ export default function ContentDetailPage() {
       setCommentsNextCursor(typeof res.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined);
       setCommentsDegraded(Boolean(res.degraded));
     } catch (e: any) {
-      if (requestIdRef.current !== reqId) return;
+      if (requestIdRef.current !== reqId || signal?.aborted) return;
       setCommentError(e?.message || "评论加载失败");
     } finally {
       if (requestIdRef.current === reqId) setCommentLoading(false);
@@ -65,6 +65,7 @@ export default function ContentDetailPage() {
   useEffect(() => {
     if (!pk) return;
     const reqId = ++requestIdRef.current;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     setDetail(null);
     setComments([]);
     setCommentsHasMore(undefined);
@@ -76,18 +77,24 @@ export default function ContentDetailPage() {
     setCommentError("");
 
     // 正文与评论解耦：任一失败只影响自己那一块
-    api(`/api/contents/${encodeURIComponent(pk)}`)
+    api(`/api/contents/${encodeURIComponent(pk)}`, controller ? { signal: controller.signal } : undefined)
       .then(res => {
         if (requestIdRef.current === reqId) setDetail(res);
       })
       .catch(e => {
-        if (requestIdRef.current === reqId) setError(e?.message || "加载失败");
+        if (requestIdRef.current === reqId && !controller?.signal.aborted) {
+          setError(e?.message || "加载失败");
+        }
       })
       .finally(() => {
         if (requestIdRef.current === reqId) setLoading(false);
       });
 
-    loadRootComments(reqId);
+    loadRootComments(reqId, controller?.signal);
+    return () => {
+      requestIdRef.current++;
+      controller?.abort();
+    };
   }, [pk, loadRootComments]);
 
   // 不再自动触发实时同步：
@@ -117,7 +124,7 @@ export default function ContentDetailPage() {
       const el = document.getElementById(id);
       if (el) {
         el.scrollIntoView({ behavior: "smooth", block: "center" });
-        el.style.backgroundColor = "rgba(5, 109, 232, 0.08)";
+        el.style.backgroundColor = "var(--zhihu-blue-bg)";
         el.style.transition = "background-color 0.5s";
         scheduleTimer(() => {
           el.style.backgroundColor = "transparent";
@@ -141,7 +148,7 @@ export default function ContentDetailPage() {
   if (loading) return <DetailSkeleton />;
   if (error) {
     return (
-      <div className="card" style={{ color: "#dc2626", fontSize: 14 }}>
+      <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14 }}>
         内容加载失败：{error}
         <ReadAuthNotice error={error} />
       </div>
@@ -220,7 +227,7 @@ export default function ContentDetailPage() {
           {syncMsg && <span style={{ fontSize: 13, color: "var(--zhihu-meta)", fontWeight: 400 }}>{syncMsg}</span>}
         </div>
         {commentError && (
-          <div style={{ fontSize: 13, color: "#dc2626", marginBottom: 10, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <div style={{ fontSize: 13, color: "var(--zhihu-red)", marginBottom: 10, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <span>评论加载失败：{commentError}</span>
             <button
               type="button"
@@ -229,6 +236,7 @@ export default function ContentDetailPage() {
             >
               重试加载评论
             </button>
+            <ReadAuthNotice error={commentError} />
           </div>
         )}
         {commentLoading && comments.length === 0 && (
@@ -236,14 +244,16 @@ export default function ContentDetailPage() {
             <TimelineSkeleton count={4} />
           </div>
         )}
-        <CommentTree
-          key={pk}
-          comments={comments}
-          contentPk={pk}
-          initialHasMore={commentsHasMore}
-          initialNextCursor={commentsNextCursor}
-          initialDegraded={commentsDegraded}
-        />
+        {!(commentLoading && comments.length === 0) && !(commentError && comments.length === 0) && (
+          <CommentTree
+            key={pk}
+            comments={comments}
+            contentPk={pk}
+            initialHasMore={commentsHasMore}
+            initialNextCursor={commentsNextCursor}
+            initialDegraded={commentsDegraded}
+          />
+        )}
       </div>
     </>
   );

@@ -55,40 +55,82 @@ export default function VirtualList<T>({
 }: VirtualListProps<T>) {
   const active = items.length > threshold;
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLElement | null>(null);
   const heightsRef = useRef<Map<string, number>>(new Map());
+  const lastWidthRef = useRef<number>(0);
   const [measureVer, setMeasureVer] = useState(0);
   const rafMeasureRef = useRef(0);
+  const getKeyRef = useRef(getKey);
+  getKeyRef.current = getKey;
+  const overscanRef = useRef(overscan);
+  overscanRef.current = overscan;
 
-  // 计算每一项的累积位置（heights 更新或 items 变化时重算）
+  const scheduleMeasureCommit = useCallback(() => {
+    if (!rafMeasureRef.current) {
+      rafMeasureRef.current = window.requestAnimationFrame(() => {
+        rafMeasureRef.current = 0;
+        setMeasureVer(v => v + 1);
+      });
+    }
+  }, []);
+
+  const recordHeight = useCallback((key: string, h: number) => {
+    if (!key || h <= 0) return;
+    const map = heightsRef.current;
+    const prev = map.get(key);
+    if (prev !== undefined && Math.abs(prev - h) < 2) return;
+    if (map.size >= 4000 && !map.has(key)) {
+      let evicted = 0;
+      for (const oldKey of map.keys()) {
+        map.delete(oldKey);
+        if (++evicted >= 500) break;
+      }
+    }
+    map.set(key, h);
+    scheduleMeasureCommit();
+  }, [scheduleMeasureCommit]);
+
+  // 计算每一项的累积位置（heights 更新或 items 变化时重算；getKey 通过 ref 读取避免内联回调抖动）
   const { offsets, totalHeight } = useMemo(() => {
     const n = items.length;
     const out = new Array<number>(n + 1);
     out[0] = 0;
     const map = heightsRef.current;
+    const keyFn = getKeyRef.current;
     for (let i = 0; i < n; i++) {
-      const h = map.get(getKey(items[i], i)) ?? estimateHeight;
+      const h = map.get(keyFn(items[i], i)) ?? estimateHeight;
       out[i + 1] = out[i] + h;
     }
     return { offsets: out, totalHeight: out[n] };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, getKey, estimateHeight, measureVer]);
+  }, [items, estimateHeight, measureVer]);
+
+  const offsetsRef = useRef<number[]>(offsets);
+  offsetsRef.current = offsets;
+  const itemsLenRef = useRef<number>(items.length);
+  itemsLenRef.current = items.length;
 
   const computeRange = useCallback((): [number, number] => {
-    if (!active || items.length === 0) return [0, items.length];
+    const len = itemsLenRef.current;
+    if (!active || len === 0) return [0, len];
     const root = rootRef.current;
+    const curOffsets = offsetsRef.current;
+    const os = overscanRef.current;
     const containerTop = root ? root.getBoundingClientRect().top + window.scrollY : 0;
     const viewTop = Math.max(0, window.scrollY - containerTop);
     const viewBottom = viewTop + (window.innerHeight || 800);
-    const rawStart = findStartIndex(offsets, viewTop);
-    const rawEnd = findEndIndex(offsets, viewBottom);
+    const rawStart = findStartIndex(curOffsets, viewTop);
+    const rawEnd = findEndIndex(curOffsets, viewBottom);
     return [
-      Math.max(0, rawStart - overscan),
-      Math.min(items.length, Math.max(rawEnd + overscan, rawStart + 12))
+      Math.max(0, rawStart - os),
+      Math.min(len, Math.max(rawEnd + os, rawStart + 12))
     ];
-  }, [active, items.length, offsets, overscan]);
+  }, [active]);
 
   const [range, setRange] = useState<[number, number]>(() => [0, Math.min(items.length, 30)]);
+  const scheduleRangeUpdateRef = useRef<() => void>(() => {});
 
+  // 稳定绑定 scroll / resize 监听器（不随 offsets/measureVer 反复卸载重绑）
   useEffect(() => {
     if (!active) return;
     let rafId = 0;
@@ -100,37 +142,79 @@ export default function VirtualList<T>({
     const schedule = () => {
       if (!rafId) rafId = window.requestAnimationFrame(update);
     };
+    scheduleRangeUpdateRef.current = schedule;
     update();
     window.addEventListener("scroll", schedule, { passive: true });
     window.addEventListener("resize", schedule, { passive: true });
     return () => {
+      scheduleRangeUpdateRef.current = () => {};
       if (rafId) window.cancelAnimationFrame(rafId);
       window.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
     };
   }, [active, computeRange]);
 
+  // 列表长度或测量高度更新时触发一次合并的视口重算
+  useEffect(() => {
+    if (active) scheduleRangeUpdateRef.current();
+  }, [active, items.length, measureVer]);
+
+  // 监听容器宽度变化（切横竖屏/缩放窗口时清旧高度）与当前可见项动态高度变化（如展开 AI 评估/相似面板）
+  const start = active ? Math.min(range[0], items.length) : 0;
+  const end = active ? Math.min(Math.max(range[1], start), items.length) : items.length;
+
+  useEffect(() => {
+    if (!active || typeof ResizeObserver === "undefined") return;
+    const root = rootRef.current;
+    if (!root) return;
+    lastWidthRef.current = root.clientWidth;
+    const ro = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        const w = Math.round(entry.contentRect.width);
+        if (w > 0 && lastWidthRef.current > 0 && Math.abs(w - lastWidthRef.current) >= 4) {
+          lastWidthRef.current = w;
+          heightsRef.current.clear();
+          scheduleMeasureCommit();
+        } else if (w > 0) {
+          lastWidthRef.current = w;
+        }
+      }
+    });
+    ro.observe(root);
+    return () => ro.disconnect();
+  }, [active, scheduleMeasureCommit]);
+
+  useEffect(() => {
+    if (!active) return;
+    const listEl = listRef.current;
+    if (!listEl) return;
+    const children = Array.from(listEl.children) as HTMLElement[];
+    if (typeof ResizeObserver === "undefined") {
+      for (const el of children) {
+        const key = el.dataset.vkey;
+        if (key) recordHeight(key, el.offsetHeight);
+      }
+      return;
+    }
+    const ro = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        const el = entry.target as HTMLElement;
+        const key = el.dataset.vkey;
+        if (!key) continue;
+        const h = entry.borderBoxSize?.[0]?.blockSize ?? el.offsetHeight;
+        recordHeight(key, Math.round(h));
+      }
+    });
+    for (const el of children) {
+      if (el.dataset.vkey) ro.observe(el);
+    }
+    return () => ro.disconnect();
+  }, [active, start, end, items, recordHeight]);
+
   useEffect(() => {
     return () => {
       if (rafMeasureRef.current) window.cancelAnimationFrame(rafMeasureRef.current);
     };
-  }, []);
-
-  const measureNode = useCallback((key: string, el: HTMLElement | null) => {
-    if (!el) return;
-    const h = el.offsetHeight;
-    if (h <= 0) return;
-    const map = heightsRef.current;
-    const prev = map.get(key);
-    if (prev !== undefined && Math.abs(prev - h) < 2) return;
-    if (map.size > 4000) map.clear();
-    map.set(key, h);
-    if (!rafMeasureRef.current) {
-      rafMeasureRef.current = window.requestAnimationFrame(() => {
-        rafMeasureRef.current = 0;
-        setMeasureVer(v => v + 1);
-      });
-    }
   }, []);
 
   if (!active) {
@@ -160,8 +244,6 @@ export default function VirtualList<T>({
     );
   }
 
-  const start = Math.min(range[0], items.length);
-  const end = Math.min(Math.max(range[1], start), items.length);
   const topPad = offsets[start] || 0;
   const bottomPad = Math.max(0, totalHeight - (offsets[end] || totalHeight));
   const slice = items.slice(start, end);
@@ -169,14 +251,18 @@ export default function VirtualList<T>({
   if (as === "ul") {
     return (
       <div ref={rootRef} className="virtual-list-root">
-        <ul className={className} style={{ paddingTop: topPad, paddingBottom: bottomPad }}>
+        <ul
+          ref={el => { listRef.current = el; }}
+          className={className}
+          style={{ paddingTop: topPad, paddingBottom: bottomPad }}
+        >
           {slice.map((item, localIdx) => {
             const idx = start + localIdx;
             const key = getKey(item, idx);
             return (
               <li
                 key={key}
-                ref={el => measureNode(key, el)}
+                data-vkey={key}
                 style={{ display: "flow-root", listStyle: "none" }}
               >
                 {renderItem(item, idx)}
@@ -191,12 +277,16 @@ export default function VirtualList<T>({
 
   return (
     <div ref={rootRef} className="virtual-list-root">
-      <div className={className} style={{ paddingTop: topPad, paddingBottom: bottomPad }}>
+      <div
+        ref={el => { listRef.current = el; }}
+        className={className}
+        style={{ paddingTop: topPad, paddingBottom: bottomPad }}
+      >
         {slice.map((item, localIdx) => {
           const idx = start + localIdx;
           const key = getKey(item, idx);
           return (
-            <div key={key} ref={el => measureNode(key, el)} className="virtual-list-item">
+            <div key={key} data-vkey={key} className="virtual-list-item">
               {renderItem(item, idx)}
             </div>
           );

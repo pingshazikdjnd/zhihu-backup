@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { db } from "../db.js";
+import type { Bindings } from "../types.js";
 
-export const changeRoutes = new Hono();
+export const changeRoutes = new Hono<{ Bindings: Bindings }>();
 
 changeRoutes.get("/", async c => {
   // 公开无鉴权端点：limit 必须钳制。NaN 会把绑定参数变非法（500），
@@ -10,6 +11,16 @@ changeRoutes.get("/", async c => {
   const limit = Number.isFinite(parsed) ? Math.min(Math.max(Math.trunc(parsed), 1), 500) : 100;
   const excludeComments = c.req.query("exclude_comments") === "true";
   const onlyComments = c.req.query("only_comments") === "true";
+  const setCacheHeader = () => {
+    if (c.env.READ_AUTH_REQUIRED !== "true") {
+      c.header("Cache-Control", "private, max-age=15, stale-while-revalidate=120");
+    }
+  };
+
+  if (excludeComments && onlyComments) {
+    setCacheHeader();
+    return c.json({ data: [] });
+  }
 
   const cols = `id, event_type, entity_type, entity_pk, content_pk, summary, created_at`;
   if (excludeComments) {
@@ -21,7 +32,7 @@ changeRoutes.get("/", async c => {
          WHERE event_type < 'comment.' OR event_type >= 'comment/'
          ORDER BY created_at DESC LIMIT ?`
       ).all(limit);
-      c.header("Cache-Control", "private, max-age=15, stale-while-revalidate=120");
+      setCacheHeader();
       return c.json({ data: fast });
     } catch { /* 索引缺失（未跑迁移 0002）时回落通用查询 */ }
   }
@@ -36,7 +47,7 @@ changeRoutes.get("/", async c => {
   query += ` ORDER BY created_at DESC LIMIT ?`;
 
   const rows = await db.prepare(query).all(limit);
-
+  setCacheHeader();
   return c.json({ data: rows });
 });
 

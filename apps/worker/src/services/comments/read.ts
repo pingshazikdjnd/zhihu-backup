@@ -440,7 +440,6 @@ export async function listRootCommentsPage(
       if (s.exhausted || s.cursor === null) continue;
       if (watermark === null || compareRootSortKeys(s.cursor, watermark) > 0) watermark = s.cursor;
     }
-    if (watermark !== null) lastWatermark = watermark;
 
     // 第一步：按 id 在「各源当前已加载的全部行」里择优，不做任何水位过滤。
     // 水位只保证排序键覆盖，不保证同 id 的更优副本已经加载——若先按水位过滤，
@@ -501,25 +500,35 @@ export async function listRootCommentsPage(
     // 游标续扫路径：消费候选前先做跨源权威副本校验。
     // 游标只记录末行排序键（保持 O(1) 无状态），每次调用都会重建 emittedIds，
     // 所以此前调用里已被淘汰的旧副本可能在后续页「复活」——它们仍满足新的 keyset 边界。
-    // 这里只对本轮准备消费的候选做一次有界的轻量 id IN (...) 点查，
-    // 复用 pickPreferredRootRow 判定当前副本是否仍是权威副本。普通 offset 分页完全不触发。
+    // 这里按子请求预算循环校验，直到足够填满本页 + 跳过数 + leftover 检测，绝不消费未校验条目。
+    let cursorVerifyExhausted = false;
     if (parsedCursor !== null) {
-      const want = Math.min(
-        Math.max(0, limit - pageEntries.length) + 1 + skipRemaining,
-        D1_MAX_SQL_PARAMS - 1
-      );
-      const batch: RootMergeEntry[] = [];
-      for (const entry of sorted) {
-        if (batch.length >= want) break;
-        if (emittedIds.has(entry.row.id)) continue;
-        if (verifiedWinnerCache.has(entry.row.id)) continue;
-        batch.push(entry);
-      }
-      if (batch.length > 0) {
+      const targetVerified = Math.max(0, limit - pageEntries.length) + 1 + skipRemaining;
+      while (true) {
+        let verifiedWinners = 0;
+        const batch: RootMergeEntry[] = [];
+        const maxBatch = Math.min(targetVerified, D1_MAX_SQL_PARAMS - 1);
+        for (const entry of sorted) {
+          if (emittedIds.has(entry.row.id)) continue;
+          const cachedWinner = verifiedWinnerCache.get(entry.row.id);
+          if (cachedWinner === true) {
+            verifiedWinners++;
+            if (verifiedWinners >= targetVerified) break;
+            continue;
+          }
+          if (cachedWinner === false) {
+            emittedIds.add(entry.row.id);
+            continue;
+          }
+          batch.push(entry);
+          if (batch.length >= maxBatch) break;
+        }
+        if (verifiedWinners >= targetVerified || batch.length === 0) break;
         const probeTargets = countAuthoritativeProbeTargets(sources, batch);
         if (subrequestsUsed + probeTargets > MULTI_SOURCE_MAX_SUBREQUESTS) {
-          // 剩余子请求预算不足以完成校验：提前收尾，避免突破 Workers 50 子请求上限
+          // 剩余子请求预算不足以继续校验：仅消费此前已校验通过的前缀，绝不发射未校验副本
           scanGuardHit = true;
+          cursorVerifyExhausted = true;
           break;
         }
         subrequestsUsed += probeTargets;
@@ -543,12 +552,20 @@ export async function listRootCommentsPage(
     }
 
     leftoverExists = false;
+    let stoppedOnUnverified = false;
+    let lastSkippedKey: RootSortKey | null = null;
     for (const entry of sorted) {
       if (emittedIds.has(entry.row.id)) continue;
+      if (parsedCursor !== null && verifiedWinnerCache.get(entry.row.id) !== true) {
+        stoppedOnUnverified = true;
+        scanGuardHit = true;
+        break;
+      }
       if (skipRemaining > 0) {
         skipRemaining--;
         emittedIds.add(entry.row.id);
         consumedPerSource[entry.sourceIndex]++;
+        lastSkippedKey = rootSortKeyOf(entry.row);
         continue;
       }
       if (pageEntries.length < limit) {
@@ -562,10 +579,18 @@ export async function listRootCommentsPage(
       break;
     }
 
+    // 仅在真正消费完本水位窗口后推进 lastWatermark；若中途因游标校验预算中断，只推进到最后一条已消费的跳过键
+    if (!stoppedOnUnverified && !cursorVerifyExhausted && !leftoverExists && watermark !== null) {
+      lastWatermark = watermark;
+    } else if (lastSkippedKey !== null) {
+      lastWatermark = lastSkippedKey;
+    }
+
     for (const s of sources) {
       if (s.buffer.length > 0) s.buffer = s.buffer.filter(r => !emittedIds.has(r.id));
     }
 
+    if (stoppedOnUnverified || cursorVerifyExhausted) break;
     if (pageEntries.length >= limit && leftoverExists) break;
     if (sources.every(s => s.exhausted)) break;
   }

@@ -444,7 +444,7 @@ export async function replaceCommentsByRootOffloaded(
         env.DB.prepare(`
           UPDATE comments
           SET is_deleted = 1, deleted_at = ?, last_seen_at = ?
-          WHERE content_pk = ? AND is_deleted = 0
+          WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 0
         `).bind(now, now, input.contentPk),
         env.DB.prepare(`
           UPDATE contents
@@ -643,34 +643,68 @@ export async function replaceCommentsByRootOffloaded(
     }
   }
 
-  // 合并所需的旧 JSON：按 <= 90 参数分块一次 IN 批量读回（大幅压低 cloudflare_d1 子请求数）
+  // 合并所需的旧 JSON：先过滤快路径未变更根评论（避免重复同步热帖把全部 child_comment_blobs 从 Turso 拉回再丢弃），
+  // 其余按 <= 90 参数分块一次 IN 批量读回（大幅压低 Turso 行读与 cloudflare_d1 子请求数）
   const childStatements: RemoteSqlStatement[] = [];
   const blobUpsertRows: unknown[][] = [];
   const threadUpsertRows: unknown[][] = [];
   const threadCountOnlyKeepRows: unknown[][] = [];
   const threadCountOnlyClosedRows: unknown[][] = [];
-  const mergeRootIds = prepared
-    .filter(({ root, children }) => {
-      const hasChildren = children.length > 0;
-      const childCount = Math.max(root.childCount, children.length);
-      const isZeroReplyComplete = !input.partial && !hasChildren && childCount === 0 && root.isChildrenComplete;
-      if (isZeroReplyComplete) {
-        return (
-          existingThreads.has(root.id) ||
-          Number(existingMap.get(root.id)?.child_count ?? 0) > 0 ||
-          remoteLegacyRootIds.has(root.id) ||
-          remoteLegacyChildrenByRoot.has(root.id)
-        );
+  const emptyIncomingHashPromise = sha256(JSON.stringify({ children: [], childCount: 0, complete: true }));
+  const incomingHashByRoot = new Map<string, string>();
+  const mergeRootIds: string[] = [];
+  for (const { root, children } of prepared) {
+    const hasChildren = children.length > 0;
+    const childCount = Math.max(root.childCount, children.length);
+    const existingThread = existingThreads.get(root.id);
+    const isChildrenClosed = Boolean(root.isChildrenClosed);
+    const isZeroReplyComplete = !input.partial && !hasChildren && childCount === 0 && root.isChildrenComplete;
+    if (isZeroReplyComplete) {
+      const emptyIncomingHash = await emptyIncomingHashPromise;
+      if (
+        existingThread &&
+        existingThread.incoming_hash === emptyIncomingHash &&
+        existingThread.is_complete === 1 &&
+        existingThread.thread_hash !== ""
+      ) {
+        continue;
       }
-      if (!hasChildren) return false;
-      return (
-        !root.isChildrenComplete ||
+      if (
         existingThreads.has(root.id) ||
         Number(existingMap.get(root.id)?.child_count ?? 0) > 0 ||
+        remoteLegacyRootIds.has(root.id) ||
         remoteLegacyChildrenByRoot.has(root.id)
-      );
-    })
-    .map(item => item.root.id);
+      ) {
+        mergeRootIds.push(root.id);
+      }
+      continue;
+    }
+    if (!hasChildren) continue;
+    const incomingHash = await sha256(JSON.stringify({
+      children,
+      childCount,
+      complete: root.isChildrenComplete,
+      ...(isChildrenClosed ? { closed: true } : {})
+    }));
+    incomingHashByRoot.set(root.id, incomingHash);
+    if (
+      existingThread &&
+      existingThread.incoming_hash === incomingHash &&
+      existingThread.child_count >= childCount &&
+      (existingThread.is_complete === 1 || (!root.isChildrenComplete && (!isChildrenClosed || existingThread.is_complete === 2))) &&
+      existingThread.thread_hash !== ""
+    ) {
+      continue;
+    }
+    if (
+      !root.isChildrenComplete ||
+      existingThreads.has(root.id) ||
+      Number(existingMap.get(root.id)?.child_count ?? 0) > 0 ||
+      remoteLegacyChildrenByRoot.has(root.id)
+    ) {
+      mergeRootIds.push(root.id);
+    }
+  }
   const storedBlobByRoot = new Map<string, string | null>();
   if (mergeRootIds.length > 0) {
     if (isSqliteRemote) {
@@ -771,7 +805,7 @@ export async function replaceCommentsByRootOffloaded(
     // 单个根的楼中楼在原站被删光：仅当远端或主库存在历史线程/子评论记录时才捞回旧回复并标 isDeleted=true 永久归档，
     // 全新 0 回复根跳过写入；命中快路径时 0 写入。
     if (!input.partial && !hasChildren && childCount === 0 && root.isChildrenComplete) {
-      const emptyIncomingHash = await sha256(JSON.stringify({ children: [], childCount: 0, complete: true }));
+      const emptyIncomingHash = await emptyIncomingHashPromise;
       if (
         existingThread &&
         existingThread.incoming_hash === emptyIncomingHash &&
@@ -881,12 +915,14 @@ export async function replaceCommentsByRootOffloaded(
     }
 
     if (!hasChildren && childCount === 0) continue;
-    const incomingHash = await sha256(JSON.stringify({
-      children,
-      childCount,
-      complete: root.isChildrenComplete,
-      ...(isChildrenClosed ? { closed: true } : {})
-    }));
+    const incomingHash =
+      incomingHashByRoot.get(root.id) ??
+      (await sha256(JSON.stringify({
+        children,
+        childCount,
+        complete: root.isChildrenComplete,
+        ...(isChildrenClosed ? { closed: true } : {})
+      })));
 
     // 完全重复的同步：0 次外部库写入（与主库快路径一致的判定条件）
     if (
@@ -1039,11 +1075,15 @@ export async function replaceCommentsByRootOffloaded(
       storedThreadHash = nextThreadHash;
     }
 
+    const storedPreviewJson = readFailed && existingThread
+      ? (existingThread.preview_json ?? "[]")
+      : previewJson;
+
     if (
       existingThread &&
       existingThread.incoming_hash === storedIncomingHash &&
       existingThread.child_count === effectiveChildCount &&
-      existingThread.preview_json === previewJson &&
+      existingThread.preview_json === storedPreviewJson &&
       existingThread.is_complete === isComplete &&
       existingThread.thread_hash === storedThreadHash
     ) {
@@ -1066,7 +1106,7 @@ export async function replaceCommentsByRootOffloaded(
       isComplete,
       storedThreadHash,
       storedIncomingHash,
-      previewJson,
+      storedPreviewJson,
       now
     ]);
   }

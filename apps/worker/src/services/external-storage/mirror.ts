@@ -2,8 +2,10 @@ import { dbContext } from "../../db.js";
 import { validateOutboundUrl } from "../../utils/ssrf.js";
 import {
   cancelResponseBodyQuietly,
+  normalizeExternalEndpointUrl,
   parseCloudflareD1DatabaseId,
-  readRemoteResponseBody
+  readRemoteResponseBody,
+  redactSecret
 } from "./remote-sql.js";
 import { getExternalTargetsRaw, supportsSyncOffload } from "./store.js";
 import { probeExternalObjectBucket, putExternalObject } from "./s3-client.js";
@@ -74,11 +76,13 @@ export async function forwardToExternalTargets(
               body: payloadStr,
               signal: controller.signal
             });
+            await cancelResponseBodyQuietly(res);
             if (!res.ok) console.warn(`[mirror:${t.name}] webhook HTTP ${res.status}`);
           } else if (t.provider === "turso") {
-            const tursoUrl = `${t.endpointUrl.replace(/\/+$/, "")}/v2/pipeline`;
+            const tursoBase = normalizeExternalEndpointUrl("turso", t.endpointUrl).replace(/\/+$/, "");
+            const tursoUrl = `${tursoBase}/v2/pipeline`;
             if (!validateDest(tursoUrl, "turso")) return;
-            const schemaKey = `${t.id}|turso|${t.endpointUrl}|${t.databaseId ?? ""}`;
+            const schemaKey = `${t.id}|turso|${tursoBase}|${t.databaseId ?? ""}`;
             const tursoHeaders = {
               "Content-Type": "application/json",
               ...(t.authToken ? { Authorization: `Bearer ${t.authToken}` } : {})
@@ -135,7 +139,7 @@ export async function forwardToExternalTargets(
             if (parsed.ok) {
               initializedMirrorTargets.add(schemaKey);
             } else {
-              console.warn(`[mirror:${t.name}] turso failed HTTP ${parsed.status}: ${parsed.errText.slice(0, 160)}`);
+              console.warn(`[mirror:${t.name}] turso failed HTTP ${parsed.status}: ${redactSecret(parsed.errText.slice(0, 160), t.authToken)}`);
             }
           } else if (t.provider === "cloudflare_d1") {
             const ids = parseCloudflareD1DatabaseId(t.databaseId);
@@ -162,7 +166,7 @@ export async function forwardToExternalTargets(
                 signal: controller.signal
               });
               const ddlJson = await ddlRes.json().catch(() => null) as any;
-              if (!ddlRes.ok || ddlJson?.success === false) {
+              if (!ddlRes.ok || ddlJson?.success !== true) {
                 console.warn(`[mirror:${t.name}] cloudflare_d1 DDL failed HTTP ${ddlRes.status}`);
                 return false;
               }
@@ -188,8 +192,8 @@ export async function forwardToExternalTargets(
               } catch {
                 json = null;
               }
-              const logicalErr = json?.success === false ? JSON.stringify(json?.errors || json) : "";
-              const ok = Boolean(resp.ok && json?.success !== false);
+              const logicalErr = json?.success !== true ? JSON.stringify(json?.errors || json || "invalid JSON response") : "";
+              const ok = Boolean(resp.ok && json?.success === true);
               const errText = [rawText, logicalErr].filter(Boolean).join(" ");
               return { ok, errText, status: resp.status };
             };
@@ -205,7 +209,7 @@ export async function forwardToExternalTargets(
               parsedWrite = await parseD1WriteResult(writeRes);
             }
             if (!parsedWrite.ok) {
-              console.warn(`[mirror:${t.name}] cloudflare_d1 write failed HTTP ${parsedWrite.status}: ${parsedWrite.errText.slice(0, 160)}`);
+              console.warn(`[mirror:${t.name}] cloudflare_d1 write failed HTTP ${parsedWrite.status}: ${redactSecret(parsedWrite.errText.slice(0, 160), t.authToken)}`);
             }
           } else if (isObjectStorageProvider(t.provider)) {
             const bucketName = (t.databaseId || "").trim().replace(/^\/+|\/+$/g, "");
@@ -235,6 +239,7 @@ export async function forwardToExternalTargets(
               }),
               signal: controller.signal
             });
+            await cancelResponseBodyQuietly(res);
             if (!res.ok) console.warn(`[mirror:${t.name}] supabase HTTP ${res.status}`);
           }
         } finally {
@@ -309,7 +314,8 @@ export async function probeExternalTarget(opts: {
     };
 
     if (provider === "turso") {
-      const pingUrl = `${endpointUrl.replace(/\/+$/, "")}/v2/pipeline`;
+      const tursoBase = normalizeExternalEndpointUrl("turso", endpointUrl).replace(/\/+$/, "");
+      const pingUrl = `${tursoBase}/v2/pipeline`;
       const urlErr = validateOutboundUrl(pingUrl, { allowLocalLoopback, allowHttpPublic: false });
       if (urlErr) throw new Error(urlErr);
       const res = await fetch(pingUrl, {
@@ -349,6 +355,8 @@ export async function probeExternalTarget(opts: {
         .replace(/\/+$/, "")
         .replace(/\/client\/v4$/i, "");
       const d1Url = `${d1Base}/client/v4/accounts/${encodeURIComponent(d1Ids.accId)}/d1/database/${encodeURIComponent(d1Ids.dbId)}/query`;
+      const d1UrlErr = validateOutboundUrl(d1Url, { allowLocalLoopback, allowHttpPublic: false });
+      if (d1UrlErr) throw new Error(d1UrlErr);
       const res = await fetch(d1Url, {
         method: "POST",
         redirect: "manual",
@@ -362,11 +370,11 @@ export async function probeExternalTarget(opts: {
       if (res.ok) {
         const json: any = await readJsonSafe(res);
         await cancelResponseBodyQuietly(res);
-        if (json?.success !== false) {
+        if (json?.success === true) {
           testOk = true;
           testMsg = `Cloudflare D1 探测成功 (${res.status} OK)`;
         } else {
-          testMsg = `Cloudflare D1 错误: ${JSON.stringify(json?.errors || json).slice(0, 120)}`;
+          testMsg = `Cloudflare D1 错误: ${JSON.stringify(json?.errors || json || "invalid JSON response").slice(0, 120)}`;
         }
       } else {
         const text = await readTextSafe(res);
@@ -375,6 +383,8 @@ export async function probeExternalTarget(opts: {
       }
     } else if (provider === "supabase") {
       const supaUrl = `${endpointUrl.replace(/\/+$/, "")}/rest/v1/`;
+      const supaUrlErr = validateOutboundUrl(supaUrl, { allowLocalLoopback, allowHttpPublic: false });
+      if (supaUrlErr) throw new Error(supaUrlErr);
       const res = await fetch(supaUrl, {
         method: "GET",
         redirect: "manual",
@@ -413,6 +423,8 @@ export async function probeExternalTarget(opts: {
       testOk = probeRes.ok;
       testMsg = probeRes.message;
     } else {
+      const webhookUrlErr = validateOutboundUrl(endpointUrl, { allowLocalLoopback, allowHttpPublic: false });
+      if (webhookUrlErr) throw new Error(webhookUrlErr);
       const reqHeaders: Record<string, string> = {};
       if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
       let res = await fetch(endpointUrl, {

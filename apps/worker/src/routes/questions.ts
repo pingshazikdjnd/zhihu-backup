@@ -9,34 +9,57 @@ const QUESTIONS_FRESH_MS = 2 * 60_000;
 const QUESTIONS_STALE_MS = 24 * 60 * 60_000;
 const R2_QUESTIONS_PAGE1_KEY = "meta/questions_page1.json";
 
-let cachedPage1: { at: number; data: any[]; total: number } | null = null;
-let page1Refreshing = false;
+type Page1Cache = { at: number; data: any[]; total: number };
+type QuestionsDbState = {
+  cached: Page1Cache | null;
+  inflight: Promise<{ data: any[]; total: number }> | null;
+};
 
-async function computeAndStoreQuestionsPage1(bucket: any): Promise<{ data: any[]; total: number }> {
-  const { rows, total } = await listQuestions({ page: 1, q: "" });
-  const now = Date.now();
-  cachedPage1 = { at: now, data: rows, total };
-  if (bucket) {
-    try {
-      await bucket.put(
-        R2_QUESTIONS_PAGE1_KEY,
-        JSON.stringify({ at: now, data: rows, total }),
-        { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-      );
-    } catch { /* ignore */ }
+const dbQuestionsStateMap = new WeakMap<object, QuestionsDbState>();
+const fallbackQuestionsState: QuestionsDbState = { cached: null, inflight: null };
+
+function getQuestionsState(env: Bindings): QuestionsDbState {
+  const key = env?.DB as object | undefined;
+  if (!key) return fallbackQuestionsState;
+  let st = dbQuestionsStateMap.get(key);
+  if (!st) {
+    st = { cached: null, inflight: null };
+    dbQuestionsStateMap.set(key, st);
   }
-  return { data: rows, total };
+  return st;
+}
+
+function computeAndStoreQuestionsPage1(env: Bindings): Promise<{ data: any[]; total: number }> {
+  const state = getQuestionsState(env);
+  if (state.inflight) return state.inflight;
+  const run = (async () => {
+    const { rows, total } = await listQuestions({ page: 1, q: "" });
+    const now = Date.now();
+    state.cached = { at: now, data: rows, total };
+    if (env.BUCKET) {
+      try {
+        await env.BUCKET.put(
+          R2_QUESTIONS_PAGE1_KEY,
+          JSON.stringify({ at: now, data: rows, total }),
+          { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+        );
+      } catch { /* ignore */ }
+    }
+    return { data: rows, total };
+  })().finally(() => {
+    if (state.inflight === run) state.inflight = null;
+  });
+  state.inflight = run;
+  return run;
 }
 
 function schedulePage1Refresh(c: any): void {
-  if (page1Refreshing || !c.env?.DB) return;
-  page1Refreshing = true;
+  if (!c.env?.DB) return;
+  const state = getQuestionsState(c.env);
+  if (state.inflight) return;
   const promise = dbContext
-    .run(c.env.DB, () => computeAndStoreQuestionsPage1(c.env.BUCKET))
-    .catch(() => {})
-    .finally(() => {
-      page1Refreshing = false;
-    });
+    .run(c.env.DB, () => computeAndStoreQuestionsPage1(c.env))
+    .catch(() => {});
   try {
     c.executionCtx?.waitUntil(promise);
   } catch {
@@ -46,7 +69,8 @@ function schedulePage1Refresh(c: any): void {
 
 // 按问题维度聚合用户赞同/收藏过的回答（默认第 1 页走 R2 + 内存 SWR 快照，消除冷盘 2s+ 全量聚合）
 questionRoutes.get("/", async c => {
-  const page = parseInt(c.req.query("page") || "1", 10);
+  const rawPage = parseInt(c.req.query("page") || "1", 10);
+  const page = Number.isFinite(rawPage) ? Math.min(Math.max(Math.trunc(rawPage), 1), 100000) : 1;
   const q = (c.req.query("q") || "").trim();
   const fresh = c.req.query("fresh") === "1";
   const allowHttpCache = c.env.READ_AUTH_REQUIRED !== "true";
@@ -56,42 +80,45 @@ questionRoutes.get("/", async c => {
     }
   };
 
-  if (page === 1 && !q && !fresh) {
-    const now = Date.now();
-    if (cachedPage1) {
-      const age = now - cachedPage1.at;
-      if (age >= 0 && age < QUESTIONS_FRESH_MS) {
-        setCacheHeader();
-        return c.json({ data: cachedPage1.data, total: cachedPage1.total });
+  if (page === 1 && !q) {
+    const state = getQuestionsState(c.env);
+    if (!fresh) {
+      const now = Date.now();
+      if (state.cached) {
+        const age = now - state.cached.at;
+        if (age >= 0 && age < QUESTIONS_FRESH_MS) {
+          setCacheHeader();
+          return c.json({ data: state.cached.data, total: state.cached.total });
+        }
+        if (age >= 0 && age < QUESTIONS_STALE_MS) {
+          schedulePage1Refresh(c);
+          setCacheHeader();
+          return c.json({ data: state.cached.data, total: state.cached.total });
+        }
       }
-      if (age >= 0 && age < QUESTIONS_STALE_MS) {
-        schedulePage1Refresh(c);
-        setCacheHeader();
-        return c.json({ data: cachedPage1.data, total: cachedPage1.total });
-      }
-    }
 
-    if (c.env.BUCKET) {
-      try {
-        const obj = await c.env.BUCKET.get(R2_QUESTIONS_PAGE1_KEY);
-        if (obj) {
-          const parsed = JSON.parse(await obj.text()) as { at?: number; data?: any[]; total?: number };
-          const at = Number(parsed?.at);
-          if (Array.isArray(parsed?.data) && Number.isFinite(at)) {
-            const age = now - at;
-            if (age >= 0 && age < QUESTIONS_STALE_MS) {
-              const total = Number(parsed.total ?? parsed.data.length) || 0;
-              cachedPage1 = { at, data: parsed.data, total };
-              if (age >= QUESTIONS_FRESH_MS) schedulePage1Refresh(c);
-              setCacheHeader();
-              return c.json({ data: parsed.data, total });
+      if (c.env.BUCKET) {
+        try {
+          const obj = await c.env.BUCKET.get(R2_QUESTIONS_PAGE1_KEY);
+          if (obj) {
+            const parsed = JSON.parse(await obj.text()) as { at?: number; data?: any[]; total?: number };
+            const at = Number(parsed?.at);
+            if (Array.isArray(parsed?.data) && Number.isFinite(at)) {
+              const age = now - at;
+              if (age >= 0 && age < QUESTIONS_STALE_MS) {
+                const total = Number(parsed.total ?? parsed.data.length) || 0;
+                state.cached = { at, data: parsed.data, total };
+                if (age >= QUESTIONS_FRESH_MS) schedulePage1Refresh(c);
+                setCacheHeader();
+                return c.json({ data: parsed.data, total });
+              }
             }
           }
-        }
-      } catch { /* ignore */ }
+        } catch { /* ignore */ }
+      }
     }
 
-    const result = await computeAndStoreQuestionsPage1(c.env.BUCKET);
+    const result = await computeAndStoreQuestionsPage1(c.env);
     setCacheHeader();
     return c.json(result);
   }

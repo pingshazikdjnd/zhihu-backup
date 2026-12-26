@@ -54,7 +54,7 @@ export const DEFAULT_SYNC_CONFIG: SyncConfig = {
   preferredAiModel: "@cf/qwen/qwen3-30b-a3b-fp8",
   imageQuality: DEFAULT_IMAGE_QUALITY,
   fallbackAiBaseUrl: "",
-  fallbackAiModel: DEFAULT_FALLBACK_AI_MODEL,
+  fallbackAiModel: "",
   hasFallbackAiKey: false,
   updatedAt: null
 };
@@ -85,6 +85,10 @@ function normalizeFallbackModel(value: unknown, fallback: string): string {
   const raw = typeof value === "string" ? value.trim() : "";
   if (!raw) return fallback || DEFAULT_FALLBACK_AI_MODEL;
   return raw.slice(0, 120);
+}
+
+function normalizeOptionalFallbackModel(value: unknown): string {
+  return typeof value === "string" ? value.trim().slice(0, 120) : "";
 }
 
 async function readFallbackAiApiKey(): Promise<string> {
@@ -131,7 +135,7 @@ export async function getSyncConfig(bucket: any): Promise<SyncConfig> {
     preferredAiModel: VALID_AI_MODELS.has(merged.preferredAiModel) ? merged.preferredAiModel : "@cf/qwen/qwen3-30b-a3b-fp8",
     imageQuality: normalizeImageQuality(merged.imageQuality),
     fallbackAiBaseUrl: normalizeFallbackBaseUrl(merged.fallbackAiBaseUrl, ""),
-    fallbackAiModel: normalizeFallbackModel(merged.fallbackAiModel, DEFAULT_FALLBACK_AI_MODEL),
+    fallbackAiModel: normalizeOptionalFallbackModel(merged.fallbackAiModel),
     hasFallbackAiKey: (await readFallbackAiApiKey()) !== "",
     updatedAt: merged.updatedAt || null
   };
@@ -151,10 +155,7 @@ export async function getFallbackAiConfig(env: Bindings): Promise<FallbackAiConf
   const dbBase = String(cfg?.fallbackAiBaseUrl || "").trim();
   const baseUrl = (dbBase || envBase || DEFAULT_FALLBACK_AI_BASE_URL).replace(/\/+$/, "");
   const apiKey = dbKey || envKey;
-  const dbModel =
-    cfg?.fallbackAiModel && cfg.fallbackAiModel !== DEFAULT_FALLBACK_AI_MODEL
-      ? cfg.fallbackAiModel
-      : "";
+  const dbModel = normalizeOptionalFallbackModel(cfg?.fallbackAiModel);
   const model = normalizeFallbackModel(dbModel, envModel || DEFAULT_FALLBACK_AI_MODEL);
   return {
     baseUrl,
@@ -176,7 +177,10 @@ export async function saveSyncConfig(bucket: any, patch: SyncConfigPatch): Promi
     preferredAiModel: VALID_AI_MODELS.has(patch.preferredAiModel as string) ? (patch.preferredAiModel as string) : current.preferredAiModel,
     imageQuality: normalizeImageQuality(patch.imageQuality, current.imageQuality),
     fallbackAiBaseUrl: normalizeFallbackBaseUrl(patch.fallbackAiBaseUrl, current.fallbackAiBaseUrl || ""),
-    fallbackAiModel: normalizeFallbackModel(patch.fallbackAiModel, current.fallbackAiModel || DEFAULT_FALLBACK_AI_MODEL),
+    fallbackAiModel:
+      patch.fallbackAiModel === undefined
+        ? normalizeOptionalFallbackModel(current.fallbackAiModel)
+        : normalizeOptionalFallbackModel(patch.fallbackAiModel),
     updatedAt: now
   };
 
@@ -185,7 +189,8 @@ export async function saveSyncConfig(bucket: any, patch: SyncConfigPatch): Promi
     try {
       await db.prepare(`DELETE FROM app_settings WHERE key = ?`).run(FALLBACK_AI_KEY_KEY);
     } catch (err) {
-      throw new Error(`清除替补 AI 密钥失败: ${err instanceof Error ? err.message : String(err)}`);
+      console.error("clear fallback ai api key failed:", err);
+      throw new Error("清除替补 AI 密钥失败");
     }
   } else if (rawKey) {
     try {
@@ -195,7 +200,8 @@ export async function saveSyncConfig(bucket: any, patch: SyncConfigPatch): Promi
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
       `).run(FALLBACK_AI_KEY_KEY, rawKey, now);
     } catch (err) {
-      throw new Error(`保存替补 AI 密钥失败: ${err instanceof Error ? err.message : String(err)}`);
+      console.error("save fallback ai api key failed:", err);
+      throw new Error("保存替补 AI 密钥失败");
     }
   }
 

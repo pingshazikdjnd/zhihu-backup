@@ -515,7 +515,7 @@ async function fetchImage(
     if (!urlExt) {
       const existsInMain = Boolean(await bucket.head(key).catch(() => null));
       const existsInOffload = !existsInMain && offloadTarget
-        ? await headExternalObject(offloadTarget, key, undefined, controller.signal)
+        ? await headExternalObject(offloadTarget, key, undefined, signal)
         : false;
       if (existsInMain || existsInOffload) {
         await cancelResponseBody(res);
@@ -539,26 +539,30 @@ async function fetchImage(
         return null;
       }
       renewImageSlot(slotToken);
+      // 外部对象存储有独立的 15s 超时（S3_REQUEST_TIMEOUT_MS），不再复用知乎下载的 10s controller.signal
+      let uploadedToOffload = false;
       if (offloadTarget) {
         try {
           await putExternalObject(offloadTarget, key, buffered, {
             contentType: storedContentType,
             contentLength: buffered.byteLength,
-            signal: controller.signal
+            signal
           });
-          return { ext };
+          uploadedToOffload = true;
         } catch (err) {
           warnImage(`offload image to ${offloadTarget.name} failed, fallback to main R2`, err);
         }
       }
-      await bucket.put(key, buffered, putOptions);
+      if (!uploadedToOffload) {
+        await bucket.put(key, buffered, putOptions);
+      }
       if (mirrorTargets.length > 0) {
         await Promise.allSettled(
           mirrorTargets.map(target =>
             putExternalObject(target, key, buffered, {
               contentType: storedContentType,
               contentLength: buffered.byteLength,
-              signal: controller.signal
+              signal
             }).catch(err => warnImage(`mirror image to ${target.name} failed`, err))
           )
         );

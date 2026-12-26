@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../lib/api.js";
-import { formatDateZh } from "../lib/format.js";
+import { formatDateZh, isDuplicateExcerpt, stripHtmlToText } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
-import { appendUniqueByKey, isStoreFresh, questionsStore } from "../lib/store.js";
+import { appendUniqueByKey, getStoreGeneration, isStoreFresh, questionsStore } from "../lib/store.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { DetailSkeleton, FeedCardSkeleton } from "../components/Skeleton.js";
 import VirtualList from "../components/VirtualList.js";
+
+const getQuestionRowKey = (q: QuestionRow) => String(q.question_id);
 
 type QuestionRow = {
   question_id: string;
@@ -71,8 +73,9 @@ function QuestionList() {
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
 
-  const fetchPage = async (p: number, queryStr = activeQ) => {
+  const fetchPage = async (p: number, queryStr = activeQ, fresh = false) => {
     const seq = ++reqIdRef.current;
+    const gen = getStoreGeneration();
     const committedQ = queryStr.trim();
     // 分页耗尽标记只在请求成功后更新：请求前提前复位会让「刷新/搜索失败」时
     // 旧列表重新冒出「加载更多」，点下去只会请求没有数据的下一页
@@ -81,14 +84,16 @@ function QuestionList() {
     try {
       const qs = new URLSearchParams({ page: String(p) });
       if (committedQ) qs.set("q", committedQ);
+      if (fresh) qs.set("fresh", "1");
       const res = await api<{ data: QuestionRow[]; total?: number }>(`/api/questions?${qs.toString()}`);
-      if (!aliveRef.current || seq !== reqIdRef.current) return;
-      const nextRows = p === 1 ? res.data : appendUniqueByKey(questionsStore.list, res.data, x => x.question_id);
+      if (!aliveRef.current || seq !== reqIdRef.current || gen !== getStoreGeneration()) return;
+      const incoming = Array.isArray(res?.data) ? res.data : [];
+      const nextRows = p === 1 ? incoming : appendUniqueByKey(questionsStore.list, incoming, x => x.question_id);
       questionsStore.list = nextRows;
 
       setRows(prev => {
         if (!aliveRef.current || seq !== reqIdRef.current) return prev;
-        return p === 1 ? res.data : appendUniqueByKey(prev, res.data, x => x.question_id);
+        return p === 1 ? incoming : appendUniqueByKey(prev, incoming, x => x.question_id);
       });
       setPage(p);
       setActiveQ(committedQ);
@@ -97,14 +102,14 @@ function QuestionList() {
       if (p === 1) {
         questionsStore.fetchedAt = Date.now();
       }
-      if (typeof res.total === "number") {
+      if (typeof res?.total === "number") {
         setTotal(res.total);
         questionsStore.total = res.total;
       }
       // 分页是否耗尽按响应原始条数 + total 判定，不能看去重后的列表长度：
       // 同步后旧问题可能前移，第二页只返回第一页已有的问题，去重后长度不变但 total 更大，
       // 继续按 rows.length < total 判断会无限请求空页
-      const nextHasMore = res.data.length >= 50 && (typeof res.total !== "number" || p * 50 < res.total);
+      const nextHasMore = incoming.length >= 50 && (typeof res?.total !== "number" || p * 50 < res.total);
       setHasMore(nextHasMore);
       questionsStore.hasMore = nextHasMore;
     } catch (e: any) {
@@ -123,7 +128,7 @@ function QuestionList() {
 
   const handleRefresh = () => {
     questionsStore.fetchedAt = 0;
-    fetchPage(1, activeQ);
+    fetchPage(1, activeQ, true);
   };
 
   const handleSearch = (e: React.FormEvent) => {
@@ -189,7 +194,7 @@ function QuestionList() {
         ) : (
           <VirtualList
             items={rows}
-            getKey={q => String(q.question_id)}
+            getKey={getQuestionRowKey}
             estimateHeight={96}
             className="cards"
             renderItem={q => (
@@ -298,8 +303,9 @@ function QuestionDetail({ questionId }: { questionId: string }) {
           {/* 详情页 401 同样要给出私有读引导，让用户能跳到设置页验证 */}
           <ReadAuthNotice error={loadError} />
           <button
+            type="button"
+            className="btn-primary"
             onClick={() => { setLoadError(""); setRetryKey(k => k + 1); }}
-            style={{ padding: "8px 20px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}
           >
             重试
           </button>
@@ -309,7 +315,7 @@ function QuestionDetail({ questionId }: { questionId: string }) {
     return <DetailSkeleton />;
   }
 
-  const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, "").substring(0, 150) + "..." : "";
+  const questionTitle = data.question.question_title || data.question.question_id;
 
   return (
     <>
@@ -318,7 +324,7 @@ function QuestionDetail({ questionId }: { questionId: string }) {
       </button>
 
       <div className="card" style={{ marginBottom: 10 }}>
-        <h1 className="question-title">{data.question.question_title || data.question.question_id}</h1>
+        <h1 className="question-title">{questionTitle}</h1>
         <p style={{ color: "var(--zhihu-meta)", fontSize: 14, margin: "8px 0 0" }}>
           我赞同/收藏过的回答 · 共 {data.answers.length} 条
         </p>
@@ -328,6 +334,9 @@ function QuestionDetail({ questionId }: { questionId: string }) {
         {data.answers.map((a: any) => {
           const rightTime = a.fav_added_at || a.updated_time || a.last_seen_at;
           const rightLabel = a.fav_added_at ? "收藏于 " : (a.updated_time ? "编辑于 " : "同步于 ");
+          const excerptText = a.excerpt && !isDuplicateExcerpt(questionTitle, a.excerpt)
+            ? stripHtmlToText(a.excerpt, 150)
+            : "";
           return (
             <Link className="card" key={a.pk} to={`/contents/${encodeURIComponent(a.pk)}`}>
               {a.author_name && (
@@ -337,18 +346,18 @@ function QuestionDetail({ questionId }: { questionId: string }) {
                   {a.author_headline && <span className="author-headline">{a.author_headline}</span>}
                 </div>
               )}
-              {a.excerpt && <p className="card-excerpt">{stripHtml(a.excerpt)}</p>}
+              {excerptText && <p className="card-excerpt">{excerptText}</p>}
               <div className="card-footer">
-                <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
+                <span className="card-vote-pill">
                   ▲ {fmtNum(a.voteup_count)}
                 </span>
                 {a.upvote_time && (
-                  <span className="detail-tag" style={{ background: "var(--zhihu-blue-bg)", color: "var(--zhihu-blue)" }}>
+                  <span className="detail-tag blue">
                     我赞同于 {fmtDate(a.upvote_time)}
                   </span>
                 )}
                 {Boolean(a.in_favorites) && (
-                  <span className="detail-tag" style={{ background: "rgba(46,125,50,0.08)", color: "#2e7d32" }}>
+                  <span className="detail-tag" style={{ background: "var(--zhihu-green-bg)", color: "var(--zhihu-green)" }}>
                     收藏中
                   </span>
                 )}

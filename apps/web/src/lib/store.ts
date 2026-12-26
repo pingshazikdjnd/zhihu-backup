@@ -121,7 +121,7 @@ export const contentsStore = {
   upvotesFetchedAt: 0
 };
 
-export const collectionsStore: Record<string, { data: any; scrollPosition: number; visibleCount: number; sortBy?: "time" | "vote" }> = createBoundedCache();
+export const collectionsStore: Record<string, { data: any; scrollPosition: number; visibleCount: number; sortBy?: "time" | "vote"; fetchedAt?: number }> = createBoundedCache();
 
 export const allCollectionsStore = {
   activeTab: "collections" as "collections" | "items",

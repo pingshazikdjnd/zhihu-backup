@@ -6,7 +6,8 @@ import {
   normalizeHostForSsrf,
   validateOutboundUrl
 } from "../utils/ssrf.js";
-import { normalizeFallbackZc0Cookie } from "../utils/zhihu.js";
+import { isValidZhihuCursorUrl, normalizeFallbackZc0Cookie } from "../utils/zhihu.js";
+import { timingSafeEqualStr } from "../utils/hash.js";
 import type { Bindings } from "../types.js";
 import {
   DEFAULT_OVERFLOW_THRESHOLD_ROWS,
@@ -53,21 +54,47 @@ function isValidCookieString(s: string): boolean {
   return /(?:^|;\s*)z_c0=[^;]+/.test(s);
 }
 
-export function isOriginAllowed(c: any, requireHeader = false): boolean {
-  const origin = c.req.header("origin");
+export function isOriginAllowed(c: any, requireHeader = false, originOverride?: string): boolean {
+  const origin = originOverride !== undefined ? originOverride : c.req.header("origin");
   if (!origin) return !requireHeader;
-  const allowed = String(c.env.ALLOWED_ORIGIN || "")
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(origin);
+    if (parsedOrigin.origin !== origin) return false;
+  } catch {
+    return false;
+  }
+  const allowed = String(c.env?.ALLOWED_ORIGIN || "")
     .split(",")
     .map(s => s.trim())
     .filter(Boolean);
-  if (allowed.includes(origin)) return true;
   for (const item of allowed) {
-    if (item.startsWith("https://") && item.endsWith(".pages.dev")) {
-      const host = item.slice("https://".length);
-      if (origin.startsWith("https://") && origin.endsWith(`.${host}`)) return true;
+    try {
+      const parsedItem = new URL(item);
+      if (parsedItem.origin === parsedOrigin.origin) return true;
+      // 仅允许配置为 https://<project>.pages.dev 的单级预览子域名（https://<hash>.<project>.pages.dev）
+      if (
+        parsedItem.protocol === "https:" &&
+        !parsedItem.port &&
+        parsedItem.hostname.endsWith(".pages.dev") &&
+        parsedOrigin.protocol === "https:" &&
+        !parsedOrigin.port
+      ) {
+        const suffix = `.${parsedItem.hostname}`;
+        if (parsedOrigin.hostname.endsWith(suffix)) {
+          const subLabel = parsedOrigin.hostname.slice(0, -suffix.length);
+          if (/^[a-z0-9-]+$/i.test(subLabel)) return true;
+        }
+      }
+    } catch {
+      // ignore malformed ALLOWED_ORIGIN entry
     }
   }
-  if ((allowed.length === 0 || isLocalDevRequest(c)) && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+  if (
+    (allowed.length === 0 || isLocalDevRequest(c)) &&
+    parsedOrigin.protocol === "http:" &&
+    (parsedOrigin.hostname === "localhost" || parsedOrigin.hostname === "127.0.0.1")
+  ) {
     return true;
   }
   return false;
@@ -123,7 +150,7 @@ export async function authorizeWrite(c: any): Promise<{ ok: boolean; storageErro
   const auth = c.req.header("authorization") || "";
   if (!auth.startsWith("Bearer ")) return { ok: false };
   if (c.req.header("origin") && !isOriginAllowed(c, true)) return { ok: false };
-  if (apiSecret && auth === `Bearer ${apiSecret}`) return { ok: true };
+  if (apiSecret && (await timingSafeEqualStr(auth, `Bearer ${apiSecret}`))) return { ok: true };
 
   let writeToken = "";
   try {
@@ -132,7 +159,7 @@ export async function authorizeWrite(c: any): Promise<{ ok: boolean; storageErro
     return { ok: false, storageError: true };
   }
   if (!writeToken) return { ok: false };
-  return { ok: auth === `Bearer ${writeToken}` };
+  return { ok: await timingSafeEqualStr(auth, `Bearer ${writeToken}`) };
 }
 
 export const NO_WRITE_TOKEN_HINT =
@@ -201,7 +228,7 @@ authRoutes.post("/write-token", async c => {
     return c.json({ error: "Auth storage unavailable" }, 503);
   }
   const auth = c.req.header("authorization") || "";
-  const hasApiSecret = Boolean(c.env.API_SECRET && auth === `Bearer ${c.env.API_SECRET}`);
+  const hasApiSecret = Boolean(c.env.API_SECRET && (await timingSafeEqualStr(auth, `Bearer ${c.env.API_SECRET}`)));
   const envToken = String(c.env.COOKIE_WRITE_TOKEN || "").trim();
   const apiSecretEnv = String(c.env.API_SECRET || "").trim();
 
@@ -213,13 +240,15 @@ authRoutes.post("/write-token", async c => {
       );
     }
     if (!isOriginAllowed(c, true)) return c.json({ error: "Forbidden origin" }, 403);
-  } else if (
-    !hasApiSecret &&
-    currentInput !== activeToken &&
-    !(envToken && currentInput === envToken) &&
-    !(apiSecretEnv && currentInput === apiSecretEnv)
-  ) {
-    return c.json({ error: "当前密码不正确，无法修改" }, 401);
+  } else {
+    const matchesCurrent =
+      hasApiSecret ||
+      (await timingSafeEqualStr(currentInput, activeToken)) ||
+      Boolean(envToken && (await timingSafeEqualStr(currentInput, envToken))) ||
+      Boolean(apiSecretEnv && (await timingSafeEqualStr(currentInput, apiSecretEnv)));
+    if (!matchesCurrent) {
+      return c.json({ error: "当前密码不正确，无法修改" }, 401);
+    }
   }
 
   const now = new Date().toISOString();
@@ -324,8 +353,8 @@ authRoutes.get("/zhihu-status", async c => {
   if (c.env.READ_AUTH_REQUIRED === "true") {
     const authHeader = c.req.header("authorization") || "";
     const hasValidBearer =
-      (Boolean(c.env.API_SECRET) && authHeader === `Bearer ${c.env.API_SECRET}`) ||
-      (Boolean(activeTokenInfo.token) && authHeader === `Bearer ${activeTokenInfo.token}`);
+      Boolean(c.env.API_SECRET && (await timingSafeEqualStr(authHeader, `Bearer ${c.env.API_SECRET}`))) ||
+      Boolean(activeTokenInfo.token && (await timingSafeEqualStr(authHeader, `Bearer ${activeTokenInfo.token}`)));
     if (!hasValidBearer) {
       return c.json({
         hasCookie: !!value,
@@ -343,7 +372,7 @@ authRoutes.get("/zhihu-status", async c => {
   let upvotesCursor: string | null = null;
   try {
     const cRow = await db.prepare(`SELECT value FROM app_settings WHERE key = 'upvotes_cursor'`).get<{ value: string }>();
-    if (cRow?.value) upvotesCursor = cRow.value;
+    if (isValidZhihuCursorUrl(cRow?.value)) upvotesCursor = cRow.value;
   } catch { /* ignore */ }
 
   const externalTargets = await getExternalTargetsRaw(c.env.BUCKET).catch(() => []);
@@ -426,7 +455,7 @@ authRoutes.post("/settings", async c => {
     saved = await saveSyncConfig(c.env.BUCKET, body);
   } catch (err) {
     console.error("saveSyncConfig failed:", err);
-    return c.json({ error: err instanceof Error ? err.message : "Settings storage unavailable" }, 503);
+    return c.json({ error: "Settings storage unavailable" }, 503);
   }
   const hasFallbackAiKey =
     Boolean(saved.hasFallbackAiKey) || Boolean(String(c.env.FALLBACK_AI_API_KEY || "").trim());
@@ -482,9 +511,13 @@ authRoutes.post("/external-targets", async c => {
   const urlError = validateExternalTargetUrl(c, endpointUrl);
   if (urlError) return c.json({ error: urlError }, 400);
 
-  const databaseId = typeof body.databaseId === "string" ? body.databaseId.trim() : undefined;
-  const accessKeyId = typeof body.accessKeyId === "string" ? body.accessKeyId.trim() || undefined : undefined;
-  const region = typeof body.region === "string" ? body.region.trim() || undefined : undefined;
+  const databaseId = typeof body.databaseId === "string" ? body.databaseId.trim() || undefined : undefined;
+  const accessKeyId = isObjectStorageProvider(provider) && typeof body.accessKeyId === "string"
+    ? body.accessKeyId.trim() || undefined
+    : undefined;
+  const region = isObjectStorageProvider(provider) && typeof body.region === "string"
+    ? body.region.trim() || undefined
+    : undefined;
   if (provider === "cloudflare_d1" && !parseCloudflareD1DatabaseId(databaseId)) {
     return c.json({ error: "Cloudflare D1 数据库标识必须为合法的 AccountID/DatabaseID（十六进制或 UUID 格式）" }, 400);
   }
@@ -635,13 +668,20 @@ authRoutes.post("/external-targets/test", async c => {
     provider,
     typeof body.endpointUrl === "string" ? body.endpointUrl : existing?.endpointUrl
   );
-  const databaseId = typeof body.databaseId === "string" ? body.databaseId.trim() : (existing?.databaseId || "");
-  const accessKeyId = typeof (body as any).accessKeyId === "string"
-    ? (body as any).accessKeyId.trim()
-    : (existing?.accessKeyId || "");
-  const region = typeof (body as any).region === "string"
-    ? (body as any).region.trim()
-    : (existing?.region || "");
+  const sameOrigin = existing && provider ? isSameOriginAndProvider(existing, provider, endpointUrl) : false;
+  const databaseId = typeof body.databaseId === "string"
+    ? body.databaseId.trim()
+    : (sameOrigin ? (existing?.databaseId || "") : "");
+  const accessKeyId = provider && isObjectStorageProvider(provider)
+    ? (typeof (body as any).accessKeyId === "string"
+      ? (body as any).accessKeyId.trim()
+      : (sameOrigin ? (existing?.accessKeyId || "") : ""))
+    : "";
+  const region = provider && isObjectStorageProvider(provider)
+    ? (typeof (body as any).region === "string"
+      ? (body as any).region.trim()
+      : (sameOrigin ? (existing?.region || "") : ""))
+    : "";
   const rawAuthToken = typeof body.authToken === "string" ? body.authToken.trim() : "";
 
   if (!provider || !VALID_PROVIDERS.has(provider)) {
@@ -651,7 +691,6 @@ authRoutes.post("/external-targets/test", async c => {
     return c.json({ ok: false, message: "连接地址必须是合法的 http://、https:// 或 Turso libsql:// URL" }, 400);
   }
 
-  const sameOrigin = existing ? isSameOriginAndProvider(existing, provider, endpointUrl) : false;
   if (existing && !sameOrigin && !rawAuthToken && existing.authToken) {
     return c.json({ ok: false, message: "修改存储类型或连接地址 Origin 时禁止沿用旧密钥，请重新填写访问凭据" }, 400);
   }
@@ -689,6 +728,8 @@ authRoutes.post("/external-targets/test", async c => {
           latestExisting.provider === provider &&
           latestEndpoint === endpointUrl &&
           (latestExisting.databaseId || "") === (databaseId || "") &&
+          (latestExisting.accessKeyId || "") === (accessKeyId || "") &&
+          (latestExisting.region || "") === (region || "") &&
           (latestExisting.authToken || "") === (authToken || "");
         if (!sameTestedConfig) return undefined;
         latestExisting.lastTestAt = now;

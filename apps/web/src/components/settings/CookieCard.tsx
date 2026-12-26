@@ -28,7 +28,7 @@ export default function CookieCard({
       {status?.lastRun && (
         <div className="card" style={{ fontSize: 14 }}>
           上次云端 Apify 同步状态：
-          <strong style={{ marginLeft: 6, color: runFailed ? "#dc2626" : "#16a34a" }}>
+          <strong style={{ marginLeft: 6, color: runFailed ? "var(--zhihu-red)" : "var(--zhihu-green)" }}>
             {status.lastRun.status || "未知"}
           </strong>
           {status.lastRun.finishedAt && (
@@ -45,7 +45,7 @@ export default function CookieCard({
       )}
 
       {stale && (
-        <div className="card" style={{ color: "#b45309", fontSize: 14 }}>
+        <div className="card" style={{ color: "var(--zhihu-orange)", fontSize: 14 }}>
           这份 cookie 已经快 20 天了，知乎登录态随时可能失效。建议现在换一份新的。
         </div>
       )}
@@ -96,7 +96,7 @@ export default function CookieCard({
               {msg.text}
             </span>
           )}
-          <button type="button" className="btn-ghost" onClick={onClearCookie}>
+          <button type="button" className="btn-ghost" onClick={onClearCookie} disabled={saving}>
             清除已保存
           </button>
           <button type="button" className="btn-primary" onClick={onSaveCookie} disabled={saving}>

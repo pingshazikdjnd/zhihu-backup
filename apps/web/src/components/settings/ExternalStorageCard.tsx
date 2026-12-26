@@ -74,6 +74,7 @@ export default function ExternalStorageCard({
   const [testingTarget, setTestingTarget] = useState(false);
   const [targetActionMsg, setTargetActionMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [testingTargetId, setTestingTargetId] = useState<string | null>(null);
+  const [mutatingTargetId, setMutatingTargetId] = useState<string | null>(null);
 
   const clearResetTimer = () => {
     if (resetTimerRef.current) {
@@ -160,6 +161,7 @@ export default function ExternalStorageCard({
       return setTargetActionMsg({ type: "err", text: "请填写有效的主库溢出水位线（评论行数）" });
     }
 
+    const isObjStorage = isObjectStorageProvider(targetProvider);
     const reqToken = token.trim();
     setSavingTarget(true);
     setTargetActionMsg(null);
@@ -173,8 +175,8 @@ export default function ExternalStorageCard({
           provider: targetProvider,
           endpointUrl: endpoint,
           databaseId: targetDatabaseId.trim() || undefined,
-          accessKeyId: targetAccessKeyId.trim() || undefined,
-          region: targetRegion.trim() || undefined,
+          accessKeyId: isObjStorage ? (targetAccessKeyId.trim() || undefined) : undefined,
+          region: isObjStorage ? (targetRegion.trim() || undefined) : undefined,
           authToken: targetAuthToken.trim() || undefined,
           syncScopes: targetSyncScopes,
           storageRole: targetStorageRole,
@@ -204,7 +206,11 @@ export default function ExternalStorageCard({
   const testConnection = async (targetId?: string) => {
     const reqToken = token.trim();
     if (needToken && !reqToken) {
-      setTargetActionMsg({ type: "err", text: "测试连接需要先输入操作密码" });
+      if (targetId) {
+        alert("测试连接需要先输入操作密码");
+      } else {
+        setTargetActionMsg({ type: "err", text: "测试连接需要先输入操作密码" });
+      }
       return;
     }
     if (targetId) {
@@ -229,13 +235,15 @@ export default function ExternalStorageCard({
           setTargetActionMsg({ type: "err", text: "请输入连接地址后再测试" });
           return;
         }
+        const isObjStorage = isObjectStorageProvider(targetProvider);
+        // 编辑表单测试显式传 ""（而非 undefined），避免清空字段时后端误回退到旧值
         reqBody = {
           id: editingTargetId || undefined,
           provider: targetProvider,
           endpointUrl: endpoint,
-          databaseId: targetDatabaseId.trim() || undefined,
-          accessKeyId: targetAccessKeyId.trim() || undefined,
-          region: targetRegion.trim() || undefined,
+          databaseId: targetDatabaseId.trim(),
+          accessKeyId: isObjStorage ? targetAccessKeyId.trim() : "",
+          region: isObjStorage ? targetRegion.trim() : "",
           authToken: targetAuthToken.trim() || undefined
         };
       }
@@ -250,7 +258,7 @@ export default function ExternalStorageCard({
       );
       persistTokenIfUnchanged(reqToken);
 
-      const msgText = `${res.ok ? "🟢 连接成功" : "🔴 连接失败"} (${res.latencyMs}ms): ${res.message}`;
+      const msgText = `${res.ok ? "连接成功" : "连接失败"} (${res.latencyMs}ms): ${res.message}`;
       if (targetId) {
         onReloadTargets();
         alert(msgText);
@@ -268,8 +276,10 @@ export default function ExternalStorageCard({
   };
 
   const toggleTargetEnabled = async (t: ClientExternalStorageTarget) => {
+    if (mutatingTargetId === t.id) return;
     const reqToken = token.trim();
     if (needToken && !reqToken) return alert("操作需要先输入操作密码");
+    setMutatingTargetId(t.id);
     try {
       const res = await api<{ ok: boolean; targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets", {
         method: "POST",
@@ -291,13 +301,17 @@ export default function ExternalStorageCard({
       onReloadStatus();
     } catch (e: any) {
       alert("切换失败: " + extractErrText(e, "未知错误"));
+    } finally {
+      setMutatingTargetId(prev => (prev === t.id ? null : prev));
     }
   };
 
   const deleteTarget = async (t: ClientExternalStorageTarget) => {
+    if (mutatingTargetId === t.id) return;
     const reqToken = token.trim();
     if (needToken && !reqToken) return alert("删除外部存储源需要先输入操作密码");
     if (!window.confirm(`确定删除外部存储源【${t.name}】吗？删除后将停止向其镜像分流。`)) return;
+    setMutatingTargetId(t.id);
     try {
       const res = await api<{ ok: boolean; targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets/delete", {
         method: "POST",
@@ -310,6 +324,8 @@ export default function ExternalStorageCard({
       onReloadStatus();
     } catch (e: any) {
       alert("删除失败: " + extractErrText(e, "未知错误"));
+    } finally {
+      setMutatingTargetId(prev => (prev === t.id ? null : prev));
     }
   };
 
@@ -389,6 +405,10 @@ export default function ExternalStorageCard({
                     setTargetEndpoint("https://fly.storage.tigris.dev");
                   } else if (isAutoDefault) {
                     setTargetEndpoint("");
+                  }
+                  if (!isObjectStorageProvider(p)) {
+                    setTargetAccessKeyId("");
+                    setTargetRegion("");
                   }
                   if (!editingTargetId) {
                     if (isObjectStorageProvider(p)) {
@@ -581,17 +601,17 @@ export default function ExternalStorageCard({
               {[
                 {
                   role: "offload" as const,
-                  title: "🚀 直接分流扩容（推荐）",
+                  title: "直接分流扩容（推荐）",
                   desc: "勾选的数据直接存入外部库，不再写入主 D1 / 主 R2，网页读取时自动透明回源拉取"
                 },
                 {
                   role: "overflow" as const,
-                  title: "📈 主库满额自动溢出",
+                  title: "主库满额自动溢出",
                   desc: "主 D1 评论行数达到设定水位后，新数据自动切入该外部库接力存储；未达水位前不启用"
                 },
                 {
                   role: "mirror" as const,
-                  title: "🛡️ 双写灾备镜像",
+                  title: "双写灾备镜像",
                   desc: "主库与外部库同时写入，只做异地防丢备份，不节省主库空间"
                 }
               ].map(item => (
@@ -681,7 +701,7 @@ export default function ExternalStorageCard({
               disabled={savingTarget || testingTarget}
               style={{ padding: "7px 16px", fontSize: 13 }}
             >
-              {savingTarget ? "保存中…" : "💾 保存外部存储源"}
+              {savingTarget ? "保存中…" : "保存外部存储源"}
             </button>
             <button
               type="button"
@@ -690,7 +710,7 @@ export default function ExternalStorageCard({
               disabled={savingTarget || testingTarget}
               style={{ padding: "7px 14px", fontSize: 13 }}
             >
-              {testingTarget ? "测试中…" : "🔌 先测试连接"}
+              {testingTarget ? "测试中…" : "先测试连接"}
             </button>
             <button
               type="button"
@@ -702,7 +722,7 @@ export default function ExternalStorageCard({
               取消
             </button>
             {targetActionMsg && (
-              <span style={{ fontSize: 13, color: targetActionMsg.type === "ok" ? "#16a34a" : "#dc2626" }}>
+              <span style={{ fontSize: 13, color: targetActionMsg.type === "ok" ? "var(--zhihu-green)" : "var(--zhihu-red)" }}>
                 {targetActionMsg.text}
               </span>
             )}
@@ -732,18 +752,17 @@ export default function ExternalStorageCard({
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             {targets.map(t => {
               const isTesting = testingTargetId === t.id;
+              const isMutating = mutatingTargetId === t.id;
               const pInfo = PROVIDER_META[t.provider] || { name: t.provider, tag: "外部存储" };
               const roleInfo =
                 t.storageRole === "overflow"
                   ? {
-                      label: `📈 满额溢出待命 (阈值 ${(t.overflowThresholdRows || DEFAULT_OVERFLOW_THRESHOLD_ROWS).toLocaleString("zh-CN")} 行)`,
-                      bg: "#fef3c7",
-                      color: "#92400e",
-                      border: "#fde68a"
+                      label: `满额溢出待命 (阈值 ${(t.overflowThresholdRows || DEFAULT_OVERFLOW_THRESHOLD_ROWS).toLocaleString("zh-CN")} 行)`,
+                      pillClass: "is-orange"
                     }
                   : t.storageRole === "mirror"
-                  ? { label: "🛡️ 双写镜像", bg: "#dbeafe", color: "#1e40af", border: "#bfdbfe" }
-                  : { label: "🚀 分流扩容中", bg: "#ede9fe", color: "#6d28d9", border: "#ddd6fe" };
+                  ? { label: "双写镜像", pillClass: "is-blue" }
+                  : { label: "分流扩容中", pillClass: "is-green" };
 
               return (
                 <div
@@ -759,49 +778,30 @@ export default function ExternalStorageCard({
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <span className="quiet-pill">{pInfo.tag}</span>
                       <strong style={{ fontSize: 15 }}>{t.name}</strong>
                       <span style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>（{pInfo.name}）</span>
-                      <span
-                        style={{
-                          fontSize: 11,
-                          padding: "1px 6px",
-                          borderRadius: 10,
-                          background: t.enabled ? "var(--zhihu-green-bg)" : "var(--zhihu-red-bg)",
-                          color: t.enabled ? "var(--zhihu-green)" : "var(--zhihu-red)",
-                          fontWeight: 500
-                        }}
-                      >
+                      <span className={`quiet-pill ${t.enabled ? "is-green" : "is-red"}`}>
                         {t.enabled ? "运行中" : "已暂停"}
                       </span>
-                      <span
-                        style={{
-                          fontSize: 11,
-                          padding: "1px 6px",
-                          borderRadius: 10,
-                          background: roleInfo.bg,
-                          color: roleInfo.color,
-                          border: `1px solid ${roleInfo.border}`,
-                          fontWeight: 500
-                        }}
-                      >
+                      <span className={`quiet-pill ${roleInfo.pillClass}`}>
                         {roleInfo.label}
                       </span>
                     </div>
 
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <button type="button" className="btn-ghost" onClick={() => testConnection(t.id)} disabled={isTesting} style={{ padding: "4px 10px", fontSize: 12 }}>
-                        {isTesting ? "测试中…" : "🔌 测试连接"}
+                      <button type="button" className="btn-ghost" onClick={() => testConnection(t.id)} disabled={isTesting || isMutating} style={{ padding: "4px 10px", fontSize: 12 }}>
+                        {isTesting ? "测试中…" : "测试连接"}
                       </button>
-                      <button type="button" className="btn-ghost" onClick={() => toggleTargetEnabled(t)} style={{ padding: "4px 10px", fontSize: 12 }}>
-                        {t.enabled ? "⏸️ 暂停" : "▶️ 启用"}
+                      <button type="button" className="btn-ghost" onClick={() => toggleTargetEnabled(t)} disabled={isMutating} style={{ padding: "4px 10px", fontSize: 12 }}>
+                        {isMutating ? "处理中…" : t.enabled ? "暂停" : "启用"}
                       </button>
-                      <button type="button" className="btn-ghost" onClick={() => openEditTargetForm(t)} style={{ padding: "4px 10px", fontSize: 12 }}>
-                        ✏️ 编辑
+                      <button type="button" className="btn-ghost" onClick={() => openEditTargetForm(t)} disabled={isMutating} style={{ padding: "4px 10px", fontSize: 12 }}>
+                        编辑
                       </button>
-                      <button type="button" className="btn-ghost" onClick={() => deleteTarget(t)} style={{ padding: "4px 10px", fontSize: 12, color: "#dc2626" }}>
-                        🗑️ 删除
+                      <button type="button" className="btn-ghost" onClick={() => deleteTarget(t)} disabled={isMutating} style={{ padding: "4px 10px", fontSize: 12, color: "var(--zhihu-red)" }}>
+                        删除
                       </button>
                     </div>
                   </div>
@@ -842,12 +842,12 @@ export default function ExternalStorageCard({
                   <div style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6, paddingTop: 6, borderTop: "1px dashed var(--zhihu-border-light)" }}>
                     <strong>连通状态：</strong>
                     {t.lastTestAt ? (
-                      <span style={{ color: t.lastTestOk ? "#16a34a" : "#dc2626" }}>
-                        {t.lastTestOk ? "🟢" : "🔴"} {t.lastTestMsg || (t.lastTestOk ? "探测正常" : "探测失败")}
+                      <span style={{ color: t.lastTestOk ? "var(--zhihu-green)" : "var(--zhihu-red)" }}>
+                        {t.lastTestOk ? "正常" : "失败"} · {t.lastTestMsg || (t.lastTestOk ? "探测正常" : "探测失败")}
                         <span style={{ color: "var(--zhihu-meta)", marginLeft: 6 }}>({fmtTime(t.lastTestAt)})</span>
                       </span>
                     ) : (
-                      <span style={{ color: "var(--zhihu-meta)" }}>⚪ 尚未进行连通性测试</span>
+                      <span style={{ color: "var(--zhihu-meta)" }}>尚未进行连通性测试</span>
                     )}
                   </div>
                 </div>

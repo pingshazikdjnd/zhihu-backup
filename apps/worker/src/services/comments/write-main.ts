@@ -662,13 +662,16 @@ async function replaceCommentsByRootInner(
     const effectiveChildCount = !readFailed && !putFailed
       ? Math.max(childCount, childrenToStore.length, existingThread?.child_count ?? 0)
       : Math.max(childCount, existingThread?.child_count ?? 0);
+    const storedPreviewJson = (readFailed || putFailed) && existingThread
+      ? (existingThread.preview_json ?? "[]")
+      : previewJson;
 
     // 只有确实变化才写 comment_threads：重复同步热评不再产生 D1 行写入放大
     if (
       existingThread &&
       existingThread.incoming_hash === storedIncomingHash &&
       existingThread.child_count === effectiveChildCount &&
-      existingThread.preview_json === previewJson &&
+      existingThread.preview_json === storedPreviewJson &&
       existingThread.is_complete === isComplete &&
       existingThread.thread_hash === storedThreadHash
     ) {
@@ -704,7 +707,7 @@ async function replaceCommentsByRootInner(
       isComplete,
       storedThreadHash,
       storedIncomingHash,
-      previewJson,
+      storedPreviewJson,
       now
     ));
   }

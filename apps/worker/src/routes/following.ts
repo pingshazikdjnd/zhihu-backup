@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import {
+  FollowedUsersConflictError,
   getFollowedUserContents,
   listFollowedUsers,
   listFollowingFeed,
@@ -49,7 +50,14 @@ followingRoutes.post("/users/:token/mode", async c => {
   const token = c.req.param("token");
   const body = await c.req.json().catch(() => null) as { syncMode?: unknown } | null;
   const syncMode = body?.syncMode === "full" ? "full" : "default";
-  const res = await setFollowedUserSyncMode(c.env.BUCKET, token, syncMode);
-  if (!res.ok) return c.json(res, 404);
-  return c.json(res);
+  try {
+    const res = await setFollowedUserSyncMode(c.env.BUCKET, token, syncMode);
+    if (!res.ok) return c.json(res, 404);
+    return c.json(res);
+  } catch (err) {
+    if (err instanceof FollowedUsersConflictError) {
+      return c.json({ error: err.message, conflict: true }, 409);
+    }
+    throw err;
+  }
 });

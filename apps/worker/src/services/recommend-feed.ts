@@ -1,4 +1,4 @@
-import { db, FAV_JOIN_SQL } from "../db.js";
+import { db } from "../db.js";
 import { evaluateContentRisk } from "./risk.js";
 import { getFollowedUsersMap } from "./following.js";
 import type { Bindings } from "../types.js";
@@ -55,8 +55,9 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
   }
 
   const authorFilterClause = ownerUsername
-    ? `AND (c.author_url_token IS NULL OR c.author_url_token != ?)`
+    ? `AND (c.author_url_token IS NULL OR c.author_url_token != ?) AND (c.author_name IS NULL OR c.author_name != ?)`
     : "";
+  // 用相关 EXISTS 走 idx_collection_items_content_removed 覆盖索引，避免 3 路并行查询各物化一次 collection_items 全表
   const selectCandidateCols = `
     SELECT c.pk, c.source_type, c.source_id, c.title, c.question_id, c.question_title,
            c.source_url, c.author_name, c.author_url_token, c.author_avatar, c.author_headline,
@@ -64,14 +65,12 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
            c.is_deleted, c.is_collapsed, c.is_labeled, c.label_info,
            c.created_time, c.updated_time, c.last_seen_at,
            u.upvote_time,
-           fav.fav_added_at,
-           CASE WHEN fav.content_pk IS NOT NULL THEN 1 ELSE 0 END AS in_favorites
+           CASE WHEN EXISTS (SELECT 1 FROM collection_items ci WHERE ci.content_pk = c.pk AND ci.is_removed = 0) THEN 1 ELSE 0 END AS in_favorites
     FROM contents c
     LEFT JOIN upvotes u ON u.content_pk = c.pk
-    ${FAV_JOIN_SQL}
   `;
   const bindAuthor = (stmt: any) =>
-    ownerUsername ? stmt.all(ownerUsername) : stmt.all();
+    ownerUsername ? stmt.all(ownerUsername, ownerUsername) : stmt.all();
 
   const [deletedRows, collapsedRows, topVoteRows] = await Promise.all([
     bindAuthor(db.prepare(`
@@ -88,7 +87,7 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
     `)),
     bindAuthor(db.prepare(`
       ${selectCandidateCols}
-      ${ownerUsername ? "WHERE c.author_url_token IS NULL OR c.author_url_token != ?" : ""}
+      ${ownerUsername ? "WHERE (c.author_url_token IS NULL OR c.author_url_token != ?) AND (c.author_name IS NULL OR c.author_name != ?)" : ""}
       ORDER BY c.voteup_count DESC, c.last_seen_at DESC
       LIMIT 450
     `))
@@ -353,7 +352,7 @@ export async function getSimilarContents(pk: string) {
         r.question_id && r.question_id === target.question_id
           ? "同问题回答"
           : (validAuthorToken && r.author_url_token === validAuthorToken) ||
-            (r.author_name && r.author_name === target.author_name)
+            (validAuthorName && r.author_name === validAuthorName && !r.author_url_token)
           ? `同答主 (${r.author_name})`
           : "相似主题"
     }))

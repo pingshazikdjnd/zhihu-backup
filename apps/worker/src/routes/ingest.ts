@@ -19,6 +19,7 @@ import {
   IMAGE_TASK_INGEST_KICK_LIMIT
 } from "../services/image-tasks.js";
 import {
+  FollowedUsersConflictError,
   getFollowedUsersMap,
   updateFollowedUserProgress,
   upsertFollowedUsersSnapshot
@@ -340,7 +341,9 @@ ingestRoutes.post("/upvote", async c => {
     return c.json({ error: "upvoteTime is required" }, 400);
   }
   const result = await upsertUpvote(body.contentPk, body.upvoteTime);
-  triggerExternalForward(c, "upvotes", "/upvote", { contentPk: body.contentPk, upvoteTime: body.upvoteTime }, body.contentPk);
+  if (!result.skipped && !result.unchanged) {
+    triggerExternalForward(c, "upvotes", "/upvote", { contentPk: body.contentPk, upvoteTime: body.upvoteTime }, body.contentPk);
+  }
   return c.json({ success: true, ...result });
 });
 
@@ -389,12 +392,19 @@ ingestRoutes.post("/followed-user-progress", async c => {
   }
   const rawResumeOffset = Number(body.resumeOffset);
   const resumeOffset = Number.isFinite(rawResumeOffset) && rawResumeOffset >= 0 ? Math.trunc(rawResumeOffset) : 0;
-  const res = await updateFollowedUserProgress(c.env.BUCKET, body.urlToken, {
-    resumeOffset,
-    historyDone: Boolean(body.historyDone),
-    lastCheckedAnswerId: typeof body.lastCheckedAnswerId === "string" ? body.lastCheckedAnswerId : undefined
-  });
-  return c.json(res);
+  try {
+    const res = await updateFollowedUserProgress(c.env.BUCKET, body.urlToken, {
+      resumeOffset,
+      historyDone: Boolean(body.historyDone),
+      lastCheckedAnswerId: typeof body.lastCheckedAnswerId === "string" ? body.lastCheckedAnswerId : undefined
+    });
+    return c.json(res);
+  } catch (err) {
+    if (err instanceof FollowedUsersConflictError) {
+      return c.json({ error: err.message, conflict: true }, 409);
+    }
+    throw err;
+  }
 });
 
 ingestRoutes.post("/followed-users", async c => {
@@ -405,12 +415,19 @@ ingestRoutes.post("/followed-users", async c => {
   if (!body || !Array.isArray(body.users)) {
     return c.json({ error: "users array is required" }, 400);
   }
-  const res = await upsertFollowedUsersSnapshot(
-    c.env.BUCKET,
-    body.users as any[],
-    Boolean(body.incremental)
-  );
-  return c.json(res);
+  try {
+    const res = await upsertFollowedUsersSnapshot(
+      c.env.BUCKET,
+      body.users as any[],
+      Boolean(body.incremental)
+    );
+    return c.json(res);
+  } catch (err) {
+    if (err instanceof FollowedUsersConflictError) {
+      return c.json({ error: err.message, conflict: true }, 409);
+    }
+    throw err;
+  }
 });
 
 ingestRoutes.post("/sync-state", async c => {

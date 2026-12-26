@@ -171,6 +171,8 @@ export default function PasswordPromptModal() {
               padding: "8px 12px",
               borderRadius: 6,
               border: "1px solid var(--zhihu-border, #d1d5db)",
+              background: "var(--zhihu-input-bg)",
+              color: "var(--zhihu-text)",
               fontSize: 14,
               marginBottom: 14
             }}

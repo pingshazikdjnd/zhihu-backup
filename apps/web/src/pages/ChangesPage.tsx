@@ -48,21 +48,16 @@ function getEventTone(eventType: string): string {
   return "";
 }
 
+const getChangeRowKey = (row: ChangeRow) => row.key;
+
 export default function ChangesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [items, setItems] = useState<any[]>([]);
-  const [activeTab, setActiveTab] = useState<ChangesTab>(() => parseTab(searchParams.get("tab")));
+  const activeTab: ChangesTab = parseTab(searchParams.get("tab"));
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
 
-  const urlTab = searchParams.get("tab");
-  useEffect(() => {
-    const parsed = parseTab(urlTab);
-    if (urlTab && parsed !== activeTab) setActiveTab(parsed);
-  }, [urlTab, activeTab]);
-
   const switchTab = (next: ChangesTab) => {
-    setActiveTab(next);
     const params = new URLSearchParams(searchParams);
     if (next === "all") params.delete("tab");
     else params.set("tab", next);
@@ -71,6 +66,7 @@ export default function ChangesPage() {
 
   useEffect(() => {
     let alive = true;
+    setItems([]);
     setIsLoading(true);
     setError("");
     let url = "/api/changes?limit=300";
@@ -79,7 +75,7 @@ export default function ChangesPage() {
 
     api<{ data: any[] }>(url)
       .then(res => {
-        if (alive) setItems(res.data || []);
+        if (alive) setItems(Array.isArray(res?.data) ? res.data : []);
       })
       .catch(e => {
         if (alive) setError(e?.message || "加载失败");
@@ -134,15 +130,15 @@ export default function ChangesPage() {
           <TimelineSkeleton count={8} />
         </div>
       ) : flatRows.length === 0 ? (
-        <p className="empty-state">暂无变更记录</p>
+        !error ? <p className="empty-state">暂无变更记录</p> : null
       ) : (
         <div className="changes-sheet">
           <VirtualList
             items={flatRows}
-            getKey={row => row.key}
+            getKey={getChangeRowKey}
             estimateHeight={72}
             threshold={30}
-            className="timeline"
+            className="changes-timeline"
             as="ul"
             renderItem={row => {
               if (row.kind === "date") {

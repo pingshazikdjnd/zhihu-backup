@@ -2,12 +2,12 @@ import { useEffect, useState, useRef, useCallback } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { formatDateZh, formatSourceType, isDuplicateExcerpt, stripHtmlToText } from "../lib/format.js";
-import { allCollectionsStore, appendUniqueByKey, isStoreFresh } from "../lib/store.js";
+import { allCollectionsStore, appendUniqueByKey, getStoreGeneration, isStoreFresh } from "../lib/store.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { FeedCardSkeleton } from "../components/Skeleton.js";
 import VirtualList from "../components/VirtualList.js";
 
-const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, '').substring(0, 150) + '...' : '';
+const getCollectionFeedItemKey = (item: any, index: number) => `${item.id}-${index}`;
 
 export default function CollectionsPage() {
   const [activeTab, setActiveTab] = useState<"collections" | "items">(allCollectionsStore.activeTab);
@@ -24,7 +24,8 @@ export default function CollectionsPage() {
   );
   const [error, setError] = useState("");
   const observer = useRef<IntersectionObserver | null>(null);
-  // 切换排序会让在途的旧排序分页请求过期，回包后不得再写入列表
+  // 切换排序/Tab 会让在途的旧请求过期，回包后不得再写入列表
+  const collectionsSeqRef = useRef(0);
   const itemsSeqRef = useRef(0);
   const inFlightRef = useRef<string | null>(null);
   const failedItemsPageRef = useRef<number>(1);
@@ -34,7 +35,9 @@ export default function CollectionsPage() {
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      collectionsSeqRef.current++;
       itemsSeqRef.current++;
+      inFlightRef.current = null;
       if (observer.current) {
         observer.current.disconnect();
         observer.current = null;
@@ -70,23 +73,26 @@ export default function CollectionsPage() {
   }, [sortBy]);
 
   const loadCollections = () => {
+    const seq = ++collectionsSeqRef.current;
+    const gen = getStoreGeneration();
     setCollectionsLoading(true);
     setError("");
     api<{ data: any[] }>("/api/collections")
       .then(res => {
-        if (!aliveRef.current) return;
-        setCollections(res.data);
-        allCollectionsStore.collections = res.data;
+        if (!aliveRef.current || seq !== collectionsSeqRef.current || gen !== getStoreGeneration()) return;
+        const rows = Array.isArray(res?.data) ? res.data : [];
+        setCollections(rows);
+        allCollectionsStore.collections = rows;
         allCollectionsStore.collectionsLoaded = true;
         allCollectionsStore.collectionsFetchedAt = Date.now();
         allCollectionsStore.fetchedAt = allCollectionsStore.collectionsFetchedAt;
       })
       .catch(e => {
-        if (!aliveRef.current) return;
+        if (!aliveRef.current || seq !== collectionsSeqRef.current) return;
         setError(e?.message || "收藏夹列表加载失败");
       })
       .finally(() => {
-        if (aliveRef.current) setCollectionsLoading(false);
+        if (aliveRef.current && seq === collectionsSeqRef.current) setCollectionsLoading(false);
       });
   };
 
@@ -99,14 +105,16 @@ export default function CollectionsPage() {
   const fetchItems = async (page: number, sort: "time" | "vote" = sortBy) => {
     const reqKey = `items:${page}:${sort}`;
     const seq = ++itemsSeqRef.current;
+    const gen = getStoreGeneration();
     inFlightRef.current = reqKey;
     setIsLoading(true);
     setError("");
     try {
       const res = await api<{ data: any[] }>(`/api/collections/items?page=${page}&sort=${sort}`);
-      if (!aliveRef.current || seq !== itemsSeqRef.current) return;
+      if (!aliveRef.current || seq !== itemsSeqRef.current || gen !== getStoreGeneration()) return;
+      const incoming = Array.isArray(res?.data) ? res.data : [];
 
-      if (res.data.length < 50) {
+      if (incoming.length < 50) {
         setHasMoreItems(false);
         allCollectionsStore.hasMoreItems = false;
       } else {
@@ -114,7 +122,7 @@ export default function CollectionsPage() {
         allCollectionsStore.hasMoreItems = true;
       }
 
-      const nextItems = page === 1 ? res.data : appendUniqueByKey(allCollectionsStore.items, res.data, x => x.id);
+      const nextItems = page === 1 ? incoming : appendUniqueByKey(allCollectionsStore.items, incoming, x => x.id);
       allCollectionsStore.items = nextItems;
       allCollectionsStore.itemsPage = page;
       allCollectionsStore.itemsLoaded = true;
@@ -126,7 +134,7 @@ export default function CollectionsPage() {
 
       setItems(prev => {
         if (!aliveRef.current || seq !== itemsSeqRef.current) return prev;
-        return page === 1 ? res.data : appendUniqueByKey(prev, res.data, x => x.id);
+        return page === 1 ? incoming : appendUniqueByKey(prev, incoming, x => x.id);
       });
       setItemsLoaded(true);
       setItemsPage(page);
@@ -205,7 +213,7 @@ export default function CollectionsPage() {
   return (
     <div>
       {error && (
-        <div className="card" style={{ color: "#dc2626", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <span>{error}</span>
           <button
             type="button"
@@ -246,13 +254,24 @@ export default function CollectionsPage() {
       <div className="tab-bar">
         <button 
           className={`tab ${activeTab === "collections" ? "active" : ""}`}
-          onClick={() => { setError(""); setActiveTab("collections"); }} 
+          onClick={() => {
+            itemsSeqRef.current++;
+            inFlightRef.current = null;
+            setIsLoading(false);
+            setError("");
+            setActiveTab("collections");
+          }} 
         >
           按收藏夹{collections.length > 0 && <span style={{ marginLeft: 6, fontSize: 12, color: "var(--zhihu-meta)", fontWeight: 400 }}>{collections.length}</span>}
         </button>
         <button 
           className={`tab ${activeTab === "items" ? "active" : ""}`}
-          onClick={() => { setError(""); setActiveTab("items"); }} 
+          onClick={() => {
+            collectionsSeqRef.current++;
+            setCollectionsLoading(false);
+            setError("");
+            setActiveTab("items");
+          }} 
         >
           按内容
         </button>
@@ -307,7 +326,7 @@ export default function CollectionsPage() {
           ) : (
             <VirtualList
               items={items}
-              getKey={(item, index) => `${item.id}-${index}`}
+              getKey={getCollectionFeedItemKey}
               estimateHeight={168}
               className="cards"
               endSentinelRef={items.length > 0 ? lastElementRef : undefined}

@@ -193,7 +193,7 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
 
 export async function fetchRootComments(
   contentPk: string,
-  opts?: { limit?: number; offset?: number; cursor?: string }
+  opts?: { limit?: number; offset?: number; cursor?: string; signal?: AbortSignal }
 ) {
   // URL 构造（含「仅非空 cursor 才追加」规则）统一走 root-comment-pager 的纯函数，
   // 便于回归测试真实执行。
@@ -204,11 +204,12 @@ export async function fetchRootComments(
     hasMore?: boolean;
     nextCursor?: string;
     degraded?: boolean;
-  }>(buildRootCommentsQueryPath(contentPk, opts));
+  }>(buildRootCommentsQueryPath(contentPk, opts), opts?.signal ? { signal: opts.signal } : undefined);
 }
 
-export async function fetchChildComments(contentPk: string, rootId: string) {
+export async function fetchChildComments(contentPk: string, rootId: string, opts?: { signal?: AbortSignal }) {
   return api<{ data: any[]; degraded?: boolean }>(
-    `/api/contents/${encodeURIComponent(contentPk)}/comments/${encodeURIComponent(rootId)}/children`
+    `/api/contents/${encodeURIComponent(contentPk)}/comments/${encodeURIComponent(rootId)}/children`,
+    opts?.signal ? { signal: opts.signal } : undefined
   );
 }

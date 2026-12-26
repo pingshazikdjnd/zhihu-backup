@@ -130,6 +130,15 @@ test("Pages _worker.js enforces /ingest Bearer gate and HTML-only CSP", async ()
   assert.equal(blockedIngest.status, 404);
   assert.equal(apiCalled, false);
 
+  const lowerBearerIngest = await gateway.fetch(
+    new Request("https://zhihu-backup.pages.dev/ingest/content", {
+      headers: { authorization: "bearer token" }
+    }),
+    env
+  );
+  assert.equal(lowerBearerIngest.status, 404);
+  assert.equal(apiCalled, false);
+
   const okIngest = await gateway.fetch(
     new Request("https://zhihu-backup.pages.dev/ingest/content", {
       headers: { authorization: "Bearer token" }
@@ -145,4 +154,14 @@ test("Pages _worker.js enforces /ingest Bearer gate and HTML-only CSP", async ()
   const assetRes = await gateway.fetch(new Request("https://zhihu-backup.pages.dev/assets/app.js"), env);
   assert.equal(assetRes.headers.get("content-security-policy"), null);
   assert.match(assetRes.headers.get("cache-control") || "", /immutable/);
+});
+
+test("Shared htmlToPlainText and web format helpers prevent entity double-unescaping and tag leaks", async () => {
+  const sharedText = await importTs("packages/shared/src/text.ts");
+  assert.equal(sharedText.htmlToPlainText("<p>&amp;lt;script&amp;gt;</p>"), "&lt;script&gt;");
+  assert.equal(sharedText.htmlToPlainText("<p>摘要内容</p><a data-hash=\"abc"), "摘要内容");
+
+  const webFormat = await importTs("apps/web/src/lib/format.ts");
+  assert.equal(webFormat.stripHtmlToText("测试&nbsp;文本<a href=\"https://x"), "测试 文本");
+  assert.equal(webFormat.stripLeadingEmoji("🔴 高危预警 · 🏷️ 标签"), "高危预警 · 标签");
 });

@@ -104,7 +104,8 @@ export function extractErrText(e: any, fallback: string): string {
   if (jsonStart >= 0) {
     try {
       const parsed = JSON.parse(m.slice(jsonStart));
-      if (parsed?.error) text = String(parsed.error);
+      const msg = parsed?.error || parsed?.message;
+      if (msg) text = String(msg);
     } catch { /* ignore */ }
   }
   return text;

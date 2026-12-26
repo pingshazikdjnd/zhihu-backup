@@ -25,12 +25,18 @@ export function htmlToPlainText(input: string, limit = 4000): string {
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(p|div|li|h[1-6]|blockquote)>/gi, "\n")
     .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(/<[^>]*$/, "")
+    .replace(/&(?:nbsp|lt|gt|quot|#39|amp);/gi, m => {
+      switch (m.toLowerCase()) {
+        case "&nbsp;": return " ";
+        case "&lt;": return "<";
+        case "&gt;": return ">";
+        case "&quot;": return '"';
+        case "&#39;": return "'";
+        case "&amp;": return "&";
+        default: return m;
+      }
+    })
     .replace(/[ \t]+/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();

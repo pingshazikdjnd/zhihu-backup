@@ -1,6 +1,12 @@
-import { db, dbContext, FAV_JOIN_SQL } from "../db.js";
+import { db, dbContext } from "../db.js";
 import { evaluateContentRisk } from "./risk.js";
 import { withKeyLock } from "./lock.js";
+
+const ANON_AUTHOR_NAMES = new Set(["匿名用户", "知乎用户", "匿名"]);
+const IN_FAVORITES_EXISTS_SQL =
+  `EXISTS (SELECT 1 FROM collection_items ci WHERE ci.content_pk = c.pk AND ci.is_removed = 0)`;
+const FOLLOWED_TIME_SORT_SQL =
+  `COALESCE(NULLIF(c.updated_time, ''), NULLIF(c.created_time, ''), c.last_seen_at)`;
 
 export type FollowedUserRecord = {
   url_token: string;
@@ -74,7 +80,7 @@ const FOLLOWED_CONTENT_SELECT_SQL = `
          c.is_deleted, c.is_collapsed, c.is_labeled, c.label_info,
          c.created_time, c.updated_time, c.last_seen_at,
          u.upvote_time,
-         CASE WHEN fav.content_pk IS NOT NULL THEN 1 ELSE 0 END AS in_favorites
+         CASE WHEN ${IN_FAVORITES_EXISTS_SQL} THEN 1 ELSE 0 END AS in_favorites
 `;
 
 // 基于 R2+D1 合并后的活跃关注答主集合，通过 SQLite json_each(?)（仅 2 个绑定参数）精确过滤 contents，
@@ -84,13 +90,20 @@ const ACTIVE_AUTHOR_FILTER_SQL = `(
   OR ((c.author_url_token IS NULL OR c.author_url_token = '') AND c.author_name IN (SELECT value FROM json_each(?)))
 )`;
 
+function isMatchableLegacyAuthorName(name: string | null | undefined): boolean {
+  const n = String(name || "").trim();
+  return Boolean(n && !ANON_AUTHOR_NAMES.has(n));
+}
+
 function buildActiveAuthorFilter(activeUsers: FollowedUserRecord[]): {
   sql: string;
   bindArgs: [string, string];
   cacheKey: string;
 } {
   const activeTokens = Array.from(new Set(activeUsers.map(u => u.url_token).filter(Boolean))).sort();
-  const activeNames = Array.from(new Set(activeUsers.map(u => u.name).filter(Boolean))).sort();
+  const activeNames = Array.from(
+    new Set(activeUsers.map(u => String(u.name || "").trim()).filter(isMatchableLegacyAuthorName))
+  ).sort();
   const cacheKey = activeUsers
     .map(u => JSON.stringify([u.url_token, u.name]))
     .sort()
@@ -497,11 +510,10 @@ export async function listFollowedUsers(
             c.author_name,
             count(*) AS backed_cnt,
             sum(CASE WHEN u.content_pk IS NOT NULL THEN 1 ELSE 0 END) AS upvoted_cnt,
-            sum(CASE WHEN fav.content_pk IS NOT NULL THEN 1 ELSE 0 END) AS faved_cnt,
-            max(COALESCE(c.updated_time, c.created_time, c.last_seen_at)) AS latest_time
+            sum(CASE WHEN ${IN_FAVORITES_EXISTS_SQL} THEN 1 ELSE 0 END) AS faved_cnt,
+            max(${FOLLOWED_TIME_SORT_SQL}) AS latest_time
           FROM contents c
           LEFT JOIN upvotes u ON u.content_pk = c.pk
-          ${FAV_JOIN_SQL}
           WHERE c.author_name IS NOT NULL AND c.author_name != '' AND ${authorFilter.sql}
           GROUP BY c.author_url_token, c.author_name
         `).all<any>(...authorFilter.bindArgs);
@@ -549,7 +561,8 @@ export async function listFollowedUsers(
 
   const enriched = users.map(u => {
     const byToken = authorStatsByToken.get(u.url_token);
-    const byNameNoToken = authorStatsByName.get(u.name);
+    const trimmedName = String(u.name || "").trim();
+    const byNameNoToken = isMatchableLegacyAuthorName(trimmedName) ? authorStatsByName.get(trimmedName) : undefined;
     const latestA = byToken?.latest || null;
     const latestB = byNameNoToken?.latest || null;
     const st = {
@@ -575,9 +588,9 @@ export async function listFollowedUsers(
   const q = (params?.q || "").trim().toLowerCase();
   let filtered = q
     ? enriched.filter(u =>
-        u.name.toLowerCase().includes(q) ||
-        (u.headline || "").toLowerCase().includes(q) ||
-        u.url_token.toLowerCase().includes(q)
+        String(u.name || "").toLowerCase().includes(q) ||
+        String(u.headline || "").toLowerCase().includes(q) ||
+        String(u.url_token || "").toLowerCase().includes(q)
       )
     : enriched;
 
@@ -599,11 +612,21 @@ export async function listFollowedUsers(
     return b.total_zhihu_items - a.total_zhihu_items;
   });
 
-  // 汇总全局配额预估
+  // 汇总全局配额预估：对同名作者共享的 legacy 无 token 统计去重，避免重复累加
+  const countedLegacyNames = new Set<string>();
+  let totalBackedUpItems = 0;
+  for (const u of users) {
+    totalBackedUpItems += authorStatsByToken.get(u.url_token)?.backed || 0;
+    const trimmedName = String(u.name || "").trim();
+    if (isMatchableLegacyAuthorName(trimmedName) && !countedLegacyNames.has(trimmedName)) {
+      countedLegacyNames.add(trimmedName);
+      totalBackedUpItems += authorStatsByName.get(trimmedName)?.backed || 0;
+    }
+  }
   const summary = {
     total_followed_users: enriched.length,
     full_mode_users: enriched.filter(u => u.sync_mode === "full").length,
-    total_backed_up_items: enriched.reduce((s, u) => s + u.backed_up_count, 0),
+    total_backed_up_items: totalBackedUpItems,
     total_zhihu_all_items: enriched.reduce((s, u) => s + u.total_zhihu_items, 0),
     planned_total_items: enriched.reduce((s, u) => s + u.planned_backup_items, 0)
   };
@@ -626,10 +649,11 @@ export async function getFollowedUserContents(
   const limit = 50;
   const offset = (page - 1) * limit;
 
-  const whereSql = user?.name
+  const legacyAuthorName = isMatchableLegacyAuthorName(user?.name) ? String(user!.name).trim() : "";
+  const whereSql = legacyAuthorName
     ? `(c.author_url_token = ? OR (c.author_name = ? AND (c.author_url_token IS NULL OR c.author_url_token = '')))`
     : `c.author_url_token = ?`;
-  const bindArgs = user?.name ? [urlToken, user.name] : [urlToken];
+  const bindArgs = legacyAuthorName ? [urlToken, legacyAuthorName] : [urlToken];
 
   const countRow = await db.prepare(
     `SELECT count(*) AS c FROM contents c WHERE ${whereSql}`
@@ -641,9 +665,8 @@ export async function getFollowedUserContents(
       ${FOLLOWED_CONTENT_SELECT_SQL}
       FROM contents c
       LEFT JOIN upvotes u ON u.content_pk = c.pk
-      ${FAV_JOIN_SQL}
       WHERE ${whereSql}
-      ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC
+      ORDER BY ${FOLLOWED_TIME_SORT_SQL} DESC, c.pk DESC
       LIMIT ? OFFSET ?
     `).all<any>(...bindArgs, limit, offset);
     const enriched = rows.map(r => ({
@@ -670,9 +693,8 @@ export async function getFollowedUserContents(
     ${FOLLOWED_CONTENT_SELECT_SQL}
     FROM contents c
     LEFT JOIN upvotes u ON u.content_pk = c.pk
-    ${FAV_JOIN_SQL}
     WHERE ${whereSql}
-    ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC
+    ORDER BY ${FOLLOWED_TIME_SORT_SQL} DESC, c.pk DESC
     LIMIT ${USER_RISK_CANDIDATE_LIMIT}
   `).all<any>(...bindArgs);
 
@@ -736,10 +758,9 @@ export async function listFollowingFeed(
       ${FOLLOWED_CONTENT_SELECT_SQL}
       FROM contents c
       LEFT JOIN upvotes u ON u.content_pk = c.pk
-      ${FAV_JOIN_SQL}
       WHERE ${authorFilter.sql}
       ${qClause}
-      ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC, c.pk DESC
+      ORDER BY ${FOLLOWED_TIME_SORT_SQL} DESC, c.pk DESC
       LIMIT ? OFFSET ?
     `).all<any>(...activeBindArgs, limit, offset);
 
@@ -754,10 +775,9 @@ export async function listFollowingFeed(
     ${FOLLOWED_CONTENT_SELECT_SQL}
     FROM contents c
     LEFT JOIN upvotes u ON u.content_pk = c.pk
-    ${FAV_JOIN_SQL}
     WHERE ${authorFilter.sql}
     ${qClause}
-    ORDER BY COALESCE(c.updated_time, c.created_time, c.last_seen_at) DESC, c.pk DESC
+    ORDER BY ${FOLLOWED_TIME_SORT_SQL} DESC, c.pk DESC
     LIMIT ${RISK_FEED_CANDIDATE_LIMIT}
   `).all<any>(...activeBindArgs);
 

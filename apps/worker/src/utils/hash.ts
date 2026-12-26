@@ -15,6 +15,23 @@ export async function sha256(input: string) {
   return hashHex;
 }
 
+/** 恒定时间字符串比对：先对双方做 SHA-256 归一化到定长 32 字节再逐字节异或，避免长度与前缀时序侧信道 */
+export async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
+  if (!a || !b) return false;
+  const encoder = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(a)),
+    crypto.subtle.digest("SHA-256", encoder.encode(b))
+  ]);
+  const ba = new Uint8Array(ha);
+  const bb = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < ba.length; i++) {
+    diff |= ba[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
 /**
  * 归一化作者头像 URL，仅用于入库判重（不改落库原始地址）：
  * 知乎头像图床会轮换 pic1/picx/pica 等子域并附带签名 query，

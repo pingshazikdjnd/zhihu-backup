@@ -2,12 +2,12 @@ import { useEffect, useState, useRef, useCallback } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { formatDateZh, formatSourceType, isDuplicateExcerpt, stripHtmlToText } from "../lib/format.js";
-import { appendUniqueByKey, contentsStore, isStoreFresh } from "../lib/store.js";
+import { appendUniqueByKey, contentsStore, getStoreGeneration, isStoreFresh } from "../lib/store.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { FeedCardSkeleton } from "../components/Skeleton.js";
 import VirtualList from "../components/VirtualList.js";
 
-const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, '').substring(0, 150) + '...' : '';
+const getContentItemKey = (item: any, index: number) => `${item.pk}-${index}`;
 
 export default function ContentsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -75,6 +75,10 @@ export default function ContentsPage() {
   useEffect(() => () => {
     answersReqRef.current++;
     upvotesReqRef.current++;
+    // React.StrictMode 首轮 unmount 会作废在途请求；必须复位 inFlightRef 与 listLoading，
+    // 否则第二轮 mount 误以为请求仍在途而永久卡死在骨架屏
+    inFlightRef.current = null;
+    setListLoading(false);
   }, []);
 
   useEffect(() => () => {
@@ -241,6 +245,7 @@ export default function ContentsPage() {
 
   const fetchAnswers = async (page: number, sort = sortBy) => {
     const seq = ++answersReqRef.current;
+    const gen = getStoreGeneration();
     inFlightRef.current = requestKey("answers", page, sort);
     setListLoading(true);
     setError("");
@@ -250,15 +255,15 @@ export default function ContentsPage() {
       const envAuthor = (import.meta.env.VITE_ZHIHU_USERNAME as string | undefined) || "";
       const authorQuery = envAuthor ? `&author=${encodeURIComponent(envAuthor)}` : "&mine=1";
       const res = await api<{ data: any[]; total?: number }>(`/api/contents?page=${page}${authorQuery}&sort=${sort}`);
-      if (!isCurrentRequest(seq, answersReqRef, "answers")) return;
-      const myAnswers = res.data;
+      if (!isCurrentRequest(seq, answersReqRef, "answers") || gen !== getStoreGeneration()) return;
+      const myAnswers = Array.isArray(res?.data) ? res.data : [];
 
-      if (typeof res.total === "number") {
+      if (typeof res?.total === "number") {
         setAnswersTotal(res.total);
         contentsStore.answersTotal = res.total;
       }
 
-      if (res.data.length < 50) {
+      if (myAnswers.length < 50) {
         setHasMoreAnswers(false);
         contentsStore.hasMoreAnswers = false;
       } else {
@@ -295,14 +300,16 @@ export default function ContentsPage() {
 
   const fetchUpvotes = async (page: number, sort = sortBy) => {
     const seq = ++upvotesReqRef.current;
+    const gen = getStoreGeneration();
     inFlightRef.current = requestKey("upvotes", page, sort);
     setListLoading(true);
     setError("");
     try {
       const res = await api<{ data: any[] }>(`/api/upvotes?page=${page}&sort=${sort}`);
-      if (!isCurrentRequest(seq, upvotesReqRef, "upvotes")) return;
+      if (!isCurrentRequest(seq, upvotesReqRef, "upvotes") || gen !== getStoreGeneration()) return;
+      const incoming = Array.isArray(res?.data) ? res.data : [];
 
-      if (res.data.length < 50) {
+      if (incoming.length < 50) {
         setHasMoreUpvotes(false);
         contentsStore.hasMoreUpvotes = false;
       } else {
@@ -310,7 +317,7 @@ export default function ContentsPage() {
         contentsStore.hasMoreUpvotes = true;
       }
 
-      const nextUpvotes = page === 1 ? res.data : appendUniqueByKey(contentsStore.upvotesData, res.data, x => x.pk);
+      const nextUpvotes = page === 1 ? incoming : appendUniqueByKey(contentsStore.upvotesData, incoming, x => x.pk);
       contentsStore.upvotesData = nextUpvotes;
       contentsStore.upvotesPage = page;
       if (page === 1) {
@@ -321,7 +328,7 @@ export default function ContentsPage() {
       setUpvotesData(prev => {
         if (!isCurrentRequest(seq, upvotesReqRef, "upvotes")) return prev;
         // 渲染态与缓存同样去重：否则重叠分页会渲染出重复卡片
-        return page === 1 ? res.data : appendUniqueByKey(prev, res.data, x => x.pk);
+        return page === 1 ? incoming : appendUniqueByKey(prev, incoming, x => x.pk);
       });
 
       setUpvotesPage(page);
@@ -434,23 +441,20 @@ export default function ContentsPage() {
     }
   };
 
-  // Initial load（只在切 tab 时触发；搜索输入变化不会误触列表请求）
+  // Initial load & TTL refresh（首次挂载及切换 tab 时均检查缓存新鲜度）
   useEffect(() => {
     if (keyword.trim()) return;
     if (inFlightRef.current) return;
-    if (activeTab === "answers" && answersData.length === 0) fetchAnswers(1);
-    if (activeTab === "upvotes" && upvotesData.length === 0) fetchUpvotes(1);
-  }, [activeTab]);
-
-  // 缓存 TTL 超时后挂载自动刷新第 1 页（未超时保留滚动位置与缓存）
-  useEffect(() => {
-    if (keyword.trim()) return;
-    if (activeTab === "answers" && answersData.length > 0 && !isStoreFresh(contentsStore.answersFetchedAt)) {
-      fetchAnswers(1, sortBy);
-    } else if (activeTab === "upvotes" && upvotesData.length > 0 && !isStoreFresh(contentsStore.upvotesFetchedAt)) {
-      fetchUpvotes(1, sortBy);
+    if (activeTab === "answers") {
+      if (answersData.length === 0 || !isStoreFresh(contentsStore.answersFetchedAt)) {
+        fetchAnswers(1, sortByRef.current);
+      }
+    } else if (activeTab === "upvotes") {
+      if (upvotesData.length === 0 || !isStoreFresh(contentsStore.upvotesFetchedAt)) {
+        fetchUpvotes(1, sortByRef.current);
+      }
     }
-  }, []);
+  }, [activeTab]);
 
   // Load more trigger
   const lastElementRef = useCallback((node: HTMLElement | null) => {
@@ -508,7 +512,7 @@ export default function ContentsPage() {
   return (
     <div>
       {!inSearch && error && (
-        <div className="card" style={{ color: "#dc2626", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <span>{error}</span>
           <button
             type="button"
@@ -566,7 +570,7 @@ export default function ContentsPage() {
       </div>
 
       {searchError && (
-        <div className="card" style={{ color: "#dc2626", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <span>搜索失败：{searchError}</span>
           <button
             type="button"
@@ -590,7 +594,7 @@ export default function ContentsPage() {
         ) : (
           <VirtualList
             items={sortedItems}
-            getKey={(item, index) => `${item.pk}-${index}`}
+            getKey={getContentItemKey}
             estimateHeight={168}
             className="cards"
             endSentinelRef={sortedItems.length > 0 ? lastElementRef : undefined}

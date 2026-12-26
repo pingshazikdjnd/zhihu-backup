@@ -15,9 +15,6 @@ const fmtNum = (n: any) => {
 
 const fmtDate = (val: any) => formatDateZh(val);
 
-const stripHtml = (html: string) =>
-  html ? html.replace(/<[^>]+>/g, "").substring(0, 160) + "..." : "";
-
 export default function RecommendPage() {
   const [channel, setChannel] = useState<"mix" | "risk" | "authors" | "classic">(recommendStore.channel);
   const [items, setItems] = useState<any[]>(recommendStore.items);
@@ -28,7 +25,7 @@ export default function RecommendPage() {
   const [aiLoadingPks, setAiLoadingPks] = useState<Record<string, boolean>>({});
   const aiLoadingSetRef = useRef<Set<string>>(new Set());
   const [similarMap, setSimilarMap] = useState<Record<string, any[]>>(recommendStore.similarCache);
-  const [similarLoadingPk, setSimilarLoadingPk] = useState<string | null>(null);
+  const [similarLoadingPks, setSimilarLoadingPks] = useState<Record<string, boolean>>({});
   const [similarError, setSimilarError] = useState<Record<string, string>>({});
   const reqIdRef = useRef(0);
   // 每个 pk 独立序号：并行查找不同条目时，旧响应/旧 finally 不得覆盖新结果或清掉别人的 loading
@@ -125,6 +122,7 @@ export default function RecommendPage() {
     e.preventDefault();
     e.stopPropagation();
     if (similarMap[pk]) {
+      delete recommendStore.similarCache[pk];
       setSimilarMap(prev => {
         const copy = { ...prev };
         delete copy[pk];
@@ -132,10 +130,11 @@ export default function RecommendPage() {
       });
       return;
     }
+    if (similarLoadingPks[pk]) return;
     const seq = (similarSeqRef.current[pk] || 0) + 1;
     similarSeqRef.current[pk] = seq;
     const gen = getStoreGeneration();
-    setSimilarLoadingPk(pk);
+    setSimilarLoadingPks(prev => ({ ...prev, [pk]: true }));
     setSimilarError(prev => {
       if (!prev[pk]) return prev;
       const next = { ...prev };
@@ -148,15 +147,21 @@ export default function RecommendPage() {
       // 清除口令（clearAllStores）之后，旧响应不得回灌 similarCache
       if (gen !== getStoreGeneration()) return;
       // store 写入必须在 updater 之外：updater 必须是纯函数（StrictMode 会双调用）
-      recommendStore.similarCache[pk] = res.data || [];
-      setSimilarMap(prev => ({ ...prev, [pk]: res.data || [] }));
+      const rows = Array.isArray(res?.data) ? res.data : [];
+      recommendStore.similarCache[pk] = rows;
+      setSimilarMap(prev => ({ ...prev, [pk]: rows }));
     } catch (err: any) {
       if (similarSeqRef.current[pk] !== seq) return;
       setSimilarError(prev => ({ ...prev, [pk]: err?.message || "查找相似回答失败" }));
     } finally {
       // 只结束自己这个 pk 的 loading；并行查找其它条目时不能被旧请求提前清掉
       if (similarSeqRef.current[pk] === seq) {
-        setSimilarLoadingPk(prev => (prev === pk ? null : prev));
+        setSimilarLoadingPks(prev => {
+          if (!prev[pk]) return prev;
+          const next = { ...prev };
+          delete next[pk];
+          return next;
+        });
       }
     }
   };
@@ -291,7 +296,9 @@ export default function RecommendPage() {
                   <div style={{ fontWeight: 600, color: isDegraded ? "var(--zhihu-orange)" : "var(--zhihu-blue)", marginBottom: 4 }}>
                     {isDegraded
                       ? "AI 引擎暂不可用（已降级为本地规则分析）"
-                      : `Workers AI 风险与价值鉴定（${aiRes.model}）`}
+                      : typeof aiRes.model === "string" && aiRes.model.startsWith("fallback:")
+                      ? `备用 AI 风险与价值鉴定（${aiRes.model.slice("fallback:".length)}）`
+                      : `AI 风险与价值鉴定${aiRes.model ? `（${aiRes.model}）` : ""}`}
                   </div>
                   {aiRes.analysis}
                 </div>
@@ -375,9 +382,9 @@ export default function RecommendPage() {
                     type="button"
                     className="card-action-btn"
                     onClick={e => handleFindSimilar(e, item.pk)}
-                    disabled={similarLoadingPk === item.pk}
+                    disabled={Boolean(similarLoadingPks[item.pk])}
                   >
-                    {similarLoadingPk === item.pk ? "查找中…" : similarMap[item.pk] ? "收起相似" : "找相似"}
+                    {similarLoadingPks[item.pk] ? "查找中…" : similarMap[item.pk] ? "收起相似" : "找相似"}
                   </button>
                 </div>
               </div>

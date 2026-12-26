@@ -17,9 +17,8 @@ const fmtNum = (n: any) => {
 };
 
 const fmtDate = (val: any) => formatDateZh(val);
-
-const stripHtml = (html: string) =>
-  html ? html.replace(/<[^>]+>/g, "").substring(0, 150) + "..." : "";
+const getFollowedUserKey = (u: any) => String(u.url_token);
+const getFollowingContentKey = (item: any) => String(item.pk);
 
 function RiskBadges({ item }: { item: any }) {
   if (!item) return null;
@@ -100,6 +99,8 @@ function FollowingHome() {
   const aiLoadingSetRef = useRef<Set<string>>(new Set());
   // 关注列表与动态流共用 loading/error，因此共用一个请求序号：
   // 切 tab/搜索/切换 onlyRisk 时旧回包不得再覆盖新列表或清掉新请求的 loading
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
   const listReqRef = useRef(0);
   const userSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 记录最后一次成功写回列表的筛选条件，切回已缓存 Tab 时若条件已变则自动重拉
@@ -180,7 +181,7 @@ function FollowingHome() {
               })
             ];
       const nextTotal = typeof res.total === "number" ? res.total : nextItems.length;
-      const nextHasMore = nextItems.length < nextTotal && incoming.length > 0;
+      const nextHasMore = incoming.length >= 30 && page * 30 < nextTotal;
       const now = Date.now();
       if (onlyRisk) {
         setRiskFeed(nextItems);
@@ -275,8 +276,11 @@ function FollowingHome() {
     setTogglingToken(u.url_token);
     try {
       await postUserModeWithAuth(u.url_token, nextMode);
-      await loadUsers(userQ, modeFilter);
       delete followingStore.userDetailCache[u.url_token];
+      followingStore.usersFetchedAt = 0;
+      if (activeTabRef.current === "users") {
+        await loadUsers(userQ, modeFilter);
+      }
     } catch (e: any) {
       if (e?.message !== "已取消密码验证") {
         alert(`切换失败: ${e?.message || e}`);
@@ -436,7 +440,7 @@ function FollowingHome() {
           ) : (
             <VirtualList
               items={users}
-              getKey={u => String(u.url_token)}
+              getKey={getFollowedUserKey}
               estimateHeight={132}
               className="cards"
               renderItem={u => {
@@ -521,7 +525,7 @@ function FollowingHome() {
             />
           )}
           {loading && users.length > 0 && <p className="loading-state">加载中...</p>}
-          {!loading && users.length === 0 && (
+          {!loading && !error && users.length === 0 && (
             <p className="empty-state">暂无匹配的关注答主</p>
           )}
         </div>
@@ -535,95 +539,107 @@ function FollowingHome() {
         const currentHasMore = isRiskTab ? riskFeedHasMore : feedHasMore;
         return (
           <div className="cards">
-            {currentList.map(item => {
-              const aiRes = aiResults[item.pk];
-              const isDegraded = Boolean(aiRes?.degraded);
-              return (
-                <article className="card" key={item.pk}>
-                  <Link className="card-main-link" to={`/contents/${encodeURIComponent(item.pk)}`}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
-                      <div className="card-author" style={{ marginBottom: 0 }}>
-                        {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
-                        <span className="author-name">{item.author_name}</span>
-                        {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
-                      </div>
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        <RiskBadges item={item} />
-                      </div>
-                    </div>
+            {loading && currentList.length === 0 ? (
+              <FeedCardSkeleton count={4} />
+            ) : (
+              <VirtualList
+                items={currentList}
+                getKey={getFollowingContentKey}
+                estimateHeight={184}
+                className="cards"
+                renderItem={item => {
+                  const aiRes = aiResults[item.pk];
+                  const isDegraded = Boolean(aiRes?.degraded);
+                  const titleText = item.question_title || item.title;
+                  return (
+                    <article className="card">
+                      <Link className="card-main-link" to={`/contents/${encodeURIComponent(item.pk)}`}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+                          <div className="card-author" style={{ marginBottom: 0 }}>
+                            {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
+                            <span className="author-name">{item.author_name}</span>
+                            {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
+                          </div>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            <RiskBadges item={item} />
+                          </div>
+                        </div>
 
-                    <h3 style={{ margin: "6px 0" }}>{item.question_title || item.title}</h3>
-                    {item.excerpt && !isDuplicateExcerpt(item.question_title || item.title, item.excerpt) && (
-                      <p className="card-excerpt">{stripHtmlToText(item.excerpt, 150)}</p>
-                    )}
-                  </Link>
+                        <h3 style={{ margin: "6px 0" }}>{titleText}</h3>
+                        {item.excerpt && !isDuplicateExcerpt(titleText, item.excerpt) && (
+                          <p className="card-excerpt">{stripHtmlToText(item.excerpt, 150)}</p>
+                        )}
+                      </Link>
 
-                  {aiRes && (
-                    <div
-                      style={{
-                        marginTop: 10,
-                        padding: "10px 14px",
-                        borderRadius: 6,
-                        background: isDegraded ? "var(--zhihu-orange-bg)" : "var(--zhihu-blue-bg)",
-                        border: isDegraded ? "1px solid var(--zhihu-orange)" : "1px solid var(--zhihu-border)",
-                        fontSize: 13,
-                        lineHeight: 1.7,
-                        whiteSpace: "pre-line"
-                      }}
-                    >
-                      {isDegraded && aiRes.warning && (
+                      {aiRes && (
                         <div
-                          role="alert"
                           style={{
-                            marginBottom: 8,
-                            padding: "6px 10px",
-                            borderRadius: 4,
-                            background: "var(--zhihu-red-bg)",
-                            color: "var(--zhihu-red)",
-                            fontWeight: 600,
-                            fontSize: 12
+                            marginTop: 10,
+                            padding: "10px 14px",
+                            borderRadius: 6,
+                            background: isDegraded ? "var(--zhihu-orange-bg)" : "var(--zhihu-blue-bg)",
+                            border: isDegraded ? "1px solid var(--zhihu-orange)" : "1px solid var(--zhihu-border)",
+                            fontSize: 13,
+                            lineHeight: 1.7,
+                            whiteSpace: "pre-line"
                           }}
                         >
-                          {aiRes.warning}
+                          {isDegraded && aiRes.warning && (
+                            <div
+                              role="alert"
+                              style={{
+                                marginBottom: 8,
+                                padding: "6px 10px",
+                                borderRadius: 4,
+                                background: "var(--zhihu-red-bg)",
+                                color: "var(--zhihu-red)",
+                                fontWeight: 600,
+                                fontSize: 12
+                              }}
+                            >
+                              {aiRes.warning}
+                            </div>
+                          )}
+                          <div style={{ fontWeight: 600, color: isDegraded ? "var(--zhihu-orange)" : "var(--zhihu-blue)", marginBottom: 4 }}>
+                            {isDegraded
+                              ? "AI 引擎暂不可用（已降级为本地规则分析）"
+                              : typeof aiRes.model === "string" && aiRes.model.startsWith("fallback:")
+                              ? `备用 AI 风险与价值鉴定（${aiRes.model.slice("fallback:".length)}）`
+                              : "AI 风险与价值鉴定"}
+                          </div>
+                          {aiRes.analysis}
                         </div>
                       )}
-                      <div style={{ fontWeight: 600, color: isDegraded ? "var(--zhihu-orange)" : "var(--zhihu-blue)", marginBottom: 4 }}>
-                        {isDegraded
-                          ? "AI 引擎暂不可用（已降级为本地规则分析）"
-                          : "Workers AI 风险与价值鉴定"}
-                      </div>
-                      {aiRes.analysis}
-                    </div>
-                  )}
 
-                  <div className="card-footer" style={{ marginTop: 12, gap: 14 }}>
-                    <span className="card-vote-pill">▲ {fmtNum(item.voteup_count)}</span>
-                    {item.upvote_time && <span className="stat">已赞同</span>}
-                    {Boolean(item.in_favorites) && <span className="stat">已收藏</span>}
-                    <span className="stat" style={{ fontSize: 12 }}>
-                      {fmtDate(item.updated_time || item.created_time || item.last_seen_at)}
-                    </span>
-                    <div className="card-footer-actions">
-                      <button
-                        type="button"
-                        className={`card-action-btn ${isDegraded ? "is-warn" : aiRes ? "is-active" : ""}`}
-                        onClick={e => (isDegraded ? handleReassessAi(e, item.pk) : handleAiAssess(e, item.pk))}
-                        disabled={Boolean(aiLoadingPks[item.pk])}
-                      >
-                        {aiLoadingPks[item.pk]
-                          ? "鉴定中…"
-                          : isDegraded
-                          ? "重新鉴定"
-                          : aiRes
-                          ? "已鉴定"
-                          : "AI 鉴定"}
-                      </button>
-                    </div>
-                  </div>
-                </article>
-              );
-            })}
-            {loading && currentList.length === 0 && <FeedCardSkeleton count={4} />}
+                      <div className="card-footer" style={{ marginTop: 12, gap: 14 }}>
+                        <span className="card-vote-pill">▲ {fmtNum(item.voteup_count)}</span>
+                        {item.upvote_time && <span className="stat">已赞同</span>}
+                        {Boolean(item.in_favorites) && <span className="stat">已收藏</span>}
+                        <span className="stat" style={{ fontSize: 12 }}>
+                          {fmtDate(item.updated_time || item.created_time || item.last_seen_at)}
+                        </span>
+                        <div className="card-footer-actions">
+                          <button
+                            type="button"
+                            className={`card-action-btn ${isDegraded ? "is-warn" : aiRes ? "is-active" : ""}`}
+                            onClick={e => (isDegraded ? handleReassessAi(e, item.pk) : handleAiAssess(e, item.pk))}
+                            disabled={Boolean(aiLoadingPks[item.pk])}
+                          >
+                            {aiLoadingPks[item.pk]
+                              ? "鉴定中…"
+                              : isDegraded
+                              ? "重新鉴定"
+                              : aiRes
+                              ? "已鉴定"
+                              : "AI 鉴定"}
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                }}
+              />
+            )}
             {loading && currentList.length > 0 && <p className="loading-state">加载中...</p>}
             {currentHasMore && (
               <div style={{ textAlign: "center", padding: "12px 0" }}>
@@ -637,7 +653,7 @@ function FollowingHome() {
                 </button>
               </div>
             )}
-            {!loading && currentList.length === 0 && (
+            {!loading && !error && currentList.length === 0 && (
               <p className="empty-state">暂无相关回答记录</p>
             )}
           </div>
@@ -655,7 +671,7 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   const [total, setTotal] = useState(cached?.total ?? (cached?.data?.total || 0));
   const [hasMore, setHasMore] = useState(Boolean(cached?.hasMore));
   const [onlyRisk, setOnlyRisk] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!cached?.data);
   const [loadError, setLoadError] = useState("");
   const [toggling, setToggling] = useState(false);
   // 每次请求独立序号；onlyRisk 切换或 urlToken 改变后，旧响应不得覆盖新数据/loading/error
@@ -664,6 +680,29 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   urlTokenRef.current = urlToken;
   const dataRef = useRef<any>(data);
   dataRef.current = data;
+
+  useEffect(() => {
+    const entry = followingStore.userDetailCache[urlToken];
+    let scrollTimer: ReturnType<typeof setTimeout> | null = null;
+    if (entry?.scrollPosition) {
+      scrollTimer = setTimeout(() => {
+        scrollTimer = null;
+        window.scrollTo(0, entry.scrollPosition);
+      }, 0);
+    } else {
+      window.scrollTo(0, 0);
+    }
+    const handleScroll = () => {
+      if (followingStore.userDetailCache[urlToken]) {
+        followingStore.userDetailCache[urlToken].scrollPosition = window.scrollY;
+      }
+    };
+    window.addEventListener("scroll", handleScroll, { passive: true });
+    return () => {
+      if (scrollTimer !== null) clearTimeout(scrollTimer);
+      window.removeEventListener("scroll", handleScroll);
+    };
+  }, [urlToken]);
 
   useEffect(() => () => {
     // 卸载时作废在途请求，避免回包后继续 setState
@@ -708,7 +747,7 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
               })
             ];
       const nextTotal = typeof res.total === "number" ? res.total : nextList.length;
-      const nextHasMore = nextList.length < nextTotal && incoming.length > 0;
+      const nextHasMore = incoming.length >= 50 && targetPage * 50 < nextTotal;
       const nextData = { ...res, data: nextList };
       dataRef.current = nextData;
       setData(nextData);
@@ -733,6 +772,16 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   };
 
   useEffect(() => {
+    const entry = followingStore.userDetailCache[urlToken];
+    if (!onlyRisk && entry?.data) {
+      setData(entry.data);
+      setPage(entry.page || 1);
+      setTotal(entry.total ?? (entry.data?.total || 0));
+      setHasMore(Boolean(entry.hasMore));
+      setLoading(false);
+      setLoadError("");
+      return;
+    }
     loadDetail(onlyRisk);
   }, [urlToken, onlyRisk]);
 
@@ -773,8 +822,9 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
         <p style={{ marginBottom: 12 }}>{loadError || "未找到该答主"}</p>
         <ReadAuthNotice error={loadError} />
         <button
+          type="button"
+          className="btn-primary"
           onClick={() => loadDetail(onlyRisk)}
-          style={{ padding: "8px 20px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}
         >
           重试
         </button>
@@ -836,7 +886,7 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
               {toggling
                 ? "保存中…"
                 : isFull
-                ? `✅ 已设全量备份（共 ${totalZhihu} 篇）· 点击切回精选`
+                ? `已设全量备份（共 ${totalZhihu} 篇）· 点击切回精选`
                 : `开启全量备份（将抓取全部 ${totalZhihu} 篇）`}
             </button>
             <button
@@ -850,42 +900,54 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
               }}
               style={{ fontSize: 12, padding: "5px 10px" }}
             >
-              {onlyRisk ? "显示全部已备份回答" : "⚠️ 只看该答主高危易和谐回答"}
+              {onlyRisk ? "显示全部已备份回答" : "只看该答主高危易和谐回答"}
             </button>
           </div>
         </div>
       </div>
 
       <div className="cards">
-        {(data.data || []).map((item: any) => (
-          <Link className="card" key={item.pk} to={`/contents/${encodeURIComponent(item.pk)}`}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
-              <h3 style={{ margin: 0, flex: "1 1 240px" }}>{item.question_title || item.title}</h3>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                <RiskBadges item={item} />
-              </div>
-            </div>
-            {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
-            <div className="card-footer">
-              <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                ▲ {fmtNum(item.voteup_count)}
-              </span>
-              {item.upvote_time && (
-                <span className="detail-tag" style={{ background: "var(--zhihu-blue-bg)", color: "var(--zhihu-blue)" }}>
-                  我赞同于 {fmtDate(item.upvote_time)}
-                </span>
-              )}
-              {Boolean(item.in_favorites) && (
-                <span className="detail-tag" style={{ background: "rgba(46,125,50,0.08)", color: "#2e7d32" }}>
-                  收藏中
-                </span>
-              )}
-              <span className="footer-right">
-                {fmtDate(item.updated_time || item.created_time || item.last_seen_at)}
-              </span>
-            </div>
-          </Link>
-        ))}
+        <VirtualList
+          items={data.data || []}
+          getKey={getFollowingContentKey}
+          estimateHeight={156}
+          className="cards"
+          renderItem={(item: any) => {
+            const titleText = item.question_title || item.title;
+            const excerptText = item.excerpt && !isDuplicateExcerpt(titleText, item.excerpt)
+              ? stripHtmlToText(item.excerpt, 150)
+              : "";
+            return (
+              <Link className="card" to={`/contents/${encodeURIComponent(item.pk)}`}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+                  <h3 style={{ margin: 0, flex: "1 1 240px" }}>{titleText}</h3>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <RiskBadges item={item} />
+                  </div>
+                </div>
+                {excerptText && <p className="card-excerpt">{excerptText}</p>}
+                <div className="card-footer">
+                  <span className="card-vote-pill">
+                    ▲ {fmtNum(item.voteup_count)}
+                  </span>
+                  {item.upvote_time && (
+                    <span className="detail-tag blue">
+                      我赞同于 {fmtDate(item.upvote_time)}
+                    </span>
+                  )}
+                  {Boolean(item.in_favorites) && (
+                    <span className="detail-tag" style={{ background: "var(--zhihu-green-bg)", color: "var(--zhihu-green)" }}>
+                      收藏中
+                    </span>
+                  )}
+                  <span className="footer-right">
+                    {fmtDate(item.updated_time || item.created_time || item.last_seen_at)}
+                  </span>
+                </div>
+              </Link>
+            );
+          }}
+        />
         {loading && <p className="loading-state">加载中...</p>}
         {hasMore && (
           <div style={{ textAlign: "center", padding: "12px 0" }}>
@@ -899,7 +961,7 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
             </button>
           </div>
         )}
-        {!loading && (data.data || []).length === 0 && (
+        {!loading && !loadError && (data.data || []).length === 0 && (
           <p className="empty-state">
             {onlyRisk ? "该答主暂无命中高危易和谐特征的已备份回答" : "暂未收录该答主的回答，下次自动同步时将按所选策略抓取"}
           </p>

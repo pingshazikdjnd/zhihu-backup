@@ -304,7 +304,7 @@ export default function DashboardPage() {
                       )}
                       {item.author_name && <span>{item.author_name}</span>}
                       <span>▲ {fmtCompact(item.voteup_count)}</span>
-                      <span>💬 {fmtCompact(item.comment_count)}</span>
+                      <span>评论 {fmtCompact(item.comment_count)}</span>
                       <span style={{ marginLeft: "auto" }}>
                         {formatDateTimeZh(item.updated_time || item.last_seen_at)}
                       </span>

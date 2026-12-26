@@ -30,7 +30,7 @@ export const DEFAULT_CFG: SyncConfig = {
   preferredAiModel: "@cf/qwen/qwen3-30b-a3b-fp8",
   imageQuality: "original",
   fallbackAiBaseUrl: "",
-  fallbackAiModel: "deepseek-v4.1-flash",
+  fallbackAiModel: "",
   hasFallbackAiKey: false
 };
 

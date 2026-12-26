@@ -11,6 +11,7 @@ import { sha256 } from "../utils/hash.js";
 import type { Bindings } from "../types.js";
 
 const DEFAULT_WORKERS_AI_MODEL = "@cf/qwen/qwen3-30b-a3b-fp8";
+const WORKERS_AI_TIMEOUT_MS = 20_000;
 const FALLBACK_AI_TIMEOUT_MS = 25_000;
 
 export type FallbackChatResult = {
@@ -56,8 +57,33 @@ export function resolveFallbackEndpoint(rawBaseUrl: string, allowLocalLoopback =
   }
 }
 
+function buildChatCompletionsUrl(baseUrl: string): string {
+  const u = new URL(baseUrl);
+  u.hash = "";
+  const cleanPath = u.pathname.replace(/\/+$/, "");
+  u.pathname = cleanPath.endsWith("/chat/completions")
+    ? cleanPath
+    : `${cleanPath}/chat/completions`;
+  return u.toString();
+}
+
 function stripThinkBlocks(text: string): string {
-  return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  // 处理正常闭合的 <think>...</think> 以及 max_tokens 截断导致的未闭合 <think>...
+  return text.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "").trim();
+}
+
+async function runWorkersAiWithTimeout(ai: any, model: string, payload: Record<string, unknown>): Promise<unknown> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      ai.run(model, payload),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("workers-ai-timeout")), WORKERS_AI_TIMEOUT_MS);
+      })
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 function extractWorkersAiText(resp: unknown): string {
@@ -101,16 +127,30 @@ export async function runFallbackOpenAiChat(
   env: Bindings,
   messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
   maxTokens: number,
-  opts?: { allowLocalLoopback?: boolean; timeoutMs?: number }
+  opts?: { allowLocalLoopback?: boolean; timeoutMs?: number; preloadedConfig?: Awaited<ReturnType<typeof getFallbackAiConfig>> | null }
 ): Promise<FallbackChatResult> {
   let cfg: Awaited<ReturnType<typeof getFallbackAiConfig>>;
-  try {
-    cfg = await getFallbackAiConfig(env);
-  } catch {
-    return { ok: false, text: "", model: "", error: "fallback-config-error" };
+  if (opts?.preloadedConfig) {
+    cfg = opts.preloadedConfig;
+  } else {
+    try {
+      cfg = await getFallbackAiConfig(env);
+    } catch {
+      return { ok: false, text: "", model: "", error: "fallback-config-error" };
+    }
+  }
+  if (cfg.source === "none") {
+    return { ok: false, text: "", model: "", error: "fallback-not-configured" };
   }
   const endpoint = resolveFallbackEndpoint(cfg.baseUrl, Boolean(opts?.allowLocalLoopback));
   if (!endpoint) return { ok: false, text: "", model: "", error: "fallback-not-configured" };
+
+  let completionsUrl = "";
+  try {
+    completionsUrl = buildChatCompletionsUrl(endpoint);
+  } catch {
+    return { ok: false, text: "", model: "", error: "fallback-not-configured" };
+  }
 
   const model = cfg.model || "deepseek-v4.1-flash";
   const headers: Record<string, string> = { "content-type": "application/json" };
@@ -126,7 +166,7 @@ export async function runFallbackOpenAiChat(
   try {
     let res: Response;
     try {
-      res = await fetch(`${endpoint}/chat/completions`, {
+      res = await fetch(completionsUrl, {
         method: "POST",
         redirect: "manual",
         headers,
@@ -198,27 +238,44 @@ export async function assessContentWithWorkersAI(
     try {
       const cached = await env.BUCKET.get(cacheKey);
       if (cached) {
-        return { ok: true, cached: true, ...staticRisk, ai: JSON.parse(await cached.text()) };
+        const parsed = JSON.parse(await cached.text()) as Record<string, unknown> | null;
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          typeof parsed.analysis === "string" &&
+          stripThinkBlocks(parsed.analysis).length > 0
+        ) {
+          return { ok: true, cached: true, ...staticRisk, ai: parsed };
+        }
       }
     } catch { /* ignore */ }
   }
 
   let bodySnippet = row.excerpt || "";
-  if (env.BUCKET && row.content_hash) {
+  if (env.BUCKET) {
     try {
       let html: string | null = null;
-      const obj = await env.BUCKET.get(`html/${pk}/${row.content_hash}`);
-      if (obj) {
-        html = await obj.text();
-      } else {
-        const targets = await listReadableContentOffloadTargets(env.BUCKET).catch(() => []);
+      const hash = typeof row.content_hash === "string" ? row.content_hash.trim() : "";
+      if (hash) {
+        const obj = await env.BUCKET.get(`html/${pk}/${hash}`).catch(() => null);
+        if (obj) {
+          const text = await obj.text().catch(() => "");
+          if (text) html = text;
+        }
+      }
+      if (!html) {
+        const policy = { allowLocalLoopback: Boolean(opts?.allowLocalLoopback) };
+        const targets = await listReadableContentOffloadTargets(env.BUCKET, policy).catch(() => []);
         for (const target of targets) {
-          html = await readOffloadedContentHtml(target, pk, row.content_hash).catch(() => null);
+          html = await readOffloadedContentHtml(target, pk, hash || undefined, policy).catch(() => null);
           if (html) break;
         }
-        if (!html) {
-          const legacyObj = await env.BUCKET.get(`html/${pk}`);
-          if (legacyObj) html = await legacyObj.text();
+      }
+      if (!html) {
+        const legacyObj = await env.BUCKET.get(`html/${pk}`).catch(() => null);
+        if (legacyObj) {
+          const text = await legacyObj.text().catch(() => "");
+          if (text) html = text;
         }
       }
       if (html) {
@@ -265,7 +322,7 @@ export async function assessContentWithWorkersAI(
     const cfg = await getSyncConfig(env.BUCKET).catch(() => null);
     const model = cfg?.preferredAiModel || DEFAULT_WORKERS_AI_MODEL;
     try {
-      const resp = await env.AI.run(model, { messages, max_tokens: 360 });
+      const resp = await runWorkersAiWithTimeout(env.AI, model, { messages, max_tokens: 360 });
       const text = stripThinkBlocks(extractWorkersAiText(resp));
       if (text) {
         aiText = text;
@@ -276,12 +333,16 @@ export async function assessContentWithWorkersAI(
 
   if (!aiText) {
     const fbCfg = await getFallbackAiConfig(env).catch(() => null);
-    const hasValidEndpoint = Boolean(fbCfg && resolveFallbackEndpoint(fbCfg.baseUrl, Boolean(opts?.allowLocalLoopback)));
-    if (hasValidEndpoint) {
+    const hasValidEndpoint = Boolean(
+      fbCfg &&
+      fbCfg.source !== "none" &&
+      resolveFallbackEndpoint(fbCfg.baseUrl, Boolean(opts?.allowLocalLoopback))
+    );
+    if (hasValidEndpoint && fbCfg) {
       if (!consumeRateLimitOnce()) {
         return { ok: false, rateLimited: true as const, error: "AI 评估请求过于频繁，请稍后再试" } as const;
       }
-      const fb = await runFallbackOpenAiChat(env, messages, 360, opts);
+      const fb = await runFallbackOpenAiChat(env, messages, 360, { ...opts, preloadedConfig: fbCfg });
       if (fb.ok && fb.text) {
         aiText = fb.text;
         modelUsed = fb.model;
@@ -364,14 +425,24 @@ function parseFollowingAiArray(text: string): ParsedFollowingAiRow[] | null {
     .replace(/```json/gi, "")
     .replace(/```/g, "")
     .trim();
-  const start = cleaned.indexOf("[");
-  const end = cleaned.lastIndexOf("]");
-  if (start < 0 || end <= start) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(cleaned.slice(start, end + 1));
-  } catch {
-    return null;
+  let parsed: unknown = null;
+  // 先尝试整体解析或外层 [...]，失败时扫描文本中的 JSON 数组子串，避免模型前后附带 [注] 导致解析失败
+  const candidates: string[] = [cleaned];
+  const firstBracket = cleaned.indexOf("[");
+  const lastBracket = cleaned.lastIndexOf("]");
+  if (firstBracket >= 0 && lastBracket > firstBracket) {
+    candidates.push(cleaned.slice(firstBracket, lastBracket + 1));
+  }
+  const arrayMatches = cleaned.match(/\[\s*\{[\s\S]*?\}\s*\]/g);
+  if (arrayMatches) candidates.push(...arrayMatches);
+  for (const cand of candidates) {
+    try {
+      const p = JSON.parse(cand);
+      if (Array.isArray(p)) {
+        parsed = p;
+        break;
+      }
+    } catch { /* try next */ }
   }
   if (!Array.isArray(parsed)) return null;
   const rows: ParsedFollowingAiRow[] = [];
@@ -412,9 +483,10 @@ export async function evaluateFollowingWithAI(
   env: Bindings,
   items: FollowingEvalItem[],
   sensitivity: FollowingSensitivity = "standard",
-  opts?: { allowLocalLoopback?: boolean }
+  opts?: { allowLocalLoopback?: boolean; consumeRateLimit?: () => boolean }
 ) {
   const capped = items.slice(0, 10);
+  const itemKey = (item: Pick<FollowingEvalItem, "sourceType" | "sourceId">) => `${item.sourceType}:${item.sourceId}`;
   const resultMap = new Map<string, FollowingEvalResult & { cached: boolean }>();
   const cacheKeyMap = new Map<string, string>();
   const misses: FollowingEvalItem[] = [];
@@ -427,7 +499,7 @@ export async function evaluateFollowingWithAI(
       try {
         cacheKey = `meta/ai-following/${await sha256(cacheSeed)}.json`;
       } catch { /* ignore */ }
-      if (cacheKey) cacheKeyMap.set(item.sourceId, cacheKey);
+      if (cacheKey) cacheKeyMap.set(itemKey(item), cacheKey);
       return { item, cacheKey };
     })
   );
@@ -459,7 +531,7 @@ export async function evaluateFollowingWithAI(
     const outcome = cacheOutcomes[idx];
     const hit = outcome.status === "fulfilled" ? outcome.value : null;
     if (hit) {
-      resultMap.set(item.sourceId, hit);
+      resultMap.set(itemKey(item), hit);
       cachedCount++;
     } else {
       misses.push(item);
@@ -469,6 +541,9 @@ export async function evaluateFollowingWithAI(
   let model = cachedCount > 0 && misses.length === 0 ? "cache" : "rule-fallback";
 
   if (misses.length > 0) {
+    if (opts?.consumeRateLimit && !opts.consumeRateLimit()) {
+      return { rateLimited: true as const, error: "AI 复核请求过于频繁，请稍后再试" };
+    }
     const promptItems = misses.map((item, idx) => ({
       id: idx + 1,
       sourceType: item.sourceType,
@@ -503,25 +578,27 @@ ${JSON.stringify(promptItems)}
     ];
 
     const adoptParsedRows = async (parsed: ParsedFollowingAiRow[], modelLabel: string): Promise<number> => {
-      const adopted: FollowingEvalResult[] = [];
+      const adopted: Array<{ key: string; result: FollowingEvalResult }> = [];
       for (const row of parsed) {
         const item = resolveFollowingEvalItem(row, misses);
-        if (!item || resultMap.has(item.sourceId)) continue;
+        if (!item) continue;
+        const k = itemKey(item);
+        if (resultMap.has(k)) continue;
         const result: FollowingEvalResult = {
           sourceId: item.sourceId,
           worth: row.worth,
           risk: row.risk,
           reason: row.reason
         };
-        resultMap.set(item.sourceId, { ...result, cached: false });
-        adopted.push(result);
+        resultMap.set(k, { ...result, cached: false });
+        adopted.push({ key: k, result });
       }
       const r2Bucket = env.BUCKET;
       if (adopted.length > 0 && r2Bucket) {
         const at = new Date().toISOString();
         await Promise.allSettled(
-          adopted.map(async r => {
-            const key = cacheKeyMap.get(r.sourceId);
+          adopted.map(async ({ key: itemK, result: r }) => {
+            const key = cacheKeyMap.get(itemK);
             if (!key) return;
             await r2Bucket.put(key, JSON.stringify({ ...r, model: modelLabel, at }), {
               httpMetadata: { contentType: "application/json; charset=utf-8" }
@@ -537,7 +614,7 @@ ${JSON.stringify(promptItems)}
       const cfg = await getSyncConfig(env.BUCKET).catch(() => null);
       const workersModel = cfg?.preferredAiModel || DEFAULT_WORKERS_AI_MODEL;
       try {
-        const resp = await env.AI.run(workersModel, { messages, max_tokens: 900 });
+        const resp = await runWorkersAiWithTimeout(env.AI, workersModel, { messages, max_tokens: 900 });
         const parsed = parseFollowingAiArray(extractWorkersAiText(resp));
         if (parsed) {
           adoptedTotal = await adoptParsedRows(parsed, workersModel);
@@ -559,13 +636,14 @@ ${JSON.stringify(promptItems)}
   }
 
   for (const item of misses) {
-    if (!resultMap.has(item.sourceId)) {
-      resultMap.set(item.sourceId, { ...fallbackFollowingResult(item, sensitivity), cached: false });
+    const k = itemKey(item);
+    if (!resultMap.has(k)) {
+      resultMap.set(k, { ...fallbackFollowingResult(item, sensitivity), cached: false });
     }
   }
 
   const results = capped
-    .map(item => resultMap.get(item.sourceId))
+    .map(item => resultMap.get(itemKey(item)))
     .filter((r): r is FollowingEvalResult & { cached: boolean } => Boolean(r));
 
   return { results, model, modelUsed: model, cachedCount };

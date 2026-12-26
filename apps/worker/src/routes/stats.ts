@@ -6,13 +6,46 @@ export const statsRoutes = new Hono<{ Bindings: Bindings }>();
 
 const STATS_FRESH_MS = 5 * 60_000;
 const STATS_STALE_MS = 24 * 60 * 60_000;
+const STATS_MANUAL_FRESH_COOLDOWN_MS = 30_000;
 const R2_STATS_CACHE_KEY = "meta/stats_cache.json";
 
 const COMMENTS_RECOUNT_MS = 6 * 60 * 60_000;
-let cachedStats: { at: number; data: Record<string, unknown> } | null = null;
-let statsRefreshing = false;
 
-async function computeAndStoreStats(env: Bindings): Promise<Record<string, unknown>> {
+type StatsCacheEntry = { at: number; data: Record<string, unknown> };
+type DbStatsState = {
+  cached: StatsCacheEntry | null;
+  inflight: Promise<Record<string, unknown>> | null;
+};
+
+const dbStatsStateMap = new WeakMap<object, DbStatsState>();
+const fallbackStatsState: DbStatsState = { cached: null, inflight: null };
+
+function getStatsState(env: Bindings): DbStatsState {
+  const key = env?.DB as object | undefined;
+  if (!key) return fallbackStatsState;
+  let st = dbStatsStateMap.get(key);
+  if (!st) {
+    st = { cached: null, inflight: null };
+    dbStatsStateMap.set(key, st);
+  }
+  return st;
+}
+
+async function readStatsFromR2(bucket: any): Promise<StatsCacheEntry | null> {
+  if (!bucket) return null;
+  try {
+    const obj = await bucket.get(R2_STATS_CACHE_KEY);
+    if (!obj) return null;
+    const parsed = JSON.parse(await obj.text()) as { at?: number; data?: Record<string, unknown> };
+    const at = Number(parsed?.at);
+    if (parsed?.data && Number.isFinite(at)) {
+      return { at, data: parsed.data };
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Promise<Record<string, unknown>> {
   let owner = String(env?.ZHIHU_USERNAME || "").trim();
   if (!owner) {
     try {
@@ -23,7 +56,12 @@ async function computeAndStoreStats(env: Bindings): Promise<Record<string, unkno
     } catch { /* ignore */ }
   }
 
-  const prev = cachedStats?.data as { total_comments?: number; comments_counted_at?: number } | undefined;
+  // 冷启动即使带 ?fresh=1 也先读取 R2 快照里的 comments_counted_at，避免 6 小时节流失效触发 280 万行全表扫描
+  let prevEntry = state.cached;
+  if (!prevEntry && env.BUCKET) {
+    prevEntry = await readStatsFromR2(env.BUCKET);
+  }
+  const prev = prevEntry?.data as { total_comments?: number; comments_counted_at?: number } | undefined;
   const reuseComments =
     !!prev && Number.isFinite(prev.comments_counted_at) && Date.now() - Number(prev.comments_counted_at) < COMMENTS_RECOUNT_MS;
   // 合并为单次 db.batch() 往返（原实现串行 9 次独立查询）
@@ -66,7 +104,7 @@ async function computeAndStoreStats(env: Bindings): Promise<Record<string, unkno
   };
 
   const now = Date.now();
-  cachedStats = { at: now, data };
+  state.cached = { at: now, data };
 
   if (env.BUCKET) {
     try {
@@ -81,15 +119,23 @@ async function computeAndStoreStats(env: Bindings): Promise<Record<string, unkno
   return data;
 }
 
+function computeAndStoreStats(env: Bindings): Promise<Record<string, unknown>> {
+  const state = getStatsState(env);
+  if (state.inflight) return state.inflight;
+  const run = computeAndStoreStatsInner(env, state).finally(() => {
+    if (state.inflight === run) state.inflight = null;
+  });
+  state.inflight = run;
+  return run;
+}
+
 function scheduleBackgroundStatsRefresh(c: any): void {
-  if (statsRefreshing || !c.env?.DB) return;
-  statsRefreshing = true;
+  if (!c.env?.DB) return;
+  const state = getStatsState(c.env);
+  if (state.inflight) return;
   const promise = dbContext
     .run(c.env.DB, () => computeAndStoreStats(c.env))
-    .catch(() => {})
-    .finally(() => {
-      statsRefreshing = false;
-    });
+    .catch(() => {});
   try {
     c.executionCtx?.waitUntil(promise);
   } catch {
@@ -106,41 +152,42 @@ statsRoutes.get("/", async c => {
     }
   };
 
+  const state = getStatsState(c.env);
+  const now = Date.now();
+
+  if (fresh && state.cached) {
+    const age = now - state.cached.at;
+    if (age >= 0 && age < STATS_MANUAL_FRESH_COOLDOWN_MS) {
+      return c.json(state.cached.data);
+    }
+  }
+
   if (!fresh) {
-    const now = Date.now();
-    if (cachedStats) {
-      const age = now - cachedStats.at;
+    if (state.cached) {
+      const age = now - state.cached.at;
       if (age >= 0 && age < STATS_FRESH_MS) {
         setCacheHeader();
-        return c.json(cachedStats.data);
+        return c.json(state.cached.data);
       }
       if (age >= 0 && age < STATS_STALE_MS) {
         scheduleBackgroundStatsRefresh(c);
         setCacheHeader();
-        return c.json(cachedStats.data);
+        return c.json(state.cached.data);
       }
     }
 
     // 冷启动未命中内存缓存：优先读 R2 快照（~5-15ms，避免 280 万行 COUNT(*) 堵死首屏）
-    if (c.env.BUCKET) {
-      try {
-        const obj = await c.env.BUCKET.get(R2_STATS_CACHE_KEY);
-        if (obj) {
-          const parsed = JSON.parse(await obj.text()) as { at?: number; data?: Record<string, unknown> };
-          const at = Number(parsed?.at);
-          if (parsed?.data && Number.isFinite(at)) {
-            const age = now - at;
-            if (age >= 0 && age < STATS_STALE_MS) {
-              cachedStats = { at, data: parsed.data };
-              if (age >= STATS_FRESH_MS) {
-                scheduleBackgroundStatsRefresh(c);
-              }
-              setCacheHeader();
-              return c.json(parsed.data);
-            }
-          }
+    const r2Entry = await readStatsFromR2(c.env.BUCKET);
+    if (r2Entry) {
+      const age = now - r2Entry.at;
+      if (age >= 0 && age < STATS_STALE_MS) {
+        state.cached = r2Entry;
+        if (age >= STATS_FRESH_MS) {
+          scheduleBackgroundStatsRefresh(c);
         }
-      } catch { /* 读取失败回落实时计算 */ }
+        setCacheHeader();
+        return c.json(r2Entry.data);
+      }
     }
   }
 

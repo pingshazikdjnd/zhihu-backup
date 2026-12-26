@@ -8,7 +8,7 @@ collectionRoutes.get("/", async c => {
 });
 
 collectionRoutes.get("/items", async c => {
-  const page = parseInt(c.req.query("page") || "1");
+  const page = parseInt(c.req.query("page") || "1", 10);
   const sort = c.req.query("sort");
   return c.json({ data: await listAllCollectionItems({ page, sort }) });
 });

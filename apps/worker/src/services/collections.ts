@@ -271,10 +271,10 @@ export async function listAllCollectionItems(params?: { page?: number; sort?: st
   const page = Number.isFinite(parsedPage) ? Math.min(Math.max(Math.trunc(parsedPage), 1), 100000) : 1;
   const limit = 50;
   const offset = (page - 1) * limit;
-  // 只接受固定枚举，SQL 片段不拼接任何外部输入
+  // 只接受固定枚举，附加 ci.id DESC 作为稳定分页 tie-breaker，防止同快照时间戳跨页重复或漏行
   const orderBy = params?.sort === "vote"
-    ? "COALESCE(c.voteup_count, 0) DESC, ci.first_seen_at DESC"
-    : "ci.first_seen_at DESC";
+    ? "COALESCE(c.voteup_count, 0) DESC, ci.first_seen_at DESC, ci.id DESC"
+    : "ci.first_seen_at DESC, ci.id DESC";
 
   return await db.prepare(`
     SELECT ci.id, ci.collection_id, ci.source_type, ci.source_id, ci.title, ci.author_name, ci.source_url, ci.first_seen_at as created_time,
@@ -316,6 +316,20 @@ export async function getCollectionDetail(
     FROM collections
     WHERE id = ?
   `).get(collectionId);
+
+  if (!collection) {
+    return {
+      collection: null,
+      items: [],
+      snapshots: [],
+      total: 0,
+      activeCount: 0,
+      removedCount: 0,
+      page,
+      limit,
+      hasMore: false
+    };
+  }
 
   const countsRow = await db.prepare(`
     SELECT

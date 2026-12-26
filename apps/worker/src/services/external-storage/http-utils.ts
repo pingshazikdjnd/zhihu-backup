@@ -33,6 +33,13 @@ export async function cancelResponseBodyQuietly(res: Response | null | undefined
   } catch { /* ignore */ }
 }
 
+/** 脱敏上游错误文本，防止凭据/密钥在异常或日志中回显 */
+export function redactSecret(text: string, secret?: string | null): string {
+  const s = typeof secret === "string" ? secret.trim() : "";
+  if (!s || !text) return text;
+  return text.split(s).join("***");
+}
+
 export async function readRemoteResponseBody<T>(
   res: Response,
   signal: AbortSignal,

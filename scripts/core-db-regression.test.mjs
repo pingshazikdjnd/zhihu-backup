@@ -910,3 +910,124 @@ test("External object storage (Backblaze B2 / R2 / Tigris): SigV4 probe, image o
     globalThis.fetch = origFetch;
   }
 });
+
+test("Audit hardening: IPv6 transition SSRF, S3 test-config isolation, fallbackAiModel clear, private child Cache-Control, and /api/changes", async () => {
+  const env = makeEnv({ READ_AUTH_REQUIRED: "true" });
+
+  // 1. IPv6 transition prefixes (SIIT, 6to4, Teredo, NAT64) must be blocked by SSRF validation
+  for (const badUrl of [
+    "https://[::ffff:0:169.254.169.254]/v2",
+    "https://[2002:a9fe:a9fe::]/v2",
+    "https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/v2",
+    "https://[64:ff9b::169.254.169.254]/v2"
+  ]) {
+    const res = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "SSRF Probe",
+        provider: "webhook",
+        endpointUrl: badUrl
+      })
+    );
+    assert.equal(res.status, 400, `SSRF URL must be rejected: ${badUrl}`);
+  }
+
+  // 2. Clearing fallbackAiModel via empty string resets stored override instead of keeping old value
+  const setModelRes = await callWorker(
+    env,
+    "/api/auth/settings",
+    authJson("test-secret", { fallbackAiModel: "custom-model-v1" })
+  );
+  assert.equal(setModelRes.status, 200);
+  assert.equal((await setModelRes.json()).syncConfig.fallbackAiModel, "custom-model-v1");
+
+  const clearModelRes = await callWorker(
+    env,
+    "/api/auth/settings",
+    authJson("test-secret", { fallbackAiModel: "" })
+  );
+  assert.equal(clearModelRes.status, 200);
+  assert.equal((await clearModelRes.json()).syncConfig.fallbackAiModel, "");
+
+  // 3. Testing unsaved S3 accessKeyId change must NOT overwrite persisted lastTest* or leak key cross-origin
+  const seenProbeAuths = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    const headers = new Headers(init.headers);
+    seenProbeAuths.push({ url, auth: headers.get("authorization") || "" });
+    return new Response("<ListBucketResult></ListBucketResult>", { status: 200 });
+  };
+  try {
+    const createRes = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "B2 Guard Test",
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "bucket-a",
+        accessKeyId: "secret-key-id-1",
+        authToken: "secret-access-key-1",
+        syncScopes: ["images"],
+        storageRole: "offload",
+        enabled: true
+      })
+    );
+    assert.equal(createRes.status, 200);
+    const saved = (await createRes.json()).target;
+
+    // Draft test with different accessKeyId must NOT persist lastTestAt on saved target
+    const draftTestRes = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", {
+        id: saved.id,
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "bucket-a",
+        accessKeyId: "unsaved-key-id-2"
+      })
+    );
+    assert.equal(draftTestRes.status, 200);
+    const draftBody = await draftTestRes.json();
+    assert.equal(draftBody.target, undefined, "Unsaved accessKeyId change must not mutate saved lastTest*");
+
+    // Cross-origin test omitting accessKeyId must NOT leak saved accessKeyId to new origin
+    seenProbeAuths.length = 0;
+    const crossOriginTest = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", {
+        id: saved.id,
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.eu-central-003.backblazeb2.com",
+        databaseId: "bucket-b",
+        authToken: "new-secret"
+      })
+    );
+    assert.equal(crossOriginTest.status, 200);
+    assert.ok(
+      seenProbeAuths.every(p => !p.auth.includes("secret-key-id-1")),
+      "Cross-origin probe must not inherit saved accessKeyId"
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 4. Child comments route must send Cache-Control: no-store under READ_AUTH_REQUIRED="true"
+  const childRes = await callWorker(env, "/api/contents/answer%3A1/comments/root-1/children", {
+    headers: { authorization: "Bearer test-secret" }
+  });
+  assert.equal(childRes.status, 200);
+  assert.equal(childRes.headers.get("cache-control"), "no-store");
+
+  // 5. /api/changes?exclude_comments=true&only_comments=true returns empty array & respects READ_AUTH_REQUIRED
+  const conflictChanges = await callWorker(env, "/api/changes?exclude_comments=true&only_comments=true", {
+    headers: { authorization: "Bearer test-secret" }
+  });
+  assert.equal(conflictChanges.status, 200);
+  assert.deepEqual((await conflictChanges.json()).data, []);
+  assert.equal(conflictChanges.headers.get("cache-control"), null);
+});
