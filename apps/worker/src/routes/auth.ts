@@ -221,15 +221,15 @@ authRoutes.post("/write-token", async c => {
     return c.json({ error: "新密码长度需在 8 到 128 个字符之间" }, 400);
   }
 
-  let activeToken = "";
+  let activeTokenInfo: { token: string; source: WriteTokenSource };
   try {
-    activeToken = await getActiveWriteToken(c);
+    activeTokenInfo = await getActiveWriteTokenInfo(c);
   } catch {
     return c.json({ error: "Auth storage unavailable" }, 503);
   }
+  const activeToken = activeTokenInfo.token;
   const auth = c.req.header("authorization") || "";
   const hasApiSecret = Boolean(c.env.API_SECRET && (await timingSafeEqualStr(auth, `Bearer ${c.env.API_SECRET}`)));
-  const envToken = String(c.env.COOKIE_WRITE_TOKEN || "").trim();
   const apiSecretEnv = String(c.env.API_SECRET || "").trim();
 
   if (!activeToken) {
@@ -241,10 +241,10 @@ authRoutes.post("/write-token", async c => {
     }
     if (!isOriginAllowed(c, true)) return c.json({ error: "Forbidden origin" }, 403);
   } else {
+    // 密码已轮换写入 D1 后，不再允许已淘汰的 COOKIE_WRITE_TOKEN 环境变量反向重置，仅认当前生效口令或运维 API_SECRET
     const matchesCurrent =
       hasApiSecret ||
       (await timingSafeEqualStr(currentInput, activeToken)) ||
-      Boolean(envToken && (await timingSafeEqualStr(currentInput, envToken))) ||
       Boolean(apiSecretEnv && (await timingSafeEqualStr(currentInput, apiSecretEnv)));
     if (!matchesCurrent) {
       return c.json({ error: "当前密码不正确，无法修改" }, 401);
@@ -290,8 +290,9 @@ async function getLastApifyRun(c: any) {
   let data: any = null;
   try {
     await withTimeoutAbort(APIFY_LAST_RUN_TIMEOUT_MS, async signal => {
-      const res = await fetch(`https://api.apify.com/v2/acts/${actorId}/runs/last`, {
+      const res = await fetch(`https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/runs/last`, {
         headers: { authorization: `Bearer ${token}` },
+        redirect: "manual",
         signal
       });
       if (res.ok) {
@@ -322,6 +323,8 @@ async function getLastApifyRun(c: any) {
 }
 
 authRoutes.get("/zhihu-status", async c => {
+  c.header("Cache-Control", "no-store");
+  c.header("Vary", "Authorization");
   let row: { value: string; updated_at: string } | null = null;
   try {
     row = await db.prepare(
@@ -402,6 +405,8 @@ authRoutes.post("/verify-token", async c => {
 });
 
 authRoutes.get("/settings", async c => {
+  c.header("Cache-Control", "no-store");
+  c.header("Vary", "Authorization");
   const syncConfig = await getSyncConfig(c.env.BUCKET);
   const hasFallbackAiKey =
     Boolean(syncConfig.hasFallbackAiKey) || Boolean(String(c.env.FALLBACK_AI_API_KEY || "").trim());
@@ -417,6 +422,19 @@ authRoutes.post("/settings", async c => {
 
   if (typeof body.fallbackAiBaseUrl === "string") {
     const trimmedBaseUrl = body.fallbackAiBaseUrl.trim();
+    const currentCfg = await getSyncConfig(c.env.BUCKET);
+    const existingDbBase = String(currentCfg.fallbackAiBaseUrl || "").trim();
+    const envBase = String(c.env.FALLBACK_AI_BASE_URL || "").trim();
+    const rawIncomingKey = typeof body.fallbackAiApiKey === "string" ? body.fallbackAiApiKey.trim() : "";
+    const originOf = (u: string): string => {
+      if (!u) return "";
+      try {
+        return new URL(u).origin;
+      } catch {
+        return "";
+      }
+    };
+
     if (trimmedBaseUrl) {
       let parsedUrl: URL | null = null;
       try {
@@ -438,14 +456,33 @@ authRoutes.post("/settings", async c => {
       });
       if (urlError) {
         if (isHardBlocked) return c.json({ error: urlError }, 400);
-        const currentCfg = await getSyncConfig(c.env.BUCKET);
-        const existingBaseUrl = String(currentCfg.fallbackAiBaseUrl || "").trim();
         const normalizedIncoming = normalizeFallbackBaseUrl(trimmedBaseUrl, "");
         const unchangedLegacy =
-          existingBaseUrl !== "" &&
-          (trimmedBaseUrl === existingBaseUrl ||
-            (normalizedIncoming !== "" && normalizedIncoming === existingBaseUrl));
+          existingDbBase !== "" &&
+          (trimmedBaseUrl === existingDbBase ||
+            (normalizedIncoming !== "" && normalizedIncoming === existingDbBase));
         if (!unchangedLegacy) return c.json({ error: urlError }, 400);
+      }
+
+      const prevOrigin = originOf(existingDbBase || envBase);
+      const nextOrigin = parsedUrl ? parsedUrl.origin : "";
+      const originChanged = Boolean(nextOrigin && prevOrigin && nextOrigin !== prevOrigin);
+      const hasExistingDbKey = Boolean(currentCfg.hasFallbackAiKey);
+      const hasEnvKey = Boolean(String(c.env.FALLBACK_AI_API_KEY || "").trim());
+      if (originChanged && !rawIncomingKey && (hasExistingDbKey || (!existingDbBase && hasEnvKey))) {
+        return c.json(
+          { error: "修改替补 AI 接口地址（Origin）时禁止沿用旧密钥，请重新填写 API Key 或明确清空" },
+          400
+        );
+      }
+    } else if (existingDbBase && currentCfg.hasFallbackAiKey && !rawIncomingKey) {
+      const prevOrigin = originOf(existingDbBase);
+      const fallbackOrigin = originOf(envBase);
+      if (!fallbackOrigin || fallbackOrigin !== prevOrigin) {
+        return c.json(
+          { error: "清空替补 AI 接口地址时请同时清空或更新已保存的 API Key" },
+          400
+        );
       }
     }
   }
@@ -470,6 +507,8 @@ authRoutes.post("/zhihu-cookie/clear", async c => {
 });
 
 authRoutes.get("/external-targets", async c => {
+  c.header("Cache-Control", "no-store");
+  c.header("Vary", "Authorization");
   const targets = await getExternalTargetsRaw(c.env.BUCKET);
   return c.json({ targets: targets.map(maskTargetForClient) });
 });
@@ -505,7 +544,7 @@ authRoutes.post("/external-targets", async c => {
   if (!VALID_PROVIDERS.has(provider)) return c.json({ error: "无效的外部存储类型" }, 400);
 
   const endpointUrl = normalizeExternalEndpointUrl(provider, typeof body.endpointUrl === "string" ? body.endpointUrl : "");
-  if (!endpointUrl || (!endpointUrl.startsWith("http://") && !endpointUrl.startsWith("https://"))) {
+  if (!endpointUrl || !/^https?:\/\//i.test(endpointUrl)) {
     return c.json({ error: "连接地址必须是合法的 http://、https:// 或 Turso libsql:// URL" }, 400);
   }
   const urlError = validateExternalTargetUrl(c, endpointUrl);
@@ -687,7 +726,7 @@ authRoutes.post("/external-targets/test", async c => {
   if (!provider || !VALID_PROVIDERS.has(provider)) {
     return c.json({ ok: false, message: "请选择合法的外部存储类型" }, 400);
   }
-  if (!endpointUrl || (!endpointUrl.startsWith("http://") && !endpointUrl.startsWith("https://"))) {
+  if (!endpointUrl || !/^https?:\/\//i.test(endpointUrl)) {
     return c.json({ ok: false, message: "连接地址必须是合法的 http://、https:// 或 Turso libsql:// URL" }, 400);
   }
 

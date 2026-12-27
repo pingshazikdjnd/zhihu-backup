@@ -1212,8 +1212,8 @@ a.stat-card:hover .stat-arrow {
   .card h2, .card h3 { font-size: 17px; }
   .question-title { font-size: 20px; }
   .action-bar { flex-wrap: wrap; gap: 10px 16px; }
-  .stat-grid { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
-  .stat-card { padding: 14px 10px; }
+  .stat-grid { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
+  .stat-card { padding: 14px 12px; }
   .stat-card .num { font-size: 22px; }
 }
 @media (max-width: 640px) {
@@ -1286,7 +1286,7 @@ a.stat-card:hover .stat-arrow {
   .card-footer .footer-right { margin-left: 0; width: 100%; font-size: 12px; }
 
   /* 表单按钮同步达触控标准 */
-  .btn-primary, .btn-ghost { min-height: 44px; }
+  .btn-primary, .btn-secondary, .btn-ghost { min-height: 44px; }
 }
 /* 卡片兜底：超长标题/URL 不许撑破容器 */
 .card { min-width: 0; overflow-wrap: anywhere; }

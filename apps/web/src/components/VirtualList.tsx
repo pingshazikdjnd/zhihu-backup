@@ -154,14 +154,17 @@ export default function VirtualList<T>({
     };
   }, [active, computeRange]);
 
-  // 列表长度或测量高度更新时触发一次合并的视口重算
+  // 列表变更或测量高度更新时触发一次合并的视口重算
   useEffect(() => {
     if (active) scheduleRangeUpdateRef.current();
-  }, [active, items.length, measureVer]);
+  }, [active, items, measureVer]);
 
-  // 监听容器宽度变化（切横竖屏/缩放窗口时清旧高度）与当前可见项动态高度变化（如展开 AI 评估/相似面板）
+  // 监听容器宽度变化（切横竖屏/缩放窗口时清旧高度并重测当前可见项）与当前可见项动态高度变化（如展开 AI 评估/相似面板）
   const start = active ? Math.min(range[0], items.length) : 0;
-  const end = active ? Math.min(Math.max(range[1], start), items.length) : items.length;
+  const rawEnd = active && range[0] === 0 && range[1] === 0 && items.length > 0
+    ? Math.min(items.length, 30)
+    : range[1];
+  const end = active ? Math.min(Math.max(rawEnd, start), items.length) : items.length;
 
   useEffect(() => {
     if (!active || typeof ResizeObserver === "undefined") return;
@@ -174,6 +177,15 @@ export default function VirtualList<T>({
         if (w > 0 && lastWidthRef.current > 0 && Math.abs(w - lastWidthRef.current) >= 4) {
           lastWidthRef.current = w;
           heightsRef.current.clear();
+          const listEl = listRef.current;
+          if (listEl) {
+            for (const el of Array.from(listEl.children) as HTMLElement[]) {
+              const key = el.dataset.vkey;
+              if (key && el.offsetHeight > 0) {
+                heightsRef.current.set(key, el.offsetHeight);
+              }
+            }
+          }
           scheduleMeasureCommit();
         } else if (w > 0) {
           lastWidthRef.current = w;
@@ -244,8 +256,8 @@ export default function VirtualList<T>({
     );
   }
 
-  const topPad = offsets[start] || 0;
-  const bottomPad = Math.max(0, totalHeight - (offsets[end] || totalHeight));
+  const topPad = offsets[start] ?? 0;
+  const bottomPad = Math.max(0, totalHeight - (offsets[end] ?? totalHeight));
   const slice = items.slice(start, end);
 
   if (as === "ul") {

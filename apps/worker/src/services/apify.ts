@@ -29,6 +29,23 @@ export type TriggerResult = { ok: boolean; runId?: string; error?: string };
  * 触发一次 Apify Actor run。
  * 所有前置校验集中在这里，避免"缺配置 → Actor 全 401 → 却记成功"的静默失败。
  */
+function redactApifySensitiveText(
+  raw: string,
+  secrets: Array<string | undefined | null>
+): string {
+  let out = raw || "";
+  for (const secret of secrets) {
+    const trimmed = typeof secret === "string" ? secret.trim() : "";
+    if (trimmed && trimmed.length >= 4) {
+      out = out.split(trimmed).join("[REDACTED]");
+    }
+  }
+  return out
+    .replace(/(z_c0=)[^;\s"'&]+/gi, "$1[REDACTED]")
+    .replace(/(Bearer\s+)[^\s"']+/gi, "$1[REDACTED]")
+    .replace(/("(?:apiSecret|cookieString|authorization)"\s*:\s*")[^"]*(")/gi, "$1[REDACTED]$2");
+}
+
 export async function triggerApifyRun(
   env: Bindings,
   runType: string,
@@ -115,6 +132,8 @@ export async function triggerApifyRun(
     ...(opts.syncOwnerId ? { syncOwnerId: opts.syncOwnerId } : {})
   };
 
+  const actorId = env.APIFY_ACTOR_ID;
+  const sensitiveValues = [env.APIFY_TOKEN, env.API_SECRET, cookieStr];
   try {
     // timeout=12h：默认 1 小时在首次全量（数千回答/赞同的老账号）不够用。
     // 实测赞同段 ~1.65s/条且每次 run 从头翻页（重复段必须先过一遍），
@@ -122,7 +141,7 @@ export async function triggerApifyRun(
     // token 放 Authorization 头：URL query 会随 Apify 的错误回显被写进 sync_runs.message
     return await withTimeoutAbort(APIFY_TRIGGER_TIMEOUT_MS, async signal => {
       const res = await fetch(
-        `https://api.apify.com/v2/acts/${env.APIFY_ACTOR_ID}/runs?timeout=43200`,
+        `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/runs?timeout=43200`,
         {
           method: "POST",
           headers: {
@@ -130,20 +149,23 @@ export async function triggerApifyRun(
             authorization: `Bearer ${env.APIFY_TOKEN}`
           },
           body: JSON.stringify(payload),
+          redirect: "manual",
           signal
         }
       );
 
       if (!res.ok) {
         const text = await readRemoteResponseBody(res, signal, () => res.text()).catch(() => "");
-        console.error("Failed to trigger Apify", res.status, text);
-        return { ok: false, error: `Failed to trigger Apify: ${res.status} ${text.slice(0, 200)}` };
+        const safeText = redactApifySensitiveText(text, sensitiveValues).slice(0, 200);
+        console.error("Failed to trigger Apify", res.status, safeText);
+        return { ok: false, error: `Failed to trigger Apify: ${res.status} ${safeText}`.trim() };
       }
 
       const json = await readRemoteResponseBody(res, signal, () => res.json()) as any;
       return { ok: true, runId: json.data?.id };
     });
   } catch (e: any) {
-    return { ok: false, error: `network error: ${e?.message || String(e)}` };
+    const safeMsg = redactApifySensitiveText(e?.message || String(e), sensitiveValues).slice(0, 200);
+    return { ok: false, error: `network error: ${safeMsg}` };
   }
 }

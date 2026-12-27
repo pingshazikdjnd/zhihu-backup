@@ -114,7 +114,7 @@ export async function forwardToExternalTargets(
               });
             };
             const parseTursoPipelineResult = async (resp: Response, expectedExecutes: number) => {
-              const rawText = await resp.text().catch(() => "");
+              const rawText = await readRemoteResponseBody(resp, controller.signal, () => resp.text()).catch(() => "");
               let json: any = null;
               try {
                 json = rawText ? JSON.parse(rawText) : null;
@@ -165,7 +165,7 @@ export async function forwardToExternalTargets(
                 body: JSON.stringify({ sql: MIRROR_DDL_SQL }),
                 signal: controller.signal
               });
-              const ddlJson = await ddlRes.json().catch(() => null) as any;
+              const ddlJson = await readRemoteResponseBody(ddlRes, controller.signal, () => ddlRes.json()).catch(() => null) as any;
               if (!ddlRes.ok || ddlJson?.success !== true) {
                 console.warn(`[mirror:${t.name}] cloudflare_d1 DDL failed HTTP ${ddlRes.status}`);
                 return false;
@@ -185,7 +185,7 @@ export async function forwardToExternalTargets(
                 signal: controller.signal
               });
             const parseD1WriteResult = async (resp: Response) => {
-              const rawText = await resp.text().catch(() => "");
+              const rawText = await readRemoteResponseBody(resp, controller.signal, () => resp.text()).catch(() => "");
               let json: any = null;
               try {
                 json = rawText ? JSON.parse(rawText) : null;
@@ -336,9 +336,12 @@ export async function probeExternalTarget(opts: {
       if (res.ok) {
         const json: any = await readJsonSafe(res);
         await cancelResponseBodyQuietly(res);
-        const sqlErr = Array.isArray(json?.results) ? json.results.find((r: any) => r?.type === "error") : null;
+        const results = Array.isArray(json?.results) ? json.results : null;
+        const sqlErr = results ? results.find((r: any) => r?.type === "error") : null;
         if (sqlErr) {
           testMsg = `Turso SQL 错误: ${JSON.stringify(sqlErr.error ?? sqlErr).slice(0, 120)}`;
+        } else if (!results || results.length < 1 || results[0]?.type !== "ok") {
+          testMsg = `Turso 响应格式无效（非合法 Hrana JSON）`;
         } else {
           testOk = true;
           testMsg = `Turso HTTP 探测成功 (${res.status} OK)`;

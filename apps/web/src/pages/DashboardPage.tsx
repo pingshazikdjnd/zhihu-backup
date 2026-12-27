@@ -45,7 +45,8 @@ function getDateGroupLabel(raw: unknown): string {
 }
 
 function fmtTimeShort(raw: unknown): string {
-  const d = new Date(String(raw || ""));
+  if (raw == null || raw === "") return "";
+  const d = typeof raw === "number" ? new Date(raw) : new Date(String(raw));
   if (Number.isNaN(d.getTime())) return "";
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
@@ -129,7 +130,7 @@ export default function DashboardPage() {
       .then(res => {
         if (reqSeqRef.current !== seq || gen !== getStoreGeneration()) return;
         anySuccess = true;
-        const rows = Array.isArray(res?.data) ? res.data : [];
+        const rows = (Array.isArray(res?.data) ? res.data : []).slice(0, 8);
         dashboardStore.recent = rows;
         setRecent(rows);
       })
@@ -227,7 +228,7 @@ export default function DashboardPage() {
         <div className="page-header-main">
           <h1 className="page-title">
             知识库概览
-            {updatedAt > 0 && (
+            {updatedAt > 0 && fmtTimeShort(updatedAt) && (
               <span className="dash-subtitle">更新于 {fmtTimeShort(updatedAt)}</span>
             )}
           </h1>

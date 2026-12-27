@@ -348,6 +348,7 @@ ingestRoutes.post("/upvote", async c => {
 });
 
 ingestRoutes.get("/sync-state", async c => {
+  c.header("Cache-Control", "no-store");
   // 供本地同步脚本拉取线上最新断点游标与网页端更新的 cookie（受 requireSecret 保护）
   const rows = await db.prepare(
     `SELECT key, value, updated_at FROM app_settings WHERE key IN ('upvotes_cursor', 'zhihu_cookie')`

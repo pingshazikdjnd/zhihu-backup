@@ -301,10 +301,12 @@ export async function replaceCommentsByRootOffloaded(
     const nextIsAuthor = root.isAuthor !== undefined ? (root.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
     const nextIsTop = root.isTop !== undefined ? (root.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
     const nextIsFeatured = root.isFeatured !== undefined ? (root.isFeatured ? 1 : 0) : Number(exists.is_featured ?? 0);
+    const nextTime = root.time || "";
+    const nextLocation = root.location || "";
     const needsRefresh =
       isAvatarUrlChanged(exists.author_avatar, root.authorAvatar) ||
-      (exists.time_text || "") !== (root.time || "") ||
-      (exists.location || "") !== (root.location || "") ||
+      (nextTime !== "" && (exists.time_text || "") !== nextTime) ||
+      (nextLocation !== "" && (exists.location || "") !== nextLocation) ||
       Number(exists.child_count ?? 0) !== liveChildCount ||
       (nextAuthor !== "" && (exists.author_name || "") !== nextAuthor) ||
       Number(exists.is_author ?? 0) !== nextIsAuthor ||
@@ -317,7 +319,10 @@ export async function replaceCommentsByRootOffloaded(
         UPDATE comments
         SET author_name = COALESCE(NULLIF(?, ''), author_name),
             author_avatar = COALESCE(NULLIF(?, ''), author_avatar),
-            last_seen_at = ?, likes = ?, time_text = ?, location = ?, child_count = ?,
+            last_seen_at = ?, likes = ?,
+            time_text = COALESCE(NULLIF(?, ''), time_text),
+            location = COALESCE(NULLIF(?, ''), location),
+            child_count = ?,
             is_author = ?, is_top = ?, is_featured = ?,
             is_deleted = 0, deleted_at = NULL
         WHERE id = ?
@@ -327,8 +332,8 @@ export async function replaceCommentsByRootOffloaded(
           root.authorAvatar ?? "",
           now,
           root.likes,
-          root.time ?? "",
-          root.location ?? "",
+          nextTime,
+          nextLocation,
           liveChildCount,
           nextIsAuthor,
           nextIsTop,

@@ -32,6 +32,8 @@ export default function ContentDetailPage() {
   const [commentLoading, setCommentLoading] = useState(false);
   // 每次切换 pk 自增，旧请求回来时据此丢弃，避免串台
   const requestIdRef = useRef(0);
+  // 评论重试独立序号：避免连续点击“重试加载评论”时并发竞态覆写
+  const commentReqSeqRef = useRef(0);
 
   // 云端 /sync-comments-live 已加 Bearer 鉴权（浏览器不该持有 API_SECRET），
   // 而且 Cloudflare 的出站 IP 抓知乎会被风控。抓取统一交给 Apify。
@@ -44,21 +46,22 @@ export default function ContentDetailPage() {
   // 且 CF 出站抓知乎不可用。统计由 Apify 同步时一并更新。
 
   const loadRootComments = useCallback(async (reqId: number, signal?: AbortSignal) => {
+    const commentSeq = ++commentReqSeqRef.current;
     setCommentError("");
     setCommentLoading(true);
     try {
       const res = await fetchRootComments(pk, { limit: 20, offset: 0, signal });
-      if (requestIdRef.current !== reqId) return;
+      if (requestIdRef.current !== reqId || commentReqSeqRef.current !== commentSeq) return;
       setComments(res.data || []);
       setCommentsHasMore(typeof res.hasMore === "boolean" ? res.hasMore : undefined);
       // degraded 时后端本就不签发 nextCursor，这里自然为 undefined
       setCommentsNextCursor(typeof res.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined);
       setCommentsDegraded(Boolean(res.degraded));
     } catch (e: any) {
-      if (requestIdRef.current !== reqId || signal?.aborted) return;
+      if (requestIdRef.current !== reqId || commentReqSeqRef.current !== commentSeq || signal?.aborted) return;
       setCommentError(e?.message || "评论加载失败");
     } finally {
-      if (requestIdRef.current === reqId) setCommentLoading(false);
+      if (requestIdRef.current === reqId && commentReqSeqRef.current === commentSeq) setCommentLoading(false);
     }
   }, [pk]);
 
@@ -93,6 +96,7 @@ export default function ContentDetailPage() {
     loadRootComments(reqId, controller?.signal);
     return () => {
       requestIdRef.current++;
+      commentReqSeqRef.current++;
       controller?.abort();
     };
   }, [pk, loadRootComments]);
@@ -232,9 +236,10 @@ export default function ContentDetailPage() {
             <button
               type="button"
               className="btn-ghost"
+              disabled={commentLoading}
               onClick={() => loadRootComments(requestIdRef.current)}
             >
-              重试加载评论
+              {commentLoading ? "加载中…" : "重试加载评论"}
             </button>
             <ReadAuthNotice error={commentError} />
           </div>

@@ -13,10 +13,22 @@ export const ALWAYS_BLOCKED_HOSTS = new Set([
   "metadata"
 ]);
 
-/** 归一化 SSRF 检查用 host：小写、剥离 IPv6 方括号及域名尾点 */
+/** 归一化 SSRF 检查用 host：小写、剥离 IPv6 方括号及域名尾点，并经 WHATWG URL 规范化八进制/十六进制/整数 IPv4 */
 export function normalizeHostForSsrf(host: string): string {
-  return host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const raw = host.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!raw) return "";
+  if (!raw.includes(":") && !/[\s/?#@]/.test(raw)) {
+    try {
+      const canonical = new URL(`http://${raw}`).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+      if (canonical) return canonical;
+    } catch {
+      // keep raw
+    }
+  }
+  return raw;
 }
+
+const INTERNAL_HOST_SUFFIXES = [".localhost", ".internal", ".local", ".home.arpa", ".localdomain"];
 
 function parseIpv4Octets(ip: string): [number, number, number, number] | null {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
@@ -141,7 +153,8 @@ export function isAlwaysBlockedHost(host: string): boolean {
 /** 是否为私有内网 / 回环 / 链路本地 / 保留与多播地址 */
 export function isPrivateOrLoopbackHost(host: string): boolean {
   const h = normalizeHostForSsrf(host);
-  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  if (!h) return true;
+  if (h === "localhost" || INTERNAL_HOST_SUFFIXES.some(suffix => h.endsWith(suffix))) return true;
   if (isAlwaysBlockedHost(h)) return true;
 
   // IPv6 字面量必须带冒号：否则 "fc-xxx.turso.io" 这类正常域名会被误判
@@ -178,7 +191,11 @@ export function isPrivateOrLoopbackHost(host: string): boolean {
   }
 
   const ipv4 = parseIpv4Octets(h);
-  if (!ipv4) return false;
+  if (!ipv4) {
+    // 拦截无点号的单标签内网主机名（如 redis / postgres / metadata）
+    if (!h.includes(".")) return true;
+    return false;
+  }
   const [a, b, c] = ipv4;
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 169 && b === 254) return true;

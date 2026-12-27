@@ -1030,4 +1030,48 @@ test("Audit hardening: IPv6 transition SSRF, S3 test-config isolation, fallbackA
   assert.equal(conflictChanges.status, 200);
   assert.deepEqual((await conflictChanges.json()).data, []);
   assert.equal(conflictChanges.headers.get("cache-control"), null);
+
+  // 6. Round 2 security hardening: SSRF internal/single-label/octal hosts, fallback AI key cross-origin isolation, and Turso probe strict JSON
+  const ssrfMod = await import(await moduleUrlFor(path.join(workerSrc, "utils", "ssrf.ts")));
+  assert.equal(ssrfMod.isPrivateOrLoopbackHost("host.docker.internal"), true);
+  assert.equal(ssrfMod.isPrivateOrLoopbackHost("printer.local"), true);
+  assert.equal(ssrfMod.isPrivateOrLoopbackHost("redis"), true);
+  assert.equal(ssrfMod.isPrivateOrLoopbackHost("0177.0.0.1"), true);
+  assert.equal(ssrfMod.validateOutboundUrl("https://api.deepseek.com/v1", { allowLocalLoopback: false }), null);
+
+  const envWithFallback = {
+    ...env,
+    FALLBACK_AI_BASE_URL: "https://api.deepseek.com/v1",
+    FALLBACK_AI_API_KEY: "env-secret-key"
+  };
+  const blockedAiOriginChange = await callWorker(envWithFallback, "/api/auth/settings", {
+    method: "POST",
+    headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
+    body: JSON.stringify({ fallbackAiBaseUrl: "https://evil.example.com/v1" })
+  });
+  assert.equal(blockedAiOriginChange.status, 400);
+
+  const syncStateRes = await callWorker(env, "/ingest/sync-state", {
+    headers: { authorization: "Bearer test-secret" }
+  });
+  assert.equal(syncStateRes.status, 200);
+  assert.equal(syncStateRes.headers.get("cache-control"), "no-store");
+
+  const savedFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response("<html>not hrana</html>", { status: 200 });
+    const badTursoRes = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", {
+        provider: "turso",
+        endpointUrl: "libsql://demo.turso.io",
+        authToken: "tok"
+      })
+    );
+    assert.equal(badTursoRes.status, 200);
+    assert.equal((await badTursoRes.json()).ok, false);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
 });

@@ -380,7 +380,10 @@ export async function probeExternalObjectBucket(
   try {
     const headers = await buildS3AuthHeaders(target, "GET", listUrl);
     const res = await fetch(listUrl, { method: "GET", redirect: "manual", headers, signal });
-    const text = await readRemoteResponseBody(res, signal, () => res.text()).catch(() => "");
+    const text = await readRemoteResponseBody(res, signal, () => res.text()).catch(err => {
+      if (signal.aborted) throw err;
+      return "";
+    });
     if (res.ok) {
       const region = resolveS3Region(target);
       return { ok: true, message: `Bucket 连通且鉴权通过（Region: ${region}）` };

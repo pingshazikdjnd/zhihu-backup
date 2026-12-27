@@ -49,12 +49,17 @@ export function stripHtmlToText(raw: unknown, maxLen = 0): string {
   const cleaned = String(raw ?? "")
     .replace(/<[^>]+>/g, " ")
     .replace(/<[a-z!/][^>]*$/i, "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, "\"")
-    .replace(/&#39;/gi, "'")
+    .replace(/&(?:nbsp|lt|gt|quot|#39|amp);/gi, m => {
+      switch (m.toLowerCase()) {
+        case "&nbsp;": return " ";
+        case "&lt;": return "<";
+        case "&gt;": return ">";
+        case "&quot;": return "\"";
+        case "&#39;": return "'";
+        case "&amp;": return "&";
+        default: return m;
+      }
+    })
     .replace(/\s+/g, " ")
     .trim();
   if (maxLen > 0 && cleaned.length > maxLen) {

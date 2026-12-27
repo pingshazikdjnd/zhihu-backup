@@ -174,10 +174,12 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
     const nextIsAuthor = c.isAuthor !== undefined ? (c.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
     const nextIsTop = c.isTop !== undefined ? (c.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
     const nextIsFeatured = c.isFeatured !== undefined ? (c.isFeatured ? 1 : 0) : Number(exists.is_featured ?? 0);
+    const nextTime = c.time || "";
+    const nextLocation = c.location || "";
     const needsRefresh =
       isAvatarUrlChanged(exists.author_avatar, c.authorAvatar) ||
-      (exists.time_text || "") !== (c.time || "") ||
-      (exists.location || "") !== (c.location || "") ||
+      (nextTime !== "" && (exists.time_text || "") !== nextTime) ||
+      (nextLocation !== "" && (exists.location || "") !== nextLocation) ||
       (nextAuthor !== "" && (exists.author_name || "") !== nextAuthor) ||
       Number(exists.is_author ?? 0) !== nextIsAuthor ||
       Number(exists.is_top ?? 0) !== nextIsTop ||
@@ -188,7 +190,9 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
         UPDATE comments
         SET author_name = COALESCE(NULLIF(?, ''), author_name),
             author_avatar = COALESCE(NULLIF(?, ''), author_avatar),
-            last_seen_at = ?, likes = ?, time_text = ?, location = ?,
+            last_seen_at = ?, likes = ?,
+            time_text = COALESCE(NULLIF(?, ''), time_text),
+            location = COALESCE(NULLIF(?, ''), location),
             is_author = ?, is_top = ?, is_featured = ?,
             is_deleted = 0, deleted_at = NULL
         WHERE id = ?
@@ -197,8 +201,8 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
         c.authorAvatar,
         now,
         c.likes,
-        c.time,
-        c.location,
+        nextTime,
+        nextLocation,
         nextIsAuthor,
         nextIsTop,
         nextIsFeatured,

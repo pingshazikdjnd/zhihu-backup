@@ -313,14 +313,15 @@ function CollectionDetail({ id }: { id: string }) {
   }, [id, retryKey]);
 
   useEffect(() => {
+    const savedY = cached.scrollPosition;
     let scrollTimer: ReturnType<typeof setTimeout> | null = null;
-    if (!restoredScrollRef.current && cached.scrollPosition > 0 && detail) {
+    if (!restoredScrollRef.current && savedY > 0 && detail) {
       scrollTimer = setTimeout(() => {
         scrollTimer = null;
         // 标记必须放在回调内：StrictMode 首轮 cleanup 会取消这个定时器，
         // 若在外层置 true，第二轮 setup 就再也不会恢复缓存的滚动位置。
         restoredScrollRef.current = true;
-        window.scrollTo(0, cached.scrollPosition);
+        window.scrollTo(0, savedY);
       }, 0);
     }
     const handleScroll = () => {
@@ -352,8 +353,9 @@ function CollectionDetail({ id }: { id: string }) {
           <p style={{ marginBottom: 12 }}>{loadError}</p>
           <ReadAuthNotice error={loadError} />
           <button
+            type="button"
+            className="btn-primary"
             onClick={() => { setLoadError(""); setRetryKey(k => k + 1); }}
-            style={{ padding: "8px 20px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}
           >
             重试
           </button>
@@ -400,8 +402,9 @@ function CollectionDetail({ id }: { id: string }) {
             <ReadAuthNotice error={sortError.message} />
             <button
               type="button"
+              className="btn-primary"
               onClick={() => handleSortChange(sortError.sort)}
-              style={{ padding: "3px 10px", border: "none", borderRadius: 4, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer", fontSize: 12 }}
+              style={{ fontSize: 12, padding: "4px 12px" }}
             >
               重试切换排序
             </button>
@@ -468,8 +471,8 @@ function CollectionDetail({ id }: { id: string }) {
               <ReadAuthNotice error={loadMoreError} />
               <button
                 type="button"
+                className="btn-primary"
                 onClick={loadMore}
-                style={{ padding: "6px 16px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}
               >
                 重试加载更多
               </button>
@@ -477,8 +480,8 @@ function CollectionDetail({ id }: { id: string }) {
           ) : (
             <button
               type="button"
+              className="btn-primary"
               onClick={loadMore}
-              style={{ padding: "6px 16px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}
             >
               加载更多（已加载 {rawItems.length} / {detail.total ?? rawItems.length}）
             </button>

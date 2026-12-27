@@ -156,6 +156,7 @@ export const followingStore = {
   summary: null as any,
   userQ: "",
   userModeFilter: "" as "" | "full" | "backed",
+  usersLoadedKey: "",
   feed: [] as any[],
   feedPage: 1,
   feedTotal: 0,
@@ -258,6 +259,7 @@ export function clearAllStores(): void {
   followingStore.summary = null;
   followingStore.userQ = "";
   followingStore.userModeFilter = "";
+  followingStore.usersLoadedKey = "";
   followingStore.feed = [];
   followingStore.feedPage = 1;
   followingStore.feedTotal = 0;

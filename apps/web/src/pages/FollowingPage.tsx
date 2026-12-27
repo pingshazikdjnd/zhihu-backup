@@ -103,9 +103,9 @@ function FollowingHome() {
   activeTabRef.current = activeTab;
   const listReqRef = useRef(0);
   const userSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // 记录最后一次成功写回列表的筛选条件，切回已缓存 Tab 时若条件已变则自动重拉
+  // 记录最后一次成功写回列表的筛选条件，切回已缓存 Tab 时若条件已变（含防抖中途切走）则自动重拉
   const lastLoadedUsersKeyRef = useRef<string | null>(
-    followingStore.users.length > 0 ? `${followingStore.userQ}\0${followingStore.userModeFilter}` : null
+    followingStore.users.length > 0 && followingStore.usersLoadedKey ? followingStore.usersLoadedKey : null
   );
 
   useEffect(() => () => {
@@ -145,7 +145,9 @@ function FollowingHome() {
       followingStore.summary = res.summary || null;
       followingStore.usersFetchedAt = Date.now();
       followingStore.fetchedAt = followingStore.usersFetchedAt;
-      lastLoadedUsersKeyRef.current = `${q}\0${mode}`;
+      const loadedKey = `${q}\0${mode}`;
+      followingStore.usersLoadedKey = loadedKey;
+      lastLoadedUsersKeyRef.current = loadedKey;
     } catch (e: any) {
       if (seq !== listReqRef.current) return;
       setError(e?.message || "加载关注列表失败");
@@ -682,12 +684,12 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   dataRef.current = data;
 
   useEffect(() => {
-    const entry = followingStore.userDetailCache[urlToken];
+    const savedY = followingStore.userDetailCache[urlToken]?.scrollPosition || 0;
     let scrollTimer: ReturnType<typeof setTimeout> | null = null;
-    if (entry?.scrollPosition) {
+    if (savedY > 0) {
       scrollTimer = setTimeout(() => {
         scrollTimer = null;
-        window.scrollTo(0, entry.scrollPosition);
+        window.scrollTo(0, savedY);
       }, 0);
     } else {
       window.scrollTo(0, 0);
@@ -774,6 +776,8 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   useEffect(() => {
     const entry = followingStore.userDetailCache[urlToken];
     if (!onlyRisk && entry?.data) {
+      // 命中缓存时也要递增序号，防止在途 onlyRisk=true 请求回包覆写当前全部视图
+      seqRef.current++;
       setData(entry.data);
       setPage(entry.page || 1);
       setTotal(entry.total ?? (entry.data?.total || 0));
@@ -804,6 +808,8 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
       await postUserModeWithAuth(urlToken, nextMode);
       followingStore.users = [];
       followingStore.summary = null;
+      followingStore.usersLoadedKey = "";
+      delete followingStore.userDetailCache[urlToken];
       // loadDetail 自己 catch 并展示 loadError，避免这里再弹一次“切换失败”
       await loadDetail(onlyRisk);
     } catch (e: any) {

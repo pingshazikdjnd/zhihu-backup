@@ -10,22 +10,23 @@ const STATS_MANUAL_FRESH_COOLDOWN_MS = 30_000;
 const R2_STATS_CACHE_KEY = "meta/stats_cache.json";
 
 const COMMENTS_RECOUNT_MS = 6 * 60 * 60_000;
+const STATS_BG_REFRESH_LEASE_MS = 30_000;
 
 type StatsCacheEntry = { at: number; data: Record<string, unknown> };
 type DbStatsState = {
   cached: StatsCacheEntry | null;
-  inflight: Promise<Record<string, unknown>> | null;
+  bgRefreshBusyUntil: number;
 };
 
 const dbStatsStateMap = new WeakMap<object, DbStatsState>();
-const fallbackStatsState: DbStatsState = { cached: null, inflight: null };
+const fallbackStatsState: DbStatsState = { cached: null, bgRefreshBusyUntil: 0 };
 
 function getStatsState(env: Bindings): DbStatsState {
   const key = env?.DB as object | undefined;
   if (!key) return fallbackStatsState;
   let st = dbStatsStateMap.get(key);
   if (!st) {
-    st = { cached: null, inflight: null };
+    st = { cached: null, bgRefreshBusyUntil: 0 };
     dbStatsStateMap.set(key, st);
   }
   return st;
@@ -121,21 +122,22 @@ async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Pr
 
 function computeAndStoreStats(env: Bindings): Promise<Record<string, unknown>> {
   const state = getStatsState(env);
-  if (state.inflight) return state.inflight;
-  const run = computeAndStoreStatsInner(env, state).finally(() => {
-    if (state.inflight === run) state.inflight = null;
-  });
-  state.inflight = run;
-  return run;
+  // 严禁跨请求共享未决 I/O Promise（workerd 会抛 Cannot perform I/O on behalf of a different request）
+  return computeAndStoreStatsInner(env, state);
 }
 
 function scheduleBackgroundStatsRefresh(c: any): void {
   if (!c.env?.DB) return;
   const state = getStatsState(c.env);
-  if (state.inflight) return;
+  const now = Date.now();
+  if (now < state.bgRefreshBusyUntil) return;
+  state.bgRefreshBusyUntil = now + STATS_BG_REFRESH_LEASE_MS;
   const promise = dbContext
-    .run(c.env.DB, () => computeAndStoreStats(c.env))
-    .catch(() => {});
+    .run(c.env.DB, () => computeAndStoreStatsInner(c.env, state))
+    .catch(() => {})
+    .finally(() => {
+      state.bgRefreshBusyUntil = 0;
+    });
   try {
     c.executionCtx?.waitUntil(promise);
   } catch {

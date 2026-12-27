@@ -7,59 +7,59 @@ export const questionRoutes = new Hono<{ Bindings: Bindings }>();
 
 const QUESTIONS_FRESH_MS = 2 * 60_000;
 const QUESTIONS_STALE_MS = 24 * 60 * 60_000;
+const QUESTIONS_BG_REFRESH_LEASE_MS = 30_000;
 const R2_QUESTIONS_PAGE1_KEY = "meta/questions_page1.json";
 
 type Page1Cache = { at: number; data: any[]; total: number };
 type QuestionsDbState = {
   cached: Page1Cache | null;
-  inflight: Promise<{ data: any[]; total: number }> | null;
+  bgRefreshBusyUntil: number;
 };
 
 const dbQuestionsStateMap = new WeakMap<object, QuestionsDbState>();
-const fallbackQuestionsState: QuestionsDbState = { cached: null, inflight: null };
+const fallbackQuestionsState: QuestionsDbState = { cached: null, bgRefreshBusyUntil: 0 };
 
 function getQuestionsState(env: Bindings): QuestionsDbState {
   const key = env?.DB as object | undefined;
   if (!key) return fallbackQuestionsState;
   let st = dbQuestionsStateMap.get(key);
   if (!st) {
-    st = { cached: null, inflight: null };
+    st = { cached: null, bgRefreshBusyUntil: 0 };
     dbQuestionsStateMap.set(key, st);
   }
   return st;
 }
 
-function computeAndStoreQuestionsPage1(env: Bindings): Promise<{ data: any[]; total: number }> {
+async function computeAndStoreQuestionsPage1(env: Bindings): Promise<{ data: any[]; total: number }> {
   const state = getQuestionsState(env);
-  if (state.inflight) return state.inflight;
-  const run = (async () => {
-    const { rows, total } = await listQuestions({ page: 1, q: "" });
-    const now = Date.now();
-    state.cached = { at: now, data: rows, total };
-    if (env.BUCKET) {
-      try {
-        await env.BUCKET.put(
-          R2_QUESTIONS_PAGE1_KEY,
-          JSON.stringify({ at: now, data: rows, total }),
-          { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-        );
-      } catch { /* ignore */ }
-    }
-    return { data: rows, total };
-  })().finally(() => {
-    if (state.inflight === run) state.inflight = null;
-  });
-  state.inflight = run;
-  return run;
+  // 严禁跨请求共享未决 I/O Promise（workerd 跨请求 IoContext 隔离）
+  const { rows, total } = await listQuestions({ page: 1, q: "" });
+  const now = Date.now();
+  state.cached = { at: now, data: rows, total };
+  if (env.BUCKET) {
+    try {
+      await env.BUCKET.put(
+        R2_QUESTIONS_PAGE1_KEY,
+        JSON.stringify({ at: now, data: rows, total }),
+        { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+      );
+    } catch { /* ignore */ }
+  }
+  return { data: rows, total };
 }
 
 function schedulePage1Refresh(c: any): void {
   if (!c.env?.DB) return;
   const state = getQuestionsState(c.env);
-  if (state.inflight) return;
+  const now = Date.now();
+  if (now < state.bgRefreshBusyUntil) return;
+  state.bgRefreshBusyUntil = now + QUESTIONS_BG_REFRESH_LEASE_MS;
   const promise = dbContext
     .run(c.env.DB, () => computeAndStoreQuestionsPage1(c.env))
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => {
+      state.bgRefreshBusyUntil = 0;
+    });
   try {
     c.executionCtx?.waitUntil(promise);
   } catch {

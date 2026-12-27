@@ -71,13 +71,10 @@ function compareRootSortKeys(a: RootSortKey, b: RootSortKey): number {
 
 /**
  * keyset 续拉条件：严格小于已取到的最后一条排序键。
- * 用 COALESCE 与归并器里的排序键取法保持一致（is_top / likes 为 NULL 时按 0 处理）。
+ * is_top / likes 均定义为 INTEGER NOT NULL DEFAULT 0，使用 SQLite 行值比较
+ * 可在主 D1（idx_comments_root_rank）与 Turso（idx_ext_comments_root_*）上直接命中 B-tree seek。
  */
-const ROOT_KEYSET_PREDICATE_SQL = ` AND (
-      COALESCE(c.is_top, 0) < ?
-      OR (COALESCE(c.is_top, 0) = ? AND COALESCE(c.likes, 0) < ?)
-      OR (COALESCE(c.is_top, 0) = ? AND COALESCE(c.likes, 0) = ? AND c.id < ?)
-    )`;
+const ROOT_KEYSET_PREDICATE_SQL = ` AND (c.is_top, c.likes, c.id) < (?, ?, ?)`;
 
 // ---------------------------------------------------------------------------
 // 多源续扫游标：{ v: 1, after: RootSortKey, skip: number } 的 Base64URL JSON。
@@ -282,9 +279,6 @@ export async function listRootCommentsPage(
           .prepare(buildMainRootMergeSql(liveOnly, true))
           .bind(
             contentPk,
-            parsedCursor.after.isTop,
-            parsedCursor.after.isTop,
-            parsedCursor.after.likes,
             parsedCursor.after.isTop,
             parsedCursor.after.likes,
             parsedCursor.after.id,
@@ -791,9 +785,6 @@ async function fetchRootMergeBatch(
   const params: unknown[] = [contentPk];
   if (source.cursor) {
     params.push(
-      source.cursor.isTop,
-      source.cursor.isTop,
-      source.cursor.likes,
       source.cursor.isTop,
       source.cursor.likes,
       source.cursor.id

@@ -541,9 +541,18 @@ export async function evaluateFollowingWithAI(
   let model = cachedCount > 0 && misses.length === 0 ? "cache" : "rule-fallback";
 
   if (misses.length > 0) {
-    if (opts?.consumeRateLimit && !opts.consumeRateLimit()) {
-      return { rateLimited: true as const, error: "AI 复核请求过于频繁，请稍后再试" };
-    }
+    let rateLimitConsumed = false;
+    const consumeRateLimitOnce = (): boolean => {
+      if (rateLimitConsumed) return true;
+      rateLimitConsumed = true;
+      return !opts?.consumeRateLimit || opts.consumeRateLimit();
+    };
+    const sensitivityGuide =
+      sensitivity === "strict"
+        ? "当前策略：严格（strict）——宁可多保留，凡有轻微争议/敏感/高价值苗头即可判定 worth=true。"
+        : sensitivity === "relaxed"
+          ? "当前策略：宽松（relaxed）——仅对明确高危易和谐或极高信息密度干货判定 worth=true。"
+          : "当前策略：标准（standard）——平衡防和谐风险与长期收藏价值。";
     const promptItems = misses.map((item, idx) => ({
       id: idx + 1,
       sourceType: item.sourceType,
@@ -567,6 +576,7 @@ export async function evaluateFollowingWithAI(
       {
         role: "user" as const,
         content: `你是知乎内容归档与防和谐风险评估助手。请判断下列关注答主的内容是否值得备份保存，特别关注容易被知乎折叠/删除/限流的敏感内容（时政、社会争议、审查相关、禁评迹象等），同时保留信息密度高、有长期收藏价值的干货。
+${sensitivityGuide}
 只输出一个 JSON 数组，不要输出任何解释、前后缀或 markdown 代码块。数组元素格式：
 [{"id":1,"worth":true,"risk":78,"reason":"不超过20字的中文理由"}]
 字段说明：id 必须原样回显输入条目中的 id 数字（不许改写、不许遗漏）；worth 是否值得备份（布尔值），risk 被和谐风险 0-100 整数，reason 简短中文理由。
@@ -611,6 +621,9 @@ ${JSON.stringify(promptItems)}
 
     let adoptedTotal = 0;
     if (env.AI) {
+      if (!consumeRateLimitOnce()) {
+        return { rateLimited: true as const, error: "AI 复核请求过于频繁，请稍后再试" };
+      }
       const cfg = await getSyncConfig(env.BUCKET).catch(() => null);
       const workersModel = cfg?.preferredAiModel || DEFAULT_WORKERS_AI_MODEL;
       try {
@@ -624,12 +637,23 @@ ${JSON.stringify(promptItems)}
     }
 
     if (adoptedTotal === 0) {
-      const fb = await runFallbackOpenAiChat(env, messages, 900, opts);
-      if (fb.ok && fb.text) {
-        const parsed = parseFollowingAiArray(fb.text);
-        if (parsed) {
-          adoptedTotal = await adoptParsedRows(parsed, fb.model);
-          if (adoptedTotal > 0) model = fb.model;
+      const fbCfg = await getFallbackAiConfig(env).catch(() => null);
+      const hasValidEndpoint = Boolean(
+        fbCfg &&
+        fbCfg.source !== "none" &&
+        resolveFallbackEndpoint(fbCfg.baseUrl, Boolean(opts?.allowLocalLoopback))
+      );
+      if (hasValidEndpoint && fbCfg) {
+        if (!consumeRateLimitOnce()) {
+          return { rateLimited: true as const, error: "AI 复核请求过于频繁，请稍后再试" };
+        }
+        const fb = await runFallbackOpenAiChat(env, messages, 900, { ...opts, preloadedConfig: fbCfg });
+        if (fb.ok && fb.text) {
+          const parsed = parseFollowingAiArray(fb.text);
+          if (parsed) {
+            adoptedTotal = await adoptParsedRows(parsed, fb.model);
+            if (adoptedTotal > 0) model = fb.model;
+          }
         }
       }
     }

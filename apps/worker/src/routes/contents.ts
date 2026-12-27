@@ -174,7 +174,7 @@ contentRoutes.get("/:pk/root-comments", async c => {
     const body: Record<string, unknown> = {
       data,
       hasMore,
-      limit: Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 100) : 20,
+      limit: Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 50) : 20,
       offset: Number.isFinite(offset) ? Math.min(Math.max(Math.trunc(offset), 0), MAX_ROOT_COMMENT_OFFSET) : 0
     };
     // 正常未降级、无续扫需求时不污染旧字段

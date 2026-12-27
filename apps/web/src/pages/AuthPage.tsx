@@ -113,9 +113,10 @@ export default function AuthPage() {
   };
 
   const loadStats = () => {
+    const gen = getStoreGeneration();
     api<SettingsStats>("/api/stats")
       .then(res => {
-        if (aliveRef.current) setStats(res);
+        if (aliveRef.current && gen === getStoreGeneration()) setStats(res);
       })
       .catch(() => {});
   };
@@ -208,6 +209,7 @@ export default function AuthPage() {
       setCfgMsg({ section, type: "err", text: "请先在页面顶部【管理员操作密码验证】框中输入你设置的操作密码" });
       return;
     }
+    const gen = getStoreGeneration();
     setSavingCfg(true);
     setCfgMsg(null);
     try {
@@ -238,6 +240,7 @@ export default function AuthPage() {
         headers: buildHeaders(reqToken),
         body: JSON.stringify(payload)
       });
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
       persistTokenIfUnchanged(reqToken);
       dirtySectionsRef.current.delete(section);
       if (res.syncConfig) {
@@ -250,9 +253,10 @@ export default function AuthPage() {
       setCfgMsg({ section, type: "ok", text: "设置已保存生效！下次自动或手动同步将按新策略执行。" });
       load(false);
     } catch (e: any) {
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
       setCfgMsg({ section, type: "err", text: extractErrText(e, "保存设置失败") });
     } finally {
-      setSavingCfg(false);
+      if (aliveRef.current) setSavingCfg(false);
     }
   };
 

@@ -310,12 +310,11 @@ export async function runAndRecord(
     }
   } catch (e: any) {
     console.error("failed to insert/link sync_runs:", e);
-    const internalErrMsg = `failed to record sync_runs: ${e?.message || String(e)}`;
     if (runId !== undefined && runId !== null) {
       try {
         await db.prepare(`
           UPDATE sync_runs SET status = 'error', message = ?, finished_at = ? WHERE id = ? AND status = 'running'
-        `).run(internalErrMsg.slice(0, 500), new Date().toISOString(), runId);
+        `).run("failed to record sync_runs", new Date().toISOString(), runId);
       } catch (updateErr) {
         console.warn("failed to mark aborted sync_runs row as error:", updateErr);
       }
@@ -341,8 +340,8 @@ export async function runAndRecord(
         `).run(`apify run ${res.runId ?? ""}`.trim(), runId);
       } else {
         await db.prepare(`
-          UPDATE sync_runs SET status = 'error', message = ?, finished_at = ? WHERE id = ?
-        `).run(res.error ?? "unknown error", new Date().toISOString(), runId);
+          UPDATE sync_runs SET status = 'error', message = ?, finished_at = ? WHERE id = ? AND status = 'running'
+        `).run(String(res.error ?? "unknown error").slice(0, 500), new Date().toISOString(), runId);
       }
     }
   } catch (e) {

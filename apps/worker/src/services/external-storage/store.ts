@@ -20,6 +20,9 @@ const EXTERNAL_TARGETS_CACHE_TTL_MS = 60_000;
 const EXTERNAL_TARGETS_LOCK_KEY = "external_storage_targets";
 const EXTERNAL_TARGETS_MAX_CAS_RETRIES = 2;
 const MAIN_COMMENT_COUNT_TTL_MS = 5 * 60_000;
+const MAIN_COMMENT_COUNT_R2_REUSE_MS = 6 * 60 * 60_000;
+const MAIN_COMMENT_COUNT_ERROR_COOLDOWN_MS = 60_000;
+const R2_STATS_CACHE_KEY = "meta/stats_cache.json";
 
 let cachedExternalTargets: {
   at: number;
@@ -31,6 +34,7 @@ let cachedExternalTargets: {
 } | null = null;
 let lastExternalTargetsWriteMs = 0;
 let cachedMainCommentCount: { at: number; count: number; configVersion: string } | null = null;
+let mainCommentCountErrorCooldownUntil = 0;
 
 export function invalidateExternalTargetsCache(): void {
   cachedExternalTargets = null;
@@ -38,6 +42,7 @@ export function invalidateExternalTargetsCache(): void {
 
 export function invalidateMainCommentCountCache(): void {
   cachedMainCommentCount = null;
+  mainCommentCountErrorCooldownUntil = 0;
 }
 
 function cloneTargets(list: ExternalStorageTarget[]): ExternalStorageTarget[] {
@@ -475,21 +480,58 @@ export async function runWithExternalTargetsCas<T>(
   });
 }
 
-async function getMainCommentRowCount(configVersion = ""): Promise<number> {
+async function readCommentCountFromR2StatsSnapshot(bucket: any): Promise<number | null> {
+  if (!bucket) return null;
+  try {
+    const obj = await bucket.get(R2_STATS_CACHE_KEY);
+    if (!obj) return null;
+    const parsed = JSON.parse(await obj.text()) as {
+      data?: { total_comments?: unknown; comments_counted_at?: unknown };
+    };
+    const total = Number(parsed?.data?.total_comments);
+    const countedAt = Number(parsed?.data?.comments_counted_at);
+    if (
+      Number.isFinite(total) &&
+      total >= 0 &&
+      Number.isFinite(countedAt) &&
+      Date.now() - countedAt >= 0 &&
+      Date.now() - countedAt < MAIN_COMMENT_COUNT_R2_REUSE_MS
+    ) {
+      return total;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+async function getMainCommentRowCount(bucket: any, configVersion = ""): Promise<number> {
+  const now = Date.now();
   if (
     cachedMainCommentCount &&
     cachedMainCommentCount.configVersion === configVersion &&
-    Date.now() - cachedMainCommentCount.at < MAIN_COMMENT_COUNT_TTL_MS
+    now - cachedMainCommentCount.at < MAIN_COMMENT_COUNT_TTL_MS
   ) {
     return cachedMainCommentCount.count;
   }
+  if (cachedMainCommentCount && now < mainCommentCountErrorCooldownUntil) {
+    return cachedMainCommentCount.count;
+  }
+
+  // 冷启动优先复用 meta/stats_cache.json 6 小时内的评论计数，避免并发触发 280 万行全表 COUNT(*)
+  const snapshotCount = await readCommentCountFromR2StatsSnapshot(bucket);
+  if (snapshotCount !== null) {
+    cachedMainCommentCount = { at: now, count: snapshotCount, configVersion };
+    return snapshotCount;
+  }
+
   try {
     const row = await db.prepare(`SELECT COUNT(*) AS n FROM comments`).get<{ n: number }>();
     const count = Number(row?.n ?? 0) || 0;
     cachedMainCommentCount = { at: Date.now(), count, configVersion };
     return count;
   } catch {
-    return 0;
+    mainCommentCountErrorCooldownUntil = Date.now() + MAIN_COMMENT_COUNT_ERROR_COOLDOWN_MS;
+    // 瞬时超时时保留上次已知行数，绝不降级为 0 静默关闭溢出保护
+    return cachedMainCommentCount?.count ?? 0;
   }
 }
 
@@ -523,7 +565,7 @@ export async function resolveActiveOffloadTarget(
     if (role === "offload") return target;
     if (role === "mirror") continue;
     const threshold = normalizeOverflowThreshold(target.overflowThresholdRows);
-    if ((await getMainCommentRowCount(configVersion)) >= threshold) return target;
+    if ((await getMainCommentRowCount(bucket, configVersion)) >= threshold) return target;
   }
   return null;
 }

@@ -681,7 +681,7 @@ function RootCommentList({
             style={{
               cursor: loadingMore ? "not-allowed" : "pointer",
               padding: "8px 20px",
-              borderRadius: "4px",
+              borderRadius: "6px",
               border: "1px solid var(--zhihu-border)",
               background: "var(--zhihu-card)",
               color: "var(--zhihu-blue)",

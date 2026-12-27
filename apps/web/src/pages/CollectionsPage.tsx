@@ -45,13 +45,14 @@ export default function CollectionsPage() {
     };
   }, []);
 
-  // Scroll restoration
+  // Scroll restoration（先快照再挂监听，避免路由切顶事件把缓存滚动位归零）
   useEffect(() => {
+    const savedY = allCollectionsStore.scrollPosition;
     let scrollTimer: ReturnType<typeof setTimeout> | null = null;
-    if (allCollectionsStore.scrollPosition > 0) {
+    if (savedY > 0) {
       scrollTimer = setTimeout(() => {
         scrollTimer = null;
-        window.scrollTo(0, allCollectionsStore.scrollPosition);
+        window.scrollTo(0, savedY);
       }, 0);
     }
     const handleScroll = () => {

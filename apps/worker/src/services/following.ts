@@ -83,11 +83,13 @@ const FOLLOWED_CONTENT_SELECT_SQL = `
          CASE WHEN ${IN_FAVORITES_EXISTS_SQL} THEN 1 ELSE 0 END AS in_favorites
 `;
 
-// 基于 R2+D1 合并后的活跃关注答主集合，通过 SQLite json_each(?)（仅 2 个绑定参数）精确过滤 contents，
-// 既避免 correlated EXISTS 对 followed_users 的全扫与改名滞留漏数据，又绕开 D1 100 绑定参数上限。
-const ACTIVE_AUTHOR_FILTER_SQL = `(
+// 基于 R2+D1 合并后的活跃关注答主集合，通过 SQLite json_each(?)（1~2 个绑定参数）精确过滤 contents。
+// 历史无 token 回退分支用 COALESCE(c.author_url_token, '') = ''，避免 SQLite 选错 idx_contents_author_token 全扫无 token 行，
+// 改由 idx_contents_author_name 精准定位。
+const ACTIVE_AUTHOR_FILTER_TOKEN_ONLY_SQL = `(c.author_url_token IN (SELECT value FROM json_each(?)))`;
+const ACTIVE_AUTHOR_FILTER_WITH_LEGACY_SQL = `(
   c.author_url_token IN (SELECT value FROM json_each(?))
-  OR ((c.author_url_token IS NULL OR c.author_url_token = '') AND c.author_name IN (SELECT value FROM json_each(?)))
+  OR (COALESCE(c.author_url_token, '') = '' AND c.author_name IN (SELECT value FROM json_each(?)))
 )`;
 
 function isMatchableLegacyAuthorName(name: string | null | undefined): boolean {
@@ -97,7 +99,7 @@ function isMatchableLegacyAuthorName(name: string | null | undefined): boolean {
 
 function buildActiveAuthorFilter(activeUsers: FollowedUserRecord[]): {
   sql: string;
-  bindArgs: [string, string];
+  bindArgs: string[];
   cacheKey: string;
 } {
   const activeTokens = Array.from(new Set(activeUsers.map(u => u.url_token).filter(Boolean))).sort();
@@ -108,8 +110,15 @@ function buildActiveAuthorFilter(activeUsers: FollowedUserRecord[]): {
     .map(u => JSON.stringify([u.url_token, u.name]))
     .sort()
     .join(",");
+  if (activeNames.length === 0) {
+    return {
+      sql: ACTIVE_AUTHOR_FILTER_TOKEN_ONLY_SQL,
+      bindArgs: [JSON.stringify(activeTokens)],
+      cacheKey
+    };
+  }
   return {
-    sql: ACTIVE_AUTHOR_FILTER_SQL,
+    sql: ACTIVE_AUTHOR_FILTER_WITH_LEGACY_SQL,
     bindArgs: [JSON.stringify(activeTokens), JSON.stringify(activeNames)],
     cacheKey
   };
@@ -514,7 +523,7 @@ export async function listFollowedUsers(
             max(${FOLLOWED_TIME_SORT_SQL}) AS latest_time
           FROM contents c
           LEFT JOIN upvotes u ON u.content_pk = c.pk
-          WHERE c.author_name IS NOT NULL AND c.author_name != '' AND ${authorFilter.sql}
+          WHERE ${authorFilter.sql}
           GROUP BY c.author_url_token, c.author_name
         `).all<any>(...authorFilter.bindArgs);
 

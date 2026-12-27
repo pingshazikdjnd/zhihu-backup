@@ -273,17 +273,37 @@ function writeProgress(progress) {
   latestProgress = progress;
   progress.updatedAt = new Date().toISOString();
   fs.mkdirSync(LOGS_DIR, { recursive: true });
-  const tmp = `${PROGRESS_PATH}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(progress, null, 2), "utf8");
+  const payload = JSON.stringify(progress, null, 2);
+  const tmp = `${PROGRESS_PATH}.${process.pid}.tmp`;
+  const bak = `${PROGRESS_PATH}.bak`;
+  fs.writeFileSync(tmp, payload, "utf8");
   const maxAttempts = 5;
-  for (let attempt = 1; ; attempt++) {
-    try {
-      fs.renameSync(tmp, PROGRESS_PATH);
-      return;
-    } catch (err) {
-      if (attempt >= maxAttempts) throw err;
-      sleepSync(50);
+  try {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        fs.renameSync(tmp, PROGRESS_PATH);
+        return;
+      } catch (err) {
+        const code = err?.code || "";
+        if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < maxAttempts) {
+          sleepSync(60 * attempt);
+          continue;
+        }
+        if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+          try {
+            if (fs.existsSync(PROGRESS_PATH)) fs.copyFileSync(PROGRESS_PATH, bak);
+          } catch { /* ignore */ }
+          fs.copyFileSync(tmp, PROGRESS_PATH);
+          return;
+        }
+        if (attempt >= maxAttempts) throw err;
+        sleepSync(50);
+      }
     }
+  } finally {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch { /* ignore */ }
   }
 }
 
@@ -370,7 +390,7 @@ async function localRequest(pathname, init = {}, secret = "", timeoutMs = 20_000
 
 async function localHealthy() {
   try {
-    const { res } = await fetchJson(`${LOCAL_WORKER_URL}/api/stats`, {}, 5_000);
+    const { res } = await fetchJson(`${LOCAL_WORKER_URL}/api/health`, {}, 5_000);
     return res.ok;
   } catch {
     return false;

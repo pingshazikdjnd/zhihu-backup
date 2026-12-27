@@ -169,10 +169,10 @@ expect_contains "created:true" "$R" '"created":true'
 expect_contains "返回 hash" "$R" '"hash"'
 
 echo "== 4. 列表与详情 =="
-R=$(curl -s "$BASE_URL/api/contents?page=1")
+R=$(curl -s "$BASE_URL/api/contents?page=1" "${auth[@]}")
 expect_contains "列表含该条目" "$R" "smoke-title-v1"
 expect_contains "列表带 author_avatar 字段" "$R" 'author_avatar'
-R=$(curl -s "$BASE_URL/api/contents/$PK")
+R=$(curl -s "$BASE_URL/api/contents/$PK" "${auth[@]}")
 expect_contains "详情正文从 R2 注入" "$R" 'smoke-body-v1'
 expect_contains "详情带 content_hash" "$R" 'content_hash'
 
@@ -188,7 +188,7 @@ JSON
 R=$(curl -s -X POST "$BASE_URL/ingest/content" "${json[@]}" "${auth[@]}" -d "$UPD")
 expect_contains "changed:true" "$R" '"changed":true'
 expect_contains "created:false" "$R" '"created":false'
-R=$(curl -s "$BASE_URL/api/contents/$PK")
+R=$(curl -s "$BASE_URL/api/contents/$PK" "${auth[@]}")
 expect_contains "标题已更新" "$R" 'smoke-title-v2'
 expect_contains "正文已更新" "$R" 'smoke-body-v2'
 expect_contains "计数已更新" "$R" '"voteup_count":42'
@@ -263,16 +263,16 @@ JSON
 )
 R=$(curl -s -X POST "$BASE_URL/ingest/collection-snapshot" "${json[@]}" "${auth[@]}" -d "$COLL")
 expect_contains "快照写入 added:1" "$R" '"added":1'
-R=$(curl -s "$BASE_URL/api/collections")
+R=$(curl -s "$BASE_URL/api/collections" "${auth[@]}")
 expect_contains "收藏夹可读" "$R" 'smoke-collection'
 
 echo "== 8. 赞同与统计 =="
 R=$(curl -s -X POST "$BASE_URL/ingest/upvote" "${json[@]}" "${auth[@]}" \
   -d "{\"contentPk\":\"$PK\",\"upvoteTime\":\"2026-10-18T00:00:00.000Z\"}")
 expect_contains "首次赞同 created:true" "$R" '"created":true'
-R=$(curl -s "$BASE_URL/api/upvotes?page=1")
+R=$(curl -s "$BASE_URL/api/upvotes?page=1" "${auth[@]}")
 expect_contains "赞同列表可读" "$R" 'smoke-title'
-R=$(curl -s "$BASE_URL/api/stats")
+R=$(curl -s "$BASE_URL/api/stats" "${auth[@]}")
 expect_contains "统计接口可用" "$R" '"total_contents"'
 
 echo "== 9. cookie 表单 =="
@@ -367,7 +367,7 @@ if [ "$ALLOW_COOKIE_WRITE" = "1" ]; then
   R=$(curl -s -X POST "$BASE_URL/api/auth/zhihu-cookie" "${json[@]}" "${auth[@]}" \
     -d "{\"cookieString\":\"$SMOKE_COOKIE\"}")
   expect_contains "带 Bearer 保存 cookie 成功" "$R" '"ok":true'
-  R=$(curl -s "$BASE_URL/api/auth/zhihu-status")
+  R=$(curl -s "$BASE_URL/api/auth/zhihu-status" "${auth[@]}")
   expect_contains "状态 hasCookie:true" "$R" '"hasCookie":true'
   expect_contains "来源为 db" "$R" '"source":"db"'
 else
@@ -399,10 +399,10 @@ expect_contains "首次写入 1 根" "$R" '"added":1'
 expect_contains "子评论落 R2 一次" "$R" '"r2Puts":1'
 R=$(curl -s -X POST "$BASE_URL/ingest/comments-by-root" "${json[@]}" "${auth[@]}" -d "$ROOTS")
 expect_contains "重复提交不重写 R2" "$R" '"r2Puts":0'
-R=$(curl -s "$BASE_URL/api/contents/$PK/root-comments")
+R=$(curl -s "$BASE_URL/api/contents/$PK/root-comments" "${auth[@]}")
 expect_contains "根列表带 preview_replies" "$R" 'preview_replies'
 expect_contains "预览含首条子评论" "$R" 'child-one'
-R=$(curl -s "$BASE_URL/api/contents/$PK/comments/$ROOT_ID/children")
+R=$(curl -s "$BASE_URL/api/contents/$PK/comments/$ROOT_ID/children" "${auth[@]}")
 expect_contains "子评论接口返回第 1 条" "$R" 'child-one'
 expect_contains "子评论接口返回第 2 条" "$R" 'child-two'
 

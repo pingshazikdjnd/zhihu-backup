@@ -57,6 +57,7 @@ export default function ContentsPage() {
   const searchSeqRef = useRef(0);
   const searchInFlightRef = useRef<string | null>(null);
   const searchResultsRef = useRef<any[]>([]);
+  const searchTotalRef = useRef(0);
   const failedSearchPageRef = useRef(1);
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sortByRef = useRef<"time" | "vote">(sortBy);
@@ -89,6 +90,11 @@ export default function ContentsPage() {
   useEffect(() => {
     if (urlTab === "upvotes" || urlTab === "answers") {
       if (urlTab !== activeTabRef.current) {
+        answersReqRef.current++;
+        upvotesReqRef.current++;
+        inFlightRef.current = null;
+        setListLoading(false);
+        setError("");
         activeTabRef.current = urlTab;
         contentsStore.activeTab = urlTab;
         setActiveTab(urlTab);
@@ -147,12 +153,23 @@ export default function ContentsPage() {
                 return true;
               })
             ];
-      const total = typeof res.total === "number" ? res.total : nextResults.length;
+      if (typeof res.total === "number") {
+        searchTotalRef.current = res.total;
+      } else if (page === 1) {
+        searchTotalRef.current = nextResults.length;
+      }
+      const effectiveTotal = searchTotalRef.current > 0 ? searchTotalRef.current : nextResults.length;
       searchResultsRef.current = nextResults;
       setSearchResults(nextResults);
-      setSearchTotal(total);
+      setSearchTotal(effectiveTotal);
       setSearchPage(page);
-      setHasMoreSearch(nextResults.length < total && incoming.length > 0);
+      setHasMoreSearch(
+        typeof res.total === "number"
+          ? nextResults.length < res.total && incoming.length > 0
+          : searchTotalRef.current > 0
+            ? nextResults.length < searchTotalRef.current && incoming.length > 0
+            : incoming.length >= 50
+      );
       failedSearchPageRef.current = 1;
     } catch (e: any) {
       if (seq === searchSeqRef.current) {
@@ -160,6 +177,7 @@ export default function ContentsPage() {
         setSearchError(e?.message || "搜索请求失败");
         if (page === 1) {
           searchResultsRef.current = [];
+          searchTotalRef.current = 0;
           setSearchResults(null);
           setSearchPage(1);
           setHasMoreSearch(false);
@@ -182,6 +200,7 @@ export default function ContentsPage() {
     searchSeqRef.current++;
     searchInFlightRef.current = null;
     searchResultsRef.current = [];
+    searchTotalRef.current = 0;
     failedSearchPageRef.current = 1;
     setSearchResults(null);
     setSearchPage(1);
@@ -208,13 +227,14 @@ export default function ContentsPage() {
     return clearSearchTimer;
   }, [keyword, fetchSearch, clearSearchTimer]);
 
-  // Scroll position save and restore
+  // Scroll position save and restore（先快照目标位置再挂监听器，避免路由切顶事件把保存值归零；带外部 ?q= 搜索时不恢复旧浏览滚动）
   useEffect(() => {
+    const savedY = urlQ.trim() ? 0 : contentsStore.scrollPosition;
     let scrollTimer: ReturnType<typeof setTimeout> | null = null;
-    if (contentsStore.scrollPosition > 0) {
+    if (savedY > 0) {
       scrollTimer = setTimeout(() => {
         scrollTimer = null;
-        window.scrollTo(0, contentsStore.scrollPosition);
+        window.scrollTo(0, savedY);
       }, 0);
     }
     const handleScroll = () => {
@@ -225,6 +245,7 @@ export default function ContentsPage() {
       if (scrollTimer !== null) clearTimeout(scrollTimer);
       window.removeEventListener("scroll", handleScroll);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -350,18 +371,34 @@ export default function ContentsPage() {
   // 切 tab 时作废旧 tab 在途请求，并复位列表 loading，避免旧请求的 finally 永远清不到新 tab；
   // 若当前处于搜索态，点击任一 Tab（包括当前已激活的 Tab）都立即清空搜索并回到正常 Tab 列表视图
   const handleTabChange = (nextTab: "answers" | "upvotes") => {
+    const nextParams = new URLSearchParams(searchParams);
+    let urlChanged = false;
     if (inSearch) {
       clearSearchTimer();
       searchSeqRef.current++;
       searchInFlightRef.current = null;
       searchResultsRef.current = [];
+      searchTotalRef.current = 0;
       failedSearchPageRef.current = 1;
       setSearchResults(null);
       setSearchPage(1);
       setHasMoreSearch(false);
+      setSearchTotal(0);
       setSearchLoading(false);
       setSearchError("");
-      applyKeyword("");
+      setKeyword("");
+      lastWrittenQRef.current = "";
+      if (nextParams.has("q")) {
+        nextParams.delete("q");
+        urlChanged = true;
+      }
+    }
+    if (nextParams.get("tab") !== nextTab) {
+      nextParams.set("tab", nextTab);
+      urlChanged = true;
+    }
+    if (urlChanged) {
+      setSearchParams(nextParams, { replace: true });
     }
     if (nextTab === activeTab) {
       if (inSearch) {
@@ -410,6 +447,7 @@ export default function ContentsPage() {
     const kw = keyword.trim();
     if (kw) {
       searchResultsRef.current = [];
+      searchTotalRef.current = 0;
       failedSearchPageRef.current = 1;
       setSearchResults(null);
       setSearchPage(1);

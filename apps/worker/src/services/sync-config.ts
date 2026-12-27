@@ -141,6 +141,15 @@ export async function getSyncConfig(bucket: any): Promise<SyncConfig> {
   };
 }
 
+function urlOriginSafe(raw: string): string {
+  if (!raw) return "";
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return "";
+  }
+}
+
 export async function getFallbackAiConfig(env: Bindings): Promise<FallbackAiConfig> {
   let cfg: SyncConfig | null = null;
   try {
@@ -154,7 +163,10 @@ export async function getFallbackAiConfig(env: Bindings): Promise<FallbackAiConf
   const envModel = String(env.FALLBACK_AI_MODEL || "").trim();
   const dbBase = String(cfg?.fallbackAiBaseUrl || "").trim();
   const baseUrl = (dbBase || envBase || DEFAULT_FALLBACK_AI_BASE_URL).replace(/\/+$/, "");
-  const apiKey = dbKey || envKey;
+  // 严禁将环境变量 FALLBACK_AI_API_KEY 跨源发送到用户自定义的另一个 fallbackAiBaseUrl
+  const canUseEnvKey =
+    !dbBase || (Boolean(envBase) && urlOriginSafe(dbBase) !== "" && urlOriginSafe(dbBase) === urlOriginSafe(envBase));
+  const apiKey = dbKey || (canUseEnvKey ? envKey : "");
   const dbModel = normalizeOptionalFallbackModel(cfg?.fallbackAiModel);
   const model = normalizeFallbackModel(dbModel, envModel || DEFAULT_FALLBACK_AI_MODEL);
   return {

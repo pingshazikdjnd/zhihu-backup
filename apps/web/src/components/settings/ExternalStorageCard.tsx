@@ -204,6 +204,7 @@ export default function ExternalStorageCard({
   };
 
   const testConnection = async (targetId?: string) => {
+    clearResetTimer();
     const reqToken = token.trim();
     if (needToken && !reqToken) {
       if (targetId) {
@@ -355,8 +356,8 @@ export default function ExternalStorageCard({
           marginTop: 14,
           padding: "10px 14px",
           borderRadius: 8,
-          background: "rgba(22, 163, 74, 0.05)",
-          border: "1px solid rgba(22, 163, 74, 0.2)",
+          background: "var(--zhihu-green-bg)",
+          border: "1px solid var(--zhihu-border)",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
@@ -417,6 +418,9 @@ export default function ExternalStorageCard({
                     } else if (p === "turso" || p === "cloudflare_d1") {
                       setTargetSyncScopes(["comments"]);
                       setTargetStorageRole("offload");
+                    } else {
+                      setTargetSyncScopes(["contents", "comments"]);
+                      setTargetStorageRole("mirror");
                     }
                   }
                 }}

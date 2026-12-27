@@ -241,6 +241,7 @@ export function isZhihuImageUrl(url: string): boolean {
     return false;
   }
   if (parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password || parsed.port) return false;
   const host = parsed.hostname.toLowerCase();
   return host === "zhimg.com" || host.endsWith(".zhimg.com");
 }
@@ -683,14 +684,26 @@ export async function localizeImage(
   sourceUrl: string,
   bucket: R2Bucket,
   qualityOverride?: ImageQuality,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  extTargets?: {
+    offloadTarget?: ExternalStorageTarget | null;
+    mirrorTargets?: ExternalStorageTarget[];
+  }
 ): Promise<string | null> {
   if (!isZhihuImageUrl(sourceUrl)) return null;
   const quality = qualityOverride ?? (await getImageQualitySetting(bucket));
   const slotToken = await acquireImageSlot(signal);
   if (slotToken === null) return null;
   try {
-    return await localizeOne(sourceUrl, bucket, quality, signal, slotToken);
+    return await localizeOne(
+      sourceUrl,
+      bucket,
+      quality,
+      signal,
+      slotToken,
+      extTargets?.offloadTarget,
+      extTargets?.mirrorTargets
+    );
   } finally {
     releaseImageSlot(slotToken);
   }

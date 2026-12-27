@@ -243,12 +243,12 @@ function QuestionDetail({ questionId }: { questionId: string }) {
   const [retryKey, setRetryKey] = useState(0);
 
   useEffect(() => {
-    const entry = questionsStore.detailCache[questionId];
+    const savedY = questionsStore.detailCache[questionId]?.scrollPosition || 0;
     let scrollTimer: ReturnType<typeof setTimeout> | null = null;
-    if (entry?.scrollPosition) {
+    if (savedY > 0) {
       scrollTimer = setTimeout(() => {
         scrollTimer = null;
-        window.scrollTo(0, entry.scrollPosition);
+        window.scrollTo(0, savedY);
       }, 0);
     } else {
       window.scrollTo(0, 0);

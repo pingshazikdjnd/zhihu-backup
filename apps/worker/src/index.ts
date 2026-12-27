@@ -125,15 +125,23 @@ app.get("/api/images/*", async c => {
     // 只允许重定向到知乎图床域名，防止任务表被写脏后变成开放重定向。
     const fallback = await findImageFallbackUrl(objectKey).catch(() => null);
     if (fallback && isZhihuImageUrl(fallback)) {
-      return new Response(null, {
-        status: 302,
-        headers: {
-          location: fallback,
-          // 短缓存：下载完成后下一次请求就能拿到本地对象，不会被旧 302 长期钉住
-          "cache-control": "public, max-age=60",
-          "x-content-type-options": "nosniff"
-        }
-      });
+      let safeLocation = "";
+      try {
+        safeLocation = new URL(fallback).toString();
+      } catch {
+        safeLocation = "";
+      }
+      if (safeLocation) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: safeLocation,
+            // 短缓存：下载完成后下一次请求就能拿到本地对象，不会被旧 302 长期钉住
+            "cache-control": "public, max-age=60",
+            "x-content-type-options": "nosniff"
+          }
+        });
+      }
     }
     return c.json({ error: "not found" }, 404);
   }
