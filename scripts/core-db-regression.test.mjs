@@ -2401,11 +2401,13 @@ test("Comment change_events skips noisy comment.added and likes-only updates, ke
   ]);
   assert.equal((await addRes.json()).added, 1);
 
-  // 2) Likes-only bump must update comments.likes but NOT emit comment.updated
+  // 2) Likes-only big bump (5 -> 99) refreshes comments.likes via lightweight branch without writing change_events
   const likeRes = await postRoot([
     { id: "ce-r1", author: "A", content: "原始评论", likes: 99, childCount: 0, children: [], isChildrenComplete: true }
   ]);
-  assert.equal((await likeRes.json()).updated, 1);
+  assert.equal((await likeRes.json()).updated, 0);
+  const rootCheck = await (await callWorker(env, "/api/contents/answer%3Ace-1/root-comments")).json();
+  assert.equal(rootCheck.data[0].likes, 99);
 
   const afterLikesRes = await callWorker(env, "/api/changes?only_comments=true");
   assert.equal(afterLikesRes.status, 200);
@@ -2500,4 +2502,145 @@ test("pruneStaleLogs enforces tiered retention: prunes old/overflow comment.* & 
     ).all()).map(r => r.message);
     assert.deepEqual(remainingRuns, ["still running", "recent done"]);
   });
+});
+
+test("Write-amplification guards: counter thresholds, likes-free comment hashes, CDN avatar normalization, and silent mirror skip", async () => {
+  const env = makeEnv();
+
+  // 1. Content counter threshold: +2 votes on 100-vote answer is a no-op; +15 votes updates D1
+  const baseContent = {
+    sourceType: "answer",
+    sourceId: "wa-1",
+    sourceUrl: "https://www.zhihu.com/question/99/answer/wa-1",
+    title: "写放大测试",
+    author: { name: "答主A", urlToken: "author-wa", avatarUrl: "https://pic1.zhimg.com/v2-abc_l.jpg?source=1" },
+    contentHtml: "<p>稳定正文</p>",
+    contentMd: "稳定正文",
+    excerpt: "稳定正文",
+    voteupCount: 100,
+    commentCount: 5,
+    favoriteCount: 50,
+    visitCount: 1000
+  };
+  assert.equal((await callWorker(env, "/ingest/content", authJson("test-secret", baseContent))).status, 200);
+
+  const minorBumpRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", { ...baseContent, voteupCount: 102, favoriteCount: 52, visitCount: 1020 })
+  );
+  const minorBumpJson = await minorBumpRes.json();
+  assert.equal(minorBumpJson.changed, false);
+  assert.equal(minorBumpJson.metadataUpdated, false);
+
+  const majorBumpRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", { ...baseContent, voteupCount: 115 })
+  );
+  assert.equal((await majorBumpRes.json()).metadataUpdated, true);
+
+  // 2. Comment likes +1 and child CDN avatar/likes churn hit 0-write fast path
+  const postRoot = (root) =>
+    callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:wa-1",
+        roots: [root],
+        allRootIds: [root.id],
+        partial: true
+      })
+    );
+
+  const c1 = await postRoot({
+    id: "wa-r1",
+    author: "甲",
+    authorAvatar: "https://pic1.zhimg.com/v2-u1.jpg?sign=a",
+    content: "一级评论",
+    likes: 10,
+    childCount: 1,
+    isChildrenComplete: true,
+    children: [
+      {
+        id: "wa-c1",
+        parentId: "wa-r1",
+        author: "乙",
+        authorAvatar: "https://pic1.zhimg.com/v2-u2.jpg?sign=1",
+        content: "二级回复",
+        likes: 3
+      }
+    ]
+  });
+  const c1Json = await c1.json();
+  assert.equal(c1Json.added, 1);
+  assert.equal(c1Json.r2Puts, 1);
+
+  const c2 = await postRoot({
+    id: "wa-r1",
+    author: "甲",
+    authorAvatar: "https://picx.zhimg.com/v2-u1.jpg?sign=b",
+    content: "一级评论",
+    likes: 12, // +2 < max(10, 10%) -> 0 updates
+    childCount: 1,
+    isChildrenComplete: true,
+    children: [
+      {
+        id: "wa-c1",
+        parentId: "wa-r1",
+        author: "乙",
+        authorAvatar: "https://pica.zhimg.com/v2-u2.jpg?sign=2",
+        content: "二级回复",
+        likes: 9 // likes & CDN host rotated -> fast path hit, 0 R2 PUTs
+      }
+    ]
+  });
+  const c2Json = await c2.json();
+  assert.equal(c2Json.updated, 0);
+  assert.equal(c2Json.r2Puts, 0);
+  assert.equal(c2Json.threadUpserts, 0);
+
+  // 3. followed-users ignores followerCount & CDN avatar churn (0 R2 PUTs on unchanged second snapshot)
+  const f1 = await callWorker(
+    env,
+    "/ingest/followed-users",
+    authJson("test-secret", {
+      users: [
+        {
+          urlToken: "u-wa",
+          userId: "1",
+          name: "测试答主",
+          avatarUrl: "https://pic1.zhimg.com/v2-av.jpg?s=1",
+          headline: "bio",
+          answerCount: 10,
+          articlesCount: 2,
+          followerCount: 1000
+        }
+      ]
+    })
+  );
+  assert.equal((await f1.json()).totalFollowed, 1);
+  const etagAfterF1 = (await env.BUCKET.head("meta/followed_users.json"))?.etag;
+
+  const f2 = await callWorker(
+    env,
+    "/ingest/followed-users",
+    authJson("test-secret", {
+      users: [
+        {
+          urlToken: "u-wa",
+          userId: "1",
+          name: "测试答主",
+          avatarUrl: "https://picx.zhimg.com/v2-av.jpg?s=2",
+          headline: "bio",
+          answerCount: 10,
+          articlesCount: 2,
+          followerCount: 1050
+        }
+      ]
+    })
+  );
+  assert.equal((await f2.json()).totalFollowed, 1);
+  const etagAfterF2 = (await env.BUCKET.head("meta/followed_users.json"))?.etag;
+  assert.equal(etagAfterF2, etagAfterF1);
 });

@@ -1,5 +1,5 @@
 import { db, dbContext } from "../../db.js";
-import { isAvatarUrlChanged, normalizeForHash, sha256 } from "../../utils/hash.js";
+import { isAvatarUrlChanged, isSignificantCounterDelta, sha256 } from "../../utils/hash.js";
 import { withKeyLock } from "../lock.js";
 import { purgeR2EdgeCache } from "../../utils/r2-cache.js";
 import {
@@ -14,8 +14,10 @@ import {
   archiveMergeChildren,
   buildPreviewReplies,
   buildRootChangeStatement,
+  canonicalizeChildrenForHash,
   childCommentsKey,
   chunkIdsForUpdate,
+  computeRootCommentHash,
   isMeaningfulCommentUpdate,
   clampInt,
   mapStoredChildRow,
@@ -72,27 +74,57 @@ async function replaceCommentsByRootInner(
   const now = new Date().toISOString();
   const database = env.DB;
 
-  const existingResult = await database.prepare(`
-    SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location,
-           is_author, is_top, is_featured, child_count, content_md, img_url, last_seen_at, deleted_at
-    FROM comments
-    WHERE content_pk = ? AND parent_comment_id IS NULL
-  `).bind(input.contentPk).all<ExistingRootRow>();
-  const existingRoots = existingResult.results ?? [];
-  const existingMap = new Map(existingRoots.map(row => [row.id, row]));
-
-  // 线程索引现状：1 条 SQL 取全（不是每根 1 次），供「输入未变 → 0 R2 / 0 D1 写」快路径使用
-  const threadResult = await database.prepare(`
-    SELECT root_id, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at
-    FROM comment_threads
-    WHERE content_pk = ?
-  `).bind(input.contentPk).all<ExistingThreadRow>();
-  const existingThreads = new Map((threadResult.results ?? []).map(row => [row.root_id, row]));
-
   // 同一 root 重复出现（翻页漂移）只保留最后一条
   const uniqueRoots = new Map<string, IngestRootCommentInput>();
   for (const root of input.roots) uniqueRoots.set(root.id, root);
   const batchRootIds = Array.from(uniqueRoots.keys());
+
+  // partial=true 中间批次不做全篇删评对账，仅按本批根 ID（<=20）IN 精准查表，
+  // 将每篇热帖的读放大从 O(R^2/20) 降到 O(R)。
+  let existingRoots: ExistingRootRow[] = [];
+  let existingThreadsList: ExistingThreadRow[] = [];
+  if (input.partial) {
+    if (batchRootIds.length > 0) {
+      const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
+      for (let i = 0; i < batchRootIds.length; i += maxIdsPerChunk) {
+        const chunk = batchRootIds.slice(i, i + maxIdsPerChunk);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const [rRes, tRes] = await Promise.all([
+          database.prepare(`
+            SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location,
+                   is_author, is_top, is_featured, child_count, content_md, img_url, last_seen_at, deleted_at
+            FROM comments
+            WHERE content_pk = ? AND parent_comment_id IS NULL AND id IN (${placeholders})
+          `).bind(input.contentPk, ...chunk).all<ExistingRootRow>(),
+          database.prepare(`
+            SELECT root_id, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at
+            FROM comment_threads
+            WHERE content_pk = ? AND root_id IN (${placeholders})
+          `).bind(input.contentPk, ...chunk).all<ExistingThreadRow>()
+        ]);
+        existingRoots.push(...(rRes.results ?? []));
+        existingThreadsList.push(...(tRes.results ?? []));
+      }
+    }
+  } else {
+    const [existingResult, threadResult] = await Promise.all([
+      database.prepare(`
+        SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location,
+               is_author, is_top, is_featured, child_count, content_md, img_url, last_seen_at, deleted_at
+        FROM comments
+        WHERE content_pk = ? AND parent_comment_id IS NULL
+      `).bind(input.contentPk).all<ExistingRootRow>(),
+      database.prepare(`
+        SELECT root_id, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at
+        FROM comment_threads
+        WHERE content_pk = ?
+      `).bind(input.contentPk).all<ExistingThreadRow>()
+    ]);
+    existingRoots = existingResult.results ?? [];
+    existingThreadsList = threadResult.results ?? [];
+  }
+  const existingMap = new Map(existingRoots.map(row => [row.id, row]));
+  const existingThreads = new Map(existingThreadsList.map(row => [row.root_id, row]));
 
   // 合并只读 R2 会把迁移前写在 D1 的旧扁平子评论（含已软删历史）弄丢（R2 404 时尤其明显）。
   // 仅按本批提交的根 ID（<=20）走 idx_comments_parent 查询，彻底消除热帖全量扫描。
@@ -135,7 +167,7 @@ async function replaceCommentsByRootInner(
   }> = [];
   for (const root of uniqueRoots.values()) {
     const img = root.img || root.imageUrl || "";
-    const hash = await sha256(normalizeForHash(`${root.content}|${img}|${root.likes}`));
+    const hash = await computeRootCommentHash(root.content, img);
     prepared.push({ root, img, hash, children: normalizeChildren(root.children) });
   }
 
@@ -269,6 +301,7 @@ async function replaceCommentsByRootInner(
     const nextLocation = root.location || "";
     const needsRefresh =
       isAvatarUrlChanged(exists.author_avatar, root.authorAvatar) ||
+      isSignificantCounterDelta(exists.likes, root.likes) ||
       (nextTime !== "" && (exists.time_text || "") !== nextTime) ||
       (nextLocation !== "" && (exists.location || "") !== nextLocation) ||
       Number(exists.child_count ?? 0) !== liveChildCount ||
@@ -506,7 +539,7 @@ async function replaceCommentsByRootInner(
     // 没有子评论且站点也没报告子评论数：无需线程索引
     if (!hasChildren && childCount === 0) continue;
     const incomingHash = await sha256(JSON.stringify({
-      children,
+      children: canonicalizeChildrenForHash(children),
       childCount,
       complete: root.isChildrenComplete,
       ...(isChildrenClosed ? { closed: true } : {})
@@ -614,7 +647,10 @@ async function replaceCommentsByRootInner(
     }
     const complete = root.isChildrenComplete;
     const previewJson = JSON.stringify(buildPreviewReplies(childrenToStore));
-    const nextThreadHash = await sha256(JSON.stringify({ children: childrenToStore, complete }));
+    const nextThreadHash = await sha256(JSON.stringify({
+      children: canonicalizeChildrenForHash(childrenToStore),
+      complete
+    }));
     const targetIsComplete = complete
       ? 1
       : (isChildrenClosed || existingThread?.is_complete === 2)

@@ -1,4 +1,4 @@
-import { isAvatarUrlChanged, normalizeForHash, sha256 } from "../../utils/hash.js";
+import { isAvatarUrlChanged, isSignificantCounterDelta, sha256 } from "../../utils/hash.js";
 import {
   ensureRemoteCommentSchema,
   executeRemoteSql,
@@ -15,9 +15,11 @@ import {
   ROOT_BATCH_SIZE,
   archiveMergeChildren,
   buildPreviewReplies,
+  canonicalizeChildrenForHash,
   childCommentsKey,
   chunkIdsForUpdate,
   clampInt,
+  computeRootCommentHash,
   mapRemoteChildRow,
   mapStoredChildRow,
   mergeStoredChildrenLists,
@@ -144,22 +146,56 @@ export async function replaceCommentsByRootOffloaded(
   for (const root of input.roots) uniqueRoots.set(root.id, root);
   const batchRootIds = Array.from(uniqueRoots.keys());
 
-  // 远端现状：根评论 + 线程索引（仅按本批根 ID IN 查询旧扁平子评论）合成 1 次 pipeline 读取
-  const readBatchStatements: RemoteSqlStatement[] = [
-    {
-      sql: `SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location,
-                   is_author, is_top, is_featured, child_count, last_seen_at, deleted_at
-            FROM comments
-            WHERE content_pk = ? AND parent_comment_id IS NULL`,
-      params: [input.contentPk]
-    },
-    {
-      sql: `SELECT root_id, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at
-            FROM comment_threads
-            WHERE content_pk = ?`,
-      params: [input.contentPk]
+  // 远端现状：partial=true 中间批按本批根 ID IN 查询（保护 Turso 按行读配额，消除 O(R^2/20) 放大）
+  const readBatchStatements: RemoteSqlStatement[] = [];
+  let rootReadChunks = 0;
+  let threadReadChunks = 0;
+  if (input.partial) {
+    if (batchRootIds.length > 0) {
+      const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
+      for (let i = 0; i < batchRootIds.length; i += maxIdsPerChunk) {
+        const chunk = batchRootIds.slice(i, i + maxIdsPerChunk);
+        const placeholders = chunk.map(() => "?").join(", ");
+        readBatchStatements.push({
+          sql: `SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location,
+                       is_author, is_top, is_featured, child_count, last_seen_at, deleted_at
+                FROM comments
+                WHERE content_pk = ? AND parent_comment_id IS NULL AND id IN (${placeholders})`,
+          params: [input.contentPk, ...chunk]
+        });
+        rootReadChunks++;
+      }
+      for (let i = 0; i < batchRootIds.length; i += maxIdsPerChunk) {
+        const chunk = batchRootIds.slice(i, i + maxIdsPerChunk);
+        const placeholders = chunk.map(() => "?").join(", ");
+        readBatchStatements.push({
+          sql: `SELECT root_id, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at
+                FROM comment_threads
+                WHERE content_pk = ? AND root_id IN (${placeholders})`,
+          params: [input.contentPk, ...chunk]
+        });
+        threadReadChunks++;
+      }
     }
-  ];
+  } else {
+    readBatchStatements.push(
+      {
+        sql: `SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location,
+                     is_author, is_top, is_featured, child_count, last_seen_at, deleted_at
+              FROM comments
+              WHERE content_pk = ? AND parent_comment_id IS NULL`,
+        params: [input.contentPk]
+      },
+      {
+        sql: `SELECT root_id, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at
+              FROM comment_threads
+              WHERE content_pk = ?`,
+        params: [input.contentPk]
+      }
+    );
+    rootReadChunks = 1;
+    threadReadChunks = 1;
+  }
   let expectedRemoteLegacyChunks = 0;
   if (batchRootIds.length > 0) {
     const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
@@ -177,12 +213,16 @@ export async function replaceCommentsByRootOffloaded(
       expectedRemoteLegacyChunks++;
     }
   }
-  const batchResults = await executeRemoteSqlBatch(target, readBatchStatements);
-  const [existingResult, threadResult, ...remoteLegacyResults] = batchResults;
-  const existingRoots = existingResult.rows.map(toRemoteRootRow);
+  const batchResults = readBatchStatements.length > 0
+    ? await executeRemoteSqlBatch(target, readBatchStatements)
+    : [];
+  const rootChunkResults = batchResults.slice(0, rootReadChunks);
+  const threadChunkResults = batchResults.slice(rootReadChunks, rootReadChunks + threadReadChunks);
+  const remoteLegacyResults = batchResults.slice(rootReadChunks + threadReadChunks);
+  const existingRoots = rootChunkResults.flatMap(r => (r?.rows ?? []).map(toRemoteRootRow));
   const existingMap = new Map(existingRoots.map(row => [row.id, row]));
   const existingThreads = new Map(
-    (threadResult?.rows ?? []).map(toRemoteThreadRow).map(row => [row.root_id, row])
+    threadChunkResults.flatMap(r => (r?.rows ?? []).map(toRemoteThreadRow)).map(row => [row.root_id, row])
   );
   const remoteLegacyChildrenByRoot = new Map<string, ChildCommentRecord[]>();
   const remoteLegacyReadFailed: boolean =
@@ -209,7 +249,7 @@ export async function replaceCommentsByRootOffloaded(
   }> = [];
   for (const root of uniqueRoots.values()) {
     const img = root.img || root.imageUrl || "";
-    const hash = await sha256(normalizeForHash(`${root.content}|${img}|${root.likes}`));
+    const hash = await computeRootCommentHash(root.content, img);
     prepared.push({ root, img, hash, children: normalizeChildren(root.children) });
   }
 
@@ -306,6 +346,7 @@ export async function replaceCommentsByRootOffloaded(
     const nextLocation = root.location || "";
     const needsRefresh =
       isAvatarUrlChanged(exists.author_avatar, root.authorAvatar) ||
+      isSignificantCounterDelta(exists.likes, root.likes) ||
       (nextTime !== "" && (exists.time_text || "") !== nextTime) ||
       (nextLocation !== "" && (exists.location || "") !== nextLocation) ||
       Number(exists.child_count ?? 0) !== liveChildCount ||
@@ -687,7 +728,7 @@ export async function replaceCommentsByRootOffloaded(
     }
     if (!hasChildren) continue;
     const incomingHash = await sha256(JSON.stringify({
-      children,
+      children: canonicalizeChildrenForHash(children),
       childCount,
       complete: root.isChildrenComplete,
       ...(isChildrenClosed ? { closed: true } : {})
@@ -1047,7 +1088,10 @@ export async function replaceCommentsByRootOffloaded(
         )
       : Math.max(childCount, existingThread?.child_count ?? 0, mainLegacyThreadChildCountByRoot.get(root.id) ?? 0);
     const previewJson = JSON.stringify(buildPreviewReplies(childrenToStore));
-    const nextThreadHash = await sha256(JSON.stringify({ children: childrenToStore, complete }));
+    const nextThreadHash = await sha256(JSON.stringify({
+      children: canonicalizeChildrenForHash(childrenToStore),
+      complete
+    }));
     const targetIsComplete = complete
       ? 1
       : (isChildrenClosed || existingThread?.is_complete === 2)

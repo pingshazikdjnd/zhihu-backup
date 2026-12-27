@@ -1,6 +1,6 @@
 import { db, dbContext } from "../../db.js";
 import { buildChangeStatement } from "../changes.js";
-import { normalizeForHash, sha256 } from "../../utils/hash.js";
+import { normalizeAvatarUrlForCompare, normalizeForHash, sha256 } from "../../utils/hash.js";
 import { getR2TextWithEdgeCache } from "../../utils/r2-cache.js";
 import {
   executeRemoteSql,
@@ -152,6 +152,40 @@ export function normalizeChildren(children: IngestChildCommentInput[]): ChildCom
     map.set(child.id, normalizeChildComment(child));
   }
   return Array.from(map.values());
+}
+
+/**
+ * 计算根评论内容哈希（不含易变 likes，图片 URL 经 CDN 域名/签名归一化）：
+ * 点赞 +1 或知乎图床子域轮换不再打穿 comment_hash 触发无意义全量 UPDATE。
+ */
+export function computeRootCommentHash(content: string, img: string): Promise<string> {
+  return sha256(normalizeForHash(`${content}|${normalizeAvatarUrlForCompare(img)}`));
+}
+
+/**
+ * 归一化子评论列表用于 incomingHash / threadHash 判重：
+ * - 按 id 排序消除知乎内联回复与分页拼接顺序抖动；
+ * - 剔除易变 likes，并归一化 authorAvatar / img CDN 子域与查询签名；
+ * - 落盘 R2/Turso 的原始 JSON 仍保留完整字段（含 likes 与原 URL）。
+ */
+export function canonicalizeChildrenForHash(children: ChildCommentRecord[]) {
+  return [...children]
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map(c => ({
+      id: c.id,
+      parentId: c.parentId ?? null,
+      author: typeof c.author === "string" ? c.author : "",
+      authorAvatar: normalizeAvatarUrlForCompare(typeof c.authorAvatar === "string" ? c.authorAvatar : ""),
+      beReplied: c.beReplied ?? null,
+      content: typeof c.content === "string" ? c.content : "",
+      img: normalizeAvatarUrlForCompare(
+        typeof c.img === "string" && c.img ? c.img : (typeof c.img_url === "string" ? c.img_url : "")
+      ),
+      time: typeof c.time === "string" ? c.time : "",
+      location: typeof c.location === "string" ? c.location : "",
+      isAuthor: c.isAuthor === true,
+      ...(c.isDeleted === true ? { isDeleted: true } : {})
+    }));
 }
 
 /**
@@ -521,7 +555,7 @@ export function isMeaningfulCommentUpdate(
   if (nextContent && normalizeForHash(nextContent) !== normalizeForHash(exists.content_md || "")) {
     return true;
   }
-  if (nextImg && nextImg !== (exists.img_url || "")) {
+  if (nextImg && normalizeAvatarUrlForCompare(nextImg) !== normalizeAvatarUrlForCompare(exists.img_url || "")) {
     return true;
   }
   return false;

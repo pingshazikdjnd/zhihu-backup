@@ -37,9 +37,9 @@ const IMAGE_TASK_KICK_TOTAL_LIMIT = 4;
 
 const MAX_IMAGE_TASK_ATTEMPTS = 3;
 const PROCESSING_STALE_MS = 10 * 60 * 1000;
-// failed 任务的重试冷却：下载失败往往是图床临时故障，重同步同一篇正文时
-// 立刻重排队会在几分钟内把 attempts 再次打满。冷却期过后才允许重新入队。
-const FAILED_RETRY_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+// failed 任务的重试冷却拉长到 72 小时，防止永久 404 死图每 6 小时反复复活刷 D1 写配额。
+const FAILED_RETRY_COOLDOWN_MS = 72 * 60 * 60 * 1000;
+const PERMANENT_IMAGE_ERROR_RE = /\b(?:404|410)\b/;
 
 export type ImageTaskStatus = "pending" | "processing" | "done" | "failed";
 
@@ -91,8 +91,8 @@ export async function enqueueImageTasksDetailed(
   const retryBefore = new Date(nowMs - FAILED_RETRY_COOLDOWN_MS).toISOString();
   const staleBefore = new Date(nowMs - PROCESSING_STALE_MS).toISOString();
   const existing = await db.prepare(
-    `SELECT object_key, status, attempts, updated_at FROM image_tasks WHERE content_pk = ?`
-  ).all<{ object_key: string; status: string; attempts: number; updated_at: string }>(contentPk);
+    `SELECT object_key, status, attempts, updated_at, last_error FROM image_tasks WHERE content_pk = ?`
+  ).all<{ object_key: string; status: string; attempts: number; updated_at: string; last_error: string | null }>(contentPk);
   const known = new Map(existing.map(row => [row.object_key, row]));
 
   const stmts: unknown[] = [];
@@ -111,10 +111,10 @@ export async function enqueueImageTasksDetailed(
       hasPending = true;
       continue;
     }
-    // 冷却期已过的 failed 行：重置 attempts、换成本轮新签名 URL 后重新排队。
-    // 冷却期内直接跳过不发无效 UPDATE；WHERE 仍保留 status='failed' AND updated_at < ? 作为并发 CAS。
+    // 冷却期已过的 failed 行：仅对非永久 404/410 错误复活重排队
     if (row.status === "failed") {
       if (row.updated_at >= retryBefore) continue;
+      if (row.last_error && PERMANENT_IMAGE_ERROR_RE.test(row.last_error)) continue;
       stmts.push(db.prepare(`
         UPDATE image_tasks
         SET status = 'pending', attempts = 0, image_url = ?, updated_at = ?

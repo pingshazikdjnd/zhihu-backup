@@ -21,7 +21,7 @@ syncRoutes.use("*", requireSecret);
  * - 释放必须匹配 ownerId，绝不会误删别人的锁。
  */
 export const SYNC_LOCK_LEASE_MS = 15 * 60 * 1000;
-const SYNC_OWNER_RENEW_THROTTLE_MS = 30_000;
+const SYNC_OWNER_RENEW_THROTTLE_MS = 120_000;
 const ALLOWED_SYNC_TARGETS = new Set([
   "all",
   "answers",

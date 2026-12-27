@@ -145,69 +145,60 @@ ingestRoutes.post("/content", async c => {
       .catch(() => null);
     const isSameContentHash = existingRow?.content_hash === targetHash;
 
-    if (storedHtml) {
-      const targetPolicy = { allowLocalLoopback: isLocalDevRequest(c) };
-      const contentOffload = await resolveActiveOffloadTarget(c.env.BUCKET, "contents", targetPolicy).catch(() => null);
-      if (contentOffload) {
-        try {
-          const alreadyOffloaded = !forceRewriteBody && isSameContentHash
-            ? await hasOffloadedContentHtml(contentOffload, pk, targetHash, targetPolicy).catch(() => false)
-            : false;
-          if (!alreadyOffloaded) {
-            await ensureRemoteCommentSchema(contentOffload, targetPolicy);
-            await putOffloadedContentHtml(contentOffload, pk, targetHash, storedHtml, targetPolicy);
-            // 正文已落到外部库，但详情页优先读主 R2 html/{pk}/{hash}（1 年 immutable 边缘缓存）：
-            // 主 R2 遗留的同 hash 旧/坏对象会永久遮蔽外部库新正文，forceRewriteBody 修复脚本等于白跑。
-            // 因此这里必须清理主 R2 遗留对象并失效两层缓存（进程内 + 边缘）。
-            if (forceRewriteBody) {
-              // 删除失败绝不能吞：主 R2 遗留的同 hash 旧/坏对象会永久遮蔽外部库新正文。
-              // 抛出后由外层 catch 把 htmlOffloadedTo 置回 null，降级走下方主 R2 putIfAbsent
-              // （forceRewriteBody 直接覆盖同 key 并 purge 缓存）；主 R2 同样不可写时向上抛错，
-              // 由路由返回 500 供修复脚本重试，绝不假成功。
-              await bucket.delete(`html/${pk}/${targetHash}`);
+    // 正文 hash 未变且非强制修复：对象已按内容寻址安全落盘，跳过重复的 R2 HEAD 与远端 offload 探活
+    if (!isSameContentHash || forceRewriteBody) {
+      if (storedHtml) {
+        const targetPolicy = { allowLocalLoopback: isLocalDevRequest(c) };
+        const contentOffload = await resolveActiveOffloadTarget(c.env.BUCKET, "contents", targetPolicy).catch(() => null);
+        if (contentOffload) {
+          try {
+            const alreadyOffloaded = !forceRewriteBody && isSameContentHash
+              ? await hasOffloadedContentHtml(contentOffload, pk, targetHash, targetPolicy).catch(() => false)
+              : false;
+            if (!alreadyOffloaded) {
+              await ensureRemoteCommentSchema(contentOffload, targetPolicy);
+              await putOffloadedContentHtml(contentOffload, pk, targetHash, storedHtml, targetPolicy);
+              if (forceRewriteBody) {
+                await bucket.delete(`html/${pk}/${targetHash}`);
+              }
+              const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+              await purgeR2EdgeCache(`html/${pk}/${targetHash}`, { cacheOrigins });
+              await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins });
             }
-            const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
-            await purgeR2EdgeCache(`html/${pk}/${targetHash}`, { cacheOrigins });
-            await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins });
+            htmlOffloadedTo = contentOffload.name;
+          } catch (err) {
+            // 外部库不可用时绝不能丢正文：降级回主 R2
+            console.warn("[ingest] content offload failed, fallback to main R2:", err);
+            htmlOffloadedTo = null;
           }
-          htmlOffloadedTo = contentOffload.name;
-        } catch (err) {
-          // 外部库不可用时绝不能丢正文：降级回主 R2
-          console.warn("[ingest] content offload failed, fallback to main R2:", err);
-          htmlOffloadedTo = null;
         }
       }
-    }
 
-    const putIfAbsent = async (key: string, body: string, contentType: string, kind: string) => {
-      // 强制重写：跳过 head 探测直接覆盖；非强制路径也要防 0 字节空对象挡住重写
-      const existing = forceRewriteBody ? null : await bucket.head(key).catch(() => null);
-      if (existing && existing.size > 0) return false;
-      await bucket.put(key, body, {
-        httpMetadata: { contentType },
-        customMetadata: { pk, kind }
-      });
-      // 只有 html 正文会进边缘缓存（详情页按 content_hash 走 1 年 immutable 缓存）：
-      // 写入/覆盖后必须立刻失效两层缓存，只写 R2 不 purge 会让「已读到的空正文/旧正文」
-      // 继续被返回，修复脚本等于白跑。md/ 对象详情页直接走 bucket.get、从不进边缘缓存，
-      // 不需要 purge，省掉每次带 Markdown 入库的额外子请求。
-      if (kind === "html") {
-        const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
-        await purgeR2EdgeCache(key, { cacheOrigins });
-      }
-      return true;
-    };
+      const putIfAbsent = async (key: string, body: string, contentType: string, kind: string) => {
+        // 强制重写：跳过 head 探测直接覆盖；非强制路径也要防 0 字节空对象挡住重写
+        const existing = forceRewriteBody ? null : await bucket.head(key).catch(() => null);
+        if (existing && existing.size > 0) return false;
+        await bucket.put(key, body, {
+          httpMetadata: { contentType },
+          customMetadata: { pk, kind }
+        });
+        if (kind === "html") {
+          const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+          await purgeR2EdgeCache(key, { cacheOrigins });
+        }
+        return true;
+      };
 
-    if (storedHtml && !htmlOffloadedTo) {
-      const wroteHtml = await putIfAbsent(`html/${pk}/${targetHash}`, storedHtml, "text/html; charset=utf-8", "html");
-      if (wroteHtml) {
-        // 历史旧 key（无 hash）也可能被详情页回落读取：同一篇正文覆盖后一并失效
-        const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
-        await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins });
+      if (storedHtml && !htmlOffloadedTo) {
+        const wroteHtml = await putIfAbsent(`html/${pk}/${targetHash}`, storedHtml, "text/html; charset=utf-8", "html");
+        if (wroteHtml) {
+          const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+          await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins });
+        }
       }
-    }
-    if (mdToStore) {
-      await putIfAbsent(`md/${pk}/${targetHash}`, mdToStore, "text/plain; charset=utf-8", "md");
+      if (mdToStore) {
+        await putIfAbsent(`md/${pk}/${targetHash}`, mdToStore, "text/plain; charset=utf-8", "md");
+      }
     }
   }
 
@@ -217,9 +208,8 @@ ingestRoutes.post("/content", async c => {
     bucket
   );
 
-  // 图片任务入队放在 upsert 之后（image_tasks 有 contents 外键）。
-  // 队列写失败只影响图片备份，绝不能让正文入库失败：吞掉异常并记一行日志。
-  if (bucket && prepared.tasks.length) {
+  // 图片任务入队：仅在新建、正文变更或强制修复时执行，未变更重同步跳过 image_tasks 查询与死图反复复活
+  if (bucket && prepared.tasks.length && (result.created || result.changed || forceRewriteBody)) {
     let enqueued = 0;
     let hasPending = false;
     try {
@@ -229,17 +219,14 @@ ingestRoutes.post("/content", async c => {
     } catch (err) {
       console.warn("[ingest] enqueue image tasks failed:", err instanceof Error ? err.message : err);
     }
-    // 有新增/冷却复活任务，或当前正文仍存在 pending / 超时 processing 任务时触发后台 drain；
-    // 全部 done 或冷却期内 failed 时跳过，避免未变更重同步白跑。
     if (enqueued > 0 || hasPending) {
       triggerImageDrain(c);
     }
   }
 
-  // 弱数据源（contentHtml 与 contentMd 均为空）不得转发局部 payload 覆盖外部镜像里的完整正文
-  // （含软删恢复、折叠/标签变更等触发 result.changed=true 的弱载荷路径）
+  // 外部镜像仅在新建或正文实质变更时触发，纯计数刷新不再重复推送整篇 HTML
   const hasFullBody = Boolean(storedHtml || mdToStore);
-  if (result.created || (hasFullBody && (result.changed || result.metadataUpdated))) {
+  if (result.created || (hasFullBody && result.changed)) {
     triggerExternalForward(c, "contents", "/content", parsed.data, pk);
   }
 
@@ -316,7 +303,18 @@ ingestRoutes.post("/comments-by-root", async c => {
       cacheOrigins
     })
   );
-  triggerExternalForward(c, "comments", "/comments-by-root", parsed.data, parsed.data.contentPk);
+  const offloadedCounts = (result as any)?.offloadedCounts;
+  const hasCommentWrites =
+    (result.added || 0) +
+      (result.updated || 0) +
+      (result.deleted || 0) +
+      (result.r2Puts || 0) +
+      (result.threadUpserts || 0) +
+      (offloadedCounts ? (offloadedCounts.added || 0) + (offloadedCounts.updated || 0) + (offloadedCounts.deleted || 0) : 0) >
+    0;
+  if (hasCommentWrites) {
+    triggerExternalForward(c, "comments", "/comments-by-root", parsed.data, parsed.data.contentPk);
+  }
   return c.json(result);
 });
 
@@ -327,7 +325,9 @@ ingestRoutes.post("/collection-snapshot", async c => {
   const parsed = IngestCollectionSnapshotSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
   const result = await upsertCollectionSnapshot(parsed.data);
-  triggerExternalForward(c, "collections", "/collection-snapshot", parsed.data, parsed.data.collection.id);
+  if (!(result as any)?.unchanged) {
+    triggerExternalForward(c, "collections", "/collection-snapshot", parsed.data, parsed.data.collection.id);
+  }
   return c.json(result);
 });
 

@@ -1,9 +1,9 @@
 import { db } from "../../db.js";
 import { buildChangeStatement } from "../changes.js";
-import { isAvatarUrlChanged, normalizeForHash, sha256 } from "../../utils/hash.js";
+import { isAvatarUrlChanged, isSignificantCounterDelta } from "../../utils/hash.js";
 import { withKeyLock } from "../lock.js";
 import type { IngestCommentsInput } from "shared";
-import { BATCH_SIZE, MAX_ROOT_COMMENT_OFFSET, clampInt, isMeaningfulCommentUpdate } from "./shared.js";
+import { BATCH_SIZE, MAX_ROOT_COMMENT_OFFSET, clampInt, computeRootCommentHash, isMeaningfulCommentUpdate } from "./shared.js";
 
 /**
  * 评论同步。
@@ -61,7 +61,7 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
   }>();
   for (const c of uniqueComments.values()) {
     const img = c.img || c.imageUrl || "";
-    const hash = await sha256(normalizeForHash(`${c.content}|${img}|${c.likes}`));
+    const hash = await computeRootCommentHash(c.content, img);
     preparedComments.set(c.id, { comment: c, img, hash });
   }
   // 分批提交时对账基准是 allIds（全量），单发时是本批 comments 的 id
@@ -173,6 +173,7 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
     const nextLocation = c.location || "";
     const needsRefresh =
       isAvatarUrlChanged(exists.author_avatar, c.authorAvatar) ||
+      isSignificantCounterDelta(exists.likes, c.likes) ||
       (nextTime !== "" && (exists.time_text || "") !== nextTime) ||
       (nextLocation !== "" && (exists.location || "") !== nextLocation) ||
       (nextAuthor !== "" && (exists.author_name || "") !== nextAuthor) ||

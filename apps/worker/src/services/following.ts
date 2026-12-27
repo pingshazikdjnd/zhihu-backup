@@ -1,6 +1,7 @@
 import { db, dbContext } from "../db.js";
 import { evaluateContentRisk } from "./risk.js";
 import { withKeyLock } from "./lock.js";
+import { normalizeAvatarUrlForCompare } from "../utils/hash.js";
 
 const ANON_AUTHOR_NAMES = new Set(["匿名用户", "知乎用户", "匿名"]);
 const IN_FAVORITES_EXISTS_SQL =
@@ -130,7 +131,7 @@ function buildActiveAuthorFilter(activeUsers: FollowedUserRecord[]): {
   };
 }
 
-/** 「有变化」只看这些业务字段：时间戳/断点类字段每次都会被重写，不能拿来判断是否要写库 */
+/** 「有变化」只看这些业务字段：剔除每小时波动的 follower_count 与时间戳，避免全名单高频重写 R2+D1 */
 const SIGNIFICANT_FIELDS = [
   "user_id",
   "name",
@@ -138,7 +139,6 @@ const SIGNIFICANT_FIELDS = [
   "headline",
   "answer_count",
   "articles_count",
-  "follower_count",
   "sync_mode",
   "is_unfollowed"
 ] as const;
@@ -148,18 +148,17 @@ type SignificantField = (typeof SIGNIFICANT_FIELDS)[number];
 const NUMERIC_SIGNIFICANT_FIELDS: ReadonlySet<SignificantField> = new Set([
   "answer_count",
   "articles_count",
-  "follower_count",
   "is_unfollowed"
 ]);
 
 /**
- * 把字段归一成可比较的字符串：null / undefined / "" 视为相同（都归一为空串）。
- * 因为 R2 反序列化与 D1 返回值在类型上可能不一致，归一后再比较才不会触发假变化。
+ * 把字段归一成可比较的字符串：null / undefined / "" 视为相同；头像 URL 归一化 CDN 子域与签名 query。
  */
 function normalizeSignificantField(record: FollowedUserRecord | undefined, key: SignificantField): string {
   if (!record) return "";
   const raw: string | number | null | undefined = record[key];
   if (NUMERIC_SIGNIFICANT_FIELDS.has(key)) return String(Number(raw ?? 0) || 0);
+  if (key === "avatar_url") return normalizeAvatarUrlForCompare(typeof raw === "string" ? raw : "");
   return String(raw ?? "");
 }
 

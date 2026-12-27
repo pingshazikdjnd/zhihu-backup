@@ -665,10 +665,6 @@ async function runMain() {
       }
 
       if (signalHandled) return;
-      if (dryRun) {
-        console.log("✅ --dry-run 校验通过（dist/main.js 已编译；含明文凭据的 INPUT.json 已清理）。");
-        return;
-      }
 
       // 单实例锁已在 main() 入口、任何网络/编译/INPUT 操作之前用 wx 原子持有
 

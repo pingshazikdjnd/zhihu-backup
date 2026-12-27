@@ -1,7 +1,7 @@
 import { db } from "../db.js";
 import { buildChangeStatement } from "./changes.js";
 import { hasOffloadedComments } from "./comments.js";
-import { isAvatarUrlChanged, normalizeForHash, sha256 } from "../utils/hash.js";
+import { isAvatarUrlChanged, isSignificantCounterDelta, normalizeForHash, sha256 } from "../utils/hash.js";
 import { withKeyLock } from "./lock.js";
 import { buildSearchText, safeTruncate } from "shared";
 import type { IngestContentInput } from "shared";
@@ -296,16 +296,16 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
     bodyChanges.push("正文已更新");
     isBodyChanged = true;
   }
-  if (existing.voteup_count !== safeVoteupCount) {
+  if (isSignificantCounterDelta(existing.voteup_count, safeVoteupCount)) {
     counterChanges.push(`点赞数(${existing.voteup_count} -> ${safeVoteupCount})`);
   }
   if (existing.comment_count !== safeCommentCount) {
     counterChanges.push(`评论数(${existing.comment_count} -> ${safeCommentCount})`);
   }
-  if (existing.favorite_count !== safeFavoriteCount) {
+  if (isSignificantCounterDelta(existing.favorite_count, safeFavoriteCount)) {
     counterChanges.push(`收藏数(${existing.favorite_count} -> ${safeFavoriteCount})`);
   }
-  if (existing.visit_count !== safeVisitCount) {
+  if (isSignificantCounterDelta(existing.visit_count, safeVisitCount)) {
     counterChanges.push(`浏览量(${existing.visit_count} -> ${safeVisitCount})`);
   }
   if (avatarChanged) {
