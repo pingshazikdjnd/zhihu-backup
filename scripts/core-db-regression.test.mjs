@@ -2433,3 +2433,71 @@ test("Comment change_events skips noisy comment.added and likes-only updates, ke
     .map(r => r.event_type);
   assert.deepEqual(finalCommentEvents, ["comment.updated", "comment.deleted", "comment.updated"]);
 });
+
+test("pruneStaleLogs enforces tiered retention: prunes old/overflow comment.* & finished sync_runs, preserves content/collection", async () => {
+  const env = makeEnv();
+  const dbMod = await import(await moduleUrlFor(path.join(workerSrc, "db.ts")));
+  const changesMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "changes.ts")));
+
+  const nowMs = Date.parse("2026-12-27T12:00:00.000Z");
+  const oldIso = new Date(nowMs - 120 * 86_400_000).toISOString();
+  const recentIso = new Date(nowMs - 5 * 86_400_000).toISOString();
+
+  await dbMod.dbContext.run(env.DB, async () => {
+    // 2 expired comment.* events + 4 recent comment.* events
+    for (let i = 1; i <= 2; i++) {
+      await dbMod.db.prepare(
+        `INSERT INTO change_events (event_type, entity_type, entity_pk, content_pk, summary, payload_json, created_at) VALUES (?, 'comment', ?, 'answer:p1', 'old', '{}', ?)`
+      ).run("comment.deleted", `old-c-${i}`, oldIso);
+    }
+    for (let i = 1; i <= 4; i++) {
+      await dbMod.db.prepare(
+        `INSERT INTO change_events (event_type, entity_type, entity_pk, content_pk, summary, payload_json, created_at) VALUES (?, 'comment', ?, 'answer:p1', 'recent', '{}', ?)`
+      ).run("comment.deleted", `new-c-${i}`, recentIso);
+    }
+    // 2 old core events (must NEVER be deleted)
+    await dbMod.db.prepare(
+      `INSERT INTO change_events (event_type, entity_type, entity_pk, content_pk, summary, payload_json, created_at) VALUES ('content.updated', 'content', 'answer:p1', 'answer:p1', 'core', '{}', ?)`
+    ).run(oldIso);
+    await dbMod.db.prepare(
+      `INSERT INTO change_events (event_type, entity_type, entity_pk, content_pk, summary, payload_json, created_at) VALUES ('collection.item_removed', 'collection_item', 'col:1', 'answer:p1', 'col', '{}', ?)`
+    ).run(oldIso);
+
+    // sync_runs: 1 old finished (prune), 1 old running (preserve), 1 recent finished (preserve)
+    await dbMod.db.prepare(
+      `INSERT INTO sync_runs (job_type, status, message, started_at, finished_at) VALUES ('cron', 'success', 'old done', ?, ?)`
+    ).run(oldIso, oldIso);
+    await dbMod.db.prepare(
+      `INSERT INTO sync_runs (job_type, status, message, started_at, finished_at) VALUES ('cron', 'running', 'still running', ?, NULL)`
+    ).run(oldIso);
+    await dbMod.db.prepare(
+      `INSERT INTO sync_runs (job_type, status, message, started_at, finished_at) VALUES ('cron', 'success', 'recent done', ?, ?)`
+    ).run(recentIso, recentIso);
+
+    const res = await changesMod.pruneStaleLogs({
+      nowMs,
+      commentRetentionDays: 90,
+      maxCommentRows: 2,
+      syncRunRetentionDays: 90,
+      batchLimit: 100
+    });
+    assert.equal(res.deletedExpiredCommentEvents, 2);
+    assert.equal(res.deletedOverflowCommentEvents, 2);
+    assert.equal(res.deletedSyncRuns, 1);
+
+    const remainingCommentPks = (await dbMod.db.prepare(
+      `SELECT entity_pk FROM change_events WHERE entity_type = 'comment' ORDER BY id ASC`
+    ).all()).map(r => r.entity_pk);
+    assert.deepEqual(remainingCommentPks, ["new-c-3", "new-c-4"]);
+
+    const remainingCoreTypes = (await dbMod.db.prepare(
+      `SELECT event_type FROM change_events WHERE entity_type != 'comment' ORDER BY id ASC`
+    ).all()).map(r => r.event_type);
+    assert.deepEqual(remainingCoreTypes, ["content.updated", "collection.item_removed"]);
+
+    const remainingRuns = (await dbMod.db.prepare(
+      `SELECT message FROM sync_runs ORDER BY id ASC`
+    ).all()).map(r => r.message);
+    assert.deepEqual(remainingRuns, ["still running", "recent done"]);
+  });
+});

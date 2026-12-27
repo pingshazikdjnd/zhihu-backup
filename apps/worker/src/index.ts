@@ -15,6 +15,7 @@ import { dbContext } from "./db.js";
 import { getActiveWriteToken, isLocalDevRequest, isOriginAllowed, localDevContext } from "./routes/auth.js";
 import { timingSafeEqualStr } from "./utils/hash.js";
 import { runAndRecord } from "./routes/sync.js";
+import { pruneStaleLogs } from "./services/changes.js";
 import { IMAGE_KEY_PREFIX, IMAGE_OBJECT_NAME_RE, SAFE_INLINE_IMAGE_TYPES, contentTypeForImageName, isZhihuImageUrl } from "./services/images.js";
 import { findImageFallbackUrl, processImageBatch, IMAGE_TASK_BATCH_DEFAULT_LIMIT } from "./services/image-tasks.js";
 import { getExternalObject, listReadableImageOffloadTargets } from "./services/external-storage/index.js";
@@ -269,6 +270,23 @@ async function scheduledHandler(_event: any, env: Bindings, _ctx: any) {
       // 图片队列异常不能把 cron 调用打成失败（同步任务本身已经完成）
       console.warn("[cron] image batch failed:", err instanceof Error ? err.message : err);
     }
+  }
+
+  // 分级滚动清理过期日志：comment.* 保留 90 天且上限 5,000 条，sync_runs 保留 90 天；
+  // content.* / collection.* 核心变更事件永久保留。单次限流 2,000 行，异常不影响同步主流程。
+  try {
+    const pruned = await dbContext.run(env.DB, () => pruneStaleLogs());
+    const totalPruned =
+      pruned.deletedExpiredCommentEvents +
+      pruned.deletedOverflowCommentEvents +
+      pruned.deletedSyncRuns;
+    if (totalPruned > 0) {
+      console.log(
+        `cron log prune: commentExpired=${pruned.deletedExpiredCommentEvents} commentOverflow=${pruned.deletedOverflowCommentEvents} syncRuns=${pruned.deletedSyncRuns}`
+      );
+    }
+  } catch (err) {
+    console.warn("[cron] log prune failed:", err instanceof Error ? err.message : err);
   }
 }
 
