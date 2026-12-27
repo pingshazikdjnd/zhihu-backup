@@ -103,7 +103,8 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
            content_hash, voteup_count, comment_count, archived_comment_count, favorite_count, visit_count,
            author_name, author_avatar, author_headline,
            content_html, content_md,
-           is_collapsed, is_labeled, label_info, is_deleted
+           is_collapsed, collapse_reason, comment_status, comment_status_text,
+           is_labeled, label_info, is_deleted
     FROM contents
     WHERE pk = ?
   `).get(pk) as any;
@@ -112,6 +113,9 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
     // D1 没有交互式事务：正文行、版本快照与 content.created 事件必须在同一个
     // batch 里原子提交，否则中途失败会留下「有正文没事件」等不可对账状态。
     const createStmts: any[] = [];
+    const initCollapseReason = (input.collapseReason || "").trim() || null;
+    const initCommentStatus = input.commentStatus || null;
+    const initCommentStatusText = (input.commentStatusText || "").trim() || null;
 
     createStmts.push(db.prepare(`
       INSERT INTO contents (
@@ -119,9 +123,9 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
         author_name, author_url_token, author_avatar, author_headline,
         question_id, question_title, content_html, content_md, excerpt,
         voteup_count, comment_count, archived_comment_count, favorite_count, visit_count,
-        is_collapsed, is_labeled, label_info,
+        is_collapsed, collapse_reason, comment_status, comment_status_text, is_labeled, label_info,
         created_time, updated_time, content_hash, first_seen_at, last_seen_at, is_deleted, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
     `).raw(
       pk,
       input.sourceType,
@@ -145,6 +149,9 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       input.favoriteCount || 0,
       input.visitCount || 0,
       input.isCollapsed ? 1 : 0,
+      initCollapseReason,
+      initCommentStatus,
+      initCommentStatusText,
       input.isLabeled ? 1 : 0,
       input.labelInfo || null,
       isRealTime(input.createdTime) ? input.createdTime : null,
@@ -353,6 +360,32 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
   if (existing.is_collapsed !== nextCollapsed) {
     bodyChanges.push("折叠状态更新");
   }
+  const safeCollapseReason =
+    nextCollapsed === 0
+      ? null
+      : (input.collapseReason !== undefined
+          ? ((input.collapseReason || "").trim() || null)
+          : (existing.collapse_reason || null));
+  if ((existing.collapse_reason || null) !== safeCollapseReason) {
+    profileChanges.push("折叠原因更新");
+  }
+  const safeCommentStatus = input.commentStatus !== undefined ? input.commentStatus : (existing.comment_status || null);
+  const safeCommentStatusText =
+    input.commentStatus === "open"
+      ? null
+      : input.commentStatusText !== undefined
+      ? ((input.commentStatusText || "").trim() || null)
+      : (existing.comment_status_text || null);
+  if ((existing.comment_status || null) !== safeCommentStatus) {
+    // 只有切入或切出「闭评(closed)」才发变更事件；限评(restricted)/open 静默落库，避免赞同流首次回填刷屏事件
+    if (safeCommentStatus === "closed" || existing.comment_status === "closed") {
+      bodyChanges.push(`评论区状态(${existing.comment_status || "open"} -> ${safeCommentStatus || "open"})`);
+    } else {
+      profileChanges.push("评论权限更新");
+    }
+  } else if ((existing.comment_status_text || null) !== safeCommentStatusText) {
+    profileChanges.push("评论状态提示更新");
+  }
   const nextLabeled = input.isLabeled !== undefined ? (input.isLabeled ? 1 : 0) : existing.is_labeled;
   if (existing.is_labeled !== nextLabeled) {
     bodyChanges.push("标签更新");
@@ -391,7 +424,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       SET title = ?, author_name = ?, author_url_token = ?, author_avatar = ?, author_headline = ?,
           source_url = ?, question_id = ?, question_title = ?, content_html = ?, content_md = ?, excerpt = ?,
           voteup_count = ?, comment_count = ?, archived_comment_count = MAX(COALESCE(archived_comment_count, 0), comment_count, ?), favorite_count = ?, visit_count = ?,
-          is_collapsed = ?, is_labeled = ?, label_info = ?,
+          is_collapsed = ?, collapse_reason = ?, comment_status = ?, comment_status_text = ?, is_labeled = ?, label_info = ?,
           created_time = ?, updated_time = ?, content_hash = ?, last_seen_at = ?, is_deleted = 0, deleted_at = NULL
       WHERE pk = ?
     `).raw(
@@ -412,6 +445,9 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       safeFavoriteCount,
       safeVisitCount,
       nextCollapsed,
+      safeCollapseReason,
+      safeCommentStatus,
+      safeCommentStatusText,
       nextLabeled,
       safeLabelInfo ?? null,
       safeCreatedTime ?? null,
@@ -462,7 +498,8 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
     await db.prepare(`
       UPDATE contents
       SET author_name = ?, author_url_token = ?, author_avatar = ?, author_headline = ?,
-          source_url = ?, question_id = ?, question_title = ?, label_info = ?,
+          source_url = ?, question_id = ?, question_title = ?,
+          collapse_reason = ?, comment_status = ?, comment_status_text = ?, label_info = ?,
           excerpt = ?, content_md = ?, created_time = ?, updated_time = ?, last_seen_at = ?
       WHERE pk = ?
     `).run(
@@ -473,6 +510,9 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       safeSourceUrl,
       safeQuestionId ?? null,
       safeQuestionTitle ?? null,
+      safeCollapseReason,
+      safeCommentStatus,
+      safeCommentStatusText,
       safeLabelInfo ?? null,
       safeExcerpt,
       safeContentMd,
@@ -491,7 +531,8 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       UPDATE contents
       SET voteup_count = ?, comment_count = ?, archived_comment_count = MAX(COALESCE(archived_comment_count, 0), comment_count, ?), favorite_count = ?, visit_count = ?,
           author_name = ?, author_url_token = ?, author_avatar = ?, author_headline = ?,
-          source_url = ?, question_id = ?, question_title = ?, label_info = ?,
+          source_url = ?, question_id = ?, question_title = ?,
+          collapse_reason = ?, comment_status = ?, comment_status_text = ?, label_info = ?,
           excerpt = ?, content_md = ?, created_time = ?, updated_time = ?, last_seen_at = ?
       WHERE pk = ?
     `).run(
@@ -507,6 +548,9 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       safeSourceUrl,
       safeQuestionId ?? null,
       safeQuestionTitle ?? null,
+      safeCollapseReason,
+      safeCommentStatus,
+      safeCommentStatusText,
       safeLabelInfo ?? null,
       safeExcerpt,
       safeContentMd,
@@ -572,7 +616,9 @@ export async function listContents(params: { type?: string; q?: string; author?:
            c.author_name, c.author_url_token, c.author_avatar, c.author_headline, c.excerpt,
            c.voteup_count, MAX(c.comment_count, COALESCE(c.archived_comment_count, 0)) AS comment_count,
            c.archived_comment_count, c.favorite_count, c.visit_count,
-           c.created_time, c.updated_time, c.last_seen_at, c.is_deleted, u.upvote_time
+           c.created_time, c.updated_time, c.last_seen_at,
+           c.is_deleted, c.is_collapsed, c.collapse_reason, c.comment_status, c.comment_status_text,
+           u.upvote_time
     FROM contents c
     LEFT JOIN upvotes u ON u.content_pk = c.pk
     ${where}

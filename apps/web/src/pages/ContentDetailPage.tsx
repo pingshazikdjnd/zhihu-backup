@@ -172,10 +172,20 @@ export default function ContentDetailPage() {
       <div className="card">
         <h1 className="question-title">{c.title || c.question_title || c.pk}</h1>
 
-        <div style={{ marginBottom: 12 }}>
+        <div style={{ marginBottom: 12, display: "flex", flexWrap: "wrap", gap: "6px 0" }}>
           <span className="detail-tag blue">{formatSourceType(c.source_type)}</span>
           {c.is_deleted === 1 && <span className="detail-tag red">已删除</span>}
-          {c.is_collapsed === 1 && <span className="detail-tag orange">该回答被建议折叠</span>}
+          {c.is_collapsed === 1 && (
+            <span className="detail-tag orange" title={c.collapse_reason || undefined}>
+              {c.collapse_reason ? `已折叠：${c.collapse_reason}` : "该回答被建议折叠"}
+            </span>
+          )}
+          {c.comment_status === "closed" && (
+            <span className="detail-tag red">{c.comment_status_text || "评论区已关闭"}</span>
+          )}
+          {c.comment_status === "restricted" && (
+            <span className="detail-tag orange">{c.comment_status_text || "评论权限受限"}</span>
+          )}
           {c.is_labeled === 1 && <span className="detail-tag orange">存在争议/特定标签</span>}
         </div>
 
@@ -225,6 +235,12 @@ export default function ContentDetailPage() {
       <div className="card">
         <div className="comment-section-title">
           <span>评论区</span>
+          {c.comment_status === "closed" && (
+            <span className="detail-tag red" style={{ marginRight: 0 }}>{c.comment_status_text || "评论区已关闭"}</span>
+          )}
+          {c.comment_status === "restricted" && (
+            <span className="detail-tag orange" style={{ marginRight: 0 }}>{c.comment_status_text || "评论权限受限"}</span>
+          )}
           <button className="btn-ghost" onClick={() => syncCommentsLive()} style={{ padding: "4px 10px", fontSize: 12 }}>
             如何刷新
           </button>

@@ -304,11 +304,12 @@ const REMOTE_SCHEMA_STATEMENTS: string[] = [
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     is_deleted INTEGER NOT NULL DEFAULT 0,
+    is_collapsed INTEGER NOT NULL DEFAULT 0,
+    is_reviewing INTEGER NOT NULL DEFAULT 0,
     deleted_at TEXT,
     child_count INTEGER NOT NULL DEFAULT 0
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_ext_comments_content ON comments(content_pk);`,
-  `CREATE INDEX IF NOT EXISTS idx_ext_comments_parent ON comments(parent_comment_id);`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_comments_parent_nonnull ON comments(parent_comment_id) WHERE parent_comment_id IS NOT NULL;`,
   // 根评论热度排序复合索引：精确匹配 ORDER BY is_top DESC, likes DESC, id DESC，
   // 避免 Turso/外部 D1 在翻页时全扫该篇所有评论产生 TEMP B-TREE（大幅降低 Turso 月度 row reads 消耗）
   `CREATE INDEX IF NOT EXISTS idx_ext_comments_root_rank ON comments(content_pk, parent_comment_id, is_deleted, is_top DESC, is_featured DESC, likes DESC, id ASC);`,
@@ -373,13 +374,38 @@ export async function ensureRemoteCommentSchema(
   if (endpointErr) throw new Error(`外部库连接地址不安全，已拦截：${endpointErr}`);
   const key = remoteSchemaCacheKey(target);
   if (initializedSchemaTargets.has(key)) return;
+  const schemaSqlList = [`PRAGMA table_info(comments)`, ...REMOTE_SCHEMA_STATEMENTS];
   const statements: RemoteSqlStatement[] = target.provider === "cloudflare_d1"
-    ? [{ sql: REMOTE_SCHEMA_STATEMENTS.map(s => s.trim().replace(/;+$/, "")).join(";\n") + ";" }]
-    : REMOTE_SCHEMA_STATEMENTS.map(sql => ({ sql }));
-  await executeRemoteSqlBatch(target, statements, {
+    ? [{ sql: schemaSqlList.map(s => s.trim().replace(/;+$/, "")).join(";\n") + ";" }]
+    : schemaSqlList.map(sql => ({ sql }));
+  const schemaResults = await executeRemoteSqlBatch(target, statements, {
     ...policy,
     timeoutMs: REMOTE_SCHEMA_TIMEOUT_MS
   });
+  // PRAGMA table_info(comments) 位于语句 0：
+  // - 全新库返回 0 行（紧随其后的 CREATE TABLE 已自带 is_collapsed / is_reviewing），无需额外 ALTER；
+  // - 既有现代库已含两列，无需额外 ALTER；
+  // - 仅既有旧库（已有列但缺 is_collapsed / is_reviewing）按需幂等补列，消除每次冷启动的 2 次串行 HTTP 往返。
+  const existingCols = new Set(
+    (schemaResults[0]?.rows ?? [])
+      .map(row => String(row?.name ?? "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (existingCols.size > 0) {
+    const alterSpecs: Array<{ col: string; sql: string }> = [
+      { col: "is_collapsed", sql: `ALTER TABLE comments ADD COLUMN is_collapsed INTEGER NOT NULL DEFAULT 0` },
+      { col: "is_reviewing", sql: `ALTER TABLE comments ADD COLUMN is_reviewing INTEGER NOT NULL DEFAULT 0` }
+    ];
+    for (const spec of alterSpecs) {
+      if (existingCols.has(spec.col)) continue;
+      try {
+        await executeRemoteSql(target, spec.sql, [], policy);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        if (!/duplicate column/i.test(msg)) throw err;
+      }
+    }
+  }
   initializedSchemaTargets.add(key);
   missingVersionedContentTableTargets.delete(key);
   remoteSchemaCacheGeneration += 1;

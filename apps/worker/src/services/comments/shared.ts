@@ -36,6 +36,8 @@ export type ExistingRootRow = {
   is_author: number;
   is_top: number;
   is_featured: number;
+  is_collapsed?: number;
+  is_reviewing?: number;
   child_count: number;
   content_md?: string | null;
   img_url?: string | null;
@@ -67,6 +69,8 @@ export type PreviewReply = {
   likes: number;
   isAuthor: boolean;
   isDeleted?: boolean;
+  isCollapsed?: boolean;
+  isReviewing?: boolean;
 };
 
 /** comment_threads 里已有的线程索引行（快路径判断用） */
@@ -96,6 +100,8 @@ export type RootCommentRow = {
   is_top: number;
   is_featured: number;
   is_deleted: number;
+  is_collapsed?: number;
+  is_reviewing?: number;
   comment_hash: string;
   first_seen_at: string;
   last_seen_at: string;
@@ -140,7 +146,10 @@ export function normalizeChildComment(c: IngestChildCommentInput): ChildCommentR
     time: c.time ?? "",
     location: c.location ?? "",
     likes: c.likes,
-    isAuthor: c.isAuthor ?? false
+    isAuthor: c.isAuthor ?? false,
+    ...(c.isCollapsed ? { isCollapsed: true } : {}),
+    ...(c.isReviewing ? { isReviewing: true } : {}),
+    ...(c.isDeleted ? { isDeleted: true } : {})
   };
 }
 
@@ -184,6 +193,8 @@ export function canonicalizeChildrenForHash(children: ChildCommentRecord[]) {
       time: typeof c.time === "string" ? c.time : "",
       location: typeof c.location === "string" ? c.location : "",
       isAuthor: c.isAuthor === true,
+      ...(c.isCollapsed === true ? { isCollapsed: true } : {}),
+      ...(c.isReviewing === true ? { isReviewing: true } : {}),
       ...(c.isDeleted === true ? { isDeleted: true } : {})
     }));
 }
@@ -203,8 +214,12 @@ export function archiveMergeChildren(
   const incomingById = new Map<string, ChildCommentRecord>();
   for (const child of incoming) {
     if (child && typeof child.id === "string" && child.id) {
-      const { isDeleted: _omit, ...live } = child;
-      incomingById.set(child.id, live as ChildCommentRecord);
+      if (child.isDeleted === true) {
+        incomingById.set(child.id, { ...child, isDeleted: true });
+      } else {
+        const { isDeleted: _omit, ...live } = child;
+        incomingById.set(child.id, live as ChildCommentRecord);
+      }
     }
   }
   const merged = new Map<string, ChildCommentRecord>();
@@ -291,7 +306,9 @@ export function toPreviewReply(child: Record<string, unknown>): PreviewReply {
     content: content.slice(0, PREVIEW_CONTENT_LENGTH),
     likes: Number.isFinite(likes) ? likes : 0,
     isAuthor: child.isAuthor === true,
-    ...(child.isDeleted === true ? { isDeleted: true } : {})
+    ...(child.isDeleted === true ? { isDeleted: true } : {}),
+    ...(child.isCollapsed === true ? { isCollapsed: true } : {}),
+    ...(child.isReviewing === true ? { isReviewing: true } : {})
   };
 }
 
@@ -394,7 +411,7 @@ export const INCOMPLETE_LIVE_ROOT_WHERE_SQL = `
             COALESCE(c.child_count, 0) > 0
             OR EXISTS (
               SELECT 1 FROM comments ch
-              WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0
+              WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id AND ch.is_deleted = 0
             )
           )
         )
@@ -413,7 +430,7 @@ export function buildIncompleteLiveRootProbeSql(contentPk: string, ids: string[]
         (
           SELECT MAX(ch.last_seen_at)
           FROM comments ch
-          WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0
+          WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id AND ch.is_deleted = 0
         ) AS latest_child_seen_at
       ${INCOMPLETE_LIVE_ROOT_WHERE_SQL}
       ${useIdFilter ? `AND c.id IN (${ids.map(() => "?").join(", ")})` : ""}

@@ -531,6 +531,9 @@ type ChildComment = {
   location?: string;
   likes: number;
   isAuthor?: boolean;
+  isCollapsed?: boolean;
+  isReviewing?: boolean;
+  isDeleted?: boolean;
 };
 
 type RootCommentGroup = {
@@ -546,11 +549,47 @@ type RootCommentGroup = {
   isAuthor?: boolean;
   isTop?: boolean;
   isFeatured?: boolean;
+  isCollapsed?: boolean;
+  isReviewing?: boolean;
+  isDeleted?: boolean;
   childCount: number;
   children: ChildComment[];
   isChildrenComplete: boolean;
   isChildrenClosed?: boolean;
 };
+
+/** 从知乎回答/文章/动态响应对象提取显式状态标签（折叠原因、闭评/限评状态），缺失时不回传以免覆盖旧值 */
+function extractContentStatusTags(item: any): {
+  collapseReason?: string;
+  commentStatus?: "open" | "closed" | "restricted";
+  commentStatusText?: string;
+} {
+  if (!item || typeof item !== "object") return {};
+  const out: {
+    collapseReason?: string;
+    commentStatus?: "open" | "closed" | "restricted";
+    commentStatusText?: string;
+  } = {};
+  if (typeof item.collapse_reason === "string" && item.collapse_reason.trim()) {
+    out.collapseReason = item.collapse_reason.trim();
+  }
+  const canComment = item.can_comment;
+  const reason = typeof canComment?.reason === "string" ? canComment.reason.trim() : "";
+  if (item.admin_closed_comment === true || item.comment_permission === "nobody") {
+    out.commentStatus = "closed";
+    out.commentStatusText = reason || "评论区已关闭";
+  } else if (canComment && typeof canComment === "object" && canComment.status === false) {
+    out.commentStatus = /已关闭|关闭评论|禁止评论/.test(reason) ? "closed" : "restricted";
+    out.commentStatusText = reason || "评论权限受限";
+  } else if (
+    (canComment && typeof canComment === "object" && canComment.status === true) ||
+    item.admin_closed_comment === false
+  ) {
+    out.commentStatus = "open";
+    out.commentStatusText = "";
+  }
+  return out;
+}
 
 function toChildComment(child: any, rootId: string): ChildComment {
   const normalizedImage = normalizeCommentImage(child.content, child);
@@ -571,7 +610,10 @@ function toChildComment(child: any, rootId: string): ChildComment {
     likes: Number(
       child.vote_count ?? child.like_count ?? child.reaction?.statistics?.like_count ?? 0
     ) || 0,
-    isAuthor: child.is_author === true || child.is_author === 1 || child.author?.role === "author"
+    isAuthor: child.is_author === true || child.is_author === 1 || child.author?.role === "author",
+    ...(child.collapsed === true ? { isCollapsed: true } : {}),
+    ...(child.reviewing === true ? { isReviewing: true } : {}),
+    ...(child.is_delete === true ? { isDeleted: true } : {})
   };
 }
 
@@ -598,6 +640,9 @@ function toRootCommentGroup(
     isAuthor: root.is_author === true || root.is_author === 1 || root.author?.role === "author",
     isTop: root.top === true || root.top === 1,
     isFeatured: root.featured === true || root.featured === 1,
+    ...(typeof root.collapsed === "boolean" ? { isCollapsed: root.collapsed } : {}),
+    ...(typeof root.reviewing === "boolean" ? { isReviewing: root.reviewing } : {}),
+    ...(root.is_delete === true ? { isDeleted: true } : {}),
     childCount: Number(root.child_comment_count) || 0,
     children,
     isChildrenComplete,
@@ -615,7 +660,12 @@ function toRootCommentGroup(
 async function postCommentsByRoot(
   contentPk: string,
   rootComments: RootCommentGroup[],
-  opts: { partial?: boolean; allRootIds?: string[] } = {}
+  opts: {
+    partial?: boolean;
+    allRootIds?: string[];
+    commentStatus?: "open" | "closed" | "restricted";
+    commentStatusText?: string;
+  } = {}
 ): Promise<{ batches: number; roots: number; children: number; aborted: boolean }> {
   const BATCH = 20;
   const partial = opts.partial ?? true;
@@ -624,11 +674,9 @@ async function postCommentsByRoot(
   let children = 0;
   let aborted = false;
 
-  // 零根评论 + 非 partial：原站评论被整体删光（comment_count 归零）。
-  // 必须仍发一次空 roots 的全量对账请求，Worker 才会把旧根评论软删、
-  // 清零 contents.comment_count 与线程索引，否则列表页会永远显示旧评论。
+  // 零根评论 + 非 partial（评论清零对账）或显式上报闭评状态（partial=true，绝不删除归档评论）
   if (rootComments.length === 0) {
-    if (!partial) {
+    if (!partial || opts.commentStatus) {
       if (stats.circuitBroken) {
         return { batches, roots, children, aborted: true };
       }
@@ -636,11 +684,20 @@ async function postCommentsByRoot(
         stats.circuitBroken = true;
         return { batches, roots, children, aborted: true };
       }
-      const payload = {
+      const payload: {
+        contentPk: string;
+        roots: RootCommentGroup[];
+        partial: boolean;
+        allRootIds?: string[];
+        commentStatus?: "open" | "closed" | "restricted";
+        commentStatusText?: string;
+      } = {
         contentPk,
         roots: [] as RootCommentGroup[],
-        partial: false,
-        allRootIds: opts.allRootIds ?? []
+        partial,
+        ...(!partial ? { allRootIds: opts.allRootIds ?? [] } : {}),
+        ...(opts.commentStatus ? { commentStatus: opts.commentStatus } : {}),
+        ...(opts.commentStatusText !== undefined ? { commentStatusText: opts.commentStatusText } : {})
       };
       try {
         await post("/ingest/comments-by-root", payload);
@@ -648,7 +705,7 @@ async function postCommentsByRoot(
         if (abortRequested || stats.circuitBroken) {
           return { batches, roots, children, aborted: true };
         }
-        console.warn(`⚠️ 评论清零对账失败，重试一次 (${contentPk}): ${sanitizeErrorForLog(e)}`);
+        console.warn(`⚠️ 评论状态/清零同步失败，重试一次 (${contentPk}): ${sanitizeErrorForLog(e)}`);
         await post("/ingest/comments-by-root", payload);
       }
       batches = 1;
@@ -673,6 +730,8 @@ async function postCommentsByRoot(
       roots: RootCommentGroup[];
       partial: boolean;
       allRootIds?: string[];
+      commentStatus?: "open" | "closed" | "restricted";
+      commentStatusText?: string;
     } = {
       contentPk,
       roots: batch,
@@ -680,6 +739,10 @@ async function postCommentsByRoot(
     };
     if (isLast && !partial && opts.allRootIds && opts.allRootIds.length > 0) {
       payload.allRootIds = opts.allRootIds;
+    }
+    if (isLast && opts.commentStatus) {
+      payload.commentStatus = opts.commentStatus;
+      if (opts.commentStatusText !== undefined) payload.commentStatusText = opts.commentStatusText;
     }
     try {
       await post("/ingest/comments-by-root", payload);
@@ -1294,6 +1357,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
         favoriteCount: finalFavorite,
         visitCount: finalVisit,
         isCollapsed: item.is_collapsed,
+        ...extractContentStatusTags(item),
         isLabeled: item.is_labeled,
         labelInfo: item.label_info ? JSON.stringify(item.label_info) : "",
         createdTime: toIsoOrNull(item.created_time),
@@ -1484,6 +1548,7 @@ async function runArticleScraperBody(browser: Awaited<ReturnType<typeof setupBro
         favoriteCount: Number(art.favorite_count ?? art.reaction?.statistics?.favorites ?? 0) || 0,
         visitCount: Number(art.visit_count ?? 0) || 0,
         isCollapsed: typeof art.is_collapsed === "boolean" ? art.is_collapsed : undefined,
+        ...extractContentStatusTags(art),
         isLabeled: typeof art.is_labeled === "boolean" ? art.is_labeled : undefined,
         createdTime: toIsoOrNull(art.created ?? art.created_time),
         updatedTime: toIsoOrNull(art.updated ?? art.updated_time),
@@ -1640,15 +1705,17 @@ export async function syncHotCommentsForContent(
     let cOffset = 0;
     let currentOrderBy: "ts" | "score" = mode === "full" ? "ts" : "score";
     let nextUrl = buildUrl(cOffset, currentOrderBy);
-    // 增量新增模式：按 order_by=ts（最新优先）仅翻够覆盖新增条数的最新页，不重翻老帖全部 50 页
+    // 增量新增模式：知乎 comment_v5 服务端强制每页 10 条根评论，按 order_by=ts（最新优先）仅翻够覆盖新增条数+重合页
     const maxPages =
       mode === "full"
         ? (isIncrementalOnly
-            ? Math.min(MAX_COMMENT_PAGES, Math.max(2, Math.ceil(incrementalDelta / 10) + 1))
+            ? Math.min(MAX_COMMENT_PAGES, Math.max(2, Math.ceil(incrementalDelta / 10) + 2))
             : MAX_COMMENT_PAGES)
         : 1;
     let consecutiveKnownRoots = 0;
     let incrementalStoppedEarly = false;
+    let detectedCommentStatus: "open" | "closed" | undefined;
+    let detectedCommentStatusText: string | undefined;
     const seenRootIds = new Set<string>();
     const allRootIds: string[] = [];
     let rootsBuffer: RootCommentGroup[] = [];
@@ -1663,7 +1730,12 @@ export async function syncHotCommentsForContent(
       const res = await postCommentsByRoot(
         contentPk,
         batch,
-        canReconcile ? { partial: false, allRootIds } : { partial: true }
+        {
+          ...(canReconcile ? { partial: false, allRootIds } : { partial: true }),
+          ...(isLast && detectedCommentStatus
+            ? { commentStatus: detectedCommentStatus, commentStatusText: detectedCommentStatusText }
+            : {})
+        }
       );
       if (res.aborted) {
         cIncomplete = true;
@@ -1707,10 +1779,20 @@ export async function syncHotCommentsForContent(
         const errMsg = sanitizeErrorForLog(e);
         if (/已关闭评论/.test(errMsg)) {
           // zhihuJson 已拦截 HTTP 200 comment_status.type===1 与 403 闭评提示：
-          // 属于业务态无评论（非风控空页），标记 cClosed 让调用方计入「跳过」而不计成功/失败
+          // 属于业务态无评论（非风控空页），标记 cClosed 并把闭评标签回写到 contents（partial=true 保留归档评论）
           if (pagesFetched > 0) cIncomplete = true;
           cClosed = true;
+          detectedCommentStatus = "closed";
+          const reasonMatch = /:\s*([^:]+)$/.exec(errMsg);
+          detectedCommentStatusText = (reasonMatch?.[1] || "评论区已关闭").trim().slice(0, 120);
           console.log(`ℹ️ 评论区已关闭，跳过 (${sourceType}:${sourceId})`);
+          if (pagesFetched === 0) {
+            await postCommentsByRoot(contentPk, [], {
+              partial: true,
+              commentStatus: "closed",
+              commentStatusText: detectedCommentStatusText
+            }).catch(() => {});
+          }
           break;
         }
         console.warn(`⚠️ 抓取评论中断 (${sourceType}:${sourceId}): ${errMsg}`);
@@ -1724,6 +1806,15 @@ export async function syncHotCommentsForContent(
         cIncomplete = true;
         cFailed = true;
         break;
+      }
+      if (pagesFetched === 0 && cJson.comment_status && typeof cJson.comment_status === "object") {
+        if (cJson.comment_status.type === 1) {
+          detectedCommentStatus = "closed";
+          detectedCommentStatusText = String(cJson.comment_status.text || "评论区已关闭").trim();
+        } else if (cJson.comment_status.type === 0) {
+          detectedCommentStatus = "open";
+          detectedCommentStatusText = "";
+        }
       }
       const pageData: any[] = cJson.data;
       if (pageData.length === 0) {
@@ -1819,10 +1910,9 @@ export async function syncHotCommentsForContent(
         let childrenComplete = childCount === 0 || (mode === "full" && !skipUnchangedKnownChildren && children.length >= childCount);
         let childrenClosed = false;
         if (mode === "full" && !skipUnchangedKnownChildren && childCount > children.length) {
+          // 实测回答与文章均原生支持 comment_v5/comment/{id}/child_comment（带 collapsed/reviewing/is_delete 标记且分页可靠）
           const buildChildUrl = (offset: number) =>
-            isArticle
-              ? `https://www.zhihu.com/api/v4/comment_v5/comment/${c.id}/child_comment?order_by=ts&limit=20&offset=${offset === 0 ? "" : offset}`
-              : `https://www.zhihu.com/api/v4/comments/${c.id}/child_comments?offset=${offset}&limit=20`;
+            `https://www.zhihu.com/api/v4/comment_v5/comment/${c.id}/child_comment?order_by=ts&limit=20&offset=${offset === 0 ? "" : offset}`;
           let chOffset = 0;
           let chIsEnd = false;
           let chClosed = false;
@@ -2230,6 +2320,7 @@ async function runCollectionScraperBody(browser: Awaited<ReturnType<typeof setup
                 favoriteCount: item.favorite_count ?? item.reaction?.statistics?.favorites ?? 0,
                 visitCount: item.visit_count ?? 0,
                 isCollapsed: item.is_collapsed,
+                ...extractContentStatusTags(item),
                 isLabeled: item.is_labeled,
                 labelInfo: item.label_info ? JSON.stringify(item.label_info) : "",
                 // 收藏夹条目里专栏文章用 created/updated，回答/想法用 created_time/updated_time，
@@ -2600,6 +2691,7 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
         favoriteCount,
         visitCount,
         isCollapsed: target.is_collapsed,
+        ...extractContentStatusTags(target),
         isLabeled: target.is_labeled,
         labelInfo: target.label_info ? JSON.stringify(target.label_info) : "",
         // 赞同动态同理：文章 target 只下发 created/updated，回答用 *_time
@@ -3302,6 +3394,7 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
               favoriteCount: item.favorite_count ?? item.reaction?.statistics?.favorites ?? 0,
               visitCount: item.visit_count ?? 0,
               isCollapsed: item.is_collapsed,
+              ...extractContentStatusTags(item),
               isLabeled: item.is_labeled,
               labelInfo: item.label_info ? JSON.stringify(item.label_info) : "",
               createdTime: toIsoOrNull(item.created_time),
@@ -3582,6 +3675,7 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
             visitCount: item.visit_count ?? 0,
             // 仅在接口显式下发布尔值时透传；缺省保持 undefined，避免覆盖库中既有折叠/黄标标记
             isCollapsed: typeof item.is_collapsed === "boolean" ? item.is_collapsed : undefined,
+            ...extractContentStatusTags(item),
             isLabeled: typeof item.is_labeled === "boolean" ? item.is_labeled : undefined,
             createdTime: toIsoOrNull(item.created || item.created_time),
             updatedTime: toIsoOrNull(item.updated || item.updated_time)

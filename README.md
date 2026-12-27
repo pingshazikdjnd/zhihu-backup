@@ -88,7 +88,7 @@
 ```
 apps/
   worker/                Cloudflare Worker 后端（Hono API、D1、R2、Workers AI、外部分流、Cron 入口）
-    migrations/          D1 数据库迁移文件（0000_schema.sql ~ 0006_archived_comment_count.sql）
+    migrations/          D1 数据库迁移文件（0000_schema.sql ~ 0010_status_tags_and_index_cleanup.sql）
     src/routes/          HTTP 路由（ingest / contents / collections / upvotes / questions / following / recommend / auth / sync / changes / stats）
     src/services/        核心服务（contents / comments / images / image-tasks / recommend / risk / following / collections / upvotes / lock 等）
     src/utils/           哈希与 R2 两层边缘缓存（hash.ts / r2-cache.ts）
@@ -104,14 +104,12 @@ scripts/
   run-comment-repair.mjs         存量被截断评论补采编排脚本（动态本地 Worker 端口 + 断点续传）
   repair-local-images.mjs        存量正文缺失图片重扫描入队与本地 Worker 批量补采
   download-images-direct.mjs     纯 Node 并发直下本地图片（绕开 workerd 内存限制，需先停 workerd）
-  repair-upvotes-and-gaps.mjs    赞同截断正文回源补全与历史缺口复核脚本
   verify-local-harvest.mjs       100% 只读本地 D1/R2 跨库对账与 Cloudflare 免费额度体检器
   upload-to-cloudflare.mjs       本地备份导出与三阶段安全上云脚本（--dry-run / --export-only / --execute-remote）
   auto-sync-silent.vbs           Windows 计划任务后台静默启动器（日志写 logs/auto-sync.log）
   smoke-test.sh                  本地 Worker 端到端接口冒烟测试
-  db-write-regression.test.mjs   数据库写入、分流、防删归档与图片状态机回归测试
-  script-safety-regression.test.mjs  本地运维脚本安全边界与锁语义回归测试
-  web-safety-regression.test.mjs 前端同源口令边界、竞态防护与 Pages 安全头回归测试
+  core-db-regression.test.mjs    数据库写入、分流、防删归档、状态标签与定时日志裁剪核心回归测试
+  core-crawler-and-web-regression.test.mjs  爬虫风控、增量早停与前端安全核心回归测试
 docs/
   ARCHITECTURE.md                架构设计与数据契约详解
   OPERATIONS.md                  本地采集、专项补采、体检与打包上云实操手册

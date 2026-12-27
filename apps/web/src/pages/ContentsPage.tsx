@@ -672,6 +672,15 @@ export default function ContentsPage() {
                     {item.source_type && (
                       <span className="quiet-pill">{formatSourceType(item.source_type)}</span>
                     )}
+                    {item.is_collapsed === 1 && (
+                      <span className="quiet-pill is-orange" title={item.collapse_reason || undefined}>已折叠</span>
+                    )}
+                    {item.comment_status === "closed" && (
+                      <span className="quiet-pill is-red" title={item.comment_status_text || undefined}>已闭评</span>
+                    )}
+                    {item.comment_status === "restricted" && (
+                      <span className="quiet-pill is-orange" title={item.comment_status_text || undefined}>限评</span>
+                    )}
                     <span className="footer-right">
                       {item.upvote_time ? "赞同于 " : (item.updated_time ? "编辑于 " : "")}
                       {item.upvote_time ? parseDateStr(item.upvote_time) : parseDateStr(item.updated_time || item.last_seen_at)}

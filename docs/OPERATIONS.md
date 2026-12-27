@@ -116,8 +116,8 @@ node scripts/full-local-harvest.mjs --reset-progress
 - `--cooldown-seconds=600`（兼容别名 `--rest-seconds`）：遇知乎风控 `partial_risk_controlled` 时的冷却等待秒数（默认 `600` 秒）。
 - `--skip-build`：跳过 `apps/apify-crawler` 编译。
 - `--wait-worker-seconds=120`：等待本地 Worker 启动就绪的最大秒数。
-- `--dry-run`：仅做预检打印计划，不写库不抓知乎。
-- 独立运维透传入口：`--repair-comments`（配 `--repair-batch-size=50`、`--repair-max=0`）、`--repair-images`（透传 `--image-batch-size`、`--image-max-batches`、`--image-scan-only`、`--dry-run`）。
+- `--push-policy`：显式把本地 Worker `sync_config` 覆盖为 `GOLDEN_POLICY`（默认仅 `--init-fresh` 写入，日常断点续跑保留网页设置页配置）。
+- 存量评论/图片专项补采请直接运行下节的 `scripts/run-comment-repair.mjs` 与 `scripts/repair-local-images.mjs`。
 
 > **风控冷却与 40352 处理**：阶段出现部分风控时，脚本会自动等待 `--cooldown-seconds` 并从 `logs/full-harvest-progress.json`、赞同游标与关注答主 `history_done` 断点继续；若冷却重跑后 0 新进展且再次撞 `40352` 风控，脚本会停机并提示先在浏览器打开知乎完成一次滑块验证后再续跑。
 
@@ -186,24 +186,6 @@ node scripts/download-images-direct.mjs --retry-failed
 ```
 
 完整参数：`--dry-run`、`--reconcile-only`、`--skip-reconcile`、`--limit=N`、`--concurrency=12`（1..32）、`--timeout-ms=15000`、`--retry-failed`、`--help`。
-
-### 3.3 赞同截断与历史缺口补抓（[scripts/repair-upvotes-and-gaps.mjs](../scripts/repair-upvotes-and-gaps.mjs)）
-
-针对赞同动态流返回截断长正文或缺失本地 R2 HTML 的历史内容，通过低频随机抖动直接回源详情页并通过本地 Worker（`http://127.0.0.1:18787`，可用 `LOCAL_WORKER_PORT` 覆盖）写回（断点文件 `logs/repair-upvotes-progress.json`）：
-
-```bash
-# 只读扫描缺 R2 HTML 与疑似截断候选数量
-node scripts/repair-upvotes-and-gaps.mjs --dry-run
-
-# 依次执行全部 4 个子任务（补缺 HTML + 复核截断正文 + 增量扫新赞同 + 局部复核历史低谷）
-node scripts/repair-upvotes-and-gaps.mjs
-
-# 仅跑指定子任务
-node scripts/repair-upvotes-and-gaps.mjs --task=html
-node scripts/repair-upvotes-and-gaps.mjs --task=truncated --include-with-punct
-node scripts/repair-upvotes-and-gaps.mjs --task=incremental
-node scripts/repair-upvotes-and-gaps.mjs --task=nov2024
-```
 
 ---
 

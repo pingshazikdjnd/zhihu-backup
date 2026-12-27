@@ -2644,3 +2644,124 @@ test("Write-amplification guards: counter thresholds, likes-free comment hashes,
   const etagAfterF2 = (await env.BUCKET.head("meta/followed_users.json"))?.etag;
   assert.equal(etagAfterF2, etagAfterF1);
 });
+
+test("Migration 0010: redundant comment indexes dropped, partial parent index active, and explicit Zhihu status tags preserved", async () => {
+  const env = makeEnv();
+
+  // 1. Verify 5 redundant comment indexes were dropped and partial parent index exists
+  const indexes = (await env.DB.prepare(
+    `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'comments'`
+  ).all()).results.map(r => r.name);
+  for (const dropped of [
+    "idx_comments_content_pk",
+    "idx_comments_last_seen",
+    "idx_comments_deleted",
+    "idx_comments_content_seen",
+    "idx_comments_parent"
+  ]) {
+    assert.ok(!indexes.includes(dropped), `Expected redundant index ${dropped} to be dropped`);
+  }
+  assert.ok(indexes.includes("idx_comments_parent_nonnull"), "Partial parent index must exist");
+  assert.ok(indexes.includes("idx_comments_root_rank"), "Hot root rank index must remain");
+
+  // 2. Content explicit status tags (collapseReason + restricted commentStatus) stored & returned by detail/list
+  const cRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "99101",
+      sourceUrl: "https://www.zhihu.com/question/99101/answer/99101",
+      title: "状态标签实测回答",
+      contentHtml: "<p>正文内容</p>",
+      commentCount: 2,
+      isCollapsed: true,
+      collapseReason: "对问题或其他回答的评论",
+      commentStatus: "restricted",
+      commentStatusText: "只有作者关注的人才可以评论"
+    })
+  );
+  assert.equal(cRes.status, 200);
+
+  // 3. Root + child explicit status tags (isCollapsed, isReviewing, explicit isDeleted in partial mode)
+  // Also verify commentStatus: "open" from comment_v5 does NOT clobber "restricted"
+  const r1 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99101",
+      partial: true,
+      commentStatus: "open",
+      roots: [
+        {
+          id: "st-r1",
+          author: "评论者A",
+          content: "一条被折叠且审核中的评论",
+          likes: 5,
+          isCollapsed: true,
+          isReviewing: true,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [
+            {
+              id: "st-c1",
+              parentId: "st-r1",
+              author: "回复者B",
+              content: "显式已删子回复",
+              likes: 1,
+              isCollapsed: true,
+              isDeleted: true
+            }
+          ]
+        },
+        {
+          id: "st-r2",
+          author: "评论者C",
+          content: "知乎显式标删根评论",
+          likes: 2,
+          isDeleted: true,
+          childCount: 0,
+          isChildrenComplete: true,
+          children: []
+        }
+      ]
+    })
+  );
+  assert.equal(r1.status, 200);
+
+  const detail = await (await callWorker(env, "/api/contents/answer:99101")).json();
+  assert.equal(detail.content.is_collapsed, 1);
+  assert.equal(detail.content.collapse_reason, "对问题或其他回答的评论");
+  assert.equal(detail.content.comment_status, "restricted", "comment_v5 open must not clobber restricted");
+  assert.equal(detail.content.comment_status_text, "只有作者关注的人才可以评论");
+
+  const roots = await (await callWorker(env, "/api/contents/answer:99101/root-comments?limit=20")).json();
+  const row1 = roots.data.find(r => r.id === "st-r1");
+  const row2 = roots.data.find(r => r.id === "st-r2");
+  assert.equal(row1.is_collapsed, 1);
+  assert.equal(row1.is_reviewing, 1);
+  assert.equal(row1.is_deleted, 0);
+  assert.equal(row1.preview_replies[0]?.isCollapsed, true);
+  assert.equal(row1.preview_replies[0]?.isDeleted, true);
+  assert.equal(row2.is_deleted, 1, "Explicit isDeleted=true must mark root deleted even in partial mode");
+
+  // 4. Reporting closed comment section (partial=true, roots=[]) sets comment_status='closed' WITHOUT deleting st-r1
+  const closedRes = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99101",
+      partial: true,
+      commentStatus: "closed",
+      commentStatusText: "评论区已关闭",
+      roots: []
+    })
+  );
+  assert.equal(closedRes.status, 200);
+  const detailClosed = await (await callWorker(env, "/api/contents/answer:99101")).json();
+  assert.equal(detailClosed.content.comment_status, "closed");
+  assert.equal(detailClosed.content.comment_status_text, "评论区已关闭");
+
+  const rootsAfterClose = await (await callWorker(env, "/api/contents/answer:99101/root-comments?limit=20")).json();
+  assert.equal(rootsAfterClose.data.find(r => r.id === "st-r1")?.is_deleted, 0, "Closing comments must preserve archived live roots");
+});

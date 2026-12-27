@@ -197,7 +197,7 @@ async function hydrateMainRootPreviews(
         SELECT id, parent_comment_id, author_name, be_replied, content_md, likes, is_author, is_deleted,
                ROW_NUMBER() OVER (PARTITION BY parent_comment_id ORDER BY is_deleted ASC, first_seen_at ASC) AS rn
         FROM comments
-        WHERE parent_comment_id IN (${placeholders})
+        WHERE parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
       )
       WHERE rn <= 2
       ORDER BY rn ASC
@@ -834,18 +834,18 @@ function buildMainRootMergeSql(liveOnly: boolean, withKeyset: boolean): string {
   const childCountSelectSql = liveOnly
     ? `CASE
          WHEN t.root_id IS NOT NULL THEN COALESCE(c.child_count, 0)
-         ELSE COALESCE(NULLIF(c.child_count, 0), (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0), 0)
+         ELSE COALESCE(NULLIF(c.child_count, 0), (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id AND ch.is_deleted = 0), 0)
        END`
     : `COALESCE(
          t.child_count,
          NULLIF(c.child_count, 0),
-         (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id = c.id),
+         (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id),
          0
        )`;
   return `
     SELECT c.id, c.content_pk, c.author_name, c.author_avatar, c.be_replied,
            c.content_md, c.img_url, c.time_text, c.location, c.likes,
-           c.is_author, c.is_top, c.is_featured, c.is_deleted, c.comment_hash,
+           c.is_author, c.is_top, c.is_featured, c.is_deleted, c.is_collapsed, c.is_reviewing, c.comment_hash,
            c.first_seen_at, c.last_seen_at,
            ${childCountSelectSql} AS child_count,
            COALESCE(t.is_complete, 0) AS is_complete,
@@ -876,18 +876,18 @@ function buildRemoteRootCommentsSql(liveOnly: boolean, withKeyset = false): stri
   const childCountSelectSql = liveOnly
     ? `CASE
          WHEN t.root_id IS NOT NULL THEN COALESCE(c.child_count, 0)
-         ELSE COALESCE(NULLIF(c.child_count, 0), (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0), 0)
+         ELSE COALESCE(NULLIF(c.child_count, 0), (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id AND ch.is_deleted = 0), 0)
        END`
     : `COALESCE(
          t.child_count,
          NULLIF(c.child_count, 0),
-         (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id = c.id),
+         (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id),
          0
        )`;
   return `
   SELECT c.id, c.content_pk, c.author_name, c.author_avatar, c.be_replied,
          c.content_md, c.img_url, c.time_text, c.location, c.likes,
-         c.is_author, c.is_top, c.is_featured, c.is_deleted, c.comment_hash,
+         c.is_author, c.is_top, c.is_featured, c.is_deleted, c.is_collapsed, c.is_reviewing, c.comment_hash,
          c.first_seen_at, c.last_seen_at,
          ${childCountSelectSql} AS child_count,
          COALESCE(t.is_complete, 0) AS is_complete,
@@ -922,6 +922,8 @@ function normalizeRemoteRootRows(rows: Record<string, any>[]): RootCommentRow[] 
       is_top: Number(row.is_top ?? 0) || 0,
       is_featured: Number(row.is_featured ?? 0) || 0,
       is_deleted: Number(row.is_deleted ?? 0) || 0,
+      is_collapsed: Number(row.is_collapsed ?? 0) || 0,
+      is_reviewing: Number(row.is_reviewing ?? 0) || 0,
       comment_hash: String(row.comment_hash ?? ""),
       first_seen_at: String(row.first_seen_at ?? ""),
       last_seen_at: String(row.last_seen_at ?? ""),
@@ -1008,7 +1010,7 @@ export async function probeIncompleteLiveRoot(
       (
         SELECT MAX(ch.last_seen_at)
         FROM comments ch
-        WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0
+        WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id AND ch.is_deleted = 0
       ) AS latest_child_seen_at
     ${INCOMPLETE_LIVE_ROOT_WHERE_SQL}
   `;
@@ -1305,7 +1307,7 @@ export async function getChildCommentsDetailed(
     SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
            img_url, time_text, location, likes, is_author, is_deleted
     FROM comments
-    WHERE parent_comment_id = ?
+    WHERE parent_comment_id IS NOT NULL AND parent_comment_id = ?
     ORDER BY first_seen_at ASC
   `).bind(rootId).all<{
     id: string;
@@ -1371,7 +1373,7 @@ async function readRemoteChildRows(
       SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
              img_url, time_text, location, likes, is_author, is_deleted
       FROM comments
-      WHERE parent_comment_id = ?
+      WHERE parent_comment_id IS NOT NULL AND parent_comment_id = ?
       ORDER BY first_seen_at ASC
     `, [rootId]);
     return { status: "ok", children: result.rows.map(mapRemoteChildRow) };
