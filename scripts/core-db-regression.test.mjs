@@ -2362,3 +2362,74 @@ test("CodeRabbit review fixes: AI sensitivity/budget/2-model chain, ingest 412/u
     globalThis.fetch = origFetchCur;
   }
 });
+
+test("Comment change_events skips noisy comment.added and likes-only updates, keeps text edits and deletions", async () => {
+  const env = makeEnv();
+  const contentRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "ce-1",
+      sourceUrl: "https://www.zhihu.com/question/10/answer/ce-1",
+      title: "变更事件防膨胀测试",
+      author: { name: "答主", urlToken: "author-ce" },
+      contentHtml: "<p>正文</p>",
+      contentMd: "正文",
+      excerpt: "正文",
+      voteupCount: 1,
+      commentCount: 1
+    })
+  );
+  assert.equal(contentRes.status, 200);
+
+  const postRoot = (roots, partial = false) =>
+    callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:ce-1",
+        roots,
+        allRootIds: roots.map(r => r.id),
+        partial
+      })
+    );
+
+  // 1) Initial insert must NOT emit comment.added
+  const addRes = await postRoot([
+    { id: "ce-r1", author: "A", content: "原始评论", likes: 5, childCount: 0, children: [], isChildrenComplete: true }
+  ]);
+  assert.equal((await addRes.json()).added, 1);
+
+  // 2) Likes-only bump must update comments.likes but NOT emit comment.updated
+  const likeRes = await postRoot([
+    { id: "ce-r1", author: "A", content: "原始评论", likes: 99, childCount: 0, children: [], isChildrenComplete: true }
+  ]);
+  assert.equal((await likeRes.json()).updated, 1);
+
+  const afterLikesRes = await callWorker(env, "/api/changes?only_comments=true");
+  assert.equal(afterLikesRes.status, 200);
+  const afterLikesEvents = ((await afterLikesRes.json()).data || [])
+    .filter(r => r.content_pk === "answer:ce-1")
+    .map(r => r.event_type);
+  assert.deepEqual(afterLikesEvents, []);
+
+  // 3) Real text edit MUST emit comment.updated
+  await postRoot([
+    { id: "ce-r1", author: "A", content: "修改后的评论", likes: 99, childCount: 0, children: [], isChildrenComplete: true }
+  ]);
+  // 4) Soft delete MUST emit comment.deleted
+  await postRoot([], false);
+  // 5) Revival from soft-delete MUST emit comment.updated
+  await postRoot([
+    { id: "ce-r1", author: "A", content: "修改后的评论", likes: 99, childCount: 0, children: [], isChildrenComplete: true }
+  ]);
+
+  const finalEventsRes = await callWorker(env, "/api/changes?only_comments=true");
+  assert.equal(finalEventsRes.status, 200);
+  const finalCommentEvents = ((await finalEventsRes.json()).data || [])
+    .filter(r => r.content_pk === "answer:ce-1")
+    .sort((a, b) => a.id - b.id)
+    .map(r => r.event_type);
+  assert.deepEqual(finalCommentEvents, ["comment.updated", "comment.deleted", "comment.updated"]);
+});

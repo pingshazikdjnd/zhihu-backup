@@ -16,6 +16,7 @@ import {
   buildRootChangeStatement,
   childCommentsKey,
   chunkIdsForUpdate,
+  isMeaningfulCommentUpdate,
   clampInt,
   mapStoredChildRow,
   mergeStoredChildrenLists,
@@ -73,7 +74,7 @@ async function replaceCommentsByRootInner(
 
   const existingResult = await database.prepare(`
     SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location,
-           is_author, is_top, is_featured, child_count, last_seen_at, deleted_at
+           is_author, is_top, is_featured, child_count, content_md, img_url, last_seen_at, deleted_at
     FROM comments
     WHERE content_pk = ? AND parent_comment_id IS NULL
   `).bind(input.contentPk).all<ExistingRootRow>();
@@ -201,15 +202,8 @@ async function replaceCommentsByRootInner(
         now
       ));
 
-      rootStmts.push(buildRootChangeStatement(
-        database,
-        "comment.added",
-        root.id,
-        input.contentPk,
-        `${root.author}: ${root.content.slice(0, 30)}`,
-        now
-      ));
-
+      // 停写逐条 comment.added：与 comments 表 1:1 重复且造成 D1 写放大与体积膨胀；
+      // 首次抓取时间已记录在 comments.first_seen_at，change_events 仅保留实质编辑/复活与删除事件。
       added++;
       continue;
     }
@@ -250,14 +244,16 @@ async function replaceCommentsByRootInner(
         root.id
       ));
 
-      rootStmts.push(buildRootChangeStatement(
-        database,
-        "comment.updated",
-        root.id,
-        input.contentPk,
-        `${root.author}: ${root.content.slice(0, 30)}`,
-        now
-      ));
+      if (isMeaningfulCommentUpdate(exists, root.content, img)) {
+        rootStmts.push(buildRootChangeStatement(
+          database,
+          "comment.updated",
+          root.id,
+          input.contentPk,
+          `${root.author}: ${root.content.slice(0, 30)}`,
+          now
+        ));
+      }
 
       updated++;
       continue;

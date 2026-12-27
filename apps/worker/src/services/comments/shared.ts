@@ -1,6 +1,6 @@
 import { db, dbContext } from "../../db.js";
 import { buildChangeStatement } from "../changes.js";
-import { sha256 } from "../../utils/hash.js";
+import { normalizeForHash, sha256 } from "../../utils/hash.js";
 import { getR2TextWithEdgeCache } from "../../utils/r2-cache.js";
 import {
   executeRemoteSql,
@@ -37,6 +37,8 @@ export type ExistingRootRow = {
   is_top: number;
   is_featured: number;
   child_count: number;
+  content_md?: string | null;
+  img_url?: string | null;
   /** 软删根的新鲜度判断用（与 deleted_at 取最大值），随根行一次 SELECT 取回，无额外查询 */
   last_seen_at: string | null;
   deleted_at: string | null;
@@ -503,6 +505,26 @@ export function chunkIdsForUpdate(ids: string[]): string[][] {
   const maxIds = D1_MAX_SQL_PARAMS - 1;
   for (let i = 0; i < ids.length; i += maxIds) chunks.push(ids.slice(i, i + maxIds));
   return chunks;
+}
+
+/**
+ * 判断评论变更是否值得写入 change_events：
+ * 仅在「软删复活」「正文实质修改」「配图变更」时记 comment.updated；
+ * 单纯点赞数波动照常更新 comments 表，但不再刷屏写入 change_events。
+ */
+export function isMeaningfulCommentUpdate(
+  exists: { content_md?: string | null; img_url?: string | null; is_deleted: number },
+  nextContent: string,
+  nextImg: string
+): boolean {
+  if (exists.is_deleted === 1) return true;
+  if (nextContent && normalizeForHash(nextContent) !== normalizeForHash(exists.content_md || "")) {
+    return true;
+  }
+  if (nextImg && nextImg !== (exists.img_url || "")) {
+    return true;
+  }
+  return false;
 }
 
 export function buildRootChangeStatement(

@@ -3,7 +3,7 @@ import { buildChangeStatement } from "../changes.js";
 import { isAvatarUrlChanged, normalizeForHash, sha256 } from "../../utils/hash.js";
 import { withKeyLock } from "../lock.js";
 import type { IngestCommentsInput } from "shared";
-import { BATCH_SIZE, MAX_ROOT_COMMENT_OFFSET, clampInt } from "./shared.js";
+import { BATCH_SIZE, MAX_ROOT_COMMENT_OFFSET, clampInt, isMeaningfulCommentUpdate } from "./shared.js";
 
 /**
  * 评论同步。
@@ -24,7 +24,7 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
   const now = new Date().toISOString();
 
   const existingRows = await db.prepare(`
-    SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location, is_author, is_top, is_featured
+    SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location, is_author, is_top, is_featured, content_md, img_url
     FROM comments
     WHERE content_pk = ?
   `).all(input.contentPk) as Array<{
@@ -39,6 +39,8 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
     is_author: number;
     is_top: number;
     is_featured: number;
+    content_md: string | null;
+    img_url: string | null;
   }>;
 
   const existingMap = new Map(existingRows.map(row => [row.id, row]));
@@ -102,16 +104,7 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
         now
       ));
 
-      // 评论快照不再写 comment_versions（D1 写放大主要来源），表保留仅作历史归档
-      stmts.push(buildChangeStatement({
-        eventType: "comment.added",
-        entityType: "comment",
-        entityPk: c.id,
-        contentPk: input.contentPk,
-        summary: `${c.author}: ${c.content.slice(0, 30)}`,
-        payload: { commentId: c.id, contentPk: input.contentPk }
-      }));
-
+      // 停写 comment_versions 与逐条 comment.added（避免 D1 写放大与 1:1 冗余膨胀）
       added++;
       continue;
     }
@@ -152,14 +145,16 @@ async function replaceCommentsInner(input: IngestCommentsInput) {
         c.id
       ));
 
-      stmts.push(buildChangeStatement({
-        eventType: "comment.updated",
-        entityType: "comment",
-        entityPk: c.id,
-        contentPk: input.contentPk,
-        summary: `${c.author}: ${c.content.slice(0, 30)}`,
-        payload: { commentId: c.id, contentPk: input.contentPk }
-      }));
+      if (isMeaningfulCommentUpdate(exists, c.content, img)) {
+        stmts.push(buildChangeStatement({
+          eventType: "comment.updated",
+          entityType: "comment",
+          entityPk: c.id,
+          contentPk: input.contentPk,
+          summary: `${c.author}: ${c.content.slice(0, 30)}`,
+          payload: { commentId: c.id, contentPk: input.contentPk }
+        }));
+      }
 
       updated++;
       continue;
