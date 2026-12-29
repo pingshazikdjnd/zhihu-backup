@@ -41,6 +41,11 @@ import {
   type ExternalSyncScope
 } from "./auth.js";
 import { acquireSyncLock, releaseSyncLock, renewSyncLockThrottled } from "./sync.js";
+import {
+  REFRESH_QUEUE_KEY,
+  ackCommentRefreshQueue,
+  parseCommentRefreshQueueJson
+} from "../services/refresh-queue.js";
 import { requireSecret } from "../middleware/require-secret.js";
 import { db, dbContext } from "../db.js";
 import { purgeR2EdgeCache, resolveEdgeCacheOrigins } from "../utils/r2-cache.js";
@@ -101,6 +106,124 @@ ingestRoutes.use("*", async (c, next) => {
     }
   }
   await next();
+});
+
+/**
+ * 批量预检接口：爬虫/未来浏览器插件在拿到知乎列表页（20 条）后先批量查询本地已存快照摘要，
+ * 在抓取端用纯 Web Crypto 计算 content_hash 对比，完全未变更的条目 0 上传、0 写入，直接跳过 /ingest/content。
+ */
+ingestRoutes.post("/check-existing", async c => {
+  const body = await c.req.json().catch(() => null) as { pks?: unknown; includeUpvotes?: unknown } | null;
+  if (!body || !Array.isArray(body.pks)) {
+    return c.json({ error: "pks array is required" }, 400);
+  }
+  const uniquePks = Array.from(
+    new Set(
+      body.pks
+        .slice(0, 200)
+        .map(pk => (typeof pk === "string" ? pk.trim() : ""))
+        .filter(Boolean)
+    )
+  );
+
+  const existing: Record<
+    string,
+    {
+      contentHash: string;
+      title: string;
+      commentCount: number;
+      archivedCommentCount: number;
+      voteupCount: number;
+      updatedTime: string | null;
+      isCollapsed: boolean;
+      collapseReason: string | null;
+      commentStatus: string | null;
+      commentStatusText: string | null;
+      isLabeled: boolean;
+      isDeleted: boolean;
+      hasBody: boolean;
+      hasMainComments: boolean;
+      hasIncompleteMainComments: boolean;
+    }
+  > = {};
+  const upvotes: Record<string, string> = {};
+  const includeUpvotes = body.includeUpvotes === true;
+  const commentOffloads = c.env.BUCKET
+    ? await resolveActiveOffloadTargets(c.env.BUCKET, "comments", { allowLocalLoopback: isLocalDevRequest(c) }).catch(() => [])
+    : [];
+  const commentOffloadActive = commentOffloads.length > 0;
+
+  // D1 单条 SQL 绑定参数上限 100，按 90 条分批查询
+  const CHUNK_SIZE = 90;
+  for (let i = 0; i < uniquePks.length; i += CHUNK_SIZE) {
+    const chunk = uniquePks.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(", ");
+    // EXISTS 必须带 cm.parent_comment_id IS NULL 才能精确命中 idx_comments_root_rank，避免扫 280 万行全表
+    const rows = await db.prepare(`
+      SELECT pk, content_hash, title, comment_count, archived_comment_count, voteup_count,
+             updated_time, is_collapsed, collapse_reason, comment_status, comment_status_text,
+             is_labeled, is_deleted,
+             CASE WHEN content_md IS NOT NULL AND content_md != '' THEN 1 ELSE 0 END AS has_body,
+             EXISTS(SELECT 1 FROM comments cm WHERE cm.content_pk = contents.pk AND cm.parent_comment_id IS NULL) AS has_main_comments,
+             EXISTS(SELECT 1 FROM comment_threads ct WHERE ct.content_pk = contents.pk AND ct.is_complete = 0) AS has_incomplete_main_comments
+      FROM contents
+      WHERE pk IN (${placeholders})
+    `).all<{
+      pk: string;
+      content_hash: string | null;
+      title: string | null;
+      comment_count: number | null;
+      archived_comment_count: number | null;
+      voteup_count: number | null;
+      updated_time: string | null;
+      is_collapsed: number | null;
+      collapse_reason: string | null;
+      comment_status: string | null;
+      comment_status_text: string | null;
+      is_labeled: number | null;
+      is_deleted: number | null;
+      has_body: number | null;
+      has_main_comments: number | null;
+      has_incomplete_main_comments: number | null;
+    }>(...chunk);
+
+    for (const r of rows) {
+      existing[r.pk] = {
+        contentHash: r.content_hash || "",
+        title: r.title || "",
+        commentCount: Number(r.comment_count ?? 0) || 0,
+        archivedCommentCount: Number(r.archived_comment_count ?? 0) || 0,
+        voteupCount: Number(r.voteup_count ?? 0) || 0,
+        updatedTime: r.updated_time || null,
+        isCollapsed: Number(r.is_collapsed ?? 0) === 1,
+        collapseReason: r.collapse_reason || null,
+        commentStatus: r.comment_status || null,
+        commentStatusText: r.comment_status_text || null,
+        isLabeled: Number(r.is_labeled ?? 0) === 1,
+        isDeleted: Number(r.is_deleted ?? 0) === 1,
+        hasBody: Number(r.has_body ?? 0) === 1,
+        hasMainComments: Number(r.has_main_comments ?? 0) === 1,
+        hasIncompleteMainComments: Number(r.has_incomplete_main_comments ?? 0) === 1
+      };
+    }
+
+    if (includeUpvotes) {
+      const upRows = await db.prepare(`
+        SELECT content_pk, upvote_time
+        FROM upvotes
+        WHERE content_pk IN (${placeholders})
+      `).all<{ content_pk: string; upvote_time: string }>(...chunk);
+      for (const u of upRows) {
+        upvotes[u.content_pk] = u.upvote_time || "";
+      }
+    }
+  }
+
+  return c.json(
+    includeUpvotes
+      ? { existing, upvotes, commentOffloadActive }
+      : { existing, commentOffloadActive }
+  );
 });
 
 ingestRoutes.post("/content", async c => {
@@ -378,8 +501,8 @@ ingestRoutes.get("/sync-state", async c => {
   c.header("Cache-Control", "no-store");
   // 供本地同步脚本拉取线上最新断点游标与网页端更新的 cookie（受 requireSecret 保护）
   const rows = await db.prepare(
-    `SELECT key, value, updated_at FROM app_settings WHERE key IN ('upvotes_cursor', 'zhihu_cookie')`
-  ).all<{ key: string; value: string; updated_at: string }>();
+    `SELECT key, value, updated_at FROM app_settings WHERE key IN ('upvotes_cursor', 'zhihu_cookie', ?)`
+  ).all<{ key: string; value: string; updated_at: string }>(REFRESH_QUEUE_KEY);
   const map: Record<string, string> = {};
   for (const r of rows) map[r.key] = r.value;
   const fallbackZc0 = normalizeFallbackZc0Cookie(c.env.ZHIHU_COOKIE_Z_C0) || null;
@@ -398,14 +521,29 @@ ingestRoutes.get("/sync-state", async c => {
     };
   }
   const syncConfig = await getSyncConfig(c.env.BUCKET);
+  const refreshQueueItems = parseCommentRefreshQueueJson(map[REFRESH_QUEUE_KEY]);
   return c.json({
     upvotesCursor: isValidZhihuCursorUrl(map["upvotes_cursor"]) ? map["upvotes_cursor"] : null,
     cookieString: map["zhihu_cookie"] || c.env.ZHIHU_COOKIE_STRING || fallbackZc0 || null,
     zhihuUsername: c.env.ZHIHU_USERNAME || null,
     fullModeUsers,
     followedProgress,
-    syncConfig
+    syncConfig,
+    commentRefreshQueue: refreshQueueItems.map(item => item.pk)
   });
+});
+
+/** 爬虫完成网页端排队的「手动刷新评论」任务后调用，批量出队 */
+ingestRoutes.post("/comment-refresh-queue/ack", async c => {
+  const body = await c.req.json().catch(() => null) as { pks?: unknown } | null;
+  if (!body || !Array.isArray(body.pks)) {
+    return c.json({ error: "pks array is required" }, 400);
+  }
+  const pks = body.pks
+    .slice(0, 200)
+    .filter((pk): pk is string => typeof pk === "string" && pk.trim().length > 0);
+  const res = await ackCommentRefreshQueue(pks);
+  return c.json({ ok: true, ...res });
 });
 
 ingestRoutes.post("/followed-user-progress", async c => {

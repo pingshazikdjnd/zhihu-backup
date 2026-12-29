@@ -1,7 +1,14 @@
 import { Hono } from "hono";
-import { getCollectionDetail, listCollections, listAllCollectionItems } from "../services/collections.js";
+import {
+  getCollectionDetail,
+  listAllCollectionItems,
+  listCollections,
+  removeCollectionItemManual
+} from "../services/collections.js";
+import { authorizeWrite, denyWrite } from "./auth.js";
+import type { Bindings } from "../types.js";
 
-export const collectionRoutes = new Hono();
+export const collectionRoutes = new Hono<{ Bindings: Bindings }>();
 
 collectionRoutes.get("/", async c => {
   return c.json({ data: await listCollections() });
@@ -22,4 +29,20 @@ collectionRoutes.get("/:id", async c => {
     limit: limitRaw ? parseInt(limitRaw, 10) : undefined,
     sort
   }));
+});
+
+/** 网页端手动将某条目移出收藏夹（受操作密码保护，自动同步永不触发移除） */
+collectionRoutes.post("/:id/items/remove", async c => {
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
+
+  const body = await c.req.json().catch(() => null) as { sourceType?: unknown; sourceId?: unknown } | null;
+  const sourceType = typeof body?.sourceType === "string" ? body.sourceType.trim() : "";
+  const sourceId = typeof body?.sourceId === "string" ? body.sourceId.trim() : "";
+  if (!sourceType || !sourceId) {
+    return c.json({ error: "sourceType and sourceId are required" }, 400);
+  }
+  const res = await removeCollectionItemManual(c.req.param("id"), sourceType, sourceId);
+  if (res.notFound) return c.json({ error: "收藏条目不存在" }, 404);
+  return c.json({ ok: true, removed: res.removed });
 });

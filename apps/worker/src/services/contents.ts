@@ -1,31 +1,18 @@
 import { db } from "../db.js";
 import { buildChangeStatement } from "./changes.js";
 import { hasOffloadedComments } from "./comments.js";
-import { isAvatarUrlChanged, isSignificantCounterDelta, normalizeForHash, sha256 } from "../utils/hash.js";
+import { ackCommentRefreshQueue } from "./refresh-queue.js";
+import { executeRemoteSqlBatch, resolveActiveOffloadTargets } from "./external-storage/index.js";
+import { isAvatarUrlChanged, isSignificantCounterDelta } from "../utils/hash.js";
 import { withKeyLock } from "./lock.js";
-import { buildSearchText, safeTruncate } from "shared";
+import { buildSearchText, computeContentHash, normalizeHtmlForHash, safeTruncate } from "shared";
 import type { IngestContentInput } from "shared";
+import { purgeR2EdgeCache } from "../utils/r2-cache.js";
+
+export { computeContentHash, normalizeHtmlForHash };
 
 // D1 单行正文上限：正文原文存 R2，D1 只留纯文本供检索
 const SEARCH_TEXT_LIMIT = 4000;
-
-/**
- * 用于哈希的 HTML 归一化：知乎图片 CDN 域名（pic1/picx/pic2...）与签名 query
- * 每次请求都可能不同，直接参与哈希会导致同一篇回答每轮都被判为「正文已更新」，
- * 进而无限追加版本与变更事件。这里只改哈希输入，不改落库/R2 的原始 HTML。
- */
-export function normalizeHtmlForHash(html: string): string {
-  return html
-    .replace(/https?:\/\/pic[0-9a-z-]*\.zhimg\.com/gi, "https://zhimg.com")
-    // 仅对 <img src> 归一化尺寸后缀与查询签名（兼容单/双引号，正则对齐 images.ts 的 _\d+w(?=\.[^./]+$)）；
-    // 正文纯文本里的 _720w 不得被剥掉，否则不同正文可能归一成同一串
-    .replace(/(<img\b[^>]*?\ssrc=)(?:"([^"]*)"|'([^']*)')/gi, (_m, prefix, doubleUrl, singleUrl) => {
-      const quote = doubleUrl !== undefined ? '"' : "'";
-      const url = doubleUrl ?? singleUrl ?? "";
-      const cleanUrl = String(url).replace(/\?.*$/, "").replace(/_\d+w(?=\.[^./]+$)/i, "");
-      return `${prefix}${quote}${cleanUrl}${quote}`;
-    });
-}
 
 /**
  * 占位 URL 识别：抓取端缺字段时会拼出 /question/undefined/、/answer/null 这类地址。
@@ -49,17 +36,6 @@ function isCanonicalQuestionAnswerUrl(url: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** 与 upsertContentInner 完全一致的确定性内容哈希计算，供路由先落内容寻址存储再切 D1 指针 */
-export async function computeContentHash(
-  contentMd?: string | null,
-  contentHtml?: string | null,
-  excerpt?: string | null
-): Promise<string> {
-  return sha256(
-    normalizeForHash(normalizeHtmlForHash((contentMd ?? "") || (contentHtml ?? "") || (excerpt ?? "")))
-  );
 }
 
 export function upsertContent(input: IngestContentInput, bucket?: R2Bucket) {
@@ -679,4 +655,105 @@ export async function getContentDetail(pk: string) {
   `).all(pk);
 
   return { content, versions };
+}
+
+/**
+ * 显式删除单篇备份内容及其关联数据（仅由网页端用户确认后触发，绝不被自动同步调用）。
+ */
+export async function deleteContentByPk(
+  pk: string,
+  bucket?: R2Bucket,
+  cacheOrigins?: string[]
+): Promise<{ deleted: boolean; notFound?: boolean }> {
+  return withKeyLock(pk, async () => {
+    const existing = await db.prepare(`SELECT pk, title, content_hash FROM contents WHERE pk = ?`)
+      .get<{ pk: string; title: string | null; content_hash: string | null }>(pk);
+    if (!existing) return { deleted: false, notFound: true };
+
+    const versionRows = await db.prepare(
+      `SELECT DISTINCT version_hash FROM content_versions WHERE content_pk = ?`
+    ).all<{ version_hash: string }>(pk);
+    const threadRows = await db.prepare(
+      `SELECT root_id, r2_key FROM comment_threads WHERE content_pk = ? LIMIT 900`
+    ).all<{ root_id: string; r2_key: string }>(pk);
+
+    const hashes = new Set<string>();
+    if (existing.content_hash) hashes.add(existing.content_hash);
+    for (const v of versionRows) {
+      if (v.version_hash) hashes.add(v.version_hash);
+    }
+
+    // 显式删除所有外键子表并留存一条 content.deleted 审计事件；
+    // 不全表扫描无 content_pk 索引的 change_events 表（3.4GB 库保护）。
+    await db.batch([
+      db.prepare(`DELETE FROM collection_items WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM upvotes WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM image_tasks WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM comment_versions WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM comment_threads WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM comments WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM content_versions WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM contents WHERE pk = ?`).raw(pk),
+      buildChangeStatement({
+        eventType: "content.deleted",
+        entityType: "content",
+        entityPk: pk,
+        contentPk: pk,
+        summary: `手动删除备份：${existing.title || pk}`,
+        payload: { pk, manual: true }
+      })
+    ]);
+
+    await ackCommentRefreshQueue([pk]).catch(() => {});
+
+    if (bucket) {
+      // 优先清理当前正文与旧 key 的边缘缓存，避免 1 年 immutable 缓存继续返回已删正文
+      if (cacheOrigins && cacheOrigins.length > 0) {
+        const urgentHtmlKeys = [`html/${pk}`];
+        if (existing.content_hash) urgentHtmlKeys.push(`html/${pk}/${existing.content_hash}`);
+        await Promise.allSettled(urgentHtmlKeys.map(k => purgeR2EdgeCache(k, { cacheOrigins })));
+      }
+
+      const r2Keys: string[] = [`html/${pk}`, `md/${pk}`];
+      for (const h of hashes) {
+        r2Keys.push(`html/${pk}/${h}`, `md/${pk}/${h}`);
+      }
+      for (const t of threadRows) {
+        if (t.r2_key) r2Keys.push(t.r2_key);
+      }
+      // 使用 R2 原生批量 delete(string[])：单次子请求最多删除 1,000 个对象，绝不撞 Workers 50 子请求上限
+      const keysToDelete = Array.from(new Set(r2Keys)).slice(0, 1000);
+      if (keysToDelete.length > 0) {
+        await bucket.delete(keysToDelete).catch(() => {});
+      }
+
+      // 尽力清理活跃可写外部 SQL 扩容库里的正文与评论副本（受子请求预算约束，最多前 2 个活跃库）
+      const activeCommentTargets = await resolveActiveOffloadTargets(bucket, "comments").catch(() => []);
+      const activeContentTargets = await resolveActiveOffloadTargets(bucket, "contents").catch(() => []);
+      const sqlTargetsMap = new Map<string, (typeof activeCommentTargets)[number]>();
+      for (const t of [...activeCommentTargets, ...activeContentTargets]) {
+        if (t.provider === "turso" || t.provider === "cloudflare_d1") {
+          sqlTargetsMap.set(t.id, t);
+        }
+      }
+      const sqlTargets = Array.from(sqlTargetsMap.values()).slice(0, 2);
+      await Promise.allSettled(
+        sqlTargets.map(target =>
+          executeRemoteSqlBatch(
+            target,
+            [
+              { sql: `DELETE FROM child_comment_blobs WHERE content_pk = ?`, params: [pk] },
+              { sql: `DELETE FROM comment_threads WHERE content_pk = ?`, params: [pk] },
+              { sql: `DELETE FROM comments WHERE content_pk = ?`, params: [pk] },
+              { sql: `DELETE FROM content_blob_versions WHERE pk = ?`, params: [pk] },
+              { sql: `DELETE FROM content_blobs WHERE pk = ?`, params: [pk] }
+            ],
+            { timeoutMs: 4_000 }
+          )
+        )
+      );
+    }
+
+    return { deleted: true };
+  });
 }

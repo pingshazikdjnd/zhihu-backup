@@ -382,3 +382,55 @@ export async function getCollectionDetail(
     hasMore
   };
 }
+
+/** 网页端显式手动移出收藏夹条目（永不自动调用，仅响应用户确认后的主动操作） */
+export async function removeCollectionItemManual(
+  collectionId: string,
+  sourceType: string,
+  sourceId: string
+): Promise<{ removed: boolean; notFound?: boolean }> {
+  return withKeyLock(`collection:${collectionId}`, async () => {
+    // 优先查当前仍在收藏夹中的有效行，防止历史重复行导致误命中已移除记录
+    const activeRow = await db.prepare(`
+      SELECT id, title
+      FROM collection_items
+      WHERE collection_id = ? AND source_type = ? AND source_id = ? AND is_removed = 0
+      ORDER BY id DESC
+      LIMIT 1
+    `).get<{ id: number; title: string | null }>(collectionId, sourceType, sourceId);
+
+    if (!activeRow) {
+      const anyRow = await db.prepare(`
+        SELECT 1 AS ok
+        FROM collection_items
+        WHERE collection_id = ? AND source_type = ? AND source_id = ?
+        LIMIT 1
+      `).get(collectionId, sourceType, sourceId);
+      if (!anyRow) return { removed: false, notFound: true };
+      return { removed: false };
+    }
+
+    const now = new Date().toISOString();
+    const key = `${sourceType}:${sourceId}`;
+    const col = await db.prepare(`SELECT title FROM collections WHERE id = ?`).get<{ title: string }>(collectionId);
+    const colTitle = col?.title || collectionId;
+
+    await db.batch([
+      db.prepare(`
+        UPDATE collection_items
+        SET is_removed = 1, removed_at = ?, last_seen_at = ?
+        WHERE collection_id = ? AND source_type = ? AND source_id = ? AND is_removed = 0
+      `).raw(now, now, collectionId, sourceType, sourceId),
+      buildChangeStatement({
+        eventType: "collection.item_removed",
+        entityType: "collection_item",
+        entityPk: `${collectionId}:${key}`,
+        contentPk: key,
+        summary: `${colTitle} - ${activeRow.title || key}（手动移出）`,
+        payload: { collectionId, sourceType, sourceId, manual: true }
+      })
+    ]);
+
+    return { removed: true };
+  });
+}

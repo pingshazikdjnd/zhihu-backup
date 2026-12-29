@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { getContentDetail, listContents } from "../services/contents.js";
+import { deleteContentByPk, getContentDetail, listContents } from "../services/contents.js";
 import {
   getChildCommentsDetailed,
   probeIncompleteLiveRoot,
@@ -8,7 +8,10 @@ import {
   MAX_LIST_COMMENTS_LIMIT,
   MAX_ROOT_COMMENT_OFFSET
 } from "../services/comments.js";
+import { enqueueCommentRefresh, isCommentRefreshQueued } from "../services/refresh-queue.js";
 import {
+  authorizeWrite,
+  denyWrite,
   isLocalDevRequest,
   listReadableCommentOffloadTargetsWithStatus,
   listReadableContentOffloadTargets,
@@ -17,7 +20,8 @@ import {
   type ExternalStorageTarget,
   type ExternalTargetUrlPolicy
 } from "./auth.js";
-import { getR2TextWithEdgeCache, resolveEdgeCacheOrigin } from "../utils/r2-cache.js";
+import { getR2TextWithEdgeCache, resolveEdgeCacheOrigin, resolveEdgeCacheOrigins } from "../utils/r2-cache.js";
+import { db } from "../db.js";
 import type { Bindings } from "../types.js";
 
 export const contentRoutes = new Hono<{ Bindings: Bindings }>();
@@ -196,7 +200,30 @@ contentRoutes.get("/:pk", async c => {
       if (mdText) detail.content.content_md = mdText;
     }
   }
-  return c.json(detail);
+  const commentRefreshQueued = detail?.content ? await isCommentRefreshQueued(pk) : false;
+  return c.json({ ...detail, commentRefreshQueued });
+});
+
+/** 网页端「刷新评论」：把当前内容加入本地爬虫优先全量刷新队列（受操作密码保护，云端不直连知乎） */
+contentRoutes.post("/:pk/refresh-comments", async c => {
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
+  const pk = c.req.param("pk");
+  const exists = await db.prepare(`SELECT 1 FROM contents WHERE pk = ?`).get(pk);
+  if (!exists) return c.json({ error: "内容不存在" }, 404);
+  const queued = await enqueueCommentRefresh(pk);
+  return c.json({ ok: true, pk, ...queued });
+});
+
+/** 网页端「删除备份」：显式删除用户选中的备份内容及其关联评论/收藏记录（受操作密码保护） */
+contentRoutes.post("/:pk/delete", async c => {
+  const authRes = await authorizeWrite(c);
+  if (!authRes.ok) return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
+  const pk = c.req.param("pk");
+  const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+  const res = await deleteContentByPk(pk, c.env.BUCKET, cacheOrigins);
+  if (res.notFound) return c.json({ error: "内容不存在" }, 404);
+  return c.json({ ok: true, pk, deleted: res.deleted });
 });
 
 contentRoutes.get("/:pk/comments", async c => {
@@ -215,12 +242,14 @@ contentRoutes.get("/:pk/root-comments", async c => {
     const offset = parseInt(c.req.query("offset") || "0", 10);
     const liveOnlyParam = (c.req.query("live_only") || "").trim().toLowerCase();
     const liveOnly = liveOnlyParam === "1" || liveOnlyParam === "true";
+    const sortParam = (c.req.query("sort") || "").trim().toLowerCase();
+    const sort: "hot" | "latest" = sortParam === "latest" ? "latest" : "hot";
     // 续扫游标（可选）：扫描护栏中途截断时，调用方带上它才能真正推进到深页。
     const cursor = (c.req.query("cursor") || "").trim() || undefined;
     const { data, hasMore, degraded, nextCursor } = await listRootCommentsPage(
       c.env.DB,
       pk,
-      { limit, offset, liveOnly, cursor },
+      { limit, offset, liveOnly, cursor, sort },
       c.env.BUCKET
     );
     const body: Record<string, unknown> = {

@@ -440,7 +440,16 @@ async function runMain() {
 
   // 白名单校验：手滑成 --type=answer 之类的拼写错误会让爬虫按未知 runType
   // 走完所有分支都不匹配、直接空跑成功，这里必须提前失败
-  const VALID_TYPES = new Set(["all", "answers", "articles", "collections", "upvotes", "following", "following-list"]);
+  const VALID_TYPES = new Set([
+    "all",
+    "answers",
+    "articles",
+    "collections",
+    "upvotes",
+    "following",
+    "following-list",
+    "refresh-queue"
+  ]);
   if (!VALID_TYPES.has(runType)) {
     console.error(`❌ 未知 --type=${runType}；可用：${[...VALID_TYPES].join(" / ")}`);
     process.exitCode = 1;
@@ -573,6 +582,9 @@ async function runMain() {
     const syncConfig = remoteState.syncConfig && typeof remoteState.syncConfig === "object"
       ? remoteState.syncConfig
       : undefined;
+    const commentRefreshQueue = Array.isArray(remoteState.commentRefreshQueue)
+      ? remoteState.commentRefreshQueue.filter(pk => typeof pk === "string" && pk.trim().length > 0)
+      : [];
 
     if (!cookieString) {
       console.error("❌ 线上 D1 与本地均未找到知乎 Cookie，请先在网页端【凭据】页更新 Cookie");
@@ -594,6 +606,9 @@ async function runMain() {
     console.log(`✅ 模式: runType=${runType}, isFast=${isFast}`);
     console.log(`✅ 赞同断点游标: ${safeCursorLog ? safeCursorLog : "无（日常增量/从头扫描）"}`);
     console.log(`✅ 全量备份关注答主数: ${fullModeUsers.length} 人`);
+    if (commentRefreshQueue.length > 0) {
+      console.log(`🔄 网页端排队待刷新评论: ${commentRefreshQueue.length} 篇`);
+    }
 
     if (dryRun) {
       console.log("✅ --dry-run 只读预检通过（Worker 连接与状态校验正常，未修改本地 INPUT.json 或 dist/）。");
@@ -615,7 +630,8 @@ async function runMain() {
       ...(upvotesCursor ? { upvotesCursor } : {}),
       ...(fullModeUsers.length > 0 ? { fullModeUsers } : {}),
       ...(followedProgress ? { followedProgress } : {}),
-      ...(syncConfig ? { syncConfig } : {})
+      ...(syncConfig ? { syncConfig } : {}),
+      ...(commentRefreshQueue.length > 0 ? { commentRefreshQueue } : {})
     };
 
     // INPUT.json 里是 apiSecret / cookieString 明文，只在「编译 → 启动爬虫」期间存在。
@@ -717,7 +733,7 @@ async function runMain() {
         if (code === 0) {
           console.log("\n🎉 本地同步执行完毕！");
         } else if (code === 2) {
-          console.warn("\n⏸️ 本地同步触达 D1 每日写入限额断路器，当前页断点已自动保留，明日北京时间 08:05 将自动继续。");
+          console.warn("\n⏸️ 本地同步触发熔断暂停（达到 D1 每日写入预算或连续入库失败），当前页断点已保留，稍后可重试或等待次日额度刷新。");
         } else if (code === CRAWLER_LOCK_RETAINED_EXIT_CODE) {
           console.warn("\n⚠️ 本地同步保留云端同步锁退出（131，在途写入未确认排空），交由 15 分钟租约过期。");
         } else {

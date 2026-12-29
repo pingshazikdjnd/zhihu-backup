@@ -262,6 +262,9 @@ button { font-family: inherit; }
   white-space: nowrap;
 }
 .btn-ghost:hover { color: var(--zhihu-blue); border-color: var(--zhihu-blue); background: var(--zhihu-blue-bg); }
+.btn-ghost.is-danger { color: var(--zhihu-red); }
+.btn-ghost.is-danger:hover { color: var(--zhihu-red); border-color: var(--zhihu-red); background: var(--zhihu-red-bg); }
+.btn-ghost.btn-compact { padding: 3px 10px; font-size: 12px; }
 .btn-ghost:disabled { opacity: 0.55; cursor: not-allowed; }
 
 /* 卡片内轻操作按钮：与只读统计数据拉开明确视觉区分 */
@@ -1290,8 +1293,8 @@ a.stat-card:hover .stat-arrow {
   .card-footer { flex-wrap: wrap; gap: 10px 14px; margin-top: 10px; }
   .card-footer .footer-right { margin-left: 0; width: 100%; font-size: 12px; }
 
-  /* 表单按钮同步达触控标准 */
-  .btn-primary, .btn-secondary, .btn-ghost { min-height: 44px; }
+  /* 表单按钮同步达触控标准（卡片/操作栏紧凑按钮维持紧凑高度，不撑破布局） */
+  .btn-primary, .btn-secondary, .btn-ghost:not(.btn-compact) { min-height: 44px; }
 }
 /* 卡片兜底：超长标题/URL 不许撑破容器 */
 .card { min-width: 0; overflow-wrap: anywhere; }

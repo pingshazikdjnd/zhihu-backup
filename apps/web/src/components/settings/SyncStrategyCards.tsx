@@ -96,8 +96,8 @@ export default function SyncStrategyCards({
               value={cfg.commentsCollections}
               onChange={e => onUpdateCfg({ commentsCollections: e.target.value as CommentSyncMode })}
             >
-              <option value="hot">抓取前 20 条高赞/置顶热评 + 回复（推荐）</option>
-              <option value="full">全量抓取全部评论（消耗较多 D1 每日写入配额）</option>
+              <option value="full">全量抓取全部评论 + 楼中楼回复（默认）</option>
+              <option value="hot">抓取前 20 条高赞/置顶热评 + 回复（云端省额度推荐）</option>
               <option value="none">不抓取评论</option>
             </select>
           </div>
@@ -156,6 +156,26 @@ export default function SyncStrategyCards({
               <option value="standard">标准模式（风险≥25分 或 质量≥38分 自动抢救，推荐）</option>
               <option value="relaxed">宽松模式（风险≥18分 或 质量≥24分，多收录优质回答）</option>
               <option value="strict">严格模式（风险≥40分 或 质量≥50分，只存极高危与神贴）</option>
+            </select>
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+            <div>
+              <label htmlFor="cfg-upvotes-window" style={{ display: "block", fontWeight: 600, fontSize: 14 }}>
+                6. 「我赞同的内容」增量复查窗口
+              </label>
+              <div style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>
+                默认纯追新（连撞 3 条已赞同即停，最省额度）；本地同步可开启 30 天窗口顺带复查近期正文与评论更新
+              </div>
+            </div>
+            <select
+              id="cfg-upvotes-window"
+              style={selectStyle}
+              value={String(cfg.upvotesIncrementalDays ?? 0)}
+              onChange={e => onUpdateCfg({ upvotesIncrementalDays: Number(e.target.value) === 30 ? 30 : 0 })}
+            >
+              <option value="0">0 天 · 纯追新（默认，连撞 3 条已入库即停）</option>
+              <option value="30">30 天 · 追新 + 复查近 30 天赞同的正文与评论</option>
             </select>
           </div>
         </div>
@@ -239,7 +259,7 @@ export default function SyncStrategyCards({
             </select>
           </div>
 
-          <div style={{ paddingTop: 10, borderTop: "1px dashed var(--zhihu-border-light, #e2e8f0)" }}>
+          <div style={{ paddingTop: 10, borderTop: "1px dashed var(--zhihu-border-light)" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 8 }}>
               <div>
                 <div style={{ fontWeight: 600, fontSize: 14 }}>备用 AI 引擎（OpenAI 兼容接口）</div>

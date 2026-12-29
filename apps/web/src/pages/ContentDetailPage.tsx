@@ -1,12 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import { api, fetchRootComments } from "../lib/api.js";
 import { formatDateTimeZh, formatSourceType } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
 import { sanitizeHtml } from "../lib/sanitize.js";
+import { clearAllStores } from "../lib/store.js";
 import CommentTree from "../components/CommentTree.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { DetailSkeleton, TimelineSkeleton } from "../components/Skeleton.js";
+
+function parseWriteApiErr(err: unknown, fallback: string): { text: string; needAuth: boolean } {
+  const raw = String((err as any)?.message || "");
+  const isAuth = /^401\b/.test(raw.trim()) || /"needToken"\s*:\s*true|密码错误|未填写/i.test(raw);
+  const jsonStart = raw.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart));
+      if (parsed?.error) return { text: String(parsed.error), needAuth: isAuth || Boolean(parsed?.needToken) };
+    } catch { /* ignore */ }
+  }
+  if (isAuth) return { text: fallback, needAuth: true };
+  return { text: raw ? raw.slice(0, 180) : fallback, needAuth: false };
+}
 
 const fmtNum = (n: any) => {
   const num = Number(n) || 0;
@@ -32,6 +47,13 @@ export default function ContentDetailPage() {
   // 首页本身是降级页时，CommentTree 必须把主库行当临时行（不计入已确认基线）
   const [commentsDegraded, setCommentsDegraded] = useState(false);
   const [syncMsg, setSyncMsg] = useState("");
+  const [syncMsgIsError, setSyncMsgIsError] = useState(false);
+  const [syncMsgNeedAuth, setSyncMsgNeedAuth] = useState(false);
+  const [refreshQueued, setRefreshQueued] = useState(false);
+  const [queueingRefresh, setQueueingRefresh] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteErr, setDeleteErr] = useState("");
+  const [deleteNeedAuth, setDeleteNeedAuth] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   // 评论单独维护错误/加载态：评论接口挂了不能把整篇正文一起判死
@@ -42,15 +64,61 @@ export default function ContentDetailPage() {
   // 评论重试独立序号：避免连续点击“重试加载评论”时并发竞态覆写
   const commentReqSeqRef = useRef(0);
 
-  // 云端 /sync-comments-live 已加 Bearer 鉴权（浏览器不该持有 API_SECRET），
-  // 而且 Cloudflare 的出站 IP 抓知乎会被风控。抓取统一交给 Apify。
-  // 这里不再发请求，避免必然 401 被误读成「Cookie 失效」。
-  const syncCommentsLive = async () => {
-    setSyncMsg("评论由 Apify 同步。需要立即刷新，请在 Apify 控制台运行 Actor。");
+  // 网页端手动加入本地爬虫「评论全量刷新队列」（云端 Worker 不直连知乎，防 40352 风控）
+  const enqueueRefreshComments = async () => {
+    if (!pk || queueingRefresh || deleting) return;
+    const reqId = requestIdRef.current;
+    setQueueingRefresh(true);
+    setSyncMsg("");
+    setSyncMsgIsError(false);
+    setSyncMsgNeedAuth(false);
+    try {
+      const res = await api<{ ok: boolean; alreadyQueued?: boolean }>(
+        `/api/contents/${encodeURIComponent(pk)}/refresh-comments`,
+        { method: "POST" }
+      );
+      if (requestIdRef.current !== reqId) return;
+      setRefreshQueued(true);
+      setSyncMsg(
+        res?.alreadyQueued
+          ? "已在刷新队列中，下次运行本地同步（local-sync.mjs 或 --type=refresh-queue）将全量重抓本篇评论。"
+          : "已加入评论刷新队列，下次运行本地同步（local-sync.mjs 或 --type=refresh-queue）将全量重抓本篇评论。"
+      );
+    } catch (e: unknown) {
+      if (requestIdRef.current !== reqId) return;
+      const parsed = parseWriteApiErr(e, "加入刷新队列失败，请先在设置页填写操作密码");
+      setSyncMsgIsError(true);
+      setSyncMsgNeedAuth(parsed.needAuth);
+      setSyncMsg(parsed.text);
+    } finally {
+      if (requestIdRef.current === reqId) setQueueingRefresh(false);
+    }
   };
 
-  // 实时刷新统计数字已移除：云端 /sync-live 需要 Bearer 鉴权，
-  // 且 CF 出站抓知乎不可用。统计由 Apify 同步时一并更新。
+  // 显式手动删除单篇备份（仅用户点击确认后触发，自动同步永不删除）
+  const handleDeleteContent = async () => {
+    if (!pk || deleting) return;
+    const confirmed = window.confirm(
+      "确定永久删除这篇本地备份（含正文快照与关联评论）？此操作不可撤销，知乎原站内容不受影响。"
+    );
+    if (!confirmed) return;
+    const reqId = requestIdRef.current;
+    setDeleting(true);
+    setDeleteErr("");
+    setDeleteNeedAuth(false);
+    try {
+      await api(`/api/contents/${encodeURIComponent(pk)}/delete`, { method: "POST" });
+      clearAllStores();
+      if (requestIdRef.current !== reqId) return;
+      handleBack();
+    } catch (e: unknown) {
+      if (requestIdRef.current !== reqId) return;
+      const parsed = parseWriteApiErr(e, "删除失败，请先在设置页填写操作密码");
+      setDeleteErr(parsed.text);
+      setDeleteNeedAuth(parsed.needAuth);
+      setDeleting(false);
+    }
+  };
 
   const loadRootComments = useCallback(async (reqId: number, signal?: AbortSignal) => {
     const commentSeq = ++commentReqSeqRef.current;
@@ -82,14 +150,24 @@ export default function ContentDetailPage() {
     setCommentsNextCursor(undefined);
     setCommentsDegraded(false);
     setSyncMsg("");
+    setSyncMsgIsError(false);
+    setSyncMsgNeedAuth(false);
+    setRefreshQueued(false);
+    setQueueingRefresh(false);
+    setDeleteErr("");
+    setDeleteNeedAuth(false);
+    setDeleting(false);
     setLoading(true);
     setError("");
     setCommentError("");
 
     // 正文与评论解耦：任一失败只影响自己那一块
-    api(`/api/contents/${encodeURIComponent(pk)}`, controller ? { signal: controller.signal } : undefined)
+    api<any>(`/api/contents/${encodeURIComponent(pk)}`, controller ? { signal: controller.signal } : undefined)
       .then(res => {
-        if (requestIdRef.current === reqId) setDetail(res);
+        if (requestIdRef.current === reqId) {
+          setDetail(res);
+          setRefreshQueued(Boolean(res?.commentRefreshQueued));
+        }
       })
       .catch(e => {
         if (requestIdRef.current === reqId && !controller?.signal.aborted) {
@@ -221,7 +299,26 @@ export default function ContentDetailPage() {
           <span className="stat">评论 <span className="stat-num">{fmtNum(c.comment_count)}</span></span>
           <span className="stat">收藏 <span className="stat-num">{fmtNum(c.favorite_count)}</span></span>
           {Number(c.visit_count) > 0 && <span className="stat">浏览 <span className="stat-num">{fmtNum(c.visit_count)}</span></span>}
+          <button
+            type="button"
+            className="btn-ghost btn-compact is-danger"
+            onClick={handleDeleteContent}
+            disabled={deleting}
+            style={{ marginLeft: "auto" }}
+          >
+            {deleting ? "删除中…" : "删除备份"}
+          </button>
         </div>
+        {deleteErr && (
+          <div style={{ marginTop: 8, fontSize: 12, color: "var(--zhihu-red)", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }} role="alert">
+            <span>{deleteErr}</span>
+            {deleteNeedAuth && (
+              <Link to="/settings" style={{ color: "var(--zhihu-blue)", fontWeight: 600 }}>
+                前往设置页填写操作密码 →
+              </Link>
+            )}
+          </div>
+        )}
       </div>
 
       {detail.versions && detail.versions.length > 1 && (
@@ -248,10 +345,34 @@ export default function ContentDetailPage() {
           {c.comment_status === "restricted" && (
             <span className="detail-tag orange" style={{ marginRight: 0 }}>{formatCommentStatusTag("restricted", c.comment_status_text)}</span>
           )}
-          <button className="btn-ghost" onClick={() => syncCommentsLive()} style={{ padding: "4px 10px", fontSize: 12 }}>
-            如何刷新
+          <button
+            type="button"
+            className="btn-ghost btn-compact"
+            onClick={enqueueRefreshComments}
+            disabled={queueingRefresh || refreshQueued || deleting}
+          >
+            {queueingRefresh ? "提交中…" : refreshQueued ? "已排队待同步" : "刷新评论"}
           </button>
-          {syncMsg && <span style={{ fontSize: 13, color: "var(--zhihu-meta)", fontWeight: 400 }}>{syncMsg}</span>}
+          {syncMsg && (
+            <span
+              style={{
+                fontSize: 13,
+                color: syncMsgIsError ? "var(--zhihu-red)" : "var(--zhihu-meta)",
+                fontWeight: 400
+              }}
+              aria-live="polite"
+            >
+              {syncMsg}
+              {syncMsgNeedAuth && (
+                <>
+                  {" "}
+                  <Link to="/settings" style={{ color: "var(--zhihu-blue)", fontWeight: 600 }}>
+                    前往设置页 →
+                  </Link>
+                </>
+              )}
+            </span>
+          )}
         </div>
         {commentError && (
           <div style={{ fontSize: 13, color: "var(--zhihu-red)", marginBottom: 10, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>

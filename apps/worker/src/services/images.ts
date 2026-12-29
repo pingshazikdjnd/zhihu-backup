@@ -1,10 +1,26 @@
-import { sha256 } from "../utils/hash.js";
+import {
+  IMAGE_API_PREFIX,
+  IMAGE_KEY_PREFIX,
+  MAX_IMAGES_PER_CONTENT,
+  extensionFromUrl,
+  extractImgSources,
+  imageIdentity,
+  isZhihuImageUrl,
+  prepareContentImages as prepareContentImagesShared,
+  rewriteImgSources,
+  sha256,
+  toFetchableUrl,
+  type PreparedContentImages,
+  type PreparedImageTask
+} from "shared";
 import {
   DEFAULT_IMAGE_QUALITY,
   getSyncConfig,
   normalizeImageQuality,
   type ImageQuality
 } from "../routes/auth.js";
+
+export { IMAGE_KEY_PREFIX, isZhihuImageUrl, type PreparedContentImages, type PreparedImageTask };
 import {
   headExternalObject,
   listImageMirrorTargets,
@@ -41,12 +57,6 @@ import {
  *   _1440w / _720w 尺寸版本（Workers 无 Canvas，重新编码不可行），失败自动回退原图。
  */
 
-// 图片对象在 R2 里的前缀，读取路由拼 key 时共用同一常量（避免两处写死）
-export const IMAGE_KEY_PREFIX = "images/";
-// 浏览器侧访问路径：Pages 的 _worker.js 会把 /api/* 反代到 Worker
-const IMAGE_API_PREFIX = "/api/images/";
-// 单篇正文最多本地化多少张图：入库改写与异步任务入队共用同一个上限
-const MAX_IMAGES_PER_CONTENT = 50;
 // 单张图片下载超时
 const IMAGE_FETCH_TIMEOUT_MS = 10_000;
 const PRECHECK_ARCHIVE_HEAD_LIMIT = 4;
@@ -236,81 +246,6 @@ export function contentTypeForImageName(name: string): string {
   return CONTENT_TYPE_BY_EXT[name.slice(dot + 1).toLowerCase()] ?? "application/octet-stream";
 }
 
-/**
- * 是否知乎图床域名（zhimg.com 及其子域）。
- * 入库改写与 /api/images/* 失败回退共用：只备份/重定向知乎图床，
- * 任意 URL 都 fetch 会让入库接口变成 SSRF 跳板，任意 URL 都 302 则可能变成开放重定向。
- * 只接受 https：http 图片会降级为明文传输，且容易被中间人替换成任意字节。
- */
-export function isZhihuImageUrl(url: string): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "https:") return false;
-  if (parsed.username || parsed.password || parsed.port) return false;
-  const host = parsed.hostname.toLowerCase();
-  return host === "zhimg.com" || host.endsWith(".zhimg.com");
-}
-
-/**
- * 把 <img src> 归一成可抓取的绝对 URL。
- * - HTML 属性里的 &amp; / &#38; / &#x26; 要先还原，否则签名 query 带进请求会 404；
- * - 协议相对地址（//picx.zhimg.com/...）补 https:；
- * - 已经是站内路径（/api/images/...）、data:、blob: 等一律跳过，避免二次处理和重复下载。
- */
-function toFetchableUrl(src: string): string | null {
-  // 兼容历史已入库 HTML 里的数字/十六进制字符引用（&#38; / &#038; / &#x26;），
-  // 否则签名 query 里的 & 会被当成字面量带进请求导致 404
-  const decoded = src.trim().replace(/&(?:amp|#0*38|#x0*26);/gi, "&");
-  if (!decoded) return null;
-
-  const absolute = decoded.startsWith("//") ? `https:${decoded}` : decoded;
-  if (!/^https?:\/\//i.test(absolute)) return null;
-
-  try {
-    if (!isZhihuImageUrl(absolute)) return null;
-    return new URL(absolute).toString();
-  } catch {
-    return null;
-  }
-}
-
-/**
- * 图片身份串：只取 pathname，并剥掉知乎图床的尺寸后缀（_720w 等）。
- *
- * 知乎同一张图会轮换 pic1/picx 子域、追加签名 query、切换尺寸后缀，
- * 这些都不改变图片内容；拿完整 URL 做哈希会让同一篇回答每轮同步都被判定
- * 「正文有更新」（与 services/contents.ts 的 normalizeHtmlForHash 同一条规则），
- * 从而无限追加版本、变更事件和 R2 图片副本。
- */
-function imageIdentity(url: string): string {
-  let pathname: string;
-  try {
-    pathname = new URL(url).pathname;
-  } catch {
-    return url;
-  }
-  return pathname.replace(/^\/+/, "").replace(/_\d+w(?=\.[^./]+$)/i, "");
-}
-
-/** 从 URL 路径后缀推断扩展名；识别不了时返回 null，等下载后按 Content-Type 推断 */
-function extensionFromUrl(url: string): string | null {
-  let pathname: string;
-  try {
-    pathname = new URL(url).pathname;
-  } catch {
-    return null;
-  }
-  const match = pathname.match(/\.([a-z0-9]+)$/i);
-  if (!match) return null;
-  const ext = match[1].toLowerCase();
-  if (!ALLOWED_EXTENSIONS.has(ext)) return null;
-  return ext === "jpeg" ? "jpg" : ext;
-}
-
 function extensionFromContentType(contentType: string): string | null {
   const base = contentType.split(";")[0].trim().toLowerCase();
   return EXT_BY_CONTENT_TYPE[base] ?? null;
@@ -353,39 +288,6 @@ function applySizeVariant(url: string, quality: ImageQuality): string {
 
   parsed.pathname = nextPath;
   return parsed.toString();
-}
-
-/** 按文档顺序提取 <img src>，相同 URL 只保留一次 */
-function extractImgSources(html: string): string[] {
-  const seen = new Set<string>();
-  const sources: string[] = [];
-  const tagRe = /<img\b[^>]*>/gi;
-  const srcAttrRe = /\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
-
-  let tagMatch: RegExpExecArray | null;
-  while ((tagMatch = tagRe.exec(html)) !== null) {
-    const attrMatch = srcAttrRe.exec(tagMatch[0]);
-    if (!attrMatch) continue;
-    const src = (attrMatch[1] ?? attrMatch[2] ?? "").trim();
-    if (!src || seen.has(src)) continue;
-    seen.add(src);
-    sources.push(src);
-  }
-  return sources;
-}
-
-/** 把已本地化的 src 替换成站内路径，未命中的标签原样保留 */
-function rewriteImgSources(html: string, mapping: Map<string, string>): string {
-  const srcRe = /(<img\b[^>]*?\ssrc\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi;
-  return html.replace(
-    srcRe,
-    (match: string, prefix: string, doubleQuoted: string, singleQuoted: string): string => {
-      const original = (doubleQuoted ?? singleQuoted ?? "").trim();
-      const localPath = mapping.get(original);
-      if (!localPath) return match;
-      return `${prefix}"${localPath}"`;
-    }
-  );
 }
 
 /** 提前放弃响应：显式 cancel 未消费的 body，避免 workerd 的 pending read 钉住 Promise 与闭包 */
@@ -892,64 +794,14 @@ interface ContentImageTarget {
   url: string;
 }
 
-/** 入库时生成的图片下载任务：路径已在改写阶段确定，批量消费只负责下载 */
-export interface PreparedImageTask {
-  /** HTML 里原始的 <img src>：下载失败时读取路由回退 302 的目标 */
-  imageUrl: string;
-  /** R2 对象名（含 images/ 前缀）：入库时即确定，任务表据此去重 */
-  objectKey: string;
-}
-
-export interface PreparedContentImages {
-  /** 已把可本地化的 <img src> 换成站内路径的 HTML（其余标签原样保留） */
-  html: string;
-  /** 需要异步下载的图片任务（按 objectKey 去重） */
-  tasks: PreparedImageTask[];
-}
-
 /**
- * 入库阶段的图片预处理（P1）：只做纯 CPU 的确定性改写 + 生成下载任务，不发任何网络请求。
- *
- * 本地路径 = sha256(图片身份串) + URL 扩展名，和 localizeOne 的落盘 key 完全一致，
- * 所以 HTML 可以「先假设下载会成功」直接改写；下载失败时由 /api/images/* 回退到外链。
- * 这样 ingest 请求的内存与耗时恒定，也不会因为单图成败让 content_hash 抖动。
- *
- * URL 里识别不出扩展名时保持外链：扩展名是对象名的一部分，要下载后看 Content-Type
- * 才能确定，而异步回写 HTML 会连带改变 content_hash，得不偿失（这类 URL 极少）。
+ * 入库阶段的图片预处理（P1）：复用 shared 纯 CPU + Web Crypto 的确定性改写逻辑，
+ * 保证与爬虫 / 未来浏览器插件本地计算的 content_hash 逐字节一致。
  */
 export async function prepareContentImages(html: string): Promise<PreparedContentImages> {
-  if (!html || !/<img\b/i.test(html)) return { html, tasks: [] };
-
   try {
-    const sources = extractImgSources(html);
-    if (!sources.length) return { html, tasks: [] };
-
-    const targets: ContentImageTarget[] = sources
-      .map(src => ({ src, url: toFetchableUrl(src) }))
-      .filter((item): item is ContentImageTarget => item.url !== null)
-      .slice(0, MAX_IMAGES_PER_CONTENT);
-    if (!targets.length) return { html, tasks: [] };
-
-    const mapping = new Map<string, string>();
-    const tasks = new Map<string, PreparedImageTask>();
-    for (const target of targets) {
-      const urlExt = extensionFromUrl(target.url);
-      if (!urlExt) continue;
-      const hash = await sha256(imageIdentity(target.url));
-      mapping.set(target.src, `${IMAGE_API_PREFIX}${hash}.${urlExt}`);
-      const objectKey = `${IMAGE_KEY_PREFIX}${hash}.${urlExt}`;
-      if (!tasks.has(objectKey)) {
-        tasks.set(objectKey, { imageUrl: target.url, objectKey });
-      }
-    }
-    if (!mapping.size) return { html, tasks: [] };
-
-    return {
-      html: rewriteImgSources(html, mapping),
-      tasks: Array.from(tasks.values())
-    };
+    return await prepareContentImagesShared(html);
   } catch (err) {
-    // 图片备份是增值能力：预处理异常绝不能阻塞正文入库
     warnImage("prepareContentImages skipped", err);
     return { html, tasks: [] };
   }

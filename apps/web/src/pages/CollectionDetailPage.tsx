@@ -6,7 +6,20 @@ import { DetailSkeleton } from "../components/Skeleton.js";
 import VirtualList from "../components/VirtualList.js";
 import { formatDateTimeZh, formatSourceType, isDuplicateExcerpt, stripHtmlToText } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
-import { collectionsStore, getStoreGeneration, isStoreFresh } from "../lib/store.js";
+import { allCollectionsStore, collectionsStore, getStoreGeneration, isStoreFresh } from "../lib/store.js";
+
+function resolveCollectionItemSource(item: CollectionItem): { sourceType: string; sourceId: string } | null {
+  let sourceType = (item.source_type || "").trim();
+  let sourceId = (item.source_id || "").trim();
+  if ((!sourceType || !sourceId) && item.content_pk) {
+    const sep = item.content_pk.indexOf(":");
+    if (sep > 0) {
+      sourceType = sourceType || item.content_pk.slice(0, sep).trim();
+      sourceId = sourceId || item.content_pk.slice(sep + 1).trim();
+    }
+  }
+  return sourceType && sourceId ? { sourceType, sourceId } : null;
+}
 
 const getCollectionDetailItemKey = (item: CollectionItem) => String(item.id);
 
@@ -33,6 +46,7 @@ type CollectionItem = {
   favorite_count?: number | null;
   visit_count?: number | null;
   source_type?: string | null;
+  source_id?: string | null;
 };
 
 type CollectionDetailResponse = {
@@ -70,6 +84,8 @@ function CollectionDetail({ id }: { id: string }) {
   const [retryKey, setRetryKey] = useState(0);
   const [visibleCount, setVisibleCount] = useState(cached.visibleCount);
   const [sortBy, setSortBy] = useState<"time" | "vote">(cached.sortBy ?? "time");
+  const [removingItemId, setRemovingItemId] = useState<number | null>(null);
+  const [removeErr, setRemoveErr] = useState<{ itemId: number; text: string; needAuth: boolean } | null>(null);
 
   const aliveRef = useRef(true);
   const reqSeqRef = useRef(0);
@@ -121,6 +137,75 @@ function CollectionDetail({ id }: { id: string }) {
     if (timeDiff !== 0) return timeDiff;
     return (Number(b.id) || 0) - (Number(a.id) || 0);
   }), [rawItems, sortBy]);
+
+  const handleRemoveItem = async (item: CollectionItem) => {
+    if (!id || removingItemId !== null) return;
+    const resolved = resolveCollectionItemSource(item);
+    if (!resolved) return;
+    const confirmed = window.confirm(
+      `确定将「${item.title || item.content_pk}」移出该收藏夹？仅修改本地收藏记录，正文备份不会被删除。`
+    );
+    if (!confirmed) return;
+
+    const gen = getStoreGeneration();
+    setRemovingItemId(item.id);
+    setRemoveErr(null);
+    try {
+      const res = await api<{ ok?: boolean; removed?: boolean }>(
+        `/api/collections/${encodeURIComponent(id)}/items/remove`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(resolved)
+        }
+      );
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
+      const prev = detailRef.current;
+      if (prev) {
+        const wasActive = prev.items.some(it => it.id === item.id && !it.is_removed);
+        const actuallyRemoved = res?.removed !== false && wasActive;
+        const nextItems = prev.items.map(it => (it.id === item.id ? { ...it, is_removed: 1 } : it));
+        const nextActive = typeof prev.activeCount === "number"
+          ? Math.max(0, prev.activeCount - (actuallyRemoved ? 1 : 0))
+          : undefined;
+        const nextRemoved = typeof prev.removedCount === "number"
+          ? prev.removedCount + (actuallyRemoved ? 1 : 0)
+          : undefined;
+        const nextDetail: CollectionDetailResponse = {
+          ...prev,
+          items: nextItems,
+          ...(nextActive !== undefined ? { activeCount: nextActive } : {}),
+          ...(nextRemoved !== undefined ? { removedCount: nextRemoved } : {})
+        };
+        setDetail(nextDetail);
+        if (collectionsStore[id]) {
+          collectionsStore[id] = { ...collectionsStore[id], data: nextDetail };
+        }
+        // 使「全部收藏内容」跨页缓存失效，避免返回后仍看到已移出条目
+        allCollectionsStore.itemsFetchedAt = 0;
+        allCollectionsStore.fetchedAt = 0;
+      }
+    } catch (err: any) {
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
+      const raw = String(err?.message || "");
+      const needAuth = /^401\b/.test(raw.trim()) || /"needToken"\s*:\s*true|密码错误|未填写/i.test(raw);
+      let text = needAuth
+        ? "移出收藏失败，请先在设置页填写操作密码"
+        : raw
+          ? raw.slice(0, 180)
+          : "移出收藏失败";
+      const jsonStart = raw.indexOf("{");
+      if (jsonStart >= 0) {
+        try {
+          const parsed = JSON.parse(raw.slice(jsonStart));
+          if (parsed?.error) text = String(parsed.error);
+        } catch { /* ignore */ }
+      }
+      setRemoveErr({ itemId: item.id, text, needAuth });
+    } finally {
+      if (aliveRef.current) setRemovingItemId(null);
+    }
+  };
 
   const hasMorePages = Boolean(detail?.hasMore);
   const activeCount = typeof detail?.activeCount === "number"
@@ -464,7 +549,9 @@ function CollectionDetail({ id }: { id: string }) {
           ) : (
             <span className="detail-tag" style={{ background: "var(--zhihu-green-bg)", color: "var(--zhihu-green)" }}>仍在收藏夹</span>
           );
-          const cardBody = (
+          const canRemove = !item.is_removed && Boolean(resolveCollectionItemSource(item));
+          const itemRemoveErr = removeErr?.itemId === item.id ? removeErr : null;
+          const cardMain = (
             <>
               <div className="card-author">
                 {item.author_name && item.author_avatar && (
@@ -475,21 +562,46 @@ function CollectionDetail({ id }: { id: string }) {
               </div>
               <h3>{titleText}</h3>
               {excerptText && <p className="card-excerpt">{excerptText}</p>}
+            </>
+          );
+          return (
+            <article className="card">
+              {item.content_pk ? (
+                <Link className="card-main-link" to={`/contents/${encodeURIComponent(item.content_pk)}`}>
+                  {cardMain}
+                </Link>
+              ) : (
+                cardMain
+              )}
               <div className="card-footer" style={{ gap: 16 }}>
                 <span className="card-vote-pill">▲ {fmtNum(item.voteup_count)}</span>
                 <span className="stat">评论 <span className="stat-num">{fmtNum(item.comment_count)}</span></span>
                 {Number(item.favorite_count) > 0 && <span className="stat">收藏 <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>}
                 {Number(item.visit_count) > 0 && <span className="stat">浏览 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
                 {item.source_type && <span className="quiet-pill">{formatSourceType(item.source_type)}</span>}
+                {canRemove && (
+                  <button
+                    type="button"
+                    className="btn-ghost btn-compact is-danger"
+                    disabled={removingItemId !== null}
+                    onClick={() => handleRemoveItem(item)}
+                    style={{ marginLeft: "auto" }}
+                  >
+                    {removingItemId === item.id ? "移出中…" : "移出收藏"}
+                  </button>
+                )}
               </div>
-            </>
-          );
-          return item.content_pk ? (
-            <Link className="card" to={`/contents/${encodeURIComponent(item.content_pk)}`}>
-              {cardBody}
-            </Link>
-          ) : (
-            <div className="card">{cardBody}</div>
+              {itemRemoveErr && (
+                <div style={{ marginTop: 8, color: "var(--zhihu-red)", fontSize: 12, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }} role="alert">
+                  <span>{itemRemoveErr.text}</span>
+                  {itemRemoveErr.needAuth && (
+                    <Link to="/settings" style={{ color: "var(--zhihu-blue)", fontWeight: 600 }}>
+                      前往设置页填写操作密码 →
+                    </Link>
+                  )}
+                </div>
+              )}
+            </article>
           );
         }}
       />

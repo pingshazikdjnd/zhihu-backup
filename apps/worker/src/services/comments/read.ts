@@ -234,19 +234,59 @@ async function hydrateMainRootPreviews(
   }));
 }
 
+/** 最新时间序比较器：纯数字知乎评论 ID 按位数+字典序降序（等同数值降序），纯数字 ID 优先于异常非数字 ID */
+function compareLatestRootComments(a: RootCommentRow, b: RootCommentRow): number {
+  const idA = String(a.id ?? "");
+  const idB = String(b.id ?? "");
+  const numA = /^\d+$/.test(idA);
+  const numB = /^\d+$/.test(idB);
+  if (numA !== numB) return numB ? 1 : -1;
+  if (idA.length !== idB.length) return idB.length - idA.length;
+  if (idB === idA) return 0;
+  return idB > idA ? 1 : -1;
+}
+
+function buildMainLatestRootSql(liveOnly: boolean): string {
+  const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
+  const childCountSelectSql = liveOnly
+    ? `CASE
+         WHEN t.root_id IS NOT NULL THEN COALESCE(c.child_count, 0)
+         ELSE COALESCE(NULLIF(c.child_count, 0), (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id AND ch.is_deleted = 0), 0)
+       END`
+    : `COALESCE(
+         t.child_count,
+         NULLIF(c.child_count, 0),
+         (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id),
+         0
+       )`;
+  return `
+    SELECT c.id, c.content_pk, c.author_name, c.author_avatar, c.be_replied,
+           c.content_md, c.img_url, c.time_text, c.location, c.likes,
+           c.is_author, c.is_top, c.is_featured, c.is_deleted, c.is_collapsed, c.is_reviewing, c.comment_hash,
+           c.first_seen_at, c.last_seen_at,
+           ${childCountSelectSql} AS child_count,
+           COALESCE(t.is_complete, 0) AS is_complete,
+           t.preview_json AS preview_json,
+           t.synced_at AS thread_synced_at,
+           CASE WHEN t.root_id IS NOT NULL AND COALESCE(t.is_complete, 0) = 0 THEN 1 ELSE 0 END AS needs_thread_retry
+    FROM comments c
+    LEFT JOIN comment_threads t ON t.root_id = c.id
+    WHERE c.content_pk = ? AND c.parent_comment_id IS NULL${liveFilter}
+    ORDER BY (c.id NOT GLOB '*[^0-9]*') DESC, LENGTH(c.id) DESC, c.id DESC
+    LIMIT ? OFFSET ?
+  `;
+}
+
 export async function listRootCommentsPage(
   database: D1Database,
   contentPk: string,
-  opts: { limit?: number; offset?: number; liveOnly?: boolean; cursor?: string } = {},
+  opts: { limit?: number; offset?: number; liveOnly?: boolean; cursor?: string; sort?: "hot" | "latest" } = {},
   bucket?: any
 ): Promise<{ data: RootCommentRow[]; hasMore: boolean; degraded?: boolean; nextCursor?: string }> {
-  // 上限 50：D1 单条 SQL 最多 100 个绑定参数，历史预览兜底查询要为每个根绑定
-  // 一个 id（50 个根 = 50 参数，加外层查询参数仍在 100 以内），留足安全余量；
-  // 前端每页只取 20，完全兼容。
   const limit = clampInt(opts.limit, 20, 1, 50);
-  // 续扫游标（可选）：解析成功时忽略 offset，从 after 排序键之后继续。
-  // 畸形游标一律回退到普通 offset 分页，绝不抛错。
-  const parsedCursor = decodeRootCommentCursor(opts.cursor);
+  const sortMode = opts.sort === "latest" ? "latest" : "hot";
+  // 热度游标仅对 sort=hot 有效，sort=latest 一律忽略热度游标防止错位重启
+  const parsedCursor = sortMode === "hot" ? decodeRootCommentCursor(opts.cursor) : null;
   const rawOffset = Number(opts.offset ?? 0);
   if (!parsedCursor && Number.isFinite(rawOffset) && Math.trunc(rawOffset) > MAX_ROOT_COMMENT_OFFSET) {
     return { data: [], hasMore: false };
@@ -254,11 +294,6 @@ export async function listRootCommentsPage(
   const offset = parsedCursor ? parsedCursor.skip : clampInt(opts.offset, 0, 0, MAX_ROOT_COMMENT_OFFSET);
   const liveOnly = Boolean(opts.liveOnly);
 
-  // 外部目标发现失败不能静默吞成「没有外部库」：那会让带游标的续扫退回 OFFSET 0，
-  // 重复吐出首页并可能永久遮蔽后面的评论。必须记下来并按降级处理。
-  // 真实状态由 auth 的 listReadableCommentOffloadTargetsWithStatus 透出：
-  // D1 与 R2 配置读取同时失败即 failed；只有一边配置源失败（partialFailure）时目标列表可能残缺，
-  // 同样必须按降级处理——否则会把不完整的根评论页当成健康结果返回，外层 catch 只作兜底。
   let targetDiscoveryFailed = false;
   let offloadTargets: ExternalStorageTarget[] = [];
   if (bucket) {
@@ -269,6 +304,65 @@ export async function listRootCommentsPage(
     }));
     offloadTargets = discovery.targets;
     targetDiscoveryFailed = discovery.failed || discovery.partialFailure;
+  }
+
+  // 0) 最新时间序（sort=latest）：专供爬虫轻量时间水位探测，按数字 ID 降序跨源归并
+  if (sortMode === "latest") {
+    const sql = buildMainLatestRootSql(liveOnly);
+    const withinRange = offset + limit < MAX_ROOT_COMMENT_OFFSET;
+    if (offloadTargets.length === 0) {
+      const mainRes = await database
+        .prepare(sql)
+        .bind(contentPk, limit + 1, offset)
+        .all<RootCommentRow>();
+      const rawRows = mainRes.results ?? [];
+      const hasMore = withinRange && (rawRows.length > limit || targetDiscoveryFailed);
+      const rows = rawRows.length > limit ? rawRows.slice(0, limit) : rawRows;
+      const data = await hydrateMainRootPreviews(database, rows);
+      return targetDiscoveryFailed ? { data, hasMore, degraded: true } : { data, hasMore };
+    }
+    const fetchCount = Math.min(offset + limit + 1, MAX_MULTI_SOURCE_MERGE_ROWS);
+    const cappedTargets = offloadTargets.slice(0, 12);
+    const [mainRes, activeTargets, ...remoteResults] = await Promise.all([
+      database.prepare(sql).bind(contentPk, fetchCount, 0).all<RootCommentRow>(),
+      bucket ? resolveActiveOffloadTargets(bucket, "comments").catch(() => []) : Promise.resolve([]),
+      ...cappedTargets.map(target =>
+        executeRemoteSql(target, sql, [contentPk, fetchCount, 0], { timeoutMs: INACTIVE_REMOTE_PROBE_TIMEOUT_MS })
+          .then(value => ({ status: "fulfilled" as const, value }))
+          .catch(reason => ({ status: "rejected" as const, reason }))
+      )
+    ]);
+    const mainRows = mainRes.results ?? [];
+    const activeTargetIds = new Set(activeTargets.map(t => t.id));
+    let anyFailed = targetDiscoveryFailed || offloadTargets.length > cappedTargets.length;
+    const bestById = new Map<string, RootMergeEntry>();
+    const pushCandidate = (entry: RootMergeEntry) => {
+      if (!entry.row?.id) return;
+      const prev = bestById.get(entry.row.id);
+      if (!prev || pickPreferredRootRow(prev, entry)) bestById.set(entry.row.id, entry);
+    };
+    for (const row of mainRows) {
+      pushCandidate({ row, isMain: true, isActiveSource: activeTargets.length === 0, sourceIndex: 0 });
+    }
+    remoteResults.forEach((res, i) => {
+      if (res.status === "fulfilled") {
+        const target = cappedTargets[i];
+        const rows = normalizeRemoteRootRows(res.value.rows);
+        for (const row of rows) {
+          pushCandidate({ row, isMain: false, isActiveSource: activeTargetIds.has(target.id), sourceIndex: i + 1 });
+        }
+      } else {
+        anyFailed = true;
+      }
+    });
+    const sorted = Array.from(bestById.values()).sort((a, b) => compareLatestRootComments(a.row, b.row));
+    const pageEntries = sorted.slice(offset, offset + limit);
+    const hasMore = withinRange && (sorted.length > offset + limit || anyFailed);
+    const mainInPage = pageEntries.filter(e => e.isMain).map(e => e.row);
+    const hydratedMain = await hydrateMainRootPreviews(database, mainInPage);
+    const hydratedById = new Map(hydratedMain.map(r => [r.id, r]));
+    const data = pageEntries.map(e => (e.isMain ? (hydratedById.get(e.row.id) ?? e.row) : e.row));
+    return anyFailed ? { data, hasMore, degraded: true } : { data, hasMore };
   }
 
   // 1) 无外部扩容库：纯主 D1 原生 LIMIT/OFFSET，零额外开销。

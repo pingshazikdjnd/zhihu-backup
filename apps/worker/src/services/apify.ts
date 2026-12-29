@@ -1,5 +1,6 @@
 import type { Bindings } from "../types.js";
 import { getFollowedUsersMap } from "./following.js";
+import { listCommentRefreshQueue } from "./refresh-queue.js";
 import { getSyncConfig } from "../routes/auth.js";
 import { isValidZhihuCursorUrl, normalizeFallbackZc0Cookie } from "../utils/zhihu.js";
 import { readRemoteResponseBody, withTimeoutAbort } from "./external-storage/http-utils.js";
@@ -116,6 +117,11 @@ export async function triggerApifyRun(
     // ignore
   }
 
+  let commentRefreshQueue: string[] = [];
+  try {
+    commentRefreshQueue = (await listCommentRefreshQueue()).map(item => item.pk);
+  } catch { /* ignore */ }
+
   const payload = {
     runType,
     isFast,
@@ -128,6 +134,7 @@ export async function triggerApifyRun(
     ...(fullModeUsers.length > 0 ? { fullModeUsers } : {}),
     ...(Object.keys(followedProgress).length > 0 ? { followedProgress } : {}),
     ...(syncConfig ? { syncConfig } : {}),
+    ...(commentRefreshQueue.length > 0 ? { commentRefreshQueue } : {}),
     // 同步租约持有者：爬虫每批 /ingest 请求带 x-sync-owner，Worker 据此持续续租
     ...(opts.syncOwnerId ? { syncOwnerId: opts.syncOwnerId } : {})
   };

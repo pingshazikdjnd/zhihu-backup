@@ -217,6 +217,10 @@ function createMockR2() {
       return { key, etag };
     },
     async delete(key) {
+      if (Array.isArray(key)) {
+        for (const k of key) store.delete(k);
+        return;
+      }
       store.delete(key);
     }
   };
@@ -7758,4 +7762,206 @@ test("PR25 review follow-ups: offload full sync reconciles main-D1 tombstones an
     globalThis.fetch = origFetch;
     remoteDb.close();
   }
+});
+
+test("Incremental check-existing, sort=latest comment watermark, refresh-queue lifecycle, and explicit manual delete APIs", async () => {
+  const env = makeEnv();
+  const sharedHash = await import(await moduleUrlFor(path.join(repoRoot, "packages", "shared", "src", "content-hash.ts")));
+
+  // 1. 入库两篇内容、一条赞同、一条收藏、以及跨位数评论 ID（999 vs 1000）
+  const htmlWithImg = `<p data-pid="1">增量哈希测试正文</p><img src="https://pic1.zhimg.com/v2-inc-hash-test_720w.jpg?sig=1" data-actualsrc="https://pic1.zhimg.com/v2-inc-hash-test_720w.jpg?sig=1" />`;
+  const htmlVariant = `<p data-pid="2">增量哈希测试正文</p><img src="https://picx.zhimg.com/v2-inc-hash-test_1440w.jpg?sig=999" data-actualsrc="https://picx.zhimg.com/v2-inc-hash-test_1440w.jpg?sig=999" />`;
+  const ingest1 = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "70001",
+      sourceUrl: "https://www.zhihu.com/question/70001/answer/70001",
+      title: "增量测试回答",
+      contentHtml: htmlWithImg,
+      voteupCount: 120,
+      commentCount: 2
+    })
+  );
+  assert.equal(ingest1.status, 200);
+  const ingest1Body = await ingest1.json();
+
+  // 真实验证 packages/shared/src/content-hash.ts 与 Worker /ingest/content 落库 hash 100% 一致（含 data-actualsrc 变体）
+  assert.equal(await sharedHash.computeIngestContentHash("", htmlWithImg, ""), ingest1Body.hash);
+  assert.equal(await sharedHash.computeIngestContentHash("", htmlVariant, ""), ingest1Body.hash);
+
+  await callWorker(
+    env,
+    "/ingest/upvote",
+    authJson("test-secret", { contentPk: "answer:70001", upvoteTime: "2026-12-28T10:00:00.000Z" })
+  );
+  await callWorker(
+    env,
+    "/ingest/collection-snapshot",
+    authJson("test-secret", {
+      collection: { id: "col-manual-1", title: "手动移出测试收藏夹" },
+      incremental: true,
+      items: [
+        {
+          sourceType: "answer",
+          sourceId: "70001",
+          title: "增量测试回答",
+          authorName: "测试作者",
+          sourceUrl: "https://www.zhihu.com/question/70001/answer/70001"
+        }
+      ]
+    })
+  );
+
+  // 写入根评论：999（高赞 500，但 ID 更旧）与 1000（0 赞，但 ID 最新且位数更长）
+  const cmRes = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:70001",
+      partial: false,
+      allRootIds: ["999", "1000"],
+      roots: [
+        { id: "999", author: "老热评", content: "高赞旧评论", likes: 500, childCount: 0, children: [], isChildrenComplete: true },
+        { id: "1000", author: "新评论", content: "最新发表评论", likes: 0, childCount: 0, children: [], isChildrenComplete: true }
+      ]
+    })
+  );
+  assert.equal(cmRes.status, 200);
+
+  // 2. 验证 POST /ingest/check-existing（含 includeUpvotes、hasMainComments、hasBody、isDeleted、commentOffloadActive）
+  const checkRes = await callWorker(
+    env,
+    "/ingest/check-existing",
+    authJson("test-secret", { pks: ["answer:70001", "answer:999999"], includeUpvotes: true })
+  );
+  assert.equal(checkRes.status, 200);
+  const checkBody = await checkRes.json();
+  assert.equal(checkBody.existing["answer:70001"].contentHash, ingest1Body.hash);
+  assert.equal(checkBody.existing["answer:70001"].hasMainComments, true);
+  assert.equal(checkBody.existing["answer:70001"].hasBody, true);
+  assert.equal(checkBody.existing["answer:70001"].isDeleted, false);
+  assert.equal(checkBody.commentOffloadActive, false);
+  assert.equal(checkBody.existing["answer:999999"], undefined);
+  assert.equal(checkBody.upvotes["answer:70001"], "2026-12-28T10:00:00.000Z");
+
+  // 3. 验证 GET /api/contents/:pk/root-comments 默认热度序 vs sort=latest 最新时间序（含单库 offset 分页）
+  const hotComments = await (await callWorker(env, "/api/contents/answer:70001/root-comments?limit=10&live_only=1")).json();
+  assert.equal(hotComments.data[0].id, "999", "Default sort=hot must return highest-likes root first");
+
+  const latestComments = await (await callWorker(env, "/api/contents/answer:70001/root-comments?limit=1&offset=0&live_only=1&sort=latest")).json();
+  assert.equal(latestComments.data[0].id, "1000", "sort=latest must order numeric comment ID 1000 ahead of 999");
+  assert.equal(latestComments.hasMore, true);
+  const latestPage2 = await (await callWorker(env, "/api/contents/answer:70001/root-comments?limit=1&offset=1&live_only=1&sort=latest")).json();
+  assert.equal(latestPage2.data[0].id, "999");
+  assert.equal(latestPage2.hasMore, false);
+
+  // 4. 验证 comment_refresh_queue 完整闭环（无密码 401 -> 不存在 404 -> 重复入队幂等 -> sync-state 可见 -> ack 出队）
+  const unauthRefresh = await callWorker(env, "/api/contents/answer:70001/refresh-comments", { method: "POST" });
+  assert.equal(unauthRefresh.status, 401);
+
+  const notFoundRefresh = await callWorker(env, "/api/contents/answer:404040/refresh-comments", authJson("test-secret", {}));
+  assert.equal(notFoundRefresh.status, 404);
+
+  const enqueueRes = await callWorker(env, "/api/contents/answer:70001/refresh-comments", authJson("test-secret", {}));
+  assert.equal(enqueueRes.status, 200);
+  const enq1 = await enqueueRes.json();
+  assert.equal(enq1.queued, true);
+  assert.equal(enq1.alreadyQueued, false);
+
+  const enqueueDup = await (await callWorker(env, "/api/contents/answer:70001/refresh-comments", authJson("test-secret", {}))).json();
+  assert.equal(enqueueDup.alreadyQueued, true);
+  assert.equal(enqueueDup.count, 1);
+
+  const detailQueued = await (await callWorker(env, "/api/contents/answer:70001")).json();
+  assert.equal(detailQueued.commentRefreshQueued, true);
+
+  const syncStateBeforeAck = await (
+    await callWorker(env, "/ingest/sync-state", { headers: { authorization: "Bearer test-secret" } })
+  ).json();
+  assert.ok(syncStateBeforeAck.commentRefreshQueue.includes("answer:70001"));
+
+  const ackRes = await callWorker(
+    env,
+    "/ingest/comment-refresh-queue/ack",
+    authJson("test-secret", { pks: ["answer:70001"] })
+  );
+  assert.equal(ackRes.status, 200);
+  assert.equal((await ackRes.json()).removed, 1);
+
+  const detailAfterAck = await (await callWorker(env, "/api/contents/answer:70001")).json();
+  assert.equal(detailAfterAck.commentRefreshQueued, false);
+
+  // 5. 验证 syncConfig.upvotesIncrementalDays（30 -> null 保持 30 -> 显式切回 0）
+  const set30 = await callWorker(env, "/api/auth/settings", authJson("test-secret", { upvotesIncrementalDays: 30 }));
+  assert.equal(set30.status, 200);
+  assert.equal((await set30.json()).syncConfig.upvotesIncrementalDays, 30);
+
+  const patchNull = await callWorker(env, "/api/auth/settings", authJson("test-secret", { upvotesIncrementalDays: null }));
+  assert.equal(patchNull.status, 200);
+  assert.equal((await patchNull.json()).syncConfig.upvotesIncrementalDays, 30, "null must preserve existing 30 instead of coercing to 0");
+
+  const set0 = await callWorker(env, "/api/auth/settings", authJson("test-secret", { upvotesIncrementalDays: 0 }));
+  assert.equal(set0.status, 200);
+  assert.equal((await set0.json()).syncConfig.upvotesIncrementalDays, 0);
+
+  // 6. 验证显式手动「移出收藏」与「删除备份」（无密码 401；不存在 404；幂等重调；级联清理 D1+R2）
+  const unauthRemove = await callWorker(
+    env,
+    "/api/collections/col-manual-1/items/remove",
+    { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sourceType: "answer", sourceId: "70001" }) }
+  );
+  assert.equal(unauthRemove.status, 401);
+
+  const removeMissing = await callWorker(
+    env,
+    "/api/collections/col-manual-1/items/remove",
+    authJson("test-secret", { sourceType: "answer", sourceId: "999999" })
+  );
+  assert.equal(removeMissing.status, 404);
+
+  const removeRes = await callWorker(
+    env,
+    "/api/collections/col-manual-1/items/remove",
+    authJson("test-secret", { sourceType: "answer", sourceId: "70001" })
+  );
+  assert.equal(removeRes.status, 200);
+  assert.equal((await removeRes.json()).removed, true);
+
+  const removeRepeat = await (
+    await callWorker(
+      env,
+      "/api/collections/col-manual-1/items/remove",
+      authJson("test-secret", { sourceType: "answer", sourceId: "70001" })
+    )
+  ).json();
+  assert.equal(removeRepeat.removed, false, "Repeat remove must return removed: false");
+
+  const colDetailAfterRemove = await (await callWorker(env, "/api/collections/col-manual-1")).json();
+  assert.equal(colDetailAfterRemove.activeCount, 0);
+  assert.equal(colDetailAfterRemove.removedCount, 1);
+
+  // 再次入队以验证删除备份会同步把刷新队列中的孤儿 pk 清理掉
+  await callWorker(env, "/api/contents/answer:70001/refresh-comments", authJson("test-secret", {}));
+
+  const unauthDelete = await callWorker(env, "/api/contents/answer:70001/delete", { method: "POST" });
+  assert.equal(unauthDelete.status, 401);
+
+  const deleteRes = await callWorker(env, "/api/contents/answer:70001/delete", authJson("test-secret", {}));
+  assert.equal(deleteRes.status, 200);
+  assert.equal((await deleteRes.json()).deleted, true);
+
+  const deleteRepeat = await callWorker(env, "/api/contents/answer:70001/delete", authJson("test-secret", {}));
+  assert.equal(deleteRepeat.status, 404);
+
+  const detailAfterDelete = await (await callWorker(env, "/api/contents/answer:70001")).json();
+  assert.equal(detailAfterDelete.content, null);
+  assert.equal(await env.BUCKET.head(`html/answer:70001/${ingest1Body.hash}`), null, "R2 HTML object must be batch-deleted");
+  assert.equal((await env.DB.prepare(`SELECT COUNT(*) AS n FROM comments WHERE content_pk = 'answer:70001'`).first()).n, 0);
+  assert.equal((await env.DB.prepare(`SELECT COUNT(*) AS n FROM upvotes WHERE content_pk = 'answer:70001'`).first()).n, 0);
+  const syncStateAfterDelete = await (
+    await callWorker(env, "/ingest/sync-state", { headers: { authorization: "Bearer test-secret" } })
+  ).json();
+  assert.equal(syncStateAfterDelete.commentRefreshQueue.includes("answer:70001"), false);
 });

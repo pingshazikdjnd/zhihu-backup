@@ -11,9 +11,24 @@ const DEFAULT_FALLBACK_AI_BASE_URL = "http://127.0.0.1:8788/v1";
 
 export type CommentSyncMode = "full" | "hot" | "none";
 export type ImageQuality = "original" | "high" | "compressed";
+export type UpvotesIncrementalDays = 0 | 30;
 
 export const DEFAULT_IMAGE_QUALITY: ImageQuality = "original";
+export const DEFAULT_UPVOTES_INCREMENTAL_DAYS: UpvotesIncrementalDays = 0;
 const VALID_IMAGE_QUALITIES = new Set<ImageQuality>(["original", "high", "compressed"]);
+
+export function normalizeUpvotesIncrementalDays(
+  value: unknown,
+  fallback: UpvotesIncrementalDays = DEFAULT_UPVOTES_INCREMENTAL_DAYS
+): UpvotesIncrementalDays {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") {
+    return fallback;
+  }
+  const n = Number(value);
+  if (n === 30) return 30;
+  if (n === 0) return 0;
+  return fallback;
+}
 
 export function normalizeImageQuality(
   value: unknown,
@@ -30,6 +45,7 @@ export type SyncConfig = {
   followingSensitivity: "strict" | "standard" | "relaxed";
   preferredAiModel: string;
   imageQuality: ImageQuality;
+  upvotesIncrementalDays: UpvotesIncrementalDays;
   fallbackAiBaseUrl?: string;
   fallbackAiModel?: string;
   fallbackAiModelExplicit?: boolean;
@@ -56,6 +72,7 @@ export const DEFAULT_SYNC_CONFIG: SyncConfig = {
   followingSensitivity: "standard",
   preferredAiModel: "@cf/qwen/qwen3-30b-a3b-fp8",
   imageQuality: DEFAULT_IMAGE_QUALITY,
+  upvotesIncrementalDays: DEFAULT_UPVOTES_INCREMENTAL_DAYS,
   fallbackAiBaseUrl: "",
   fallbackAiModel: "",
   hasFallbackAiKey: false,
@@ -78,6 +95,7 @@ export function normalizeFallbackBaseUrl(value: unknown, fallback: string): stri
   try {
     const url = new URL(raw);
     if (url.protocol !== "http:" && url.protocol !== "https:") return fallback;
+    if (url.username || url.password) return fallback;
     return url.toString().replace(/\/+$/, "");
   } catch {
     return fallback;
@@ -114,9 +132,18 @@ export async function getSyncConfig(bucket: any): Promise<SyncConfig> {
     } catch { /* ignore */ }
   }
   let d1Cfg: Partial<SyncConfig> | null = null;
+  let fallbackApiKey = "";
   try {
-    const row = await db.prepare(`SELECT value FROM app_settings WHERE key = ?`).get<{ value: string }>(SYNC_CONFIG_KEY);
-    if (row?.value) d1Cfg = JSON.parse(row.value);
+    const rows = await db
+      .prepare(`SELECT key, value FROM app_settings WHERE key IN (?, ?)`)
+      .all<{ key: string; value: string }>(SYNC_CONFIG_KEY, FALLBACK_AI_KEY_KEY);
+    for (const row of rows) {
+      if (row.key === SYNC_CONFIG_KEY && row.value) {
+        try { d1Cfg = JSON.parse(row.value); } catch { /* ignore */ }
+      } else if (row.key === FALLBACK_AI_KEY_KEY && typeof row.value === "string") {
+        fallbackApiKey = row.value.trim();
+      }
+    }
   } catch { /* ignore */ }
 
   const r2Ts = r2Cfg?.updatedAt ? Date.parse(String(r2Cfg.updatedAt)) : NaN;
@@ -143,12 +170,13 @@ export async function getSyncConfig(bucket: any): Promise<SyncConfig> {
     followingSensitivity: VALID_SENSITIVITY.has(merged.followingSensitivity) ? merged.followingSensitivity : "standard",
     preferredAiModel: VALID_AI_MODELS.has(merged.preferredAiModel) ? merged.preferredAiModel : "@cf/qwen/qwen3-30b-a3b-fp8",
     imageQuality: normalizeImageQuality(merged.imageQuality),
+    upvotesIncrementalDays: normalizeUpvotesIncrementalDays(merged.upvotesIncrementalDays),
     fallbackAiBaseUrl: normalizeFallbackBaseUrl(merged.fallbackAiBaseUrl, ""),
     fallbackAiModel: normalizedFallbackModel,
     ...(typeof merged.fallbackAiModelExplicit === "boolean"
       ? { fallbackAiModelExplicit: merged.fallbackAiModelExplicit }
       : {}),
-    hasFallbackAiKey: (await readFallbackAiApiKey()) !== "",
+    hasFallbackAiKey: fallbackApiKey !== "",
     updatedAt: merged.updatedAt || null
   };
 }
@@ -214,6 +242,7 @@ export async function saveSyncConfig(bucket: any, patch: SyncConfigPatch): Promi
       followingSensitivity: VALID_SENSITIVITY.has(patch.followingSensitivity as string) ? (patch.followingSensitivity as any) : current.followingSensitivity,
       preferredAiModel: VALID_AI_MODELS.has(patch.preferredAiModel as string) ? (patch.preferredAiModel as string) : current.preferredAiModel,
       imageQuality: normalizeImageQuality(patch.imageQuality, current.imageQuality),
+      upvotesIncrementalDays: normalizeUpvotesIncrementalDays(patch.upvotesIncrementalDays, current.upvotesIncrementalDays),
       fallbackAiBaseUrl: normalizeFallbackBaseUrl(patch.fallbackAiBaseUrl, current.fallbackAiBaseUrl || ""),
       fallbackAiModel: nextFallbackModel,
       ...(nextFallbackModelExplicit !== undefined
