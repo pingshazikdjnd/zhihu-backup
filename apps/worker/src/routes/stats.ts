@@ -63,7 +63,10 @@ async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Pr
   }
   const prev = prevEntry?.data as { total_comments?: number; comments_counted_at?: number } | undefined;
   const reuseComments =
-    !!prev && Number.isFinite(prev.comments_counted_at) && Date.now() - Number(prev.comments_counted_at) < COMMENTS_RECOUNT_MS;
+    !!prev &&
+    Number(prev.total_comments) > 0 &&
+    Number.isFinite(prev.comments_counted_at) &&
+    Date.now() - Number(prev.comments_counted_at) < COMMENTS_RECOUNT_MS;
   // 合并为单次 db.batch() 往返（原实现串行 9 次独立查询）
   const stmts = [
     db.prepare(`SELECT count(*) as c FROM contents WHERE is_deleted = 0`).raw(),

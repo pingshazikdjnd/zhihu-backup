@@ -2096,16 +2096,24 @@ test("CodeRabbit review fixes: AI sensitivity/budget/2-model chain, ingest 412/u
     globalThis.fetch = origFetch;
   }
 
-  // 3. [P1 #16 + #17] /api/stats?fresh=1 bypasses cache immediately and exposes comments_max_rowid
+  // 3. [P1 #16 + #17] /api/stats?fresh=1 bypasses cache immediately, updates 0->1 immediately, and throttles 1->2 while exposing comments_max_rowid
   const stats1 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
   assert.equal(stats1.comments_max_rowid, 0);
+  assert.equal(stats1.total_comments, 0);
   ingestEnv.DB.sqlite.prepare(`
     INSERT INTO comments (id, content_pk, author_name, content_md, comment_hash, first_seen_at, last_seen_at)
     VALUES ('cr-c1', 'answer:77001', '路人', '新评论', 'h1', '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')
   `).run();
   const stats2 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
   assert.ok(stats2.comments_max_rowid > stats1.comments_max_rowid, "comments_max_rowid must reflect new comments immediately");
-  assert.equal(stats2.total_comments, stats1.total_comments, "total_comments must remain throttled for 6h");
+  assert.equal(stats2.total_comments, 1, "Empty-DB total_comments=0 must recount on ?fresh=1 once comments arrive");
+  ingestEnv.DB.sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, author_name, content_md, comment_hash, first_seen_at, last_seen_at)
+    VALUES ('cr-c2', 'answer:77001', '路人2', '新评论2', 'h2', '2026-12-29T00:01:00Z', '2026-12-29T00:01:00Z')
+  `).run();
+  const stats3 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
+  assert.ok(stats3.comments_max_rowid > stats2.comments_max_rowid, "comments_max_rowid must advance on subsequent comments");
+  assert.equal(stats3.total_comments, 1, "Non-zero total_comments must remain throttled for 6h");
 
   // 4. [P2 #18] /api/upvotes?fresh=1 sets Cache-Control: no-store
   const upFreshRes = await callWorker(ingestEnv, "/api/upvotes?page=1&sort=time&fresh=1");
