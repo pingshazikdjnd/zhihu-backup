@@ -126,7 +126,7 @@ function matchRemovedRepairArg(arg) {
     arg.startsWith("--image-batch-size=") ||
     arg.startsWith("--image-max-batches=")
   ) {
-    return "图片补采/只读扫描已拆分为独立脚本，请改用：node scripts/repair-local-images.mjs（支持 --dry-run / --scan-only / --batch-size / --max-batches）或 node scripts/download-images-direct.mjs";
+    return "图片补采/只读扫描已拆分为独立脚本，请改用：node scripts/repair-local-images.mjs --repair-images（支持 --dry-run / --image-scan-only / --image-batch-size=N / --image-max-batches=N）或 node scripts/download-images-direct.mjs";
   }
   if (
     arg === "--repair-comments" ||

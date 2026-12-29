@@ -439,6 +439,7 @@ async function replaceCommentsByRootInner(
   // 传入 open 时仅解除此前闭评（保留 restricted 限评），避免 comment_v5 的 type=0 冲掉 can_comment 限评提示。
   let statusStmtIndex = -1;
   if (input.commentStatus) {
+    const hasExplicitStatusText = input.commentStatusText !== undefined;
     const statusText = input.commentStatus === "open" ? null : ((input.commentStatusText || "").trim() || null);
     statusStmtIndex = rootStmts.length;
     if (input.commentStatus === "open") {
@@ -447,6 +448,17 @@ async function replaceCommentsByRootInner(
         SET comment_status = 'open', comment_status_text = NULL
         WHERE pk = ? AND comment_status = 'closed'
       `).bind(input.contentPk));
+    } else if (!hasExplicitStatusText) {
+      // 未传 commentStatusText 时仅在状态实际切换时更新（并清空旧状态文本），避免覆盖同状态已有文案
+      rootStmts.push(database.prepare(`
+        UPDATE contents
+        SET comment_status = ?, comment_status_text = NULL
+        WHERE pk = ? AND COALESCE(comment_status, '') != ?
+      `).bind(
+        input.commentStatus,
+        input.contentPk,
+        input.commentStatus
+      ));
     } else {
       rootStmts.push(database.prepare(`
         UPDATE contents
@@ -636,9 +648,16 @@ async function replaceCommentsByRootInner(
       continue;
     }
 
-    // hasChildren=false 且 childCount>0：子评论尚未抓取（或页 0 遇闭评），保留已有 R2 哈希/预览与归档计数
+    // hasChildren=false 且 childCount>0：子评论尚未抓取（或页 0 遇闭评），保留已有 R2 哈希/预览与归档计数；
+    // 若原先完整（is_complete=1）且 childCount 增长但未带回子评论，必须降级 is_complete=0 以触发后续补抓。
     if (!hasChildren) {
-      const desiredComplete = isChildrenClosed ? 2 : (existingThread?.is_complete ?? 0);
+      const grewWithoutChildren =
+        !isChildrenClosed && existingThread?.is_complete === 1 && childCount > existingThread.child_count;
+      const desiredComplete = isChildrenClosed
+        ? 2
+        : grewWithoutChildren
+        ? 0
+        : (existingThread?.is_complete ?? 0);
       const effectiveChildCount = Math.max(childCount, existingThread?.child_count ?? 0);
       if (
         existingThread &&
@@ -652,7 +671,7 @@ async function replaceCommentsByRootInner(
         continue;
       }
       threadStmts.push(database.prepare(
-        isChildrenClosed
+        (isChildrenClosed || grewWithoutChildren)
           ? `
             INSERT INTO comment_threads (
               root_id, content_pk, r2_key, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at

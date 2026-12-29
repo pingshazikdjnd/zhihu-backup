@@ -137,16 +137,19 @@ ingestRoutes.post("/content", async c => {
   // 避免 R2 写入失败时 D1 已更新 content_hash 留下悬空快照与虚假变更事件。
   // 弱数据源（storedHtml 与 mdToStore 均为空）不写 R2，保持 upsertContent 原有防覆盖旧正文逻辑。
   let htmlOffloadedTo: string | null = null;
+  let hadStoredBody = true;
   if (bucket && (storedHtml || mdToStore)) {
     const targetHash = await computeContentHash(mdToStore, storedHtml, parsed.data.excerpt);
     const existingRow = await db
-      .prepare(`SELECT content_hash FROM contents WHERE pk = ?`)
-      .get<{ content_hash: string }>(pk)
+      .prepare(`SELECT content_hash, content_md FROM contents WHERE pk = ?`)
+      .get<{ content_hash: string; content_md: string | null }>(pk)
       .catch(() => null);
     const isSameContentHash = existingRow?.content_hash === targetHash;
+    hadStoredBody = Boolean(existingRow?.content_md);
 
-    // 正文 hash 未变且非强制修复：对象已按内容寻址安全落盘，跳过重复的 R2 HEAD 与远端 offload 探活
-    if (!isSameContentHash || forceRewriteBody) {
+    // 正文 hash 未变、库内已有已落盘正文且非强制修复：对象已按内容寻址安全落盘，跳过重复的 R2 HEAD 与远端 offload 探活；
+    // 若此前由弱载荷建行（content_md 为空），即使短正文 hash 与摘要一致也必须补写 R2/外部库。
+    if (!isSameContentHash || !hadStoredBody || forceRewriteBody) {
       if (storedHtml) {
         const targetPolicy = { allowLocalLoopback: isLocalDevRequest(c) };
         const contentOffload = await resolveActiveOffloadTarget(c.env.BUCKET, "contents", targetPolicy).catch(() => null);
@@ -226,9 +229,9 @@ ingestRoutes.post("/content", async c => {
     }
   }
 
-  // 外部镜像仅在新建或正文实质变更时触发，纯计数刷新不再重复推送整篇 HTML
+  // 外部镜像仅在新建、正文实质变更或弱载荷首次补全完整正文时触发，纯计数刷新不再重复推送整篇 HTML
   const hasFullBody = Boolean(storedHtml || mdToStore);
-  if (result.created || (hasFullBody && result.changed)) {
+  if (result.created || (hasFullBody && (result.changed || !hadStoredBody))) {
     triggerExternalForward(c, "contents", "/content", parsed.data, pk);
   }
 
@@ -318,7 +321,9 @@ ingestRoutes.post("/comments-by-root", async c => {
         ? (offloadedCounts.added || 0) +
           (offloadedCounts.updated || 0) +
           (offloadedCounts.deleted || 0) +
-          (offloadedCounts.refreshed || 0)
+          (offloadedCounts.refreshed || 0) +
+          (offloadedCounts.blobUpserts || 0) +
+          (offloadedCounts.threadUpserts || 0)
         : 0) >
       0;
   if (hasCommentWrites) {

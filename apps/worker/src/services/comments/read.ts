@@ -407,7 +407,9 @@ export async function listRootCommentsPage(
     const outcomes = await Promise.all(
       pending.map(s => fetchRootMergeBatch(database, s, contentPk, batchRows, jumpOffset, liveOnly))
     );
-    subrequestsUsed += pending.length;
+    for (const outcome of outcomes) {
+      subrequestsUsed += outcome.subrequestsUsed;
+    }
     for (let i = 0; i < pending.length; i++) {
       const source = pending[i];
       const outcome = outcomes[i];
@@ -666,6 +668,8 @@ type RootMergeSource = {
   buffer: RootCommentRow[];
   exhausted: boolean;
   failed: boolean;
+  /** 首次缺列回退后缓存：同次翻页后续批次直走兼容 SQL，避免每轮重复消耗 2 次远端请求 */
+  legacyNoStatusCols?: boolean;
 };
 
 // ---------------------------------------------------------------------------
@@ -798,7 +802,7 @@ async function fetchRootMergeBatch(
   batchRows: number,
   skipOffset: number,
   liveOnly: boolean
-): Promise<{ rows: RootCommentRow[]; failed: boolean }> {
+): Promise<{ rows: RootCommentRow[]; failed: boolean; subrequestsUsed: number }> {
   const params: unknown[] = [contentPk];
   if (source.cursor) {
     params.push(
@@ -815,25 +819,35 @@ async function fetchRootMergeBatch(
       .prepare(buildMainRootMergeSql(liveOnly, withKeyset))
       .bind(...params)
       .all<RootCommentRow>();
-    return { rows: result.results ?? [], failed: false };
+    return { rows: result.results ?? [], failed: false, subrequestsUsed: 1 };
   }
 
   const target = source.target as ExternalStorageTarget;
+  if (source.legacyNoStatusCols) {
+    try {
+      const fallback = await executeRemoteSql(target, buildLegacyRemoteRootCommentsSql(liveOnly, withKeyset), params);
+      return { rows: normalizeRemoteRootRows(fallback.rows), failed: false, subrequestsUsed: 1 };
+    } catch (fallbackErr) {
+      console.warn(`[comments] 外部扩容库兼容读取根评论失败 (${target.name}):`, fallbackErr);
+      return { rows: [], failed: true, subrequestsUsed: 1 };
+    }
+  }
   try {
     const result = await executeRemoteSql(target, buildRemoteRootCommentsSql(liveOnly, withKeyset), params);
-    return { rows: normalizeRemoteRootRows(result.rows), failed: false };
+    return { rows: normalizeRemoteRootRows(result.rows), failed: false, subrequestsUsed: 1 };
   } catch (err) {
     if (isMissingCommentStatusColumnError(err)) {
+      source.legacyNoStatusCols = true;
       try {
         const fallback = await executeRemoteSql(target, buildLegacyRemoteRootCommentsSql(liveOnly, withKeyset), params);
-        return { rows: normalizeRemoteRootRows(fallback.rows), failed: false };
+        return { rows: normalizeRemoteRootRows(fallback.rows), failed: false, subrequestsUsed: 2 };
       } catch (fallbackErr) {
         console.warn(`[comments] 外部扩容库兼容读取根评论失败 (${target.name}):`, fallbackErr);
-        return { rows: [], failed: true };
+        return { rows: [], failed: true, subrequestsUsed: 2 };
       }
     }
     console.warn(`[comments] 外部扩容库读取根评论失败 (${target.name}):`, err);
-    return { rows: [], failed: true };
+    return { rows: [], failed: true, subrequestsUsed: 1 };
   }
 }
 

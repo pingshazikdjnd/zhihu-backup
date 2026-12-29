@@ -2,7 +2,7 @@ import { db } from "../db.js";
 import {
   IMAGE_FETCH_CONCURRENCY,
   getImageQualitySetting,
-  localizeImage,
+  localizeImageDetailed,
   resetImageQualityCache,
   type PreparedImageTask
 } from "./images.js";
@@ -240,18 +240,19 @@ export async function processImageBatch(
       const controller = new AbortController();
       const timeoutTimer = setTimeout(() => controller.abort(), 25_000);
       try {
-        const localPath = await localizeImage(row.image_url, bucket, quality, controller.signal, {
+        const localized = await localizeImageDetailed(row.image_url, bucket, quality, controller.signal, {
           offloadTarget,
           mirrorTargets
         });
         const now = new Date().toISOString();
-        if (localPath) {
+        if (localized.localPath) {
           chunkOps.push({ stmt: markTaskDone(row.id, now, row.updated_at), kind: "done" });
           return;
         }
+        const failReason = (localized.lastError || "download failed").slice(0, 200);
         // 领取时 attempts 已 +1，这里用 +1 后的值判断是否耗尽重试
         if (row.attempts + 1 >= MAX_IMAGE_TASK_ATTEMPTS) {
-          chunkOps.push({ stmt: markTaskFailed(row.id, "download failed", now, row.updated_at), kind: "failed" });
+          chunkOps.push({ stmt: markTaskFailed(row.id, failReason, now, row.updated_at), kind: "failed" });
         } else {
           chunkOps.push({ stmt: markTaskRetry(row.id, now, row.updated_at), kind: "retry" });
         }

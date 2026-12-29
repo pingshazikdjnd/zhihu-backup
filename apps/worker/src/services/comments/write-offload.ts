@@ -502,6 +502,7 @@ export async function replaceCommentsByRootOffloaded(
   await flushRemoteStatements(target, rootStatements);
 
   if (input.commentStatus) {
+    const hasExplicitStatusText = input.commentStatusText !== undefined;
     const statusText = input.commentStatus === "open" ? null : ((input.commentStatusText || "").trim() || null);
     try {
       const statusRes = input.commentStatus === "open"
@@ -510,6 +511,16 @@ export async function replaceCommentsByRootOffloaded(
           SET comment_status = 'open', comment_status_text = NULL
           WHERE pk = ? AND comment_status = 'closed'
         `).bind(input.contentPk).run()
+        : !hasExplicitStatusText
+        ? await env.DB.prepare(`
+          UPDATE contents
+          SET comment_status = ?, comment_status_text = NULL
+          WHERE pk = ? AND COALESCE(comment_status, '') != ?
+        `).bind(
+          input.commentStatus,
+          input.contentPk,
+          input.commentStatus
+        ).run()
         : await env.DB.prepare(`
           UPDATE contents
           SET comment_status = ?, comment_status_text = ?
@@ -1050,9 +1061,16 @@ export async function replaceCommentsByRootOffloaded(
       continue;
     }
 
-    // 子评论尚未抓取（或页 0 遇闭评）：保留已有楼中楼 JSON/哈希/预览与归档计数；闭评置 2 冻结，否则保留原 is_complete
+    // 子评论尚未抓取（或页 0 遇闭评）：保留已有楼中楼 JSON/哈希/预览与归档计数；
+    // 闭评置 2 冻结；原先完整（is_complete=1）且 childCount 增长但未带回子评论时降级置 0 触发补抓，否则保留原 is_complete。
     if (!hasChildren) {
-      const desiredComplete = isChildrenClosed ? 2 : (existingThread?.is_complete ?? 0);
+      const grewWithoutChildren =
+        !isChildrenClosed && existingThread?.is_complete === 1 && childCount > existingThread.child_count;
+      const desiredComplete = isChildrenClosed
+        ? 2
+        : grewWithoutChildren
+        ? 0
+        : (existingThread?.is_complete ?? 0);
       const effectiveChildCount = Math.max(childCount, existingThread?.child_count ?? 0);
       if (
         existingThread &&
@@ -1076,7 +1094,7 @@ export async function replaceCommentsByRootOffloaded(
         existingThread?.preview_json ?? "[]",
         now
       ];
-      if (isChildrenClosed) {
+      if (isChildrenClosed || grewWithoutChildren) {
         threadCountOnlyClosedRows.push(rowParams);
       } else {
         threadCountOnlyKeepRows.push(rowParams);
@@ -1365,6 +1383,14 @@ export async function replaceCommentsByRootOffloaded(
     r2Puts: 0,
     threadUpserts: 0,
     offloadedTo: target.name,
-    offloadedCounts: { added, updated, deleted, refreshed }
+    offloadedCounts: {
+      added,
+      updated,
+      deleted,
+      refreshed,
+      blobUpserts: blobUpsertRows.length,
+      threadUpserts:
+        threadUpsertRows.length + threadCountOnlyKeepRows.length + threadCountOnlyClosedRows.length
+    }
   };
 }

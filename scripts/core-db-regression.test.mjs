@@ -2814,6 +2814,7 @@ test("PR #24 review fixes: upvotes status fields, status text clear, image task 
     assert.equal(c2.status, 200);
     await flushWaitUntil();
   } finally {
+    await flushWaitUntil();
     globalThis.fetch = origFetch;
   }
   const detailRes = await (await callWorker(env, "/api/contents/answer:99201")).json();
@@ -2865,6 +2866,7 @@ test("PR #24 review fixes: upvotes status fields, status text clear, image task 
     assert.equal(c3Json.changed, false);
     await flushWaitUntil();
   } finally {
+    await flushWaitUntil();
     globalThis.fetch = origFetch;
   }
   assert.equal(
@@ -3007,7 +3009,56 @@ test("PR #24 review fixes: upvotes status fields, status text clear, image task 
     assert.equal(collapseJson.refreshed, 1);
     await flushWaitUntil();
     assert.equal(mirrorCalls.length, 2, "Root isCollapsed lightweight refresh must trigger mirror forward");
+
+    // P2-1: Omitting commentStatusText on same status ("closed") must preserve existing text & report statusUpdated=false
+    const stOmitText = await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99201",
+        partial: true,
+        commentStatus: "closed",
+        roots: []
+      })
+    );
+    assert.equal(stOmitText.status, 200);
+    const stOmitJson = await stOmitText.json();
+    assert.equal(stOmitJson.statusUpdated, false);
+    const detailPreserved = await (await callWorker(env, "/api/contents/answer:99201")).json();
+    assert.equal(detailPreserved.content.comment_status, "closed");
+    assert.equal(detailPreserved.content.comment_status_text, "违反社区规范");
+    await flushWaitUntil();
+    assert.equal(mirrorCalls.length, 2, "Omitted commentStatusText with unchanged status must not forward");
+
+    // P1-3: !hasChildren branch when childCount grows on is_complete=1 root must downgrade is_complete -> 0
+    const growNoChildren = await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99201",
+        partial: true,
+        roots: [
+          {
+            id: "cache-root-1",
+            author: "根评论者",
+            content: "测试缓存校验",
+            likes: 10,
+            isCollapsed: true,
+            childCount: 2,
+            isChildrenComplete: false,
+            children: []
+          }
+        ]
+      })
+    );
+    assert.equal(growNoChildren.status, 200);
+    const downgradedRow = env.DB.sqlite
+      .prepare(`SELECT child_count, is_complete FROM comment_threads WHERE root_id = 'cache-root-1'`)
+      .get();
+    assert.equal(downgradedRow.child_count, 2);
+    assert.equal(downgradedRow.is_complete, 0, "Growing childCount without children must downgrade is_complete to 0");
   } finally {
+    await flushWaitUntil();
     globalThis.fetch = origFetch;
   }
 
@@ -3092,12 +3143,342 @@ test("PR #24 review fixes: upvotes status fields, status text clear, image task 
     globalThis.fetch = origFetch;
   }
 
-  // 6) #13: full-local-harvest.mjs must reject removed --repair-images --dry-run before running migrations/harvest
+  // 6) #13 & P1-6: full-local-harvest.mjs must reject removed repair flags with exact replacement options
   const cliRes = spawnSync(
     process.execPath,
     [path.join(repoRoot, "scripts", "full-local-harvest.mjs"), "--repair-images", "--dry-run"],
     { encoding: "utf8", timeout: 10_000 }
   );
   assert.equal(cliRes.status, 2, "Removed --repair-images --dry-run flags must exit with code 2");
-  assert.match(cliRes.stderr, /repair-local-images\.mjs/, "Error message must point user to replacement script");
+  assert.match(cliRes.stderr, /repair-local-images\.mjs --repair-images/, "Hint must include required --repair-images flag");
+  assert.match(cliRes.stderr, /--image-scan-only/, "Hint must use actual --image-scan-only flag");
+
+  const cliCommentsRes = spawnSync(
+    process.execPath,
+    [path.join(repoRoot, "scripts", "full-local-harvest.mjs"), "--repair-comments"],
+    { encoding: "utf8", timeout: 10_000 }
+  );
+  assert.equal(cliCommentsRes.status, 2, "Removed --repair-comments flag must exit with code 2");
+  assert.match(cliCommentsRes.stderr, /run-comment-repair\.mjs/, "Error message must point user to run-comment-repair.mjs");
+});
+
+test("PR #24 audit fixes: weak-payload short-body R2 backfill, permanent 404 image skip, and offloaded child-only mirror forward", async () => {
+  const env = makeEnv();
+  const origFetch = globalThis.fetch;
+
+  // Register a webhook mirror for contents + comments
+  const mirrorCalls = [];
+  const regMirror = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Audit Mirror",
+      provider: "webhook",
+      endpointUrl: "https://audit-mirror.example.com",
+      authToken: "secret-audit-mirror",
+      enabled: true,
+      storageRole: "mirror",
+      syncScopes: ["contents", "comments"]
+    })
+  );
+  assert.equal(regMirror.status, 200);
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith("https://audit-mirror.example.com")) {
+        mirrorCalls.push({ url: urlStr, body: init?.body ? String(init.body) : "" });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (urlStr.includes("dead-404")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      return new Response(new Uint8Array([137, 80, 78, 71]), {
+        status: 200,
+        headers: { "content-type": "image/png" }
+      });
+    };
+
+    // P1-1: Weak payload creates row with excerpt="短正文" & content_md="" -> full body backfill has same content_hash
+    const weakRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99301",
+        sourceUrl: "https://www.zhihu.com/question/99301/answer/99301",
+        title: "弱载荷短正文",
+        contentHtml: "",
+        contentMd: "",
+        excerpt: "短正文"
+      })
+    );
+    assert.equal(weakRes.status, 200);
+    await flushWaitUntil();
+    const hashRow = env.DB.sqlite.prepare(`SELECT content_hash, content_md FROM contents WHERE pk = 'answer:99301'`).get();
+    assert.equal(hashRow.content_md, "");
+    assert.equal(env.BUCKET.store.has(`html/answer:99301/${hashRow.content_hash}`), false);
+    const mirrorsAfterWeak = mirrorCalls.length;
+
+    const fullRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99301",
+        sourceUrl: "https://www.zhihu.com/question/99301/answer/99301",
+        title: "弱载荷短正文",
+        contentHtml: "<p>短正文</p>",
+        contentMd: "短正文",
+        excerpt: "短正文"
+      })
+    );
+    assert.equal(fullRes.status, 200);
+    await flushWaitUntil();
+    assert.equal(
+      env.BUCKET.store.has(`html/answer:99301/${hashRow.content_hash}`),
+      true,
+      "Full-body backfill of weak-payload short content must write R2 html even when hash equals excerpt hash"
+    );
+    assert.equal(
+      mirrorCalls.length,
+      mirrorsAfterWeak + 1,
+      "Full-body backfill must trigger mirror forward even when hash did not change"
+    );
+
+    // P2-2: HTTP 404 image persists "HTTP 404" in last_error and is NOT revived even after 72h cooldown
+    const imgContentRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99302",
+        sourceUrl: "https://www.zhihu.com/question/99302/answer/99302",
+        title: "404死图测试",
+        contentHtml: "<p><img src=\"https://picx.zhimg.com/v2-dead-404-1234567890abcdef_r.jpg\" /></p>",
+        excerpt: "死图"
+      })
+    );
+    assert.equal(imgContentRes.status, 200);
+    await flushWaitUntil();
+    // Run image batches until attempts exhausted (3 attempts total)
+    for (let i = 0; i < 4; i++) {
+      await callWorker(env, "/ingest/image-batch", authJson("test-secret", { limit: 4 }));
+    }
+    const deadTask = env.DB.sqlite
+      .prepare(`SELECT status, last_error FROM image_tasks WHERE content_pk = 'answer:99302'`)
+      .get();
+    assert.equal(deadTask.status, "failed");
+    assert.match(deadTask.last_error || "", /\b404\b/, "HTTP 404 must be persisted in image_tasks.last_error");
+
+    // Age updated_at past 72h cooldown and resync unchanged content -> must NOT resurrect permanent 404
+    env.DB.sqlite
+      .prepare(`UPDATE image_tasks SET updated_at = '2020-01-01T00:00:00.000Z' WHERE content_pk = 'answer:99302'`)
+      .run();
+    const resyncDead = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99302",
+        sourceUrl: "https://www.zhihu.com/question/99302/answer/99302",
+        title: "404死图测试",
+        contentHtml: "<p><img src=\"https://picx.zhimg.com/v2-dead-404-1234567890abcdef_r.jpg\" /></p>",
+        excerpt: "死图"
+      })
+    );
+    assert.equal(resyncDead.status, 200);
+    await flushWaitUntil();
+    const deadAfter = env.DB.sqlite
+      .prepare(`SELECT status FROM image_tasks WHERE content_pk = 'answer:99302'`)
+      .get();
+    assert.equal(deadAfter.status, "failed", "Permanent 404 image task must stay failed even past 72h cooldown");
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+  }
+
+  // P1-2: Offloaded child-only write (root unchanged, child updated) sets offloadedCounts.blobUpserts & triggers mirror
+  const offEnv = makeEnv();
+  const offMirrors = [];
+  const remoteDb = new Database(":memory:");
+  await callWorker(
+    offEnv,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "99303",
+      sourceUrl: "https://www.zhihu.com/question/99303/answer/99303",
+      title: "分流镜像测试",
+      contentHtml: "<p>正文</p>",
+      excerpt: "正文"
+    })
+  );
+  await callWorker(
+    offEnv,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Offload Turso",
+      provider: "turso",
+      endpointUrl: "https://offload-audit.example.com",
+      authToken: "turso-secret",
+      enabled: true,
+      storageRole: "offload",
+      syncScopes: ["comments"]
+    })
+  );
+  await callWorker(
+    offEnv,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Offload Mirror",
+      provider: "webhook",
+      endpointUrl: "https://offload-mirror.example.com",
+      authToken: "mirror-secret",
+      enabled: true,
+      storageRole: "mirror",
+      syncScopes: ["comments"]
+    })
+  );
+  try {
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith("https://offload-mirror.example.com")) {
+        offMirrors.push(urlStr);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      const payload = JSON.parse(String(init?.body || "{}"));
+      const results = (payload.requests || []).map(req => {
+        if (req.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = req.stmt.sql;
+        const args = (req.stmt.args || []).map(a =>
+          a.type === "null" ? null : a.type === "integer" ? Number(a.value) : a.value
+        );
+        const stmt = remoteDb.prepare(sql);
+        if (/^\s*(SELECT|PRAGMA)\b/i.test(sql)) {
+          const rows = stmt.all(...args);
+          const cols = rows.length > 0 ? Object.keys(rows[0]).map(name => ({ name })) : [];
+          return {
+            type: "ok",
+            response: {
+              type: "execute",
+              result: {
+                cols,
+                rows: rows.map(r =>
+                  cols.map(c => {
+                    const v = r[c.name];
+                    if (v === null || v === undefined) return { type: "null" };
+                    if (typeof v === "number") return { type: "integer", value: String(v) };
+                    return { type: "text", value: String(v) };
+                  })
+                )
+              }
+            }
+          };
+        }
+        const info = stmt.run(...args);
+        return {
+          type: "ok",
+          response: {
+            type: "execute",
+            result: { cols: [], rows: [], affected_row_count: info.changes }
+          }
+        };
+      });
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    };
+
+    // First write: root + 1 child (incomplete)
+    const o1 = await callWorker(
+      offEnv,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99303",
+        partial: true,
+        roots: [
+          {
+            id: "off-r1",
+            author: "用户A",
+            content: "根评论",
+            likes: 10,
+            childCount: 1,
+            isChildrenComplete: false,
+            children: [
+              { id: "off-c1", parentId: "off-r1", author: "用户B", content: "初始回复", likes: 1 }
+            ]
+          }
+        ]
+      })
+    );
+    assert.equal(o1.status, 200);
+    await flushWaitUntil();
+    assert.equal(offMirrors.length, 1);
+
+    // Second write: identical root, child edited & thread completed -> root counts 0, blobUpserts=1 -> MUST forward!
+    const o2 = await callWorker(
+      offEnv,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99303",
+        partial: true,
+        roots: [
+          {
+            id: "off-r1",
+            author: "用户A",
+            content: "根评论",
+            likes: 10,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [
+              { id: "off-c1", parentId: "off-r1", author: "用户B", content: "修改后的回复", likes: 1 }
+            ]
+          }
+        ]
+      })
+    );
+    assert.equal(o2.status, 200);
+    const o2Json = await o2.json();
+    assert.equal(o2Json.offloadedCounts.added, 0);
+    assert.equal(o2Json.offloadedCounts.updated, 0);
+    assert.equal(o2Json.offloadedCounts.blobUpserts, 1);
+    assert.equal(o2Json.offloadedCounts.threadUpserts, 1);
+    await flushWaitUntil();
+    assert.equal(offMirrors.length, 2, "Offloaded child-only write must trigger mirror forward");
+
+    // Third write: identical canonical child (only likes changed 1 -> 50) -> 0 writes, must skip mirror!
+    const o3 = await callWorker(
+      offEnv,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99303",
+        partial: true,
+        roots: [
+          {
+            id: "off-r1",
+            author: "用户A",
+            content: "根评论",
+            likes: 10,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [
+              { id: "off-c1", parentId: "off-r1", author: "用户B", content: "修改后的回复", likes: 50 }
+            ]
+          }
+        ]
+      })
+    );
+    assert.equal(o3.status, 200);
+    const o3Json = await o3.json();
+    assert.equal(o3Json.offloadedCounts.blobUpserts, 0);
+    assert.equal(o3Json.offloadedCounts.threadUpserts, 0);
+    await flushWaitUntil();
+    assert.equal(offMirrors.length, 2, "Canonical zero-write offload repeat must skip mirror forward");
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+    remoteDb.close();
+  }
 });
