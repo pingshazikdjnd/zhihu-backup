@@ -95,7 +95,10 @@ async function getDailyNeuronBudget(env: Bindings): Promise<number> {
 async function ensureAiBudgetState(env: Bindings): Promise<AiBudgetState> {
   const day = utcDayKey();
   const existingState = readCachedState(env);
-  if (existingState && existingState.day === day) return existingState;
+  if (existingState && existingState.day === day) {
+    existingState.budget = await getDailyNeuronBudget(env);
+    return existingState;
+  }
   const budget = await getDailyNeuronBudget(env);
   let diskUsed = 0;
   if (env.BUCKET) {
@@ -235,7 +238,11 @@ async function flushAiBudget(env: Bindings, state: AiBudgetState, force = false)
       state.lastFlushAt = Date.now();
       committedAny = true;
 
-      if (state.pendingCalls > 0 && (state.forceFlushPending || state.pendingCalls >= AI_BUDGET_FLUSH_EVERY_CALLS)) {
+      if (
+        attempt + 1 < MAX_TOTAL_ATTEMPTS &&
+        state.pendingCalls > 0 &&
+        (state.forceFlushPending || state.pendingCalls >= AI_BUDGET_FLUSH_EVERY_CALLS)
+      ) {
         state.forceFlushPending = false;
         casAttempts = 0;
         continue;

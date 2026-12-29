@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -257,6 +257,10 @@ async function flushWaitUntil() {
     await Promise.allSettled(Array.from(pendingWaitUntil));
   }
 }
+
+afterEach(async () => {
+  await flushWaitUntil();
+});
 
 function authJson(secret, body, extraHeaders = {}) {
   return {
@@ -1904,6 +1908,50 @@ test("CodeRabbit review fixes: AI sensitivity/budget/2-model chain, ingest 412/u
   assert.equal(relaxedRes.status, 200);
   assert.match(seenPrompts[seenPrompts.length - 1], /宽松（relaxed）——宁可多保留/);
 
+  // Primary returning empty [] must fall through to second model, and all-failing models must cap at 2 attempts
+  const emptyFallbackModels = [];
+  const emptyPrimaryEnv = makeEnv({
+    AI: {
+      async run(model) {
+        emptyFallbackModels.push(model);
+        if (emptyFallbackModels.length === 1) return { response: "[]" };
+        return { response: JSON.stringify([{ id: 1, worth: false, risk: 10, reason: "次模型命中" }]) };
+      }
+    }
+  });
+  const emptyPrimaryRes = await callWorker(
+    emptyPrimaryEnv,
+    "/api/recommend/evaluate-following",
+    authJson("test-secret", {
+      sensitivity: "standard",
+      items: [{ sourceId: "cr-empty-1", sourceType: "answer", title: "空数组回退", riskScore: 10 }]
+    })
+  );
+  assert.equal(emptyPrimaryRes.status, 200);
+  assert.equal(emptyFallbackModels.length, 2, "Empty [] response from primary must try second model");
+
+  const alwaysFailModels = [];
+  const alwaysFailEnv = makeEnv({
+    AI: {
+      async run(model) {
+        alwaysFailModels.push(model);
+        throw new Error("all models down");
+      }
+    }
+  });
+  const alwaysFailRes = await callWorker(
+    alwaysFailEnv,
+    "/api/recommend/evaluate-following",
+    authJson("test-secret", {
+      sensitivity: "standard",
+      items: [{ sourceId: "cr-cap-1", sourceType: "answer", title: "重试上限", riskScore: 50 }]
+    })
+  );
+  assert.equal(alwaysFailRes.status, 200);
+  const alwaysFailBody = await alwaysFailRes.json();
+  assert.equal(alwaysFailModels.length, 2, "Model retry chain must be strictly capped at 2 attempts");
+  assert.equal(alwaysFailBody.model, "rule-fallback");
+
   // Daily neuron budget exhaustion skips env.AI and degrades cleanly to rule-fallback
   let exhaustedAiCalls = 0;
   const budgetEnv = makeEnv({
@@ -2048,60 +2096,100 @@ test("CodeRabbit review fixes: AI sensitivity/budget/2-model chain, ingest 412/u
   ).run(legacyPayload);
   await scEnv.BUCKET.put("meta/sync_config.json", legacyPayload);
   await dbMod.dbContext.run(scEnv.DB, async () => {
+    const legacySyncCfg = await authMod.getSyncConfig(scEnv.BUCKET);
+    assert.equal(legacySyncCfg.fallbackAiModel, "", "getSyncConfig must normalize legacy implicit default to empty string");
     const legacyFb = await authMod.getFallbackAiConfig(scEnv);
     assert.equal(legacyFb.model, "gpt-4o-mini", "Legacy default fallbackAiModel must fall back to env.FALLBACK_AI_MODEL");
+    // Saving an unrelated AI section field with UI-echoed empty fallbackAiModel must NOT shadow env.FALLBACK_AI_MODEL
+    await authMod.saveSyncConfig(scEnv.BUCKET, {
+      preferredAiModel: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      fallbackAiModel: legacySyncCfg.fallbackAiModel
+    });
+    const afterUnrelatedSave = await authMod.getFallbackAiConfig(scEnv);
+    assert.equal(afterUnrelatedSave.model, "gpt-4o-mini");
     await authMod.saveSyncConfig(scEnv.BUCKET, { fallbackAiModel: "deepseek-v4.1-flash" });
     const explicitFb = await authMod.getFallbackAiConfig(scEnv);
     assert.equal(explicitFb.model, "deepseek-v4.1-flash", "Explicitly saved default model must override env.FALLBACK_AI_MODEL");
   });
 
-  // 6. [P2 #20] getExternalObject keeps stream alive after headers and cleans up on cancel
+  // 6. [P2 #20] getExternalObject keeps abort signal wired past headers and detaches cleanup on cancel
   const origFetchS3 = globalThis.fetch;
+  let capturedSignal = null;
   let upstreamCancelled = false;
-  globalThis.fetch = async (input) => {
+  let releasePendingRead = null;
+  globalThis.fetch = async (input, init = {}) => {
     const url = typeof input === "string" ? input : input.url;
     if (url.startsWith("https://s3.us-west-004.backblazeb2.com/stream-bucket/")) {
+      capturedSignal = init.signal ?? null;
       let sent = 0;
       const body = new ReadableStream({
         pull(controller) {
           if (sent === 0) {
             sent += 1;
             controller.enqueue(new Uint8Array([1, 2, 3]));
-          } else {
-            controller.enqueue(new Uint8Array([4, 5, 6]));
+            return;
           }
+          return new Promise(resolve => {
+            releasePendingRead = resolve;
+          });
         },
         cancel() {
           upstreamCancelled = true;
+          releasePendingRead?.();
         }
       });
       return new Response(body, { status: 200, headers: { "content-type": "image/png", etag: '"e1"' } });
     }
-    return origFetchS3(input);
+    return origFetchS3(input, init);
   };
+  const s3Target = {
+    id: "b2-stream",
+    name: "B2 Stream",
+    provider: "backblaze_b2",
+    endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+    databaseId: "stream-bucket",
+    accessKeyId: "ak",
+    authToken: "sk",
+    syncScopes: ["images"],
+    storageRole: "offload",
+    enabled: true
+  };
+  let readerA = null;
+  let readerB = null;
   try {
-    const obj = await s3ClientMod.getExternalObject(
-      {
-        id: "b2-stream",
-        name: "B2 Stream",
-        provider: "backblaze_b2",
-        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
-        databaseId: "stream-bucket",
-        accessKeyId: "ak",
-        authToken: "sk",
-        syncScopes: ["images"],
-        storageRole: "offload",
-        enabled: true
-      },
-      "images/test.png"
-    );
-    assert.ok(obj?.body);
-    const reader = obj.body.getReader();
-    const first = await reader.read();
-    assert.deepEqual(Array.from(first.value), [1, 2, 3]);
-    await reader.cancel("client-abort");
+    // Case (a): outerSignal abort after headers propagates to fetch signal, cancels upstream, and errors consumer read
+    const outerA = new AbortController();
+    const objA = await s3ClientMod.getExternalObject(s3Target, "images/test-a.png", undefined, outerA.signal);
+    assert.ok(objA?.body);
+    assert.ok(capturedSignal && !capturedSignal.aborted);
+    readerA = objA.body.getReader();
+    const firstA = await readerA.read();
+    assert.deepEqual(Array.from(firstA.value), [1, 2, 3]);
+    const pendingRead = readerA.read();
+    outerA.abort(new DOMException("aborted after headers", "AbortError"));
+    assert.equal(capturedSignal.aborted, true, "Abort after headers must still propagate to scoped S3 signal");
+    assert.equal(upstreamCancelled, true, "Abort after headers must cancel upstream reader");
+    await assert.rejects(() => pendingRead, /AbortError|aborted/i);
+
+    // Case (b): consumer cancel cleans up timer + outerSignal listener (subsequent outer abort does not fire scoped signal)
+    capturedSignal = null;
+    upstreamCancelled = false;
+    releasePendingRead = null;
+    const outerB = new AbortController();
+    const objB = await s3ClientMod.getExternalObject(s3Target, "images/test-b.png", undefined, outerB.signal);
+    assert.ok(objB?.body);
+    const signalB = capturedSignal;
+    assert.ok(signalB && !signalB.aborted);
+    readerB = objB.body.getReader();
+    const firstB = await readerB.read();
+    assert.deepEqual(Array.from(firstB.value), [1, 2, 3]);
+    await readerB.cancel("client-abort");
     assert.equal(upstreamCancelled, true, "Cancelling wrapped S3 body must cancel upstream reader");
+    outerB.abort();
+    assert.equal(signalB.aborted, false, "outerSignal listener must be detached once consumer cancels stream");
   } finally {
+    await readerA?.cancel().catch(() => {});
+    await readerB?.cancel().catch(() => {});
     globalThis.fetch = origFetchS3;
   }
 

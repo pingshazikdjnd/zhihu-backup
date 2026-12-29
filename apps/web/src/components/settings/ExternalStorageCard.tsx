@@ -297,6 +297,7 @@ export default function ExternalStorageCard({
           accessKeyId: t.accessKeyId,
           region: t.region,
           syncScopes: t.syncScopes,
+          storageRole: isObjectStorageProvider(t.provider) && t.storageRole === "overflow" ? "offload" : t.storageRole,
           enabled: !t.enabled
         })
       });

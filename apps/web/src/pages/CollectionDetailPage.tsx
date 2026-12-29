@@ -64,6 +64,7 @@ function CollectionDetail({ id }: { id: string }) {
   const [loadError, setLoadError] = useState("");
   const [loadMoreError, setLoadMoreError] = useState("");
   const [loadingMore, setLoadingMore] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [pendingSort, setPendingSort] = useState<"time" | "vote" | null>(null);
   const [sortError, setSortError] = useState<{ sort: "time" | "vote"; message: string } | null>(null);
   const [retryKey, setRetryKey] = useState(0);
@@ -92,6 +93,7 @@ function CollectionDetail({ id }: { id: string }) {
       reqSeqRef.current++;
       loadingMoreRef.current = false;
       refreshingRef.current = false;
+      setRefreshing(false);
     };
   }, []);
 
@@ -196,6 +198,8 @@ function CollectionDetail({ id }: { id: string }) {
         reqSeqRef.current++;
         loadingMoreRef.current = false;
         setLoadingMore(false);
+        refreshingRef.current = false;
+        setRefreshing(false);
         pendingSortRef.current = null;
         setPendingSort(null);
         setSortError(null);
@@ -211,7 +215,7 @@ function CollectionDetail({ id }: { id: string }) {
       Number(current?.page || 1) > 1
     );
 
-    if (!hasUnloadedPages) {
+    if (!hasUnloadedPages && !refreshingRef.current) {
       setSortBy(nextSort);
       sortByRef.current = nextSort;
       setVisibleCount(50);
@@ -235,6 +239,8 @@ function CollectionDetail({ id }: { id: string }) {
     const gen = getStoreGeneration();
     loadingMoreRef.current = false;
     setLoadingMore(false);
+    refreshingRef.current = false;
+    setRefreshing(false);
     pendingSortRef.current = nextSort;
     setPendingSort(nextSort);
     setSortError(null);
@@ -275,6 +281,7 @@ function CollectionDetail({ id }: { id: string }) {
     setVisibleCount(entry?.visibleCount ?? 50);
     if (entry?.data && isStoreFresh(entry.fetchedAt ?? 0)) {
       refreshingRef.current = false;
+      setRefreshing(false);
       setDetail(entry.data);
       setLoadError("");
       setLoadMoreError("");
@@ -290,6 +297,7 @@ function CollectionDetail({ id }: { id: string }) {
     const gen = getStoreGeneration();
     const activeSort = sortByRef.current;
     refreshingRef.current = true;
+    setRefreshing(true);
     if (!entry?.data) setDetail(null);
     setLoadError("");
     setLoadMoreError("");
@@ -321,9 +329,10 @@ function CollectionDetail({ id }: { id: string }) {
     }).finally(() => {
       if (reqSeqRef.current === seq) {
         refreshingRef.current = false;
+        if (alive) setRefreshing(false);
       }
     });
-    return () => { alive = false; reqSeqRef.current++; refreshingRef.current = false; };
+    return () => { alive = false; reqSeqRef.current++; refreshingRef.current = false; setRefreshing(false); };
   }, [id, retryKey]);
 
   useEffect(() => {
@@ -491,6 +500,8 @@ function CollectionDetail({ id }: { id: string }) {
         <div className="loading-state">
           {loadingMore ? (
             "正在加载更多条目..."
+          ) : refreshing ? (
+            "正在刷新列表..."
           ) : pendingSort ? (
             "正在切换排序..."
           ) : loadMoreError ? (

@@ -225,8 +225,7 @@ function emptyProgress() {
   };
 }
 
-function parseProgressFile(filePath) {
-  const text = fs.readFileSync(filePath, "utf8");
+function parseProgressText(text) {
   const parsed = JSON.parse(text);
   if (!parsed || typeof parsed !== "object" || !parsed.stages || typeof parsed.stages !== "object") {
     throw new Error("进度文件结构无效（缺少 stages）");
@@ -238,12 +237,27 @@ function parseProgressFile(filePath) {
   return { ...base, ...parsed, stages: { ...base.stages, ...parsed.stages } };
 }
 
+function readFileWithLockRetry(filePath, maxAttempts = 5) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return fs.readFileSync(filePath, "utf8");
+    } catch (err) {
+      const code = err?.code || "";
+      if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < maxAttempts) {
+        sleepSync(60 * attempt);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 function readProgress() {
   const bakPath = `${PROGRESS_PATH}.bak`;
   const tryRecoverBak = (reason) => {
     if (!fs.existsSync(bakPath)) return null;
     try {
-      const recovered = parseProgressFile(bakPath);
+      const recovered = parseProgressText(readFileWithLockRetry(bakPath));
       console.warn(`⚠️ ${reason}，已从合法备份 ${bakPath} 恢复进度`);
       return recovered;
     } catch (bakErr) {
@@ -257,22 +271,13 @@ function readProgress() {
   }
   let text = "";
   try {
-    text = fs.readFileSync(PROGRESS_PATH, "utf8");
+    text = readFileWithLockRetry(PROGRESS_PATH);
   } catch (err) {
     const reason = `读取进度文件失败（${err?.code || err?.message || err}）`;
     return tryRecoverBak(reason) || (console.warn(`⚠️ ${reason}，本轮按空进度继续`), emptyProgress());
   }
   try {
-    const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object" || !parsed.stages || typeof parsed.stages !== "object") {
-      throw new Error("进度文件结构无效（缺少 stages）");
-    }
-    // 兼容旧文件：补齐新增阶段/字段
-    const base = emptyProgress();
-    for (const stage of STAGES) {
-      if (!parsed.stages[stage.id]) parsed.stages[stage.id] = base.stages[stage.id];
-    }
-    return { ...base, ...parsed, stages: { ...base.stages, ...parsed.stages } };
+    return parseProgressText(text);
   } catch (err) {
     // 解析失败不能直接丢掉旧进度：先备份损坏文件，再尝试从合法 .bak 恢复
     const backup = `${PROGRESS_PATH}.corrupt-${timestampSlug()}.bak`;
@@ -306,10 +311,16 @@ function writeProgress(progress) {
   const bak = `${PROGRESS_PATH}.bak`;
   fs.writeFileSync(tmp, payload, "utf8");
   const maxAttempts = 5;
+  const clearBakQuietly = () => {
+    try {
+      fs.rmSync(bak, { force: true });
+    } catch { /* ignore */ }
+  };
   try {
     for (let attempt = 1; ; attempt++) {
       try {
         fs.renameSync(tmp, PROGRESS_PATH);
+        clearBakQuietly();
         return;
       } catch (err) {
         const code = err?.code || "";
@@ -318,14 +329,22 @@ function writeProgress(progress) {
           continue;
         }
         if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+          const bakTmp = `${bak}.${process.pid}.tmp`;
           try {
             if (fs.existsSync(PROGRESS_PATH)) {
-              // 仅在主文件解析校验有效时才覆写 .bak，防止把损坏/截断文件覆写进最后一份完好备份
-              parseProgressFile(PROGRESS_PATH);
-              fs.copyFileSync(PROGRESS_PATH, bak);
+              // 单次读入并校验有效后再通过临时文件原子落盘 .bak，避免 TOCTOU 或中途中断写坏旧备份
+              const prevText = fs.readFileSync(PROGRESS_PATH, "utf8");
+              parseProgressText(prevText);
+              fs.writeFileSync(bakTmp, prevText, "utf8");
+              fs.renameSync(bakTmp, bak);
             }
-          } catch { /* ignore */ }
+          } catch { /* ignore */ } finally {
+            try {
+              if (fs.existsSync(bakTmp)) fs.unlinkSync(bakTmp);
+            } catch { /* ignore */ }
+          }
           fs.copyFileSync(tmp, PROGRESS_PATH);
+          clearBakQuietly();
           return;
         }
         if (attempt >= maxAttempts) throw err;

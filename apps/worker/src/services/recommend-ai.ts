@@ -666,10 +666,12 @@ ${JSON.stringify(promptItems)}
           try {
             const resp = await runWorkersAiWithTimeout(env.AI, workersModel, { messages, max_tokens: 900 });
             const parsed = parseFollowingAiArray(extractWorkersAiText(resp));
-            if (parsed) {
+            if (parsed && parsed.length > 0) {
               adoptedTotal = await adoptParsedRows(parsed, workersModel);
-              if (adoptedTotal > 0) model = workersModel;
-              break;
+              if (adoptedTotal > 0) {
+                model = workersModel;
+                break;
+              }
             }
           } catch { /* try next model or fallback below */ }
         }

@@ -349,6 +349,7 @@ export async function getExternalObject(
         }
         try {
           const { done, value } = await reader.read();
+          if (cleaned || signal.aborted) return;
           if (done) {
             finishCleanup();
             controller.close();
@@ -356,6 +357,7 @@ export async function getExternalObject(
           }
           controller.enqueue(value);
         } catch (err) {
+          if (cleaned) return;
           finishCleanup();
           reader.cancel(err).catch(() => {});
           controller.error(err);

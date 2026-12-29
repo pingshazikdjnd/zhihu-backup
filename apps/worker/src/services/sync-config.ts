@@ -129,6 +129,12 @@ export async function getSyncConfig(bucket: any): Promise<SyncConfig> {
     ? { ...DEFAULT_SYNC_CONFIG, ...(r2Cfg || {}), ...(d1Cfg || {}) }
     : { ...DEFAULT_SYNC_CONFIG, ...(d1Cfg || {}), ...(r2Cfg || {}) };
 
+  const rawFallbackModel = normalizeOptionalFallbackModel(merged.fallbackAiModel);
+  const normalizedFallbackModel =
+    rawFallbackModel === DEFAULT_FALLBACK_AI_MODEL && merged.fallbackAiModelExplicit !== true
+      ? ""
+      : rawFallbackModel;
+
   return {
     commentsMyAnswers: VALID_COMMENT_MODES.has(merged.commentsMyAnswers as CommentSyncMode) ? (merged.commentsMyAnswers as CommentSyncMode) : "full",
     commentsCollections: VALID_COMMENT_MODES.has(merged.commentsCollections as CommentSyncMode) ? (merged.commentsCollections as CommentSyncMode) : "full",
@@ -138,7 +144,7 @@ export async function getSyncConfig(bucket: any): Promise<SyncConfig> {
     preferredAiModel: VALID_AI_MODELS.has(merged.preferredAiModel) ? merged.preferredAiModel : "@cf/qwen/qwen3-30b-a3b-fp8",
     imageQuality: normalizeImageQuality(merged.imageQuality),
     fallbackAiBaseUrl: normalizeFallbackBaseUrl(merged.fallbackAiBaseUrl, ""),
-    fallbackAiModel: normalizeOptionalFallbackModel(merged.fallbackAiModel),
+    fallbackAiModel: normalizedFallbackModel,
     ...(typeof merged.fallbackAiModelExplicit === "boolean"
       ? { fallbackAiModelExplicit: merged.fallbackAiModelExplicit }
       : {}),
