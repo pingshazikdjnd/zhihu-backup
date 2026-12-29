@@ -220,6 +220,9 @@ function FollowingHome() {
 
   const handleRefresh = () => {
     followingStore.fetchedAt = 0;
+    for (const k of Object.keys(followingStore.userDetailCache)) {
+      delete followingStore.userDetailCache[k];
+    }
     if (activeTab === "users") {
       followingStore.usersFetchedAt = 0;
       loadUsers(userQ, modeFilter);
@@ -757,12 +760,14 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
       setTotal(nextTotal);
       setHasMore(nextHasMore);
       if (!riskOnly) {
+        const existingEntry = followingStore.userDetailCache[requestToken];
         followingStore.userDetailCache[requestToken] = {
           data: nextData,
           page: targetPage,
           total: nextTotal,
           hasMore: nextHasMore,
-          scrollPosition: followingStore.userDetailCache[requestToken]?.scrollPosition || 0
+          scrollPosition: existingEntry?.scrollPosition || 0,
+          fetchedAt: targetPage === 1 ? Date.now() : (existingEntry?.fetchedAt ?? Date.now())
         };
       }
     } catch (e: any) {
@@ -776,14 +781,19 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   useEffect(() => {
     const entry = followingStore.userDetailCache[urlToken];
     if (!onlyRisk && entry?.data) {
-      // 命中缓存时也要递增序号，防止在途 onlyRisk=true 请求回包覆写当前全部视图
+      // 命中缓存时先展示首屏，同时递增序号防旧请求覆写；若缓存已过期则后台重验证第 1 页（期间 loading=true 禁止分页并发交错）
       seqRef.current++;
+      dataRef.current = entry.data;
       setData(entry.data);
       setPage(entry.page || 1);
       setTotal(entry.total ?? (entry.data?.total || 0));
       setHasMore(Boolean(entry.hasMore));
-      setLoading(false);
       setLoadError("");
+      if (!isStoreFresh(entry.fetchedAt ?? 0)) {
+        loadDetail(false, 1);
+        return;
+      }
+      setLoading(false);
       return;
     }
     loadDetail(onlyRisk);

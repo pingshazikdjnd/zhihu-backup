@@ -103,9 +103,15 @@ function buildActiveAuthorFilter(activeUsers: FollowedUserRecord[]): {
   cacheKey: string;
 } {
   const activeTokens = Array.from(new Set(activeUsers.map(u => u.url_token).filter(Boolean))).sort();
-  const activeNames = Array.from(
-    new Set(activeUsers.map(u => String(u.name || "").trim()).filter(isMatchableLegacyAuthorName))
-  ).sort();
+  const activeNamesSet = new Set<string>();
+  for (const u of activeUsers) {
+    const rawName = String(u.name || "");
+    const trimmedName = rawName.trim();
+    if (!isMatchableLegacyAuthorName(trimmedName)) continue;
+    activeNamesSet.add(rawName);
+    activeNamesSet.add(trimmedName);
+  }
+  const activeNames = Array.from(activeNamesSet).sort();
   const cacheKey = activeUsers
     .map(u => JSON.stringify([u.url_token, u.name]))
     .sort()
@@ -658,11 +664,19 @@ export async function getFollowedUserContents(
   const limit = 50;
   const offset = (page - 1) * limit;
 
-  const legacyAuthorName = isMatchableLegacyAuthorName(user?.name) ? String(user!.name).trim() : "";
-  const whereSql = legacyAuthorName
-    ? `(c.author_url_token = ? OR (c.author_name = ? AND (c.author_url_token IS NULL OR c.author_url_token = '')))`
-    : `c.author_url_token = ?`;
-  const bindArgs = legacyAuthorName ? [urlToken, legacyAuthorName] : [urlToken];
+  const rawLegacyName = isMatchableLegacyAuthorName(user?.name) ? String(user!.name) : "";
+  const trimmedLegacyName = rawLegacyName.trim();
+  let whereSql = `c.author_url_token = ?`;
+  let bindArgs: string[] = [urlToken];
+  if (rawLegacyName) {
+    if (trimmedLegacyName !== rawLegacyName) {
+      whereSql = `(c.author_url_token = ? OR (c.author_name IN (?, ?) AND (c.author_url_token IS NULL OR c.author_url_token = '')))`;
+      bindArgs = [urlToken, rawLegacyName, trimmedLegacyName];
+    } else {
+      whereSql = `(c.author_url_token = ? OR (c.author_name = ? AND (c.author_url_token IS NULL OR c.author_url_token = '')))`;
+      bindArgs = [urlToken, rawLegacyName];
+    }
+  }
 
   const countRow = await db.prepare(
     `SELECT count(*) AS c FROM contents c WHERE ${whereSql}`

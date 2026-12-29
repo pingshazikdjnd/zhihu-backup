@@ -163,9 +163,12 @@ test("Shared htmlToPlainText and web format helpers prevent entity double-unesca
   assert.equal(sharedText.htmlToPlainText("当 GDP 增速 < 5% 时，市场更谨慎"), "当 GDP 增速 < 5% 时，市场更谨慎");
   assert.equal(sharedText.htmlToPlainText("前缀<script>alert(1)"), "前缀");
   assert.equal(sharedText.htmlToPlainText("A<script>x</script >B"), "A B");
+  assert.equal(sharedText.htmlToPlainText("İ<SCRIPT>evil()</SCRIPT>正常文本"), "İ 正常文本");
 
   const webFormat = await importTs("apps/web/src/lib/format.ts");
   assert.equal(webFormat.stripHtmlToText("测试&nbsp;文本<a href=\"https://x"), "测试 文本");
   assert.equal(webFormat.stripHtmlToText("&amp;lt;script&amp;gt;"), "&lt;script&gt;");
+  assert.equal(webFormat.stripHtmlToText("条件 a < 3 && b > 1 保留完整"), "条件 a < 3 && b > 1 保留完整");
+  assert.equal(webFormat.stripHtmlToText("<!-- 隐藏注释 --><b>加粗</b>正文"), "加粗 正文");
   assert.equal(webFormat.stripLeadingEmoji("🔴 高危预警 · 🏷️ 标签"), "高危预警 · 标签");
 });

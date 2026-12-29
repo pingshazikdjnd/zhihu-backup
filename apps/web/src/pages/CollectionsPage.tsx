@@ -261,6 +261,9 @@ export default function CollectionsPage() {
             setIsLoading(false);
             setError("");
             setActiveTab("collections");
+            if (!allCollectionsStore.collectionsLoaded || !isStoreFresh(allCollectionsStore.collectionsFetchedAt)) {
+              loadCollections();
+            }
           }} 
         >
           按收藏夹{collections.length > 0 && <span style={{ marginLeft: 6, fontSize: 12, color: "var(--zhihu-meta)", fontWeight: 400 }}>{collections.length}</span>}

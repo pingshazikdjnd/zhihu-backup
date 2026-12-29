@@ -73,6 +73,8 @@ function CollectionDetail({ id }: { id: string }) {
   const aliveRef = useRef(true);
   const reqSeqRef = useRef(0);
   const loadingMoreRef = useRef(false);
+  const refreshingRef = useRef(false);
+  const detailVersionRef = useRef(0);
   const restoredScrollRef = useRef(false);
   const pendingSortRef = useRef<"time" | "vote" | null>(null);
   pendingSortRef.current = pendingSort;
@@ -89,6 +91,7 @@ function CollectionDetail({ id }: { id: string }) {
       aliveRef.current = false;
       reqSeqRef.current++;
       loadingMoreRef.current = false;
+      refreshingRef.current = false;
     };
   }, []);
 
@@ -127,11 +130,12 @@ function CollectionDetail({ id }: { id: string }) {
 
   const loadMore = useCallback(() => {
     const current = detailRef.current;
-    if (!id || !current || !current.hasMore || loadingMoreRef.current || pendingSortRef.current) return;
+    if (!id || !current || !current.hasMore || loadingMoreRef.current || pendingSortRef.current || refreshingRef.current) return;
     const nextPage = (Number(current.page) || 1) + 1;
     const pageLimit = Number(current.limit) || PAGE_LIMIT;
     const activeSort = sortByRef.current;
     const seq = reqSeqRef.current;
+    const baseVersion = detailVersionRef.current;
     const gen = getStoreGeneration();
 
     loadingMoreRef.current = true;
@@ -141,7 +145,7 @@ function CollectionDetail({ id }: { id: string }) {
     api<CollectionDetailResponse>(
       `/api/collections/${encodeURIComponent(id)}?page=${nextPage}&limit=${pageLimit}&sort=${activeSort}`
     ).then(data => {
-      if (!aliveRef.current || reqSeqRef.current !== seq || gen !== getStoreGeneration()) return;
+      if (!aliveRef.current || reqSeqRef.current !== seq || detailVersionRef.current !== baseVersion || gen !== getStoreGeneration()) return;
       const latest = detailRef.current || current;
       const prevItems: CollectionItem[] = Array.isArray(latest?.items) ? latest.items : [];
       const seen = new Set(prevItems.map(item => item.id));
@@ -242,6 +246,8 @@ function CollectionDetail({ id }: { id: string }) {
         setSortError({ sort: nextSort, message: "切换排序加载失败：收藏夹不可用" });
         return;
       }
+      detailVersionRef.current++;
+      refreshingRef.current = false;
       setDetail(data);
       setSortBy(nextSort);
       sortByRef.current = nextSort;
@@ -268,6 +274,7 @@ function CollectionDetail({ id }: { id: string }) {
     const entry = collectionsStore[id];
     setVisibleCount(entry?.visibleCount ?? 50);
     if (entry?.data && isStoreFresh(entry.fetchedAt ?? 0)) {
+      refreshingRef.current = false;
       setDetail(entry.data);
       setLoadError("");
       setLoadMoreError("");
@@ -282,6 +289,7 @@ function CollectionDetail({ id }: { id: string }) {
     const seq = ++reqSeqRef.current;
     const gen = getStoreGeneration();
     const activeSort = sortByRef.current;
+    refreshingRef.current = true;
     if (!entry?.data) setDetail(null);
     setLoadError("");
     setLoadMoreError("");
@@ -299,6 +307,8 @@ function CollectionDetail({ id }: { id: string }) {
         setLoadError("收藏夹不存在或已被删除");
         return;
       }
+      detailVersionRef.current++;
+      visibleCountRef.current = 50;
       setDetail(data);
       setLoadError("");
       setVisibleCount(50);
@@ -308,8 +318,12 @@ function CollectionDetail({ id }: { id: string }) {
       if (!alive) return;
       if (reqSeqRef.current !== seq) return;
       setLoadError(e?.message || "收藏夹加载失败");
+    }).finally(() => {
+      if (reqSeqRef.current === seq) {
+        refreshingRef.current = false;
+      }
     });
-    return () => { alive = false; reqSeqRef.current++; };
+    return () => { alive = false; reqSeqRef.current++; refreshingRef.current = false; };
   }, [id, retryKey]);
 
   useEffect(() => {
@@ -334,7 +348,7 @@ function CollectionDetail({ id }: { id: string }) {
         visibleCountRef.current = next;
         setVisibleCount(next);
         if (collectionsStore[id]) collectionsStore[id].visibleCount = next;
-        if (next >= loadedCount && detailRef.current?.hasMore && !loadingMoreRef.current && !loadMoreError) {
+        if (next >= loadedCount && detailRef.current?.hasMore && !loadingMoreRef.current && !refreshingRef.current && !loadMoreError) {
           loadMore();
         }
       }
@@ -370,6 +384,20 @@ function CollectionDetail({ id }: { id: string }) {
       <button type="button" className="back-fab" onClick={handleBack}>
         ← <span>返回</span>
       </button>
+
+      {loadError && (
+        <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 10 }}>
+          <span>{loadError}</span>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => { setLoadError(""); setRetryKey(k => k + 1); }}
+          >
+            重试
+          </button>
+          <ReadAuthNotice error={loadError} />
+        </div>
+      )}
 
       <div className="card" style={{ marginBottom: 10 }}>
         <h1 className="question-title" style={{ marginBottom: 4 }}>{detail.collection.title}</h1>

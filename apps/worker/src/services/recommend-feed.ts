@@ -5,7 +5,6 @@ import type { Bindings } from "../types.js";
 
 const FEED_CACHE_TTL_MS = 60_000;
 const FEED_CACHE_MAX_ENTRIES = 32;
-const feedCache = new Map<string, { at: number; data: any }>();
 
 type BaseScoredCandidate = Record<string, any> & {
   _baseMixScore: number;
@@ -19,7 +18,24 @@ type ScoredPool = {
   items: BaseScoredCandidate[];
 };
 
-let scoredPoolCache: ScoredPool | null = null;
+type RecommendDbState = {
+  scoredPool: ScoredPool | null;
+  feedCache: Map<string, { at: number; data: any }>;
+};
+
+const recommendStateMap = new WeakMap<object, RecommendDbState>();
+const fallbackRecommendState: RecommendDbState = { scoredPool: null, feedCache: new Map() };
+
+function getRecommendState(env: Bindings): RecommendDbState {
+  const key = env?.DB as object | undefined;
+  if (!key || typeof key !== "object") return fallbackRecommendState;
+  let st = recommendStateMap.get(key);
+  if (!st) {
+    st = { scoredPool: null, feedCache: new Map() };
+    recommendStateMap.set(key, st);
+  }
+  return st;
+}
 
 function seededNoise(key: string, seed: number): number {
   let h = 2166136261 >>> 0;
@@ -55,7 +71,7 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
   }
 
   const authorFilterClause = ownerUsername
-    ? `AND (c.author_url_token IS NULL OR c.author_url_token != ?) AND (c.author_name IS NULL OR c.author_name != ?)`
+    ? `AND NOT (COALESCE(c.author_url_token, '') = ? OR (COALESCE(c.author_url_token, '') = '' AND COALESCE(c.author_name, '') = ?))`
     : "";
   // 用相关 EXISTS 走 idx_collection_items_content_removed 覆盖索引，避免 3 路并行查询各物化一次 collection_items 全表
   const selectCandidateCols = `
@@ -87,7 +103,7 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
     `)),
     bindAuthor(db.prepare(`
       ${selectCandidateCols}
-      ${ownerUsername ? "WHERE (c.author_url_token IS NULL OR c.author_url_token != ?) AND (c.author_name IS NULL OR c.author_name != ?)" : ""}
+      ${ownerUsername ? "WHERE NOT (COALESCE(c.author_url_token, '') = ? OR (COALESCE(c.author_url_token, '') = '' AND COALESCE(c.author_name, '') = ?))" : ""}
       ORDER BY c.voteup_count DESC, c.last_seen_at DESC
       LIMIT 450
     `))
@@ -173,9 +189,10 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
 }
 
 async function getScoredPool(env: Bindings): Promise<ScoredPool> {
-  if (scoredPoolCache && scoredPoolCache.expiresAt > Date.now()) return scoredPoolCache;
+  const state = getRecommendState(env);
+  if (state.scoredPool && state.scoredPool.expiresAt > Date.now()) return state.scoredPool;
   const pool = await buildScoredPool(env);
-  scoredPoolCache = pool;
+  state.scoredPool = pool;
   return pool;
 }
 
@@ -183,12 +200,13 @@ export async function getRecommendFeed(
   env: Bindings,
   params?: { channel?: string; seed?: number; limit?: number }
 ) {
+  const state = getRecommendState(env);
   const channel = params?.channel || "mix";
   const seed = Number.isFinite(Number(params?.seed)) ? Number(params?.seed) : Date.now();
   const limit = Math.min(Math.max(Number(params?.limit) || 20, 5), 50);
 
   const cacheKey = `${channel}|${seed}|${limit}`;
-  const cachedFeed = feedCache.get(cacheKey);
+  const cachedFeed = state.feedCache.get(cacheKey);
   if (cachedFeed && Date.now() - cachedFeed.at < FEED_CACHE_TTL_MS) {
     return cachedFeed.data;
   }
@@ -251,11 +269,11 @@ export async function getRecommendFeed(
     }) => rest)
   };
 
-  if (feedCache.size >= FEED_CACHE_MAX_ENTRIES) {
-    const oldest = feedCache.keys().next().value;
-    if (oldest) feedCache.delete(oldest);
+  if (state.feedCache.size >= FEED_CACHE_MAX_ENTRIES) {
+    const oldest = state.feedCache.keys().next().value;
+    if (oldest) state.feedCache.delete(oldest);
   }
-  feedCache.set(cacheKey, { at: Date.now(), data: result });
+  state.feedCache.set(cacheKey, { at: Date.now(), data: result });
   return result;
 }
 

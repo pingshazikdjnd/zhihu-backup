@@ -873,7 +873,7 @@ button { font-family: inherit; }
   flex-direction: column;
   justify-content: space-between;
   background: var(--zhihu-card);
-  border-radius: 6px;
+  border-radius: var(--radius-card);
   box-shadow: var(--shadow-card);
   padding: 15px 16px;
   text-align: left;

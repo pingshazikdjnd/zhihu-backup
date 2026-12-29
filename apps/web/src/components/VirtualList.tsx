@@ -187,7 +187,7 @@ export default function VirtualList<T>({
             }
           }
           scheduleMeasureCommit();
-        } else if (w > 0) {
+        } else if (w > 0 && lastWidthRef.current === 0) {
           lastWidthRef.current = w;
         }
       }

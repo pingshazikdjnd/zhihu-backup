@@ -32,6 +32,7 @@ export type SyncConfig = {
   imageQuality: ImageQuality;
   fallbackAiBaseUrl?: string;
   fallbackAiModel?: string;
+  fallbackAiModelExplicit?: boolean;
   hasFallbackAiKey?: boolean;
   updatedAt?: string | null;
 };
@@ -138,6 +139,9 @@ export async function getSyncConfig(bucket: any): Promise<SyncConfig> {
     imageQuality: normalizeImageQuality(merged.imageQuality),
     fallbackAiBaseUrl: normalizeFallbackBaseUrl(merged.fallbackAiBaseUrl, ""),
     fallbackAiModel: normalizeOptionalFallbackModel(merged.fallbackAiModel),
+    ...(typeof merged.fallbackAiModelExplicit === "boolean"
+      ? { fallbackAiModelExplicit: merged.fallbackAiModelExplicit }
+      : {}),
     hasFallbackAiKey: (await readFallbackAiApiKey()) !== "",
     updatedAt: merged.updatedAt || null
   };
@@ -169,7 +173,10 @@ export async function getFallbackAiConfig(env: Bindings): Promise<FallbackAiConf
   const canUseEnvKey =
     !dbBase || (Boolean(envBase) && urlOriginSafe(dbBase) !== "" && urlOriginSafe(dbBase) === urlOriginSafe(envBase));
   const apiKey = dbKey || (canUseEnvKey ? envKey : "");
-  const dbModel = normalizeOptionalFallbackModel(cfg?.fallbackAiModel);
+  const rawDbModel = normalizeOptionalFallbackModel(cfg?.fallbackAiModel);
+  const isLegacyDefaultModel =
+    rawDbModel === DEFAULT_FALLBACK_AI_MODEL && cfg?.fallbackAiModelExplicit !== true;
+  const dbModel = isLegacyDefaultModel ? "" : rawDbModel;
   const model = normalizeFallbackModel(dbModel, envModel || DEFAULT_FALLBACK_AI_MODEL);
   return {
     baseUrl,
@@ -186,6 +193,13 @@ export async function saveSyncConfig(bucket: any, patch: SyncConfigPatch): Promi
     const writeMs = Math.max(Date.now(), lastSyncConfigWriteMs + 1, Number.isFinite(prevMs) ? prevMs + 1 : 0);
     lastSyncConfigWriteMs = writeMs;
     const now = new Date(writeMs).toISOString();
+    const hasFallbackModelPatch = patch.fallbackAiModel !== undefined;
+    const nextFallbackModel = hasFallbackModelPatch
+      ? normalizeOptionalFallbackModel(patch.fallbackAiModel)
+      : normalizeOptionalFallbackModel(current.fallbackAiModel);
+    const nextFallbackModelExplicit = hasFallbackModelPatch
+      ? Boolean(nextFallbackModel)
+      : current.fallbackAiModelExplicit;
     const next: SyncConfig = {
       commentsMyAnswers: VALID_COMMENT_MODES.has(patch.commentsMyAnswers as CommentSyncMode) ? (patch.commentsMyAnswers as CommentSyncMode) : current.commentsMyAnswers,
       commentsCollections: VALID_COMMENT_MODES.has(patch.commentsCollections as CommentSyncMode) ? (patch.commentsCollections as CommentSyncMode) : current.commentsCollections,
@@ -195,10 +209,10 @@ export async function saveSyncConfig(bucket: any, patch: SyncConfigPatch): Promi
       preferredAiModel: VALID_AI_MODELS.has(patch.preferredAiModel as string) ? (patch.preferredAiModel as string) : current.preferredAiModel,
       imageQuality: normalizeImageQuality(patch.imageQuality, current.imageQuality),
       fallbackAiBaseUrl: normalizeFallbackBaseUrl(patch.fallbackAiBaseUrl, current.fallbackAiBaseUrl || ""),
-      fallbackAiModel:
-        patch.fallbackAiModel === undefined
-          ? normalizeOptionalFallbackModel(current.fallbackAiModel)
-          : normalizeOptionalFallbackModel(patch.fallbackAiModel),
+      fallbackAiModel: nextFallbackModel,
+      ...(nextFallbackModelExplicit !== undefined
+        ? { fallbackAiModelExplicit: nextFallbackModelExplicit }
+        : {}),
       updatedAt: now
     };
 

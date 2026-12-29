@@ -82,12 +82,12 @@ export default function DashboardPage() {
     setRecentError("");
 
     let pending = 3;
-    let anySuccess = false;
+    let successCount = 0;
     const doneOne = () => {
       pending -= 1;
       if (pending <= 0 && reqSeqRef.current === seq) {
         setRefreshing(false);
-        if (anySuccess && gen === getStoreGeneration()) {
+        if (successCount === 3 && gen === getStoreGeneration()) {
           const ts = Date.now();
           dashboardStore.fetchedAt = ts;
           setUpdatedAt(ts);
@@ -98,7 +98,7 @@ export default function DashboardPage() {
     api<any>(forceFresh ? "/api/stats?fresh=1" : "/api/stats")
       .then(res => {
         if (reqSeqRef.current !== seq || gen !== getStoreGeneration()) return;
-        anySuccess = true;
+        successCount += 1;
         dashboardStore.stats = res;
         setStats(res);
       })
@@ -113,7 +113,7 @@ export default function DashboardPage() {
     api<{ data: any[] }>("/api/changes?limit=24&exclude_comments=true")
       .then(res => {
         if (reqSeqRef.current !== seq || gen !== getStoreGeneration()) return;
-        anySuccess = true;
+        successCount += 1;
         const rows = Array.isArray(res?.data) ? res.data : [];
         dashboardStore.changes = rows;
         setChanges(rows);
@@ -129,7 +129,7 @@ export default function DashboardPage() {
     api<{ data: any[] }>("/api/contents?limit=8&page=1")
       .then(res => {
         if (reqSeqRef.current !== seq || gen !== getStoreGeneration()) return;
-        anySuccess = true;
+        successCount += 1;
         const rows = (Array.isArray(res?.data) ? res.data : []).slice(0, 8);
         dashboardStore.recent = rows;
         setRecent(rows);
@@ -145,10 +145,9 @@ export default function DashboardPage() {
 
   useEffect(() => {
     const hasAll = Boolean(dashboardStore.stats) && dashboardStore.changes.length > 0 && dashboardStore.recent.length > 0;
-    if (hasAll && isStoreFresh(dashboardStore.fetchedAt)) {
-      return;
+    if (!hasAll || !isStoreFresh(dashboardStore.fetchedAt)) {
+      loadAll(false);
     }
-    loadAll(false);
     return () => {
       reqSeqRef.current += 1;
     };

@@ -225,18 +225,46 @@ function emptyProgress() {
   };
 }
 
+function parseProgressFile(filePath) {
+  const text = fs.readFileSync(filePath, "utf8");
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== "object" || !parsed.stages || typeof parsed.stages !== "object") {
+    throw new Error("进度文件结构无效（缺少 stages）");
+  }
+  const base = emptyProgress();
+  for (const stage of STAGES) {
+    if (!parsed.stages[stage.id]) parsed.stages[stage.id] = base.stages[stage.id];
+  }
+  return { ...base, ...parsed, stages: { ...base.stages, ...parsed.stages } };
+}
+
 function readProgress() {
-  if (!fs.existsSync(PROGRESS_PATH)) return emptyProgress();
+  const bakPath = `${PROGRESS_PATH}.bak`;
+  const tryRecoverBak = (reason) => {
+    if (!fs.existsSync(bakPath)) return null;
+    try {
+      const recovered = parseProgressFile(bakPath);
+      console.warn(`⚠️ ${reason}，已从合法备份 ${bakPath} 恢复进度`);
+      return recovered;
+    } catch (bakErr) {
+      console.warn(`⚠️ 尝试从 ${bakPath} 恢复失败（${bakErr?.message || bakErr}），本轮按空进度继续`);
+      return null;
+    }
+  };
+
+  if (!fs.existsSync(PROGRESS_PATH)) {
+    return tryRecoverBak("主进度文件缺失") || emptyProgress();
+  }
   let text = "";
   try {
     text = fs.readFileSync(PROGRESS_PATH, "utf8");
   } catch (err) {
-    console.warn(`⚠️ 读取进度文件失败（${err?.code || err?.message || err}），本轮按空进度继续`);
-    return emptyProgress();
+    const reason = `读取进度文件失败（${err?.code || err?.message || err}）`;
+    return tryRecoverBak(reason) || (console.warn(`⚠️ ${reason}，本轮按空进度继续`), emptyProgress());
   }
   try {
     const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object" || !parsed.stages) {
+    if (!parsed || typeof parsed !== "object" || !parsed.stages || typeof parsed.stages !== "object") {
       throw new Error("进度文件结构无效（缺少 stages）");
     }
     // 兼容旧文件：补齐新增阶段/字段
@@ -246,17 +274,17 @@ function readProgress() {
     }
     return { ...base, ...parsed, stages: { ...base.stages, ...parsed.stages } };
   } catch (err) {
-    // 解析失败不能直接丢掉旧进度：先备份损坏文件，方便人工恢复
+    // 解析失败不能直接丢掉旧进度：先备份损坏文件，再尝试从合法 .bak 恢复
     const backup = `${PROGRESS_PATH}.corrupt-${timestampSlug()}.bak`;
     try {
       fs.copyFileSync(PROGRESS_PATH, backup);
-      console.warn(`⚠️ 进度文件解析失败（${err?.message || err}），已备份到 ${backup}，本轮按空进度继续`);
+      console.warn(`⚠️ 进度文件解析失败（${err?.message || err}），已备份损坏文件到 ${backup}`);
     } catch (copyErr) {
       console.warn(
-        `⚠️ 进度文件解析失败（${err?.message || err}），且备份失败（${copyErr?.message || copyErr}），本轮按空进度继续`
+        `⚠️ 进度文件解析失败（${err?.message || err}），且备份损坏文件失败（${copyErr?.message || copyErr}）`
       );
     }
-    return emptyProgress();
+    return tryRecoverBak("主进度文件损坏") || emptyProgress();
   }
 }
 
@@ -291,7 +319,11 @@ function writeProgress(progress) {
         }
         if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
           try {
-            if (fs.existsSync(PROGRESS_PATH)) fs.copyFileSync(PROGRESS_PATH, bak);
+            if (fs.existsSync(PROGRESS_PATH)) {
+              // 仅在主文件解析校验有效时才覆写 .bak，防止把损坏/截断文件覆写进最后一份完好备份
+              parseProgressFile(PROGRESS_PATH);
+              fs.copyFileSync(PROGRESS_PATH, bak);
+            }
           } catch { /* ignore */ }
           fs.copyFileSync(tmp, PROGRESS_PATH);
           return;
@@ -458,6 +490,7 @@ function parseStatsPayload(json) {
     answers: count(json.total_answers),
     articles: count(json.total_articles),
     comments: count(json.total_comments),
+    comments_watermark: knownCount(json.comments_max_rowid),
     collections: count(json.total_collections),
     collection_items: count(json.total_collection_items),
     upvotes: count(json.total_upvotes),
@@ -946,8 +979,8 @@ function isUnhumanRisk(tail) {
   return /40352|account\/unhuman|unhuman/i.test(String(tail || ""));
 }
 
-/** 本轮正向进展：contents / comments / collection_items / upvotes / followed_users 任一增长 */
-const STATS_PROGRESS_KEYS = ["contents", "comments", "collection_items", "upvotes", "followed_users"];
+/** 本轮正向进展：contents / comments / comments_watermark / collection_items / upvotes / followed_users 任一增长 */
+const STATS_PROGRESS_KEYS = ["contents", "comments", "comments_watermark", "collection_items", "upvotes", "followed_users"];
 
 function diffStatsProgress(before, after) {
   if (!after) return { grown: [], comparable: false };

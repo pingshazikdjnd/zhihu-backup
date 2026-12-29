@@ -240,7 +240,11 @@ export default function AuthPage() {
         headers: buildHeaders(reqToken),
         body: JSON.stringify(payload)
       });
-      if (!aliveRef.current || gen !== getStoreGeneration()) return;
+      if (!aliveRef.current) return;
+      if (gen !== getStoreGeneration()) {
+        load(true);
+        return;
+      }
       persistTokenIfUnchanged(reqToken);
       dirtySectionsRef.current.delete(section);
       if (res.syncConfig) {

@@ -17,7 +17,7 @@ export function safeTruncate(s: string, limit: number): string {
 }
 
 function stripTagBlock(input: string, tagName: "script" | "style"): string {
-  const lower = input.toLowerCase();
+  const lower = input.replace(/[A-Z]/g, ch => ch.toLowerCase());
   const openToken = `<${tagName}`;
   const closeToken = `</${tagName}`;
   const openLen = openToken.length;

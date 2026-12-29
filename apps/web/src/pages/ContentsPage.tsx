@@ -63,7 +63,7 @@ export default function ContentsPage() {
   const sortByRef = useRef<"time" | "vote">(sortBy);
   sortByRef.current = sortBy;
   const fetchAnswersRef = useRef<(page: number, sort?: "time" | "vote") => Promise<void>>(async () => {});
-  const fetchUpvotesRef = useRef<(page: number, sort?: "time" | "vote") => Promise<void>>(async () => {});
+  const fetchUpvotesRef = useRef<(page: number, sort?: "time" | "vote", forceFresh?: boolean) => Promise<void>>(async () => {});
   const inSearch = keyword.trim() !== "" || searchResults !== null;
 
   const clearSearchTimer = useCallback(() => {
@@ -319,14 +319,15 @@ export default function ContentsPage() {
     }
   };
 
-  const fetchUpvotes = async (page: number, sort = sortBy) => {
+  const fetchUpvotes = async (page: number, sort = sortBy, forceFresh = false) => {
     const seq = ++upvotesReqRef.current;
     const gen = getStoreGeneration();
     inFlightRef.current = requestKey("upvotes", page, sort);
     setListLoading(true);
     setError("");
     try {
-      const res = await api<{ data: any[] }>(`/api/upvotes?page=${page}&sort=${sort}`);
+      const url = `/api/upvotes?page=${page}&sort=${sort}${forceFresh ? "&fresh=1" : ""}`;
+      const res = await api<{ data: any[] }>(url, forceFresh ? { cache: "no-cache" } : undefined);
       if (!isCurrentRequest(seq, upvotesReqRef, "upvotes") || gen !== getStoreGeneration()) return;
       const incoming = Array.isArray(res?.data) ? res.data : [];
 
@@ -475,7 +476,7 @@ export default function ContentsPage() {
       fetchAnswers(1, sortBy);
     } else {
       contentsStore.upvotesFetchedAt = 0;
-      fetchUpvotes(1, sortBy);
+      fetchUpvotes(1, sortBy, true);
     }
   };
 

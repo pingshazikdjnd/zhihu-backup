@@ -47,7 +47,7 @@ export function stripLeadingEmoji(text: unknown): string {
 /** 清洗正文或变更摘要中的残留 HTML 标签（含末尾被截断的半截标签）与常见实体 */
 export function stripHtmlToText(raw: unknown, maxLen = 0): string {
   const cleaned = String(raw ?? "")
-    .replace(/<[^>]+>/g, " ")
+    .replace(/<!--[\s\S]*?-->|<\/?[a-z][^>]*>/gi, " ")
     .replace(/<[a-z!/][^>]*$/i, "")
     .replace(/&(?:nbsp|lt|gt|quot|#39|amp);/gi, m => {
       switch (m.toLowerCase()) {

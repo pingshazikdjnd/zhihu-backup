@@ -548,8 +548,18 @@ export async function listRootCommentsPage(
     leftoverExists = false;
     let stoppedOnUnverified = false;
     let lastSkippedKey: RootSortKey | null = null;
+    let lastEliminatedKey: RootSortKey | null = null;
     for (const entry of sorted) {
-      if (emittedIds.has(entry.row.id)) continue;
+      if (emittedIds.has(entry.row.id)) {
+        if (
+          parsedCursor !== null &&
+          pageEntries.length === 0 &&
+          verifiedWinnerCache.get(entry.row.id) === false
+        ) {
+          lastEliminatedKey = rootSortKeyOf(entry.row);
+        }
+        continue;
+      }
       if (parsedCursor !== null && verifiedWinnerCache.get(entry.row.id) !== true) {
         stoppedOnUnverified = true;
         scanGuardHit = true;
@@ -573,11 +583,18 @@ export async function listRootCommentsPage(
       break;
     }
 
-    // 仅在真正消费完本水位窗口后推进 lastWatermark；若中途因游标校验预算中断，只推进到最后一条已消费的跳过键
+    const advancedKey: RootSortKey | null =
+      lastSkippedKey && lastEliminatedKey
+        ? (compareRootSortKeys(lastEliminatedKey, lastSkippedKey) < 0 ? lastEliminatedKey : lastSkippedKey)
+        : (lastSkippedKey ?? lastEliminatedKey);
+
+    // 仅在真正消费完本水位窗口后推进 lastWatermark；若中途因游标校验预算中断，推进到已安全消费/确认淘汰的最远键
     if (!stoppedOnUnverified && !cursorVerifyExhausted && !leftoverExists && watermark !== null) {
       lastWatermark = watermark;
-    } else if (lastSkippedKey !== null) {
-      lastWatermark = lastSkippedKey;
+    } else if (advancedKey !== null) {
+      if (lastWatermark === null || compareRootSortKeys(advancedKey, lastWatermark) < 0) {
+        lastWatermark = advancedKey;
+      }
     }
 
     for (const s of sources) {

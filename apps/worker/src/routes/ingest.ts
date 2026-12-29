@@ -341,7 +341,7 @@ ingestRoutes.post("/upvote", async c => {
     return c.json({ error: "upvoteTime is required" }, 400);
   }
   const result = await upsertUpvote(body.contentPk, body.upvoteTime);
-  if (!result.skipped && !result.unchanged) {
+  if (!result.skipped) {
     triggerExternalForward(c, "upvotes", "/upvote", { contentPk: body.contentPk, upvoteTime: body.upvoteTime }, body.contentPk);
   }
   return c.json({ success: true, ...result });
@@ -402,7 +402,7 @@ ingestRoutes.post("/followed-user-progress", async c => {
     return c.json(res);
   } catch (err) {
     if (err instanceof FollowedUsersConflictError) {
-      return c.json({ error: err.message, conflict: true }, 409);
+      return c.json({ error: err.message, conflict: true, code: "FOLLOWED_USERS_CONFLICT" }, 412);
     }
     throw err;
   }
@@ -425,7 +425,7 @@ ingestRoutes.post("/followed-users", async c => {
     return c.json(res);
   } catch (err) {
     if (err instanceof FollowedUsersConflictError) {
-      return c.json({ error: err.message, conflict: true }, 409);
+      return c.json({ error: err.message, conflict: true, code: "FOLLOWED_USERS_CONFLICT" }, 412);
     }
     throw err;
   }

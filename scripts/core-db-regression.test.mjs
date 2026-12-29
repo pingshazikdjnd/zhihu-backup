@@ -104,6 +104,9 @@ const workerOverrides = new Map([
 const workerEntry = await import(await moduleUrlFor(path.join(workerSrc, "index.ts"), workerOverrides));
 const authMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "auth.ts"), workerOverrides));
 const dbMod = await import(await moduleUrlFor(path.join(workerSrc, "db.ts"), workerOverrides));
+const aiBudgetMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "ai-budget.ts"), workerOverrides));
+const commentsReadMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments", "read.ts"), workerOverrides));
+const s3ClientMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "s3-client.ts"), workerOverrides));
 
 function createMockD1() {
   const sqlite = new Database(":memory:");
@@ -221,6 +224,7 @@ function makeEnv(extra = {}) {
   authMod.invalidateMainCommentCountCache();
   authMod.resetRemoteSchemaCache();
   authMod.resetMirrorSchemaCache();
+  aiBudgetMod.resetAiBudgetCache();
   const DB = createMockD1();
   const BUCKET = createMockR2();
   return {
@@ -233,9 +237,25 @@ function makeEnv(extra = {}) {
   };
 }
 
+const pendingWaitUntil = new Set();
+
 function callWorker(env, pathname, init = {}) {
   const req = new Request(`https://zhihu-backup.pages.dev${pathname}`, init);
-  return workerEntry.default.fetch(req, env, { waitUntil() {} });
+  const ctx = {
+    waitUntil(promise) {
+      const tracked = Promise.resolve(promise)
+        .catch(() => {})
+        .finally(() => pendingWaitUntil.delete(tracked));
+      pendingWaitUntil.add(tracked);
+    }
+  };
+  return workerEntry.default.fetch(req, env, ctx);
+}
+
+async function flushWaitUntil() {
+  while (pendingWaitUntil.size > 0) {
+    await Promise.allSettled(Array.from(pendingWaitUntil));
+  }
 }
 
 function authJson(secret, body, extraHeaders = {}) {
@@ -274,6 +294,17 @@ test("D1 migrations apply cleanly and /api/health + auth fail-closed work", asyn
 
 test("D1 + R2 content ingest: stores HTML in R2, rewrites Zhihu images, skips duplicate writes", async () => {
   const env = makeEnv();
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://pic1.zhimg.com/")) {
+      return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+        status: 200,
+        headers: { "content-type": "image/jpeg" }
+      });
+    }
+    return origFetch(input);
+  };
   const payload = {
     sourceType: "answer",
     sourceId: "10001",
@@ -290,33 +321,40 @@ test("D1 + R2 content ingest: stores HTML in R2, rewrites Zhihu images, skips du
     favoriteCount: 30
   };
 
-  const res1 = await callWorker(env, "/ingest/content", authJson("test-secret", payload));
-  assert.equal(res1.status, 200);
-  const body1 = await res1.json();
-  assert.equal(body1.created, true);
+  try {
+    const res1 = await callWorker(env, "/ingest/content", authJson("test-secret", payload));
+    assert.equal(res1.status, 200);
+    const body1 = await res1.json();
+    assert.equal(body1.created, true);
+    await flushWaitUntil();
 
-  const row = env.DB.sqlite.prepare(`SELECT pk, content_hash, content_html FROM contents WHERE pk = ?`).get("answer:10001");
-  assert.ok(row?.content_hash);
-  assert.equal(row.content_html, "");
+    const row = env.DB.sqlite.prepare(`SELECT pk, content_hash, content_html FROM contents WHERE pk = ?`).get("answer:10001");
+    assert.ok(row?.content_hash);
+    assert.equal(row.content_html, "");
 
-  const r2Obj = await env.BUCKET.get(`html/answer:10001/${row.content_hash}`);
-  assert.ok(r2Obj, "HTML must be stored in R2 at html/{pk}/{hash}");
-  const storedHtml = await r2Obj.text();
-  assert.match(storedHtml, /\/api\/images\/[a-f0-9]{64}\.jpg/);
+    const r2Obj = await env.BUCKET.get(`html/answer:10001/${row.content_hash}`);
+    assert.ok(r2Obj, "HTML must be stored in R2 at html/{pk}/{hash}");
+    const storedHtml = await r2Obj.text();
+    assert.match(storedHtml, /\/api\/images\/[a-f0-9]{64}\.jpg/);
 
-  const taskCount = env.DB.sqlite.prepare(`SELECT COUNT(*) AS n FROM image_tasks WHERE content_pk = ?`).get("answer:10001").n;
-  assert.equal(taskCount, 1);
+    const taskCount = env.DB.sqlite.prepare(`SELECT COUNT(*) AS n FROM image_tasks WHERE content_pk = ?`).get("answer:10001").n;
+    assert.equal(taskCount, 1);
 
-  const res2 = await callWorker(env, "/ingest/content", authJson("test-secret", payload));
-  assert.equal(res2.status, 200);
-  const body2 = await res2.json();
-  assert.equal(body2.created, false);
-  assert.equal(body2.changed, false);
+    const res2 = await callWorker(env, "/ingest/content", authJson("test-secret", payload));
+    assert.equal(res2.status, 200);
+    const body2 = await res2.json();
+    assert.equal(body2.created, false);
+    assert.equal(body2.changed, false);
+    await flushWaitUntil();
 
-  const detailRes = await callWorker(env, "/api/contents/answer%3A10001");
-  assert.equal(detailRes.status, 200);
-  const detail = await detailRes.json();
-  assert.match(detail.content.content_html, /\/api\/images\/[a-f0-9]{64}\.jpg/);
+    const detailRes = await callWorker(env, "/api/contents/answer%3A10001");
+    assert.equal(detailRes.status, 200);
+    const detail = await detailRes.json();
+    assert.match(detail.content.content_html, /\/api\/images\/[a-f0-9]{64}\.jpg/);
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+  }
 });
 
 test("D1 + R2 dual-layer comments: archive merge, soft-delete, closed freeze, pagination", async () => {
@@ -698,9 +736,25 @@ test("Lean AI & recommend: Workers AI -> OpenAI fallback -> rule fallback + craw
 
 test("Image route enforces path safety and SVG sandbox headers", async () => {
   const env = makeEnv();
+  await env.BUCKET.put("images/not-a-hash.png", "should-never-be-read", {
+    httpMetadata: { contentType: "image/png" }
+  });
+  let bucketGetCalls = 0;
+  const origGet = env.BUCKET.get;
+  env.BUCKET.get = async (...args) => {
+    bucketGetCalls += 1;
+    return origGet(...args);
+  };
+
+  const nonHash = await callWorker(env, "/api/images/not-a-hash.png");
+  assert.equal(nonHash.status, 404);
+  const encodedTraversal = await callWorker(env, "/api/images/%2e%2e%2fsecret.png");
+  assert.equal(encodedTraversal.status, 404);
   const badPath = await callWorker(env, "/api/images/../../etc/passwd");
   assert.equal(badPath.status, 404);
+  assert.equal(bucketGetCalls, 0, "Invalid image object names must be rejected before calling BUCKET.get");
 
+  env.BUCKET.get = origGet;
   const svgKey = `${"a".repeat(64)}.svg`;
   await env.BUCKET.put(`images/${svgKey}`, "<svg></svg>", {
     httpMetadata: { contentType: "image/svg+xml" }
@@ -1803,4 +1857,384 @@ test("Batch 1 [P2-1 & P2-2]: Cache generation anti-stale, R2 corrupt JSON CAS re
   assert.equal(keyRowAfterFail, undefined, "Failed atomic batch must not leave partial fallback_ai_api_key");
   const cfgAfterFail = await dbMod.dbContext.run(env.DB, () => authMod.getSyncConfig(env.BUCKET));
   assert.notEqual(cfgAfterFail.fallbackAiBaseUrl, "https://atomic-fail.example.com/v1");
+});
+
+test("CodeRabbit review fixes: AI sensitivity/budget/2-model chain, ingest 412/upvote mirror, stats watermark, sync-config legacy model, S3 stream lifecycle, following/questions/recommend/upvotes", async () => {
+  // 1. [P0 #25 + P1 #23/#24] sensitivityGuide strict vs relaxed + 2-model bounded retry + daily neuron budget
+  const seenPrompts = [];
+  const seenModels = [];
+  const aiEnv = makeEnv({
+    AI: {
+      async run(model, payload) {
+        seenModels.push(model);
+        seenPrompts.push(String(payload?.messages?.[1]?.content || ""));
+        if (seenModels.length === 1) {
+          throw new Error("primary model transient 503");
+        }
+        return {
+          response: JSON.stringify([{ id: 1, worth: true, risk: 65, reason: "备选模型通过" }])
+        };
+      }
+    }
+  });
+  // Strict prompt must require high risk / high value, NOT "宁可多保留"
+  const strictRes = await callWorker(
+    aiEnv,
+    "/api/recommend/evaluate-following",
+    authJson("test-secret", {
+      sensitivity: "strict",
+      items: [{ sourceId: "cr-strict-1", sourceType: "answer", title: "严格策略测试", excerpt: "摘要", riskScore: 30 }]
+    })
+  );
+  assert.equal(strictRes.status, 200);
+  const strictBody = await strictRes.json();
+  assert.equal(seenModels.length, 2, "Must retry bounded 2-model chain on first model failure");
+  assert.equal(strictBody.model, seenModels[1]);
+  assert.match(seenPrompts[0], /严格（strict）——仅对明确高危易和谐/);
+
+  // Relaxed prompt must contain "宁可多保留"
+  const relaxedRes = await callWorker(
+    aiEnv,
+    "/api/recommend/evaluate-following",
+    authJson("test-secret", {
+      sensitivity: "relaxed",
+      items: [{ sourceId: "cr-relaxed-1", sourceType: "answer", title: "宽松策略测试", excerpt: "摘要", riskScore: 20 }]
+    })
+  );
+  assert.equal(relaxedRes.status, 200);
+  assert.match(seenPrompts[seenPrompts.length - 1], /宽松（relaxed）——宁可多保留/);
+
+  // Daily neuron budget exhaustion skips env.AI and degrades cleanly to rule-fallback
+  let exhaustedAiCalls = 0;
+  const budgetEnv = makeEnv({
+    AI: {
+      async run() {
+        exhaustedAiCalls += 1;
+        return { response: "should not be called" };
+      }
+    }
+  });
+  budgetEnv.DB.sqlite.prepare(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ('ai_daily_neuron_budget', '100', '2026-12-29T00:00:00Z')`
+  ).run();
+  const budgetRes = await callWorker(
+    budgetEnv,
+    "/api/recommend/evaluate-following",
+    authJson("test-secret", {
+      sensitivity: "standard",
+      items: [{ sourceId: "cr-budget-1", sourceType: "answer", title: "预算不足测试", riskScore: 50 }]
+    })
+  );
+  assert.equal(budgetRes.status, 200);
+  const budgetBody = await budgetRes.json();
+  assert.equal(exhaustedAiCalls, 0, "Exhausted daily neuron budget must skip env.AI");
+  assert.equal(budgetBody.model, "rule-fallback");
+
+  // 2. [P1 #15 + P2 #14] FollowedUsersConflictError returns 412 (not 409) & duplicate upvote still triggers mirror
+  const ingestEnv = makeEnv();
+  const conflictBucket = {
+    ...ingestEnv.BUCKET,
+    async put(key, body, opts) {
+      if (key === "meta/followed_users.json") return null;
+      return ingestEnv.BUCKET.put(key, body, opts);
+    }
+  };
+  const conflictEnv = { ...ingestEnv, BUCKET: conflictBucket };
+  const fuConflict = await callWorker(
+    conflictEnv,
+    "/ingest/followed-users",
+    authJson("test-secret", { users: [{ urlToken: "u1", name: "测试答主" }], incremental: true })
+  );
+  assert.equal(fuConflict.status, 412, "CAS conflict on /ingest/followed-users must return 412, not 409");
+  const fuConflictBody = await fuConflict.json();
+  assert.equal(fuConflictBody.conflict, true);
+  assert.equal(fuConflictBody.code, "FOLLOWED_USERS_CONFLICT");
+
+  await callWorker(
+    ingestEnv,
+    "/ingest/followed-users",
+    authJson("test-secret", { users: [{ urlToken: "u1", name: "测试答主" }], incremental: true })
+  );
+  const progConflict = await callWorker(
+    conflictEnv,
+    "/ingest/followed-user-progress",
+    authJson("test-secret", { urlToken: "u1", resumeOffset: 20, historyDone: false })
+  );
+  assert.equal(progConflict.status, 412, "CAS conflict on /ingest/followed-user-progress must return 412");
+
+  // Duplicate upvote still triggers external mirror forward
+  const mirrorHits = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://mirror-upvote.example.com")) {
+      mirrorHits.push({ url, body: init?.body ? String(init.body) : "" });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return origFetch(input, init);
+  };
+  try {
+    await callWorker(
+      ingestEnv,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "Upvote Mirror",
+        provider: "webhook",
+        endpointUrl: "https://mirror-upvote.example.com",
+        authToken: "m-secret",
+        syncScopes: ["upvotes"],
+        storageRole: "mirror",
+        enabled: true
+      })
+    );
+    await callWorker(
+      ingestEnv,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "77001",
+        title: "赞同镜像测试",
+        sourceUrl: "https://www.zhihu.com/question/77000/answer/77001",
+        contentHtml: "<p>hello</p>"
+      })
+    );
+    const up1 = await callWorker(
+      ingestEnv,
+      "/ingest/upvote",
+      authJson("test-secret", { contentPk: "answer:77001", upvoteTime: "2026-12-01T00:00:00Z" })
+    );
+    assert.equal(up1.status, 200);
+    await flushWaitUntil();
+    const up2 = await callWorker(
+      ingestEnv,
+      "/ingest/upvote",
+      authJson("test-secret", { contentPk: "answer:77001", upvoteTime: "2026-12-01T00:00:00Z" })
+    );
+    assert.equal(up2.status, 200);
+    const up2Body = await up2.json();
+    assert.equal(up2Body.unchanged, true);
+    await flushWaitUntil();
+    assert.equal(mirrorHits.length, 2, "Unchanged duplicate upvote must still forward to mirror target");
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+  }
+
+  // 3. [P1 #16 + #17] /api/stats?fresh=1 bypasses cache immediately and exposes comments_max_rowid
+  const stats1 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
+  assert.equal(stats1.comments_max_rowid, 0);
+  ingestEnv.DB.sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, author_name, content_md, comment_hash, first_seen_at, last_seen_at)
+    VALUES ('cr-c1', 'answer:77001', '路人', '新评论', 'h1', '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')
+  `).run();
+  const stats2 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
+  assert.ok(stats2.comments_max_rowid > stats1.comments_max_rowid, "comments_max_rowid must reflect new comments immediately");
+  assert.equal(stats2.total_comments, stats1.total_comments, "total_comments must remain throttled for 6h");
+
+  // 4. [P2 #18] /api/upvotes?fresh=1 sets Cache-Control: no-store
+  const upFreshRes = await callWorker(ingestEnv, "/api/upvotes?page=1&sort=time&fresh=1");
+  assert.equal(upFreshRes.status, 200);
+  assert.equal(upFreshRes.headers.get("cache-control"), "no-store");
+
+  // 5. [P1 #27] sync-config legacy default fallbackAiModel respects env.FALLBACK_AI_MODEL unless explicitly saved
+  const scEnv = makeEnv({ FALLBACK_AI_MODEL: "gpt-4o-mini", FALLBACK_AI_BASE_URL: "https://api.example.com/v1" });
+  const legacyPayload = JSON.stringify({
+    commentsMyAnswers: "full",
+    fallbackAiModel: "deepseek-v4.1-flash",
+    updatedAt: "2026-12-01T00:00:00Z"
+  });
+  scEnv.DB.sqlite.prepare(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ('sync_config', ?, '2026-12-01T00:00:00Z')`
+  ).run(legacyPayload);
+  await scEnv.BUCKET.put("meta/sync_config.json", legacyPayload);
+  await dbMod.dbContext.run(scEnv.DB, async () => {
+    const legacyFb = await authMod.getFallbackAiConfig(scEnv);
+    assert.equal(legacyFb.model, "gpt-4o-mini", "Legacy default fallbackAiModel must fall back to env.FALLBACK_AI_MODEL");
+    await authMod.saveSyncConfig(scEnv.BUCKET, { fallbackAiModel: "deepseek-v4.1-flash" });
+    const explicitFb = await authMod.getFallbackAiConfig(scEnv);
+    assert.equal(explicitFb.model, "deepseek-v4.1-flash", "Explicitly saved default model must override env.FALLBACK_AI_MODEL");
+  });
+
+  // 6. [P2 #20] getExternalObject keeps stream alive after headers and cleans up on cancel
+  const origFetchS3 = globalThis.fetch;
+  let upstreamCancelled = false;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://s3.us-west-004.backblazeb2.com/stream-bucket/")) {
+      let sent = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (sent === 0) {
+            sent += 1;
+            controller.enqueue(new Uint8Array([1, 2, 3]));
+          } else {
+            controller.enqueue(new Uint8Array([4, 5, 6]));
+          }
+        },
+        cancel() {
+          upstreamCancelled = true;
+        }
+      });
+      return new Response(body, { status: 200, headers: { "content-type": "image/png", etag: '"e1"' } });
+    }
+    return origFetchS3(input);
+  };
+  try {
+    const obj = await s3ClientMod.getExternalObject(
+      {
+        id: "b2-stream",
+        name: "B2 Stream",
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "stream-bucket",
+        accessKeyId: "ak",
+        authToken: "sk",
+        syncScopes: ["images"],
+        storageRole: "offload",
+        enabled: true
+      },
+      "images/test.png"
+    );
+    assert.ok(obj?.body);
+    const reader = obj.body.getReader();
+    const first = await reader.read();
+    assert.deepEqual(Array.from(first.value), [1, 2, 3]);
+    await reader.cancel("client-abort");
+    assert.equal(upstreamCancelled, true, "Cancelling wrapped S3 body must cancel upstream reader");
+  } finally {
+    globalThis.fetch = origFetchS3;
+  }
+
+  // 7. [P2 #21 + #22 + #26] Following untrimmed legacy name, Questions out-of-bounds total, Recommend author exclusion
+  const queryEnv = makeEnv({ ZHIHU_USERNAME: "owner-token" });
+  queryEnv.DB.sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, author_name, author_url_token, content_html, content_md, content_hash, voteup_count, first_seen_at, last_seen_at)
+    VALUES
+      ('answer:q1', 'answer', 'q1', '问题1', '1001', '问题1', 'https://zhihu.com/q/1001/a/q1', ' 空格答主 ', '', '', '', 'h1', 100, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+      ('answer:q2', 'answer', 'q2', '问题2', '1002', '问题2', 'https://zhihu.com/q/1002/a/q2', 'owner-token', 'other-author-token', '', '', 'h2', 200, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+      ('answer:q3', 'answer', 'q3', '问题3', '1003', '问题3', 'https://zhihu.com/q/1003/a/q3', 'owner-token', 'owner-token', '', '', 'h3', 300, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+      ('answer:q4', 'answer', 'q4', '问题4', '1004', '问题4', 'https://zhihu.com/q/1004/a/q4', '普通无token答主', NULL, '', '', 'h4', 150, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run();
+  queryEnv.DB.sqlite.prepare(`
+    INSERT INTO upvotes (content_pk, upvote_time, first_seen_at, last_seen_at)
+    VALUES
+      ('answer:q1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+      ('answer:q2', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run();
+  await callWorker(
+    queryEnv,
+    "/ingest/followed-users",
+    authJson("test-secret", { users: [{ urlToken: "space-author", name: " 空格答主 " }], incremental: true })
+  );
+  const fUserRes = await (await callWorker(queryEnv, "/api/following/users/space-author")).json();
+  assert.equal(fUserRes.total, 1, "Untrimmed legacy author_name must match in getFollowedUserContents");
+
+  const oobQuestions = await (await callWorker(queryEnv, "/api/questions?page=5")).json();
+  assert.equal(oobQuestions.data.length, 0);
+  assert.equal(oobQuestions.total, 2, "Out-of-bounds questions page must preserve real total count");
+
+  const recRes = await (await callWorker(queryEnv, "/api/recommend?channel=mix&limit=20")).json();
+  const recPks = recRes.data.map(r => r.pk);
+  assert.ok(!recPks.includes("answer:q3"), "Owner content must be excluded from recommend feed");
+  assert.ok(recPks.includes("answer:q2"), "Different author with distinct token sharing owner name must NOT be excluded");
+  assert.ok(recPks.includes("answer:q4"), "Legacy row with NULL author_url_token from another author must NOT be excluded");
+
+  // 8. [P1 #19] Cursor resume advances lastWatermark across confirmed-eliminated stale prefix
+  const curEnv = makeEnv();
+  curEnv.DB.sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+    VALUES ('answer:cur1', 'answer', 'cur1', '游标测试', 'https://zhihu.com/q/1/a/cur1', '', '', 'hc1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run();
+  // Seed 320 stale rows in main D1 (likes 1000..681) where remote active Turso has fresher copies with likes=1
+  const insMain = curEnv.DB.sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, is_top, comment_hash, first_seen_at, last_seen_at)
+    VALUES (?, 'answer:cur1', NULL, 'u', 'old', ?, 0, 'h', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `);
+  for (let i = 0; i < 320; i++) {
+    insMain.run(`rc-${String(i).padStart(4, "0")}`, 1000 - i);
+  }
+  await callWorker(
+    curEnv,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Cursor Turso",
+      provider: "turso",
+      endpointUrl: "https://cursor-test.turso.io",
+      authToken: "turso-tok",
+      syncScopes: ["comments"],
+      storageRole: "offload",
+      enabled: true
+    })
+  );
+  let probeCalls = 0;
+  const origFetchCur = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://cursor-test.turso.io/v2/pipeline")) {
+      const body = JSON.parse(String(init?.body || "{}"));
+      const reqs = body.requests || [];
+      const results = reqs.map(r => {
+        if (r.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = r.stmt?.sql || "";
+        const args = (r.stmt?.args || []).map(a => a.value);
+        // Keyset scan returns empty (remote rows sit at likes=1 after watermark)
+        if (/ORDER BY c\.is_top DESC/i.test(sql)) {
+          return {
+            type: "ok",
+            response: { type: "execute", result: { cols: [], rows: [] } }
+          };
+        }
+        // Authoritative probe for IDs: return fresher last_seen_at so every probed stale main row is eliminated!
+        if (/AND c\.id IN\s*\(/i.test(sql)) {
+          probeCalls += 1;
+          const ids = args.slice(1);
+          const cols = [
+            { name: "id" }, { name: "is_top" }, { name: "likes" },
+            { name: "last_seen_at" }, { name: "thread_synced_at" }
+          ];
+          const rows = ids.map(id => [
+            { type: "text", value: String(id) },
+            { type: "integer", value: "0" },
+            { type: "integer", value: "1" },
+            { type: "text", value: "2026-12-29T00:00:00Z" },
+            { type: "text", value: "2026-12-29T00:00:00Z" }
+          ]);
+          return {
+            type: "ok",
+            response: { type: "execute", result: { cols, rows } }
+          };
+        }
+        return { type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } };
+      });
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    return origFetchCur(input, init);
+  };
+  try {
+    const startCursor = commentsReadMod.encodeRootCommentCursor({
+      v: 1,
+      after: { isTop: 0, likes: 1001, id: "zzzz" },
+      skip: 5
+    });
+    const pageRes = await dbMod.dbContext.run(curEnv.DB, () =>
+      commentsReadMod.listRootCommentsPage(
+        curEnv.DB,
+        "answer:cur1",
+        { limit: 1, cursor: startCursor },
+        curEnv.BUCKET
+      )
+    );
+    assert.ok(probeCalls > 0);
+    assert.equal(pageRes.data.length, 0);
+    assert.equal(pageRes.hasMore, true, "Budget exhaustion after eliminated prefix must keep hasMore=true");
+    assert.ok(pageRes.nextCursor, "Must emit nextCursor advancing past confirmed-eliminated stale prefix");
+    const decodedNext = commentsReadMod.decodeRootCommentCursor(pageRes.nextCursor);
+    assert.ok(decodedNext && decodedNext.after.likes < 1000, "nextCursor watermark must advance");
+    assert.equal(decodedNext.skip, 5, "Eliminated stale rows must NOT decrement skipRemaining");
+  } finally {
+    globalThis.fetch = origFetchCur;
+  }
 });

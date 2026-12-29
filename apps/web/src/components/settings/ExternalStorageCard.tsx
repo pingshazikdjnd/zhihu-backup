@@ -119,7 +119,10 @@ export default function ExternalStorageCard({
     setTargetRegion(t.region || "");
     setTargetAuthToken("");
     setTargetSyncScopes(t.syncScopes || ["contents", "comments"]);
-    setTargetStorageRole(t.storageRole || "offload");
+    const initialRole = isObjectStorageProvider(t.provider) && t.storageRole === "overflow"
+      ? "offload"
+      : (t.storageRole || "offload");
+    setTargetStorageRole(initialRole);
     setTargetOverflowThreshold(String(t.overflowThresholdRows || DEFAULT_OVERFLOW_THRESHOLD_ROWS));
     setTargetEnabled(t.enabled);
     setTargetActionMsg(null);
@@ -176,7 +179,7 @@ export default function ExternalStorageCard({
           endpointUrl: endpoint,
           databaseId: targetDatabaseId.trim() || undefined,
           accessKeyId: isObjStorage ? (targetAccessKeyId.trim() || undefined) : undefined,
-          region: isObjStorage ? (targetRegion.trim() || undefined) : undefined,
+          region: isObjStorage ? targetRegion.trim() : undefined,
           authToken: targetAuthToken.trim() || undefined,
           syncScopes: targetSyncScopes,
           storageRole: targetStorageRole,
@@ -410,6 +413,8 @@ export default function ExternalStorageCard({
                   if (!isObjectStorageProvider(p)) {
                     setTargetAccessKeyId("");
                     setTargetRegion("");
+                  } else if (targetStorageRole === "overflow") {
+                    setTargetStorageRole("offload");
                   }
                   if (!editingTargetId) {
                     if (isObjectStorageProvider(p)) {
@@ -618,7 +623,9 @@ export default function ExternalStorageCard({
                   title: "双写灾备镜像",
                   desc: "主库与外部库同时写入，只做异地防丢备份，不节省主库空间"
                 }
-              ].map(item => (
+              ]
+                .filter(item => !(isObjectStorageProvider(targetProvider) && item.role === "overflow"))
+                .map(item => (
                 <label
                   key={item.role}
                   htmlFor={`ext-role-${item.role}`}
@@ -649,7 +656,7 @@ export default function ExternalStorageCard({
               ))}
             </div>
 
-            {targetStorageRole === "overflow" && (
+            {targetStorageRole === "overflow" && !isObjectStorageProvider(targetProvider) && (
               <div style={{ marginTop: 10 }}>
                 <label htmlFor="ext-overflow-threshold" style={labelStyle}>主库溢出水位线（评论行数）</label>
                 <input

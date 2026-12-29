@@ -8,11 +8,36 @@ import {
 } from "./external-storage/index.js";
 import { validateOutboundUrl } from "../utils/ssrf.js";
 import { sha256 } from "../utils/hash.js";
+import {
+  AI_EST_NEURONS_FOLLOWING,
+  AI_EST_NEURONS_SINGLE,
+  reserveAiBudgetWithGate
+} from "./ai-budget.js";
 import type { Bindings } from "../types.js";
 
-const DEFAULT_WORKERS_AI_MODEL = "@cf/qwen/qwen3-30b-a3b-fp8";
+const FREE_AI_MODELS = [
+  "@cf/qwen/qwen3-30b-a3b-fp8",
+  "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+  "@cf/meta/llama-3.1-8b-instruct-fp8"
+];
+const PAID_AI_MODELS = [
+  "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+  "@cf/zai-org/glm-5.3-flash"
+];
+const MAX_AI_MODEL_ATTEMPTS = 2;
 const WORKERS_AI_TIMEOUT_MS = 20_000;
 const FALLBACK_AI_TIMEOUT_MS = 25_000;
+
+function buildAiModelChain(preferred?: string): string[] {
+  const pref = String(preferred || "").trim();
+  if (PAID_AI_MODELS.includes(pref)) {
+    return [pref, ...FREE_AI_MODELS].slice(0, MAX_AI_MODEL_ATTEMPTS);
+  }
+  if (FREE_AI_MODELS.includes(pref)) {
+    return [pref, ...FREE_AI_MODELS.filter(m => m !== pref)].slice(0, MAX_AI_MODEL_ATTEMPTS);
+  }
+  return FREE_AI_MODELS.slice(0, MAX_AI_MODEL_ATTEMPTS);
+}
 
 export type FallbackChatResult = {
   ok: boolean;
@@ -318,19 +343,25 @@ export async function assessContentWithWorkersAI(
   let fallbackError: string | undefined;
 
   if (env.AI) {
-    if (!consumeRateLimitOnce()) {
+    const reserveResult = await reserveAiBudgetWithGate(env, AI_EST_NEURONS_SINGLE, consumeRateLimitOnce);
+    if (reserveResult === "rate-limited") {
       return { ok: false, rateLimited: true as const, error: "AI 评估请求过于频繁，请稍后再试" } as const;
     }
-    const cfg = await getSyncConfig(env.BUCKET).catch(() => null);
-    const model = cfg?.preferredAiModel || DEFAULT_WORKERS_AI_MODEL;
-    try {
-      const resp = await runWorkersAiWithTimeout(env.AI, model, { messages, max_tokens: 360 });
-      const text = stripThinkBlocks(extractWorkersAiText(resp));
-      if (text) {
-        aiText = text;
-        modelUsed = model;
+    if (reserveResult === "reserved") {
+      const cfg = await getSyncConfig(env.BUCKET).catch(() => null);
+      const models = buildAiModelChain(cfg?.preferredAiModel);
+      for (const model of models) {
+        try {
+          const resp = await runWorkersAiWithTimeout(env.AI, model, { messages, max_tokens: 360 });
+          const text = stripThinkBlocks(extractWorkersAiText(resp));
+          if (text) {
+            aiText = text;
+            modelUsed = model;
+            break;
+          }
+        } catch { /* try next model or fallback below */ }
       }
-    } catch { /* fallback below */ }
+    }
   }
 
   if (!aiText) {
@@ -546,14 +577,15 @@ export async function evaluateFollowingWithAI(
     let rateLimitConsumed = false;
     const consumeRateLimitOnce = (): boolean => {
       if (rateLimitConsumed) return true;
+      if (opts?.consumeRateLimit && !opts.consumeRateLimit()) return false;
       rateLimitConsumed = true;
-      return !opts?.consumeRateLimit || opts.consumeRateLimit();
+      return true;
     };
     const sensitivityGuide =
       sensitivity === "strict"
-        ? "当前策略：严格（strict）——宁可多保留，凡有轻微争议/敏感/高价值苗头即可判定 worth=true。"
+        ? "当前策略：严格（strict）——仅对明确高危易和谐或极高信息密度干货判定 worth=true。"
         : sensitivity === "relaxed"
-          ? "当前策略：宽松（relaxed）——仅对明确高危易和谐或极高信息密度干货判定 worth=true。"
+          ? "当前策略：宽松（relaxed）——宁可多保留，凡有轻微争议/敏感/高价值苗头即可判定 worth=true。"
           : "当前策略：标准（standard）——平衡防和谐风险与长期收藏价值。";
     const promptItems = misses.map((item, idx) => ({
       id: idx + 1,
@@ -623,19 +655,25 @@ ${JSON.stringify(promptItems)}
 
     let adoptedTotal = 0;
     if (env.AI) {
-      if (!consumeRateLimitOnce()) {
+      const reserveResult = await reserveAiBudgetWithGate(env, AI_EST_NEURONS_FOLLOWING, consumeRateLimitOnce);
+      if (reserveResult === "rate-limited") {
         return { rateLimited: true as const, error: "AI 复核请求过于频繁，请稍后再试" };
       }
-      const cfg = await getSyncConfig(env.BUCKET).catch(() => null);
-      const workersModel = cfg?.preferredAiModel || DEFAULT_WORKERS_AI_MODEL;
-      try {
-        const resp = await runWorkersAiWithTimeout(env.AI, workersModel, { messages, max_tokens: 900 });
-        const parsed = parseFollowingAiArray(extractWorkersAiText(resp));
-        if (parsed) {
-          adoptedTotal = await adoptParsedRows(parsed, workersModel);
-          if (adoptedTotal > 0) model = workersModel;
+      if (reserveResult === "reserved") {
+        const cfg = await getSyncConfig(env.BUCKET).catch(() => null);
+        const models = buildAiModelChain(cfg?.preferredAiModel);
+        for (const workersModel of models) {
+          try {
+            const resp = await runWorkersAiWithTimeout(env.AI, workersModel, { messages, max_tokens: 900 });
+            const parsed = parseFollowingAiArray(extractWorkersAiText(resp));
+            if (parsed) {
+              adoptedTotal = await adoptParsedRows(parsed, workersModel);
+              if (adoptedTotal > 0) model = workersModel;
+              break;
+            }
+          } catch { /* try next model or fallback below */ }
         }
-      } catch { /* fallback below */ }
+      }
     }
 
     if (adoptedTotal === 0) {

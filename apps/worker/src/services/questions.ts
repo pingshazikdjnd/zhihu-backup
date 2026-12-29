@@ -45,7 +45,25 @@ export async function listQuestions(params?: { page?: number; q?: string }) {
     LIMIT ${limit} OFFSET ${offset}
   `).all<any>(...bindArgs);
 
-  const total = rawRows.length > 0 ? Number(rawRows[0].total_count ?? 0) || 0 : 0;
+  let total = 0;
+  if (rawRows.length > 0) {
+    total = Number(rawRows[0].total_count ?? 0) || 0;
+  } else if (offset > 0) {
+    const totalRow = await db.prepare(`
+      SELECT count(*) AS c FROM (
+        SELECT c.question_id
+        FROM contents c
+        LEFT JOIN upvotes u ON u.content_pk = c.pk
+        ${FAV_JOIN_SQL}
+        WHERE c.source_type = 'answer'
+          AND c.question_id IS NOT NULL AND c.question_id != ''
+          AND (u.content_pk IS NOT NULL OR fav.content_pk IS NOT NULL)
+          ${qClause}
+        GROUP BY c.question_id
+      )
+    `).get<{ c: number }>(...bindArgs);
+    total = totalRow?.c ?? 0;
+  }
 
   const rows = rawRows.map(({ total_count: _tc, ...rest }) => rest);
   return { rows, total };

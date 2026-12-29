@@ -127,14 +127,23 @@ app.get("/api/images/*", async c => {
     const allowLocalLoopback = isLocalDevRequest(c);
     const extTargets = await listReadableImageOffloadTargets(bucket, { allowLocalLoopback }).catch(() => []);
     for (const target of extTargets) {
+      // 4.5s 仅用于首包/响应头故障切换；拿到响应头后立即解除计时器，
+      // 避免弱网大原图正文下载被提前切断，由 s3-client 的 15s 流级超时与流结束清理钩子接管。
       const extController = new AbortController();
       const extTimer = setTimeout(() => extController.abort(), EXTERNAL_IMAGE_READ_TIMEOUT_MS);
-      const extObj = await getExternalObject(
-        target,
-        objectKey,
-        { allowLocalLoopback },
-        extController.signal
-      ).catch(() => null).finally(() => clearTimeout(extTimer));
+      let extObj: Awaited<ReturnType<typeof getExternalObject>> = null;
+      try {
+        extObj = await getExternalObject(
+          target,
+          objectKey,
+          { allowLocalLoopback },
+          extController.signal
+        );
+      } catch {
+        extObj = null;
+      } finally {
+        clearTimeout(extTimer);
+      }
       if (extObj?.body) {
         const headers = new Headers();
         const rawMetaType = (extObj.contentType || "").split(";")[0].trim().toLowerCase();

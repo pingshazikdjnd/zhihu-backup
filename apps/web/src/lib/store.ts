@@ -168,7 +168,7 @@ export const followingStore = {
   usersFetchedAt: 0,
   feedFetchedAt: 0,
   riskFeedFetchedAt: 0,
-  userDetailCache: createBoundedCache<{ data: any; page: number; total: number; hasMore: boolean; scrollPosition: number }>()
+  userDetailCache: createBoundedCache<{ data: any; page: number; total: number; hasMore: boolean; scrollPosition: number; fetchedAt?: number }>()
 };
 
 let _recommendAiCache = createBoundedCache<any>();

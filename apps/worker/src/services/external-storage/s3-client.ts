@@ -294,6 +294,7 @@ export async function getExternalObject(
     return null;
   }
   const { signal, cleanup } = createScopedTimeout(S3_REQUEST_TIMEOUT_MS, outerSignal);
+  let handedOffToStream = false;
   try {
     const headers = await buildS3AuthHeaders(target, "GET", url);
     const res = await fetch(url, { method: "GET", redirect: "manual", headers, signal });
@@ -301,15 +302,81 @@ export async function getExternalObject(
       await cancelResponseBodyQuietly(res);
       return null;
     }
+    const rawBody = res.body;
+    if (!rawBody) {
+      return {
+        body: null,
+        contentType: res.headers.get("content-type") || "",
+        etag: res.headers.get("etag")
+      };
+    }
+
+    const reader = rawBody.getReader();
+    let cleaned = false;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const finishCleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      signal.removeEventListener("abort", onSignalAbort);
+      cleanup();
+    };
+    const onSignalAbort = () => {
+      const reason = signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+      finishCleanup();
+      reader.cancel(reason).catch(() => {});
+      try {
+        streamController?.error(reason);
+      } catch { /* stream may already be closed or errored */ }
+    };
+    if (signal.aborted) {
+      finishCleanup();
+      reader.cancel(signal.reason).catch(() => {});
+      return null;
+    }
+    signal.addEventListener("abort", onSignalAbort, { once: true });
+
+    const wrappedBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+      },
+      async pull(controller) {
+        if (signal.aborted) {
+          const reason = signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+          finishCleanup();
+          reader.cancel(reason).catch(() => {});
+          controller.error(reason);
+          return;
+        }
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            finishCleanup();
+            controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (err) {
+          finishCleanup();
+          reader.cancel(err).catch(() => {});
+          controller.error(err);
+        }
+      },
+      async cancel(reason) {
+        finishCleanup();
+        await reader.cancel(reason).catch(() => {});
+      }
+    });
+
+    handedOffToStream = true;
     return {
-      body: res.body,
+      body: wrappedBody,
       contentType: res.headers.get("content-type") || "",
       etag: res.headers.get("etag")
     };
   } catch {
     return null;
   } finally {
-    cleanup();
+    if (!handedOffToStream) cleanup();
   }
 }
 

@@ -6,7 +6,6 @@ export const statsRoutes = new Hono<{ Bindings: Bindings }>();
 
 const STATS_FRESH_MS = 5 * 60_000;
 const STATS_STALE_MS = 24 * 60 * 60_000;
-const STATS_MANUAL_FRESH_COOLDOWN_MS = 30_000;
 const R2_STATS_CACHE_KEY = "meta/stats_cache.json";
 
 const COMMENTS_RECOUNT_MS = 6 * 60 * 60_000;
@@ -78,7 +77,8 @@ async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Pr
       : db.prepare(`SELECT count(*) as c FROM comments`).raw(),
     db.prepare(`SELECT count(*) as c FROM collections`).raw(),
     db.prepare(`SELECT count(*) as c FROM collection_items WHERE is_removed = 0`).raw(),
-    db.prepare(`SELECT count(*) as c FROM followed_users WHERE is_unfollowed = 0`).raw()
+    db.prepare(`SELECT count(*) as c FROM followed_users WHERE is_unfollowed = 0`).raw(),
+    db.prepare(`SELECT COALESCE(MAX(rowid), 0) as c FROM comments`).raw()
   ];
   if (owner) {
     stmts.push(
@@ -98,10 +98,11 @@ async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Pr
     total_upvotes: countAt(3),
     total_comments: reuseComments ? Number(prev!.total_comments) || 0 : countAt(4),
     comments_counted_at: reuseComments ? Number(prev!.comments_counted_at) : Date.now(),
+    comments_max_rowid: countAt(8),
     total_collections: countAt(5),
     total_collection_items: countAt(6),
     total_followed_users: countAt(7),
-    my_answers_count: owner ? countAt(8) : null
+    my_answers_count: owner ? countAt(9) : null
   };
 
   const now = Date.now();
@@ -156,13 +157,6 @@ statsRoutes.get("/", async c => {
 
   const state = getStatsState(c.env);
   const now = Date.now();
-
-  if (fresh && state.cached) {
-    const age = now - state.cached.at;
-    if (age >= 0 && age < STATS_MANUAL_FRESH_COOLDOWN_MS) {
-      return c.json(state.cached.data);
-    }
-  }
 
   if (!fresh) {
     if (state.cached) {
