@@ -73,18 +73,26 @@ async function getDailyNeuronBudget(env: Bindings): Promise<number> {
     return cached.value;
   }
   let budget = AI_DAILY_NEURON_BUDGET_DEFAULT;
+  let readOk = false;
   try {
     const row = await db
       .prepare(`SELECT value FROM app_settings WHERE key = ?`)
       .get<{ value: string }>(AI_BUDGET_SETTING_KEY);
     const n = Number(row?.value);
     if (Number.isFinite(n) && n > 0) budget = Math.min(Math.round(n), 100_000);
-  } catch { /* 设置表不可用则用默认常量 */ }
-  const next = { value: budget, at: now };
-  if (dbKey) {
-    settingCacheByDb.set(dbKey, next);
-  } else {
-    fallbackSettingCache = next;
+    readOk = true;
+  } catch {
+    // 瞬时 D1 异常不得覆写已确认的自定义配额，也不把回退值写入 5 分钟缓存
+    if (cached) return cached.value;
+    return budget;
+  }
+  if (readOk) {
+    const next = { value: budget, at: now };
+    if (dbKey) {
+      settingCacheByDb.set(dbKey, next);
+    } else {
+      fallbackSettingCache = next;
+    }
   }
   return budget;
 }
@@ -149,7 +157,7 @@ async function flushAiBudget(env: Bindings, state: AiBudgetState, force = false)
     state.forceFlushPending = false;
     return;
   }
-  const effectiveForce = force || state.forceFlushPending;
+  let effectiveForce = force || state.forceFlushPending;
   const now = Date.now();
   if (
     !effectiveForce &&
@@ -243,6 +251,7 @@ async function flushAiBudget(env: Bindings, state: AiBudgetState, force = false)
         state.pendingCalls > 0 &&
         (state.forceFlushPending || state.pendingCalls >= AI_BUDGET_FLUSH_EVERY_CALLS)
       ) {
+        if (state.forceFlushPending) effectiveForce = true;
         state.forceFlushPending = false;
         casAttempts = 0;
         continue;

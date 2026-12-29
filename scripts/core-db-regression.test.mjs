@@ -1978,6 +1978,34 @@ test("CodeRabbit review fixes: AI sensitivity/budget/2-model chain, ingest 412/u
   assert.equal(exhaustedAiCalls, 0, "Exhausted daily neuron budget must skip env.AI");
   assert.equal(budgetBody.model, "rule-fallback");
 
+  // Transient D1 error on 5-minute budget refresh must preserve last-known-good custom budget (100), not clobber with 6000
+  const origDateNow = Date.now;
+  const origBudgetPrepare = budgetEnv.DB.prepare;
+  try {
+    const okFirst = await dbMod.dbContext.run(budgetEnv.DB, () => aiBudgetMod.reserveAiBudget(budgetEnv, 60));
+    assert.equal(okFirst, true);
+    const futureNow = origDateNow() + 6 * 60_000;
+    Date.now = () => futureNow;
+    budgetEnv.DB.prepare = (sql) => {
+      if (String(sql).includes("app_settings")) {
+        return {
+          bind() {
+            return {
+              async first() { throw new Error("transient D1 timeout"); },
+              async all() { throw new Error("transient D1 timeout"); }
+            };
+          }
+        };
+      }
+      return origBudgetPrepare.call(budgetEnv.DB, sql);
+    };
+    const okSecond = await dbMod.dbContext.run(budgetEnv.DB, () => aiBudgetMod.reserveAiBudget(budgetEnv, 60));
+    assert.equal(okSecond, false, "Transient D1 error must preserve custom budget cap (100) rather than fallback to 6000");
+  } finally {
+    Date.now = origDateNow;
+    budgetEnv.DB.prepare = origBudgetPrepare;
+  }
+
   // 2. [P1 #15 + P2 #14] FollowedUsersConflictError returns 412 (not 409) & duplicate upvote still triggers mirror
   const ingestEnv = makeEnv();
   const conflictBucket = {

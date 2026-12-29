@@ -279,10 +279,10 @@ function readProgress() {
   try {
     return parseProgressText(text);
   } catch (err) {
-    // 解析失败不能直接丢掉旧进度：先备份损坏文件，再尝试从合法 .bak 恢复
+    // 解析失败不能直接丢掉旧进度：直接落盘已读出的损坏原文，避免二次读盘撞锁或 TOCTOU
     const backup = `${PROGRESS_PATH}.corrupt-${timestampSlug()}.bak`;
     try {
-      fs.copyFileSync(PROGRESS_PATH, backup);
+      fs.writeFileSync(backup, text, "utf8");
       console.warn(`⚠️ 进度文件解析失败（${err?.message || err}），已备份损坏文件到 ${backup}`);
     } catch (copyErr) {
       console.warn(
@@ -312,9 +312,38 @@ function writeProgress(progress) {
   fs.writeFileSync(tmp, payload, "utf8");
   const maxAttempts = 5;
   const clearBakQuietly = () => {
-    try {
-      fs.rmSync(bak, { force: true });
-    } catch { /* ignore */ }
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        fs.rmSync(bak, { force: true });
+        return;
+      } catch (err) {
+        const code = err?.code || "";
+        if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < maxAttempts) {
+          sleepSync(60 * attempt);
+          continue;
+        }
+        return;
+      }
+    }
+  };
+  const commitBakWithRetry = (bakTmp) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        fs.renameSync(bakTmp, bak);
+        return;
+      } catch (err) {
+        const code = err?.code || "";
+        if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < maxAttempts) {
+          sleepSync(60 * attempt);
+          continue;
+        }
+        if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+          fs.copyFileSync(bakTmp, bak);
+          return;
+        }
+        throw err;
+      }
+    }
   };
   try {
     for (let attempt = 1; ; attempt++) {
@@ -332,11 +361,11 @@ function writeProgress(progress) {
           const bakTmp = `${bak}.${process.pid}.tmp`;
           try {
             if (fs.existsSync(PROGRESS_PATH)) {
-              // 单次读入并校验有效后再通过临时文件原子落盘 .bak，避免 TOCTOU 或中途中断写坏旧备份
-              const prevText = fs.readFileSync(PROGRESS_PATH, "utf8");
+              // 单次带锁重试读入并校验有效后再原子落盘 .bak，避免 TOCTOU 或中途中断写坏旧备份
+              const prevText = readFileWithLockRetry(PROGRESS_PATH, maxAttempts);
               parseProgressText(prevText);
               fs.writeFileSync(bakTmp, prevText, "utf8");
-              fs.renameSync(bakTmp, bak);
+              commitBakWithRetry(bakTmp);
             }
           } catch { /* ignore */ } finally {
             try {
