@@ -103,6 +103,7 @@ const workerOverrides = new Map([
 
 const workerEntry = await import(await moduleUrlFor(path.join(workerSrc, "index.ts"), workerOverrides));
 const authMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "auth.ts"), workerOverrides));
+const dbMod = await import(await moduleUrlFor(path.join(workerSrc, "db.ts"), workerOverrides));
 
 function createMockD1() {
   const sqlite = new Database(":memory:");
@@ -216,6 +217,10 @@ function createMockR2() {
 }
 
 function makeEnv(extra = {}) {
+  authMod.invalidateExternalTargetsCache();
+  authMod.invalidateMainCommentCountCache();
+  authMod.resetRemoteSchemaCache();
+  authMod.resetMirrorSchemaCache();
   const DB = createMockD1();
   const BUCKET = createMockR2();
   return {
@@ -994,7 +999,7 @@ test("Audit hardening: IPv6 transition SSRF, S3 test-config isolation, fallbackA
     const draftBody = await draftTestRes.json();
     assert.equal(draftBody.target, undefined, "Unsaved accessKeyId change must not mutate saved lastTest*");
 
-    // Cross-origin test omitting accessKeyId must NOT leak saved accessKeyId to new origin
+    // Cross-origin test omitting accessKeyId must NOT leak saved accessKeyId and must reject missing SigV4 credentials on B2
     seenProbeAuths.length = 0;
     const crossOriginTest = await callWorker(
       env,
@@ -1007,11 +1012,8 @@ test("Audit hardening: IPv6 transition SSRF, S3 test-config isolation, fallbackA
         authToken: "new-secret"
       })
     );
-    assert.equal(crossOriginTest.status, 200);
-    assert.ok(
-      seenProbeAuths.every(p => !p.auth.includes("secret-key-id-1")),
-      "Cross-origin probe must not inherit saved accessKeyId"
-    );
+    assert.equal(crossOriginTest.status, 400);
+    assert.equal(seenProbeAuths.length, 0, "Cross-origin B2 probe missing accessKeyId must be rejected before outbound fetch");
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -1074,4 +1076,731 @@ test("Audit hardening: IPv6 transition SSRF, S3 test-config isolation, fallbackA
   } finally {
     globalThis.fetch = savedFetch;
   }
+});
+
+test("Batch 1 [P0-1 & P1-4]: S3 traversal/query rejection, strict SigV4 credentials, and /api/images negative cache", async () => {
+  const env = makeEnv();
+
+  // P0-1: buildS3Url fail-closed checks
+  assert.equal(
+    authMod.buildS3Url({
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com?token=leak",
+      databaseId: "valid-bucket"
+    }, "images/a.png"),
+    null
+  );
+  assert.equal(
+    authMod.buildS3Url({
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com#frag",
+      databaseId: "valid-bucket"
+    }, "images/a.png"),
+    null
+  );
+  for (const badBucket of ["..", ".", "../secret", "a/b", "a..b", "my bucket", "a"]) {
+    assert.equal(
+      authMod.buildS3Url({
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: badBucket
+      }, "images/a.png"),
+      null,
+      `buildS3Url must reject bucket: ${badBucket}`
+    );
+  }
+  for (const badKey of ["", "images/../secret.png", "images/./a.png", "images//a.png", "images/a.png/"]) {
+    assert.equal(
+      authMod.buildS3Url({
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "valid-bucket"
+      }, badKey),
+      null,
+      `buildS3Url must reject key: ${badKey}`
+    );
+  }
+  assert.equal(
+    authMod.buildS3Url({
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "valid.bucket-1"
+    }, "images/a.png"),
+    "https://s3.us-west-004.backblazeb2.com/valid.bucket-1/images/a.png"
+  );
+
+  // P0-1: routes reject query/hash endpoints and invalid buckets on save & test
+  for (const badEndpoint of [
+    "https://s3.us-west-004.backblazeb2.com?sig=secret",
+    "https://s3.us-west-004.backblazeb2.com#hash"
+  ]) {
+    const saveBad = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "Bad Endpoint",
+        provider: "backblaze_b2",
+        endpointUrl: badEndpoint,
+        databaseId: "valid-bucket",
+        accessKeyId: "ak",
+        authToken: "sk"
+      })
+    );
+    assert.equal(saveBad.status, 400);
+    const testBad = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", {
+        provider: "backblaze_b2",
+        endpointUrl: badEndpoint,
+        databaseId: "valid-bucket",
+        accessKeyId: "ak",
+        authToken: "sk"
+      })
+    );
+    assert.equal(testBad.status, 400);
+  }
+
+  for (const badBucket of ["../escape", "foo/bar", "bad..bucket", "has space"]) {
+    const saveBadBucket = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "Bad Bucket",
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: badBucket,
+        accessKeyId: "ak",
+        authToken: "sk"
+      })
+    );
+    assert.equal(saveBadBucket.status, 400);
+    const testBadBucket = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", {
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: badBucket,
+        accessKeyId: "ak",
+        authToken: "sk"
+      })
+    );
+    assert.equal(testBadBucket.status, 400);
+  }
+
+  // P1-4: B2/R2/Tigris missing accessKeyId or authToken must be rejected (never degrade to Bearer)
+  for (const provider of ["backblaze_b2", "cloudflare_r2", "tigris"]) {
+    const missingAk = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: `${provider} missing ak`,
+        provider,
+        endpointUrl: provider === "tigris" ? "" : "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "valid-bucket",
+        authToken: "only-secret"
+      })
+    );
+    assert.equal(missingAk.status, 400);
+  }
+
+  await assert.rejects(
+    () => authMod.putExternalObject({
+      id: "b2-no-ak",
+      name: "B2 No AK",
+      provider: "backblaze_b2",
+      enabled: true,
+      syncScopes: ["images"],
+      storageRole: "offload",
+      overflowThresholdRows: 1,
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "valid-bucket",
+      authToken: "secret-only",
+      createdAt: "",
+      updatedAt: ""
+    }, "images/test.png", "hello"),
+    /Access Key ID/
+  );
+
+  // s3_r2 legacy Bearer fallback remains allowed
+  const legacyS3Save = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Legacy S3 Gateway",
+      provider: "s3_r2",
+      endpointUrl: "https://s3-gateway.example.com",
+      databaseId: "valid-bucket",
+      authToken: "bearer-only",
+      syncScopes: ["images"],
+      storageRole: "offload",
+      enabled: true
+    })
+  );
+  assert.equal(legacyS3Save.status, 200);
+
+  // P1-4: /api/images/* external bucket miss sets short 404 negative cache and avoids repeated fan-out
+  let externalFetchCount = 0;
+  let sawAbortSignal = false;
+  const origFetch = globalThis.fetch;
+  const origCaches = globalThis.caches;
+  const mockCacheStore = new Map();
+  globalThis.caches = {
+    default: {
+      async match(key) {
+        const hit = mockCacheStore.get(String(key));
+        return hit ? hit.clone() : undefined;
+      },
+      async put(key, resp) {
+        mockCacheStore.set(String(key), resp.clone());
+      }
+    }
+  };
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://s3-gateway.example.com/valid-bucket/")) {
+      externalFetchCount += 1;
+      if (init.signal) sawAbortSignal = true;
+      return new Response("Not Found", { status: 404 });
+    }
+    return origFetch(input, init);
+  };
+  try {
+    const missingName = `${"b".repeat(64)}.png`;
+    const miss1 = await callWorker(env, `/api/images/${missingName}`);
+    assert.equal(miss1.status, 404);
+    assert.equal(miss1.headers.get("cache-control"), "public, max-age=30");
+    assert.equal(externalFetchCount, 1);
+    assert.equal(sawAbortSignal, true);
+
+    const miss2 = await callWorker(env, `/api/images/${missingName}`);
+    assert.equal(miss2.status, 404);
+    assert.equal(miss2.headers.get("cache-control"), "public, max-age=30");
+    assert.equal(externalFetchCount, 1, "Second miss must hit negative cache without fanning out to external bucket");
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.caches = origCaches;
+  }
+});
+
+test("Batch 1 [P1-1]: Cold-start D1 COUNT(*) timeout cooldown, clock drift tolerance, and object-storage overflow ban", async () => {
+  const env = makeEnv();
+
+  // Object storage overflow rejected at API layer
+  const badRole = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "B2 Overflow",
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "valid-bucket",
+      accessKeyId: "ak-1",
+      authToken: "sk-1",
+      syncScopes: ["images"],
+      storageRole: "overflow"
+    })
+  );
+  assert.equal(badRole.status, 400);
+
+  // Legacy persisted object-storage overflow target must NOT call D1 COUNT(*) for images
+  let countQueries = 0;
+  const wrappedDb = {
+    ...env.DB,
+    prepare(sql) {
+      if (/SELECT COUNT\(\*\)\s+AS n FROM comments/i.test(sql)) {
+        countQueries += 1;
+        return {
+          bind() { return this; },
+          async first() { throw new Error("D1 timeout simulated"); },
+          async all() { throw new Error("D1 timeout simulated"); },
+          async run() { throw new Error("D1 timeout simulated"); }
+        };
+      }
+      return env.DB.prepare(sql);
+    }
+  };
+
+  await dbMod.dbContext.run(wrappedDb, async () => {
+    await authMod.saveExternalTargetsRaw(env.BUCKET, [
+      {
+        id: "legacy-img-overflow",
+        name: "Legacy Img Overflow",
+        provider: "backblaze_b2",
+        enabled: true,
+        syncScopes: ["images"],
+        storageRole: "overflow",
+        overflowThresholdRows: 100,
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "valid-bucket",
+        accessKeyId: "ak-1",
+        authToken: "sk-1",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      },
+      {
+        id: "turso-overflow",
+        name: "Turso Overflow",
+        provider: "turso",
+        enabled: true,
+        syncScopes: ["comments"],
+        storageRole: "overflow",
+        overflowThresholdRows: 1000,
+        endpointUrl: "https://overflow-db.turso.io",
+        authToken: "tok",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      }
+    ]);
+
+    const imgTarget = await authMod.resolveActiveOffloadTarget(env.BUCKET, "images");
+    assert.equal(imgTarget, null);
+    assert.equal(countQueries, 0, "images overflow target must never query comments COUNT(*)");
+
+    // Cold-start clock drift (+30s future) in R2 stats snapshot is tolerated
+    await env.BUCKET.put(
+      "meta/stats_cache.json",
+      JSON.stringify({ data: { total_comments: 2500, comments_counted_at: Date.now() + 30_000 } })
+    );
+    const driftHit = await authMod.resolveActiveOffloadTarget(env.BUCKET, "comments");
+    assert.equal(driftHit?.id, "turso-overflow");
+    assert.equal(countQueries, 0, "R2 stats snapshot within -60s drift must be reused without hitting D1");
+
+    // Cold-start D1 COUNT(*) timeout: fail-safe returns overflow target AND activates 60s cooldown
+    await env.BUCKET.delete("meta/stats_cache.json");
+    authMod.invalidateMainCommentCountCache();
+
+    const firstTimeoutTarget = await authMod.resolveActiveOffloadTarget(env.BUCKET, "comments");
+    assert.equal(firstTimeoutTarget?.id, "turso-overflow", "Cold-start timeout must fail-safe to overflow protection");
+    assert.equal(countQueries, 1);
+
+    const secondDuringCooldown = await authMod.resolveActiveOffloadTarget(env.BUCKET, "comments");
+    assert.equal(secondDuringCooldown?.id, "turso-overflow");
+    assert.equal(countQueries, 1, "Subsequent call inside 60s cooldown must short-circuit without slamming D1");
+  });
+});
+
+test("Batch 1 [P1-2 & P1-3]: Cross-account D1 merged DDL, no-such-table self-heal, whitespace endpoint normalization, and mirror URL validation", async () => {
+  const env = makeEnv();
+  const d1Requests = [];
+  let failNextInsertWithNoSuchTable = true;
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://api.cloudflare.com/client/v4/accounts/aaaaaaaaaaaaaaaa/d1/database/bbbbbbbbbbbbbbbb/query")) {
+      const body = JSON.parse(String(init.body));
+      d1Requests.push({ url, sql: body.sql, hasParams: "params" in body });
+      if (/INSERT OR REPLACE INTO content_blob_versions/i.test(body.sql) && failNextInsertWithNoSuchTable) {
+        failNextInsertWithNoSuchTable = false;
+        return new Response(JSON.stringify({ success: false, errors: [{ message: "no such table: content_blob_versions" }] }), {
+          status: 400,
+          headers: { "content-type": "application/json" }
+        });
+      }
+      return new Response(JSON.stringify({ success: true, result: [{ results: [], meta: { changes: 1 } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    const d1Target = {
+      id: "cf-d1-ext",
+      name: "CF D1 Ext",
+      provider: "cloudflare_d1",
+      enabled: true,
+      syncScopes: ["contents", "comments"],
+      storageRole: "offload",
+      overflowThresholdRows: 1000,
+      endpointUrl: "   ", // whitespace-only endpoint must normalize to https://api.cloudflare.com
+      databaseId: "aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb",
+      authToken: "cf-api-token",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    // Initial schema setup must merge all DDL into 1 HTTP request for cloudflare_d1
+    await authMod.ensureRemoteCommentSchema(d1Target);
+    assert.equal(d1Requests.length, 1, "cloudflare_d1 schema setup must batch all DDL into 1 request");
+    assert.match(d1Requests[0].sql, /CREATE TABLE IF NOT EXISTS comments/);
+    assert.match(d1Requests[0].sql, /CREATE TABLE IF NOT EXISTS content_blob_versions/);
+    assert.equal(d1Requests[0].hasParams, false);
+
+    // putOffloadedContentHtml recovers automatically from no such table by re-running DDL and retrying once
+    await authMod.putOffloadedContentHtml(d1Target, "answer:777", "hash-1", "<p>healed</p>");
+    assert.equal(d1Requests.length, 4, "1 initial DDL + 1 failed insert + 1 recovery DDL + 1 retried insert");
+    assert.match(d1Requests[2].sql, /CREATE TABLE IF NOT EXISTS content_blob_versions/);
+    assert.match(d1Requests[3].sql, /INSERT OR REPLACE INTO content_blob_versions/);
+
+    // probeExternalTarget also normalizes whitespace-only cloudflare_d1 endpointUrl
+    const probeRes = await authMod.probeExternalTarget({
+      provider: "cloudflare_d1",
+      endpointUrl: "   ",
+      databaseId: "aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb",
+      authToken: "cf-api-token"
+    });
+    assert.equal(probeRes.ok, true);
+
+    // P1-3: mirror.ts invokes validateUrl on constructed S3 URL before putExternalObject
+    await dbMod.dbContext.run(env.DB, async () => {
+      await authMod.saveExternalTargetsRaw(env.BUCKET, [
+        {
+          id: "mirror-s3",
+          name: "Mirror B2",
+          provider: "backblaze_b2",
+          enabled: true,
+          syncScopes: ["contents"],
+          storageRole: "mirror",
+          overflowThresholdRows: 1000,
+          endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+          databaseId: "mirror-bucket",
+          accessKeyId: "ak",
+          authToken: "sk",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }
+      ]);
+      const validatedUrls = [];
+      let s3MirrorFetchCalled = false;
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = async (u, opts) => {
+        if (String(u).includes("mirror-bucket")) s3MirrorFetchCalled = true;
+        return prevFetch(u, opts);
+      };
+      try {
+        await authMod.forwardToExternalTargets(
+          { env, req: { url: "https://zhihu-backup.pages.dev/ingest/content" } },
+          "contents",
+          "/ingest/content",
+          { ok: true },
+          "answer:1",
+          (_c, url) => {
+            validatedUrls.push(url);
+            return "blocked by policy";
+          }
+        );
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+      assert.equal(validatedUrls.length, 1);
+      assert.equal(validatedUrls[0], "https://s3.us-west-004.backblazeb2.com/mirror-bucket/contents/answer%3A1.json");
+      assert.equal(s3MirrorFetchCalled, false, "Blocked S3 mirror URL must not execute fetch");
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Batch 1 [P1-5]: Slow image mirror isolation and strict versioned readOffloadedContentHtml", async () => {
+  const env = makeEnv();
+
+  // Part A: strict readOffloadedContentHtml refuses legacy unversioned fallback unless explicitly enabled
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url === "https://s3.us-west-004.backblazeb2.com/ver-bucket/html/answer%3A99/hash-v2") {
+      return new Response("Not Found", { status: 404 });
+    }
+    if (url === "https://s3.us-west-004.backblazeb2.com/ver-bucket/html/answer%3A99") {
+      return new Response("<p>legacy unversioned</p>", { status: 200 });
+    }
+    if (url.startsWith("https://ver-db.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      const results = reqBody.requests.map(r => {
+        if (r.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = r.stmt.sql;
+        if (/OR content_hash IS NULL/i.test(sql)) {
+          return {
+            type: "ok",
+            response: {
+              type: "execute",
+              result: {
+                cols: [{ name: "content_html" }],
+                rows: [[{ type: "text", value: "<p>legacy empty hash</p>" }]]
+              }
+            }
+          };
+        }
+        return { type: "ok", response: { type: "execute", result: { cols: [{ name: "content_html" }], rows: [] } } };
+      });
+      return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    const s3Target = {
+      id: "s3-ver",
+      name: "S3 Ver",
+      provider: "backblaze_b2",
+      enabled: true,
+      syncScopes: ["contents"],
+      storageRole: "offload",
+      overflowThresholdRows: 1,
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "ver-bucket",
+      accessKeyId: "ak",
+      authToken: "sk",
+      createdAt: "",
+      updatedAt: ""
+    };
+    const tursoTarget = {
+      id: "turso-ver",
+      name: "Turso Ver",
+      provider: "turso",
+      enabled: true,
+      syncScopes: ["contents"],
+      storageRole: "offload",
+      overflowThresholdRows: 1,
+      endpointUrl: "https://ver-db.turso.io",
+      authToken: "tok",
+      createdAt: "",
+      updatedAt: ""
+    };
+
+    assert.equal(await authMod.readOffloadedContentHtml(s3Target, "answer:99", "hash-v2"), null);
+    assert.equal(
+      await authMod.readOffloadedContentHtml(s3Target, "answer:99", "hash-v2", undefined, { allowLegacyFallback: true }),
+      "<p>legacy unversioned</p>"
+    );
+    assert.equal(await authMod.readOffloadedContentHtml(tursoTarget, "answer:99", "hash-v2"), null);
+    assert.equal(
+      await authMod.readOffloadedContentHtml(tursoTarget, "answer:99", "hash-v2", undefined, { allowLegacyFallback: true }),
+      "<p>legacy empty hash</p>"
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Part B: slow mirror B2 times out independently (~5s) while main R2 succeeds and task finishes done
+  const saveMirror = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Slow Mirror B2",
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "slow-mirror-bucket",
+      accessKeyId: "ak-m",
+      authToken: "sk-m",
+      syncScopes: ["images"],
+      storageRole: "mirror",
+      enabled: true
+    })
+  );
+  assert.equal(saveMirror.status, 200);
+
+  let mirrorAborted = false;
+  const origFetch2 = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://picx.zhimg.com/")) {
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
+      return new Response(pngBytes, {
+        status: 200,
+        headers: { "content-type": "image/png", "content-length": String(pngBytes.byteLength) }
+      });
+    }
+    if (url.startsWith("https://s3.us-west-004.backblazeb2.com/slow-mirror-bucket/")) {
+      return await new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => {
+          mirrorAborted = true;
+          const err = new Error("mirror aborted");
+          err.name = "AbortError";
+          reject(err);
+        }, { once: true });
+      });
+    }
+    return origFetch2(input, init);
+  };
+
+  try {
+    const callAndWait = async (pathname, init = {}) => {
+      const pending = [];
+      const req = new Request(`https://zhihu-backup.pages.dev${pathname}`, init);
+      const res = await workerEntry.default.fetch(req, env, {
+        waitUntil(p) {
+          pending.push(Promise.resolve(p));
+        }
+      });
+      await Promise.allSettled(pending);
+      return res;
+    };
+    const startMs = Date.now();
+    const ingestRes = await callAndWait(
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99001",
+        sourceUrl: "https://www.zhihu.com/question/99001/answer/99001",
+        title: "慢镜像隔离测试",
+        contentHtml: `<p>图</p><img src="https://picx.zhimg.com/v2-slowmirror.png" />`
+      })
+    );
+    assert.equal(ingestRes.status, 200);
+    const batchRes = await callAndWait("/ingest/image-batch", authJson("test-secret", { limit: 1 }));
+    assert.equal(batchRes.status, 200);
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(mirrorAborted, true, "Slow mirror must be aborted by independent short timeout");
+    assert.ok(elapsedMs < 10_000, `Expected slow mirror to abort in ~5s, took ${elapsedMs}ms`);
+    const taskRow = env.DB.sqlite.prepare(`SELECT object_key, status FROM image_tasks WHERE content_pk = 'answer:99001'`).get();
+    assert.equal(taskRow?.status, "done");
+    assert.ok(await env.BUCKET.head(taskRow.object_key), "Main R2 must have stored the image despite slow mirror");
+  } finally {
+    globalThis.fetch = origFetch2;
+  }
+});
+
+test("Batch 1 [P2-1 & P2-2]: Cache generation anti-stale, R2 corrupt JSON CAS recovery, omit-preserve accessKeyId/region, and atomic saveSyncConfig", async () => {
+  const env = makeEnv();
+
+  // P2-1(a): concurrent slow read must not overwrite newer saved cache, and cache hit includes d1ReadErr/r2ReadErr: null
+  await dbMod.dbContext.run(env.DB, async () => {
+    const oldTarget = {
+      id: "t-old",
+      name: "Old Target",
+      provider: "turso",
+      enabled: true,
+      syncScopes: ["contents"],
+      storageRole: "offload",
+      overflowThresholdRows: 1000,
+      endpointUrl: "https://old.turso.io",
+      authToken: "tok",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z"
+    };
+    const newTarget = {
+      ...oldTarget,
+      id: "t-new",
+      name: "New Target",
+      endpointUrl: "https://new.turso.io",
+      updatedAt: "2026-01-02T00:00:00.000Z"
+    };
+    await authMod.saveExternalTargetsRaw(env.BUCKET, [oldTarget]);
+    authMod.invalidateExternalTargetsCache();
+
+    let releaseSlowRead;
+    const slowReadGate = new Promise(resolve => { releaseSlowRead = resolve; });
+    const origGet = env.BUCKET.get.bind(env.BUCKET);
+    let interceptedOnce = false;
+    env.BUCKET.get = async key => {
+      if (!interceptedOnce && key === "meta/external_storage_targets.json") {
+        interceptedOnce = true;
+        const snapshot = await origGet(key);
+        await slowReadGate;
+        return snapshot;
+      }
+      return origGet(key);
+    };
+
+    const staleReadPromise = authMod.readExternalTargetsWithVersion(env.BUCKET);
+    await new Promise(r => setTimeout(r, 10));
+    await authMod.saveExternalTargetsRaw(env.BUCKET, [newTarget]);
+    releaseSlowRead();
+    await staleReadPromise;
+
+    const afterHit = await authMod.readExternalTargetsWithVersion(env.BUCKET);
+    assert.equal(afterHit.targets.length, 1);
+    assert.equal(afterHit.targets[0].id, "t-new", "Stale concurrent read must not overwrite newer cache");
+    assert.equal(afterHit.d1ReadErr, null);
+    assert.equal(afterHit.r2ReadErr, null);
+    env.BUCKET.get = origGet;
+  });
+
+  // P2-1(b): Corrupted R2 JSON preserves etag and allows CAS recovery instead of deadlocking
+  await env.BUCKET.put("meta/external_storage_targets.json", "{not-valid-json");
+  authMod.invalidateExternalTargetsCache();
+  const healSave = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Healed B2",
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "healed-bucket",
+      accessKeyId: "ak-keep",
+      region: "us-west-004",
+      authToken: "sk-keep",
+      syncScopes: ["images"],
+      storageRole: "offload"
+    })
+  );
+  assert.equal(healSave.status, 200, "Corrupted R2 JSON must not deadlock CAS save");
+  const healed = (await healSave.json()).target;
+  const r2AfterHeal = JSON.parse(await (await env.BUCKET.get("meta/external_storage_targets.json")).text());
+  assert.ok(Array.isArray(r2AfterHeal) && r2AfterHeal.some(t => t.id === healed.id));
+
+  // P2-2(a): Omitting accessKeyId/region on same-origin update preserves existing values; explicit "" clears region
+  const omitUpdate = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      id: healed.id,
+      name: "Healed B2 Renamed",
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "healed-bucket",
+      syncScopes: ["images"],
+      storageRole: "offload"
+    })
+  );
+  assert.equal(omitUpdate.status, 200);
+  const afterOmit = (await omitUpdate.json()).target;
+  assert.equal(afterOmit.accessKeyId, "ak-keep", "Omitted accessKeyId must be preserved on same-origin update");
+  assert.equal(afterOmit.region, "us-west-004", "Omitted region must be preserved on same-origin update");
+  assert.equal(afterOmit.hasToken, true);
+
+  const clearRegionUpdate = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      id: healed.id,
+      name: "Healed B2 Clear Region",
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "healed-bucket",
+      region: "",
+      syncScopes: ["images"],
+      storageRole: "offload"
+    })
+  );
+  assert.equal(clearRegionUpdate.status, 200);
+  const afterClearRegion = (await clearRegionUpdate.json()).target;
+  assert.equal(afterClearRegion.accessKeyId, "ak-keep");
+  assert.equal(afterClearRegion.region, undefined, "Explicit empty string must clear region");
+
+  // P2-2(b): Concurrent saveSyncConfig calls serialize cleanly without lost updates, and D1 batch is atomic
+  await dbMod.dbContext.run(env.DB, async () => {
+    await Promise.all([
+      authMod.saveSyncConfig(env.BUCKET, { commentsUpvotes: "full" }),
+      authMod.saveSyncConfig(env.BUCKET, { imageQuality: "compressed" })
+    ]);
+    const merged = await authMod.getSyncConfig(env.BUCKET);
+    assert.equal(merged.commentsUpvotes, "full");
+    assert.equal(merged.imageQuality, "compressed");
+  });
+
+  const failingBatchDb = {
+    ...env.DB,
+    async batch() {
+      throw new Error("D1 batch atomic fail");
+    }
+  };
+  await dbMod.dbContext.run(failingBatchDb, async () => {
+    await assert.rejects(
+      () => authMod.saveSyncConfig(env.BUCKET, {
+        fallbackAiBaseUrl: "https://atomic-fail.example.com/v1",
+        fallbackAiApiKey: "sk-atomic-fail"
+      }),
+      /保存替补 AI 密钥失败/
+    );
+  });
+  const keyRowAfterFail = env.DB.sqlite.prepare(`SELECT value FROM app_settings WHERE key = 'fallback_ai_api_key'`).get();
+  assert.equal(keyRowAfterFail, undefined, "Failed atomic batch must not leave partial fallback_ai_api_key");
+  const cfgAfterFail = await dbMod.dbContext.run(env.DB, () => authMod.getSyncConfig(env.BUCKET));
+  assert.notEqual(cfgAfterFail.fallbackAiBaseUrl, "https://atomic-fail.example.com/v1");
 });

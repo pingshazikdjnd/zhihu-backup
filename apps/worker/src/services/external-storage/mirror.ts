@@ -5,14 +5,16 @@ import {
   normalizeExternalEndpointUrl,
   parseCloudflareD1DatabaseId,
   readRemoteResponseBody,
-  redactSecret
+  redactSecret,
+  resolveEffectiveAllowLocalLoopback
 } from "./remote-sql.js";
 import { getExternalTargetsRaw, supportsSyncOffload } from "./store.js";
-import { probeExternalObjectBucket, putExternalObject } from "./s3-client.js";
+import { buildS3Url, probeExternalObjectBucket, putExternalObject } from "./s3-client.js";
 import {
   isObjectStorageProvider,
   type ExternalProviderType,
-  type ExternalSyncScope
+  type ExternalSyncScope,
+  type ExternalTargetUrlPolicy
 } from "./types.js";
 
 const initializedMirrorTargets = new Set<string>();
@@ -49,6 +51,16 @@ export async function forwardToExternalTargets(
 
     const now = new Date().toISOString();
     const payloadStr = typeof payload === "string" ? payload : JSON.stringify(payload);
+    const mirrorPolicy: ExternalTargetUrlPolicy = (() => {
+      try {
+        const rawReqUrl = c?.req?.url;
+        if (typeof rawReqUrl === "string" && rawReqUrl) {
+          const h = new URL(rawReqUrl).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+          return { allowLocalLoopback: h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "0.0.0.0" };
+        }
+      } catch { /* ignore */ }
+      return { allowLocalLoopback: resolveEffectiveAllowLocalLoopback() };
+    })();
 
     await Promise.allSettled(
       matched.map(async t => {
@@ -147,12 +159,12 @@ export async function forwardToExternalTargets(
               console.warn(`[mirror:${t.name}] rejected invalid cloudflare_d1 account/database id`);
               return;
             }
-            const d1Base = (t.endpointUrl || "https://api.cloudflare.com")
+            const d1Base = normalizeExternalEndpointUrl("cloudflare_d1", t.endpointUrl)
               .replace(/\/+$/, "")
               .replace(/\/client\/v4$/i, "");
             const d1Url = `${d1Base}/client/v4/accounts/${encodeURIComponent(ids.accId)}/d1/database/${encodeURIComponent(ids.dbId)}/query`;
             if (!validateDest(d1Url, "cloudflare_d1")) return;
-            const schemaKey = `${t.id}|cloudflare_d1|${t.endpointUrl}|${t.databaseId || ""}`;
+            const schemaKey = `${t.id}|cloudflare_d1|${d1Base}|${t.databaseId || ""}`;
             const d1Headers = {
               "Content-Type": "application/json",
               ...(t.authToken ? { Authorization: `Bearer ${t.authToken}` } : {})
@@ -212,10 +224,16 @@ export async function forwardToExternalTargets(
               console.warn(`[mirror:${t.name}] cloudflare_d1 write failed HTTP ${parsedWrite.status}: ${redactSecret(parsedWrite.errText.slice(0, 160), t.authToken)}`);
             }
           } else if (isObjectStorageProvider(t.provider)) {
-            const bucketName = (t.databaseId || "").trim().replace(/^\/+|\/+$/g, "");
-            if (!bucketName) return;
-            await putExternalObject(t, `${scope}/${entityKey}.json`, payloadStr, {
+            const objectKey = `${scope}/${entityKey}.json`;
+            const destUrl = buildS3Url(t, objectKey);
+            if (!destUrl) {
+              console.warn(`[mirror:${t.name}] rejected invalid ${t.provider} endpoint or bucket`);
+              return;
+            }
+            if (!validateDest(destUrl, t.provider)) return;
+            await putExternalObject(t, objectKey, payloadStr, {
               contentType: "application/json; charset=utf-8",
+              policy: mirrorPolicy,
               signal: controller.signal
             }).catch(err => {
               console.warn(`[mirror:${t.name}] ${t.provider} write failed:`, err instanceof Error ? err.message : err);
@@ -354,7 +372,7 @@ export async function probeExternalTarget(opts: {
     } else if (provider === "cloudflare_d1") {
       const d1Ids = parseCloudflareD1DatabaseId(databaseId);
       if (!d1Ids) throw new Error("请按 AccountID/DatabaseID 格式填写合法的数据库标识");
-      const d1Base = (endpointUrl || "https://api.cloudflare.com")
+      const d1Base = normalizeExternalEndpointUrl("cloudflare_d1", endpointUrl)
         .replace(/\/+$/, "")
         .replace(/\/client\/v4$/i, "");
       const d1Url = `${d1Base}/client/v4/accounts/${encodeURIComponent(d1Ids.accId)}/d1/database/${encodeURIComponent(d1Ids.dbId)}/query`;

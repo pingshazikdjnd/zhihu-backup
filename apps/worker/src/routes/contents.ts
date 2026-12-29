@@ -40,7 +40,9 @@ async function readOffloadedHtml(
     return null;
   }
   for (const target of targets) {
-    const html = await readOffloadedContentHtml(target, pk, hash || undefined, policy).catch(() => null);
+    const html = await readOffloadedContentHtml(target, pk, hash || undefined, policy, {
+      allowLegacyFallback: true
+    }).catch(() => null);
     if (html) return html;
   }
   return null;

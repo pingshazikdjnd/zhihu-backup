@@ -103,17 +103,42 @@ export function resolveS3Region(target: Pick<ExternalStorageTarget, "provider" |
   return "us-east-1";
 }
 
+const VALID_S3_BUCKET_RE = /^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$/i;
+
+/** 严格校验 S3 Bucket 名（3~63 位字母/数字/._-，禁止 ..、/、\ 与空白） */
+export function isValidS3BucketName(raw: string | undefined): boolean {
+  const name = String(raw || "").trim();
+  if (!name || name === "." || name === "..") return false;
+  if (name.includes("..") || name.includes("/") || name.includes("\\") || /\s/.test(name)) return false;
+  return VALID_S3_BUCKET_RE.test(name);
+}
+
 /** 构造 path-style S3 对象/桶 URL：兼容 Cloudflare R2、Backblaze B2、Tigris、MinIO */
 export function buildS3Url(
   target: Pick<ExternalStorageTarget, "provider" | "endpointUrl" | "databaseId">,
   objectKey?: string
 ): string | null {
-  const endpoint = normalizeExternalEndpointUrl(target.provider, target.endpointUrl).replace(/\/+$/, "");
-  const bucketName = String(target.databaseId || "").trim().replace(/^\/+|\/+$/g, "");
-  if (!endpoint || !bucketName) return null;
-  if (!objectKey) return `${endpoint}/${encodeRfc3986(bucketName)}`;
+  const rawEndpoint = normalizeExternalEndpointUrl(target.provider, target.endpointUrl);
+  if (!rawEndpoint) return null;
+  let parsedEndpoint: URL;
+  try {
+    parsedEndpoint = new URL(rawEndpoint);
+  } catch {
+    return null;
+  }
+  if (parsedEndpoint.protocol !== "https:" && parsedEndpoint.protocol !== "http:") return null;
+  if (parsedEndpoint.search || parsedEndpoint.hash || parsedEndpoint.username || parsedEndpoint.password) return null;
+  const endpoint = parsedEndpoint.toString().replace(/\/+$/, "");
+
+  const bucketName = String(target.databaseId || "").trim();
+  if (!isValidS3BucketName(bucketName)) return null;
+  if (objectKey === undefined) return `${endpoint}/${encodeRfc3986(bucketName)}`;
+
   const cleanKey = objectKey.replace(/^\/+/, "");
-  const encodedKey = cleanKey.split("/").map(encodeRfc3986).join("/");
+  if (!cleanKey) return null;
+  const segments = cleanKey.split("/");
+  if (segments.some(seg => !seg || seg === "." || seg === "..")) return null;
+  const encodedKey = segments.map(encodeRfc3986).join("/");
   return `${endpoint}/${encodeRfc3986(bucketName)}/${encodedKey}`;
 }
 
@@ -199,12 +224,15 @@ async function buildS3AuthHeaders(
       headers: extraHeaders
     });
   }
-  // 兼容旧版 s3_r2（仅填 Bearer Token 的自定义 HTTP 网关）
-  const headers = new Headers(extraHeaders);
-  if (secretAccessKey) {
-    headers.set("Authorization", `Bearer ${secretAccessKey}`);
+  // 仅旧版 s3_r2 允许缺少 accessKeyId 时兼容回退 Bearer Token（自定义 HTTP 网关）
+  if (target.provider === "s3_r2") {
+    const headers = new Headers(extraHeaders);
+    if (secretAccessKey) {
+      headers.set("Authorization", `Bearer ${secretAccessKey}`);
+    }
+    return headers;
   }
-  return headers;
+  throw new Error(`${target.provider} 必须同时配置 Access Key ID 与 Secret Access Key`);
 }
 
 function createScopedTimeout(timeoutMs: number, outerSignal?: AbortSignal): {

@@ -267,7 +267,9 @@ export async function assessContentWithWorkersAI(
         const policy = { allowLocalLoopback: Boolean(opts?.allowLocalLoopback) };
         const targets = await listReadableContentOffloadTargets(env.BUCKET, policy).catch(() => []);
         for (const target of targets) {
-          html = await readOffloadedContentHtml(target, pk, hash || undefined, policy).catch(() => null);
+          html = await readOffloadedContentHtml(target, pk, hash || undefined, policy, {
+            allowLegacyFallback: true
+          }).catch(() => null);
           if (html) break;
         }
       }

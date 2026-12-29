@@ -1,7 +1,9 @@
 import { db } from "../db.js";
+import { withKeyLock } from "./lock.js";
 import type { Bindings } from "../types.js";
 
 const SYNC_CONFIG_KEY = "sync_config";
+let lastSyncConfigWriteMs = 0;
 const R2_SYNC_CONFIG_KEY = "meta/sync_config.json";
 const FALLBACK_AI_KEY_KEY = "fallback_ai_api_key";
 const DEFAULT_FALLBACK_AI_MODEL = "deepseek-v4.1-flash";
@@ -178,69 +180,85 @@ export async function getFallbackAiConfig(env: Bindings): Promise<FallbackAiConf
 }
 
 export async function saveSyncConfig(bucket: any, patch: SyncConfigPatch): Promise<SyncConfig> {
-  const current = await getSyncConfig(bucket);
-  const now = new Date().toISOString();
-  const next: SyncConfig = {
-    commentsMyAnswers: VALID_COMMENT_MODES.has(patch.commentsMyAnswers as CommentSyncMode) ? (patch.commentsMyAnswers as CommentSyncMode) : current.commentsMyAnswers,
-    commentsCollections: VALID_COMMENT_MODES.has(patch.commentsCollections as CommentSyncMode) ? (patch.commentsCollections as CommentSyncMode) : current.commentsCollections,
-    commentsUpvotes: VALID_COMMENT_MODES.has(patch.commentsUpvotes as CommentSyncMode) ? (patch.commentsUpvotes as CommentSyncMode) : current.commentsUpvotes,
-    commentsFollowing: VALID_COMMENT_MODES.has(patch.commentsFollowing as CommentSyncMode) ? (patch.commentsFollowing as CommentSyncMode) : current.commentsFollowing,
-    followingSensitivity: VALID_SENSITIVITY.has(patch.followingSensitivity as string) ? (patch.followingSensitivity as any) : current.followingSensitivity,
-    preferredAiModel: VALID_AI_MODELS.has(patch.preferredAiModel as string) ? (patch.preferredAiModel as string) : current.preferredAiModel,
-    imageQuality: normalizeImageQuality(patch.imageQuality, current.imageQuality),
-    fallbackAiBaseUrl: normalizeFallbackBaseUrl(patch.fallbackAiBaseUrl, current.fallbackAiBaseUrl || ""),
-    fallbackAiModel:
-      patch.fallbackAiModel === undefined
-        ? normalizeOptionalFallbackModel(current.fallbackAiModel)
-        : normalizeOptionalFallbackModel(patch.fallbackAiModel),
-    updatedAt: now
-  };
+  return await withKeyLock(SYNC_CONFIG_KEY, async () => {
+    const current = await getSyncConfig(bucket);
+    const prevMs = current.updatedAt ? Date.parse(current.updatedAt) : 0;
+    const writeMs = Math.max(Date.now(), lastSyncConfigWriteMs + 1, Number.isFinite(prevMs) ? prevMs + 1 : 0);
+    lastSyncConfigWriteMs = writeMs;
+    const now = new Date(writeMs).toISOString();
+    const next: SyncConfig = {
+      commentsMyAnswers: VALID_COMMENT_MODES.has(patch.commentsMyAnswers as CommentSyncMode) ? (patch.commentsMyAnswers as CommentSyncMode) : current.commentsMyAnswers,
+      commentsCollections: VALID_COMMENT_MODES.has(patch.commentsCollections as CommentSyncMode) ? (patch.commentsCollections as CommentSyncMode) : current.commentsCollections,
+      commentsUpvotes: VALID_COMMENT_MODES.has(patch.commentsUpvotes as CommentSyncMode) ? (patch.commentsUpvotes as CommentSyncMode) : current.commentsUpvotes,
+      commentsFollowing: VALID_COMMENT_MODES.has(patch.commentsFollowing as CommentSyncMode) ? (patch.commentsFollowing as CommentSyncMode) : current.commentsFollowing,
+      followingSensitivity: VALID_SENSITIVITY.has(patch.followingSensitivity as string) ? (patch.followingSensitivity as any) : current.followingSensitivity,
+      preferredAiModel: VALID_AI_MODELS.has(patch.preferredAiModel as string) ? (patch.preferredAiModel as string) : current.preferredAiModel,
+      imageQuality: normalizeImageQuality(patch.imageQuality, current.imageQuality),
+      fallbackAiBaseUrl: normalizeFallbackBaseUrl(patch.fallbackAiBaseUrl, current.fallbackAiBaseUrl || ""),
+      fallbackAiModel:
+        patch.fallbackAiModel === undefined
+          ? normalizeOptionalFallbackModel(current.fallbackAiModel)
+          : normalizeOptionalFallbackModel(patch.fallbackAiModel),
+      updatedAt: now
+    };
 
-  const rawKey = typeof patch.fallbackAiApiKey === "string" ? patch.fallbackAiApiKey.trim() : "";
-  if (rawKey === "__CLEAR__") {
-    try {
-      await db.prepare(`DELETE FROM app_settings WHERE key = ?`).run(FALLBACK_AI_KEY_KEY);
-    } catch (err) {
-      console.error("clear fallback ai api key failed:", err);
-      throw new Error("清除替补 AI 密钥失败");
+    const rawKey = typeof patch.fallbackAiApiKey === "string" ? patch.fallbackAiApiKey.trim() : "";
+    const hasKeyMutation = rawKey === "__CLEAR__" || rawKey.length > 0;
+    const nextPayload = JSON.stringify(next);
+
+    const d1Stmts: any[] = [];
+    if (rawKey === "__CLEAR__") {
+      d1Stmts.push(db.prepare(`DELETE FROM app_settings WHERE key = ?`).raw(FALLBACK_AI_KEY_KEY));
+    } else if (rawKey) {
+      d1Stmts.push(
+        db.prepare(`
+          INSERT INTO app_settings (key, value, updated_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        `).raw(FALLBACK_AI_KEY_KEY, rawKey, now)
+      );
     }
-  } else if (rawKey) {
-    try {
-      await db.prepare(`
+    d1Stmts.push(
+      db.prepare(`
         INSERT INTO app_settings (key, value, updated_at)
         VALUES (?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-      `).run(FALLBACK_AI_KEY_KEY, rawKey, now);
-    } catch (err) {
-      console.error("save fallback ai api key failed:", err);
-      throw new Error("保存替补 AI 密钥失败");
-    }
-  }
+      `).raw(SYNC_CONFIG_KEY, nextPayload, now)
+    );
 
-  let r2Ok = false;
-  let r2Err: unknown = null;
-  if (bucket) {
+    let d1Ok = false;
+    let d1Err: unknown = null;
     try {
-      await bucket.put(R2_SYNC_CONFIG_KEY, JSON.stringify(next), {
-        httpMetadata: { contentType: "application/json; charset=utf-8" }
-      });
-      r2Ok = true;
+      await db.batch(d1Stmts);
+      d1Ok = true;
     } catch (err) {
-      r2Err = err;
+      d1Err = err;
+      if (hasKeyMutation) {
+        console.error("saveSyncConfig atomic D1 batch failed:", err);
+        throw new Error(rawKey === "__CLEAR__" ? "清除替补 AI 密钥失败" : "保存替补 AI 密钥失败");
+      }
     }
-  }
-  try {
-    await db.prepare(`
-      INSERT INTO app_settings (key, value, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-    `).run(SYNC_CONFIG_KEY, JSON.stringify(next), now);
-  } catch (err) {
-    if (!bucket || !r2Ok) {
-      throw err instanceof Error ? err : (r2Err instanceof Error ? r2Err : new Error("Settings storage unavailable"));
-    }
-  }
 
-  const savedKey = rawKey && rawKey !== "__CLEAR__" ? rawKey : await readFallbackAiApiKey();
-  return { ...next, hasFallbackAiKey: Boolean(savedKey) };
+    let r2Ok = false;
+    let r2Err: unknown = null;
+    if (bucket) {
+      try {
+        await bucket.put(R2_SYNC_CONFIG_KEY, nextPayload, {
+          httpMetadata: { contentType: "application/json; charset=utf-8" }
+        });
+        r2Ok = true;
+      } catch (err) {
+        r2Err = err;
+      }
+    }
+
+    if (!d1Ok && !r2Ok) {
+      throw d1Err instanceof Error ? d1Err : (r2Err instanceof Error ? r2Err : new Error("Settings storage unavailable"));
+    }
+
+    const savedKey = rawKey === "__CLEAR__"
+      ? ""
+      : (rawKey ? rawKey : await readFallbackAiApiKey());
+    return { ...next, hasFallbackAiKey: Boolean(savedKey) };
+  });
 }

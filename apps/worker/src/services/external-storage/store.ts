@@ -33,11 +33,13 @@ let cachedExternalTargets: {
   configVersion: string;
 } | null = null;
 let lastExternalTargetsWriteMs = 0;
+let targetsCacheGeneration = 0;
 let cachedMainCommentCount: { at: number; count: number; configVersion: string } | null = null;
 let mainCommentCountErrorCooldownUntil = 0;
 
 export function invalidateExternalTargetsCache(): void {
   cachedExternalTargets = null;
+  targetsCacheGeneration += 1;
 }
 
 export function invalidateMainCommentCountCache(): void {
@@ -112,9 +114,12 @@ export async function readExternalTargetsWithVersion(
       d1UpdatedAt: cachedExternalTargets.d1UpdatedAt,
       r2Etag: cachedExternalTargets.r2Etag,
       r2UpdatedMs: cachedExternalTargets.r2UpdatedMs,
+      d1ReadErr: null,
+      r2ReadErr: null,
       configVersion: cachedExternalTargets.configVersion
     };
   }
+  const readGen = targetsCacheGeneration;
 
   let d1Targets: any[] | null = null;
   let d1UpdatedMs = 0;
@@ -142,18 +147,32 @@ export async function readExternalTargetsWithVersion(
   let r2UpdatedMs = 0;
   let r2Etag: string | null | undefined;
   let r2ReadErr: unknown = null;
+  let r2Corrupt = false;
   if (bucket) {
     try {
       const obj = await bucket.get(R2_EXTERNAL_TARGETS_KEY);
       if (obj) {
         r2Etag = readR2ObjectEtag(obj);
-        const parsed = JSON.parse(await obj.text());
-        if (Array.isArray(parsed)) {
-          r2Targets = parsed;
-          r2UpdatedMs = resolveTargetsUpdatedMs(
-            parsed,
-            obj.customMetadata?.updatedAt ?? obj.uploaded
-          );
+        const rawText = await obj.text();
+        try {
+          const parsed = JSON.parse(rawText);
+          if (Array.isArray(parsed)) {
+            r2Targets = parsed;
+            r2UpdatedMs = resolveTargetsUpdatedMs(
+              parsed,
+              obj.customMetadata?.updatedAt ?? obj.uploaded
+            );
+          } else {
+            r2Corrupt = true;
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof SyntaxError) {
+            // R2 对象体 JSON 损坏：保留已读 etag 且不标记为 IO 故障，允许 CAS 覆写自愈
+            r2Corrupt = true;
+            console.warn("[external-targets] R2 targets JSON corrupted; preserving etag for CAS recovery:", parseErr.message);
+          } else {
+            throw parseErr;
+          }
         }
       } else {
         r2Etag = null;
@@ -204,7 +223,7 @@ export async function readExternalTargetsWithVersion(
   const allReadsFailed = Boolean(d1ReadErr) && (!bucket || Boolean(r2ReadErr));
   const anyReadFailed = Boolean(d1ReadErr) || Boolean(r2ReadErr);
   const configVersion = computeExternalTargetsVersion(cleaned, d1UpdatedAt, r2Etag);
-  if (!anyReadFailed) {
+  if (!anyReadFailed && !r2Corrupt && readGen === targetsCacheGeneration) {
     cachedExternalTargets = {
       at: Date.now(),
       list: cloneTargets(cleaned),
@@ -265,7 +284,7 @@ export async function saveExternalTargetsRaw(
         ? headObj !== null
         : (currentR2Etag !== undefined && currentR2Etag !== opts!.expectedR2Etag);
       if (etagMismatch) {
-        cachedExternalTargets = null;
+        invalidateExternalTargetsCache();
         throw new ExternalTargetsConflictError();
       }
     }
@@ -303,7 +322,7 @@ export async function saveExternalTargetsRaw(
   }
 
   if (d1Err === null && d1Conflict) {
-    cachedExternalTargets = null;
+    invalidateExternalTargetsCache();
     throw new ExternalTargetsConflictError();
   }
 
@@ -313,7 +332,7 @@ export async function saveExternalTargetsRaw(
   let nextR2Etag: string | undefined;
   if (bucket) {
     if (d1Err !== null && hasExpected && opts?.expectedR2Etag === undefined) {
-      cachedExternalTargets = null;
+      invalidateExternalTargetsCache();
       throw d1Err instanceof Error ? d1Err : new Error("保存外部存储目标失败");
     }
     const putOptions: any = {
@@ -397,7 +416,7 @@ export async function saveExternalTargetsRaw(
     }
     if (!reconciled) {
       invalidateMainCommentCountCache();
-      cachedExternalTargets = null;
+      invalidateExternalTargetsCache();
       if (reconcileConflict || !confirmedR2NotNewer) {
         throw new ExternalTargetsConflictError();
       }
@@ -411,21 +430,22 @@ export async function saveExternalTargetsRaw(
   }
 
   if (r2Conflict) {
-    cachedExternalTargets = null;
+    invalidateExternalTargetsCache();
     throw new ExternalTargetsConflictError();
   }
   if (d1Err && (!bucket || !r2Ok)) {
-    cachedExternalTargets = null;
+    invalidateExternalTargetsCache();
     throw d1Err instanceof Error ? d1Err : (r2Err instanceof Error ? r2Err : new Error("保存外部存储目标失败"));
   }
 
   invalidateMainCommentCountCache();
   if (bucket && !r2Ok && r2Err !== null) {
     console.warn("[external-targets] R2 mirror write failed after D1 write:", r2Err);
-    cachedExternalTargets = null;
+    invalidateExternalTargetsCache();
     return;
   }
   const savedD1UpdatedAt = d1Err ? (opts?.expectedUpdatedAt ?? null) : now;
+  targetsCacheGeneration += 1;
   cachedExternalTargets = {
     at: Date.now(),
     list: cloneTargets(saved),
@@ -457,7 +477,7 @@ export async function runWithExternalTargetsCas<T>(
         bucket && (r2ReadErr !== null || (attempt > 0 && sawR2Etag && r2Etag === undefined))
       );
       if (unconfirmedR2) {
-        cachedExternalTargets = null;
+        invalidateExternalTargetsCache();
         if (d1ReadErr !== null) {
           throw d1ReadErr instanceof Error ? d1ReadErr : new Error("保存外部存储目标失败");
         }
@@ -490,12 +510,13 @@ async function readCommentCountFromR2StatsSnapshot(bucket: any): Promise<number 
     };
     const total = Number(parsed?.data?.total_comments);
     const countedAt = Number(parsed?.data?.comments_counted_at);
+    const ageMs = Date.now() - countedAt;
     if (
       Number.isFinite(total) &&
       total >= 0 &&
       Number.isFinite(countedAt) &&
-      Date.now() - countedAt >= 0 &&
-      Date.now() - countedAt < MAIN_COMMENT_COUNT_R2_REUSE_MS
+      ageMs >= -60_000 &&
+      ageMs < MAIN_COMMENT_COUNT_R2_REUSE_MS
     ) {
       return total;
     }
@@ -512,14 +533,15 @@ async function getMainCommentRowCount(bucket: any, configVersion = ""): Promise<
   ) {
     return cachedMainCommentCount.count;
   }
-  if (cachedMainCommentCount && now < mainCommentCountErrorCooldownUntil) {
-    return cachedMainCommentCount.count;
+  if (now < mainCommentCountErrorCooldownUntil) {
+    return cachedMainCommentCount?.count ?? Number.MAX_SAFE_INTEGER;
   }
 
   // 冷启动优先复用 meta/stats_cache.json 6 小时内的评论计数，避免并发触发 280 万行全表 COUNT(*)
   const snapshotCount = await readCommentCountFromR2StatsSnapshot(bucket);
   if (snapshotCount !== null) {
     cachedMainCommentCount = { at: now, count: snapshotCount, configVersion };
+    mainCommentCountErrorCooldownUntil = 0;
     return snapshotCount;
   }
 
@@ -527,11 +549,12 @@ async function getMainCommentRowCount(bucket: any, configVersion = ""): Promise<
     const row = await db.prepare(`SELECT COUNT(*) AS n FROM comments`).get<{ n: number }>();
     const count = Number(row?.n ?? 0) || 0;
     cachedMainCommentCount = { at: Date.now(), count, configVersion };
+    mainCommentCountErrorCooldownUntil = 0;
     return count;
   } catch {
     mainCommentCountErrorCooldownUntil = Date.now() + MAIN_COMMENT_COUNT_ERROR_COOLDOWN_MS;
-    // 瞬时超时时保留上次已知行数，绝不降级为 0 静默关闭溢出保护
-    return cachedMainCommentCount?.count ?? 0;
+    // 瞬时超时时保留上次已知行数；冷启动无缓存时 fail-safe 返回 MAX_SAFE_INTEGER 维持溢出保护，避免持续雪崩打垮主 D1
+    return cachedMainCommentCount?.count ?? Number.MAX_SAFE_INTEGER;
   }
 }
 
@@ -564,6 +587,8 @@ export async function resolveActiveOffloadTarget(
     const role = target.storageRole || DEFAULT_STORAGE_ROLE;
     if (role === "offload") return target;
     if (role === "mirror") continue;
+    // 图片或对象存储不按主 D1 评论行数驱动 overflow，避免图片路径误打 comments COUNT(*)
+    if (scope === "images" || isObjectStorageProvider(target.provider)) continue;
     const threshold = normalizeOverflowThreshold(target.overflowThresholdRows);
     if ((await getMainCommentRowCount(bucket, configVersion)) >= threshold) return target;
   }

@@ -535,6 +535,7 @@ async function fetchImage(
     // 先在 MAX_IMAGE_BYTES 上限内读入内存字节，确保外部写入失败时可无损降级回写主 R2，且保证精确 Content-Length。
     if (offloadTarget || mirrorTargets.length > 0) {
       const buffered = await readBodyWithLimit(body, MAX_IMAGE_BYTES);
+      clearTimeout(timer);
       if (!buffered) {
         warnImage(`download ${url} skipped: body empty or exceeds ${MAX_IMAGE_BYTES} bytes`);
         return null;
@@ -558,14 +559,30 @@ async function fetchImage(
         await bucket.put(key, buffered, putOptions);
       }
       if (mirrorTargets.length > 0) {
+        const IMAGE_MIRROR_TIMEOUT_MS = 5_000;
         await Promise.allSettled(
-          mirrorTargets.map(target =>
-            putExternalObject(target, key, buffered, {
-              contentType: storedContentType,
-              contentLength: buffered.byteLength,
-              signal
-            }).catch(err => warnImage(`mirror image to ${target.name} failed`, err))
-          )
+          mirrorTargets.map(async target => {
+            const mirrorController = new AbortController();
+            const mirrorTimer = setTimeout(() => mirrorController.abort(), IMAGE_MIRROR_TIMEOUT_MS);
+            const onOuterAbort = () => mirrorController.abort(signal?.reason);
+            if (signal?.aborted) {
+              mirrorController.abort(signal.reason);
+            } else {
+              signal?.addEventListener("abort", onOuterAbort, { once: true });
+            }
+            try {
+              await putExternalObject(target, key, buffered, {
+                contentType: storedContentType,
+                contentLength: buffered.byteLength,
+                signal: mirrorController.signal
+              });
+            } catch (err) {
+              warnImage(`mirror image to ${target.name} failed`, err);
+            } finally {
+              clearTimeout(mirrorTimer);
+              signal?.removeEventListener("abort", onOuterAbort);
+            }
+          })
         );
       }
       return { ext };
@@ -575,11 +592,13 @@ async function fetchImage(
       // 未配置外部对象存储且已知长度：保持原零堆内存流式直写主 R2
       renewImageSlot(slotToken);
       await bucket.put(key, body, putOptions);
+      clearTimeout(timer);
       return { ext };
     }
 
     // 缺 content-length（chunked）时无法用 FixedLengthStream，只能退回流式读入堆再 put
     const buffered = await readBodyWithLimit(body, MAX_IMAGE_BYTES);
+    clearTimeout(timer);
     if (!buffered) {
       warnImage(`download ${url} skipped: body empty or exceeds ${MAX_IMAGE_BYTES} bytes`);
       return null;

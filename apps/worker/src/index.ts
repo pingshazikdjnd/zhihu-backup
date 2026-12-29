@@ -18,7 +18,19 @@ import { runAndRecord } from "./routes/sync.js";
 import { IMAGE_KEY_PREFIX, IMAGE_OBJECT_NAME_RE, SAFE_INLINE_IMAGE_TYPES, contentTypeForImageName, isZhihuImageUrl } from "./services/images.js";
 import { findImageFallbackUrl, processImageBatch, IMAGE_TASK_BATCH_DEFAULT_LIMIT } from "./services/image-tasks.js";
 import { getExternalObject, listReadableImageOffloadTargets } from "./services/external-storage/index.js";
+import { resolveEdgeCacheOrigin } from "./utils/r2-cache.js";
 import type { Bindings } from "./types.js";
+
+const EXTERNAL_IMAGE_READ_TIMEOUT_MS = 4_500;
+const IMAGE_MISS_CACHE_SECONDS = 30;
+
+function getDefaultEdgeCache(): any {
+  try {
+    const cache = (globalThis as any).caches?.default;
+    if (cache && typeof cache.match === "function" && typeof cache.put === "function") return cache;
+  } catch { /* ignore */ }
+  return null;
+}
 
 const app = new Hono<{ Bindings: Bindings }>();
 
@@ -96,12 +108,33 @@ app.get("/api/images/*", async c => {
   const objectKey = `${IMAGE_KEY_PREFIX}${name}`;
   const object = await bucket.get(objectKey);
   if (!object) {
+    const edgeCache = getDefaultEdgeCache();
+    const negCacheOrigin = resolveEdgeCacheOrigin(c.req.url, c.env.ALLOWED_ORIGIN) || "https://r2-edge-cache.internal";
+    const negCacheUrl = `${negCacheOrigin}/__neg_img_404/${encodeURIComponent(objectKey)}`;
+    if (edgeCache) {
+      try {
+        const negHit = await edgeCache.match(negCacheUrl);
+        if (negHit) {
+          return c.json({ error: "not found" }, 404, {
+            "cache-control": `public, max-age=${IMAGE_MISS_CACHE_SECONDS}`
+          });
+        }
+      } catch { /* ignore */ }
+    }
+
     // 透明回读外部对象存储（Backblaze B2 / 外部 R2 / Tigris / S3）：
     // 主 R2 冻结存历史旧图，新增图片落外部桶，浏览器无感统一经 /api/images/* 读取并享 1 年 immutable 缓存。
     const allowLocalLoopback = isLocalDevRequest(c);
     const extTargets = await listReadableImageOffloadTargets(bucket, { allowLocalLoopback }).catch(() => []);
     for (const target of extTargets) {
-      const extObj = await getExternalObject(target, objectKey, { allowLocalLoopback }).catch(() => null);
+      const extController = new AbortController();
+      const extTimer = setTimeout(() => extController.abort(), EXTERNAL_IMAGE_READ_TIMEOUT_MS);
+      const extObj = await getExternalObject(
+        target,
+        objectKey,
+        { allowLocalLoopback },
+        extController.signal
+      ).catch(() => null).finally(() => clearTimeout(extTimer));
       if (extObj?.body) {
         const headers = new Headers();
         const rawMetaType = (extObj.contentType || "").split(";")[0].trim().toLowerCase();
@@ -143,7 +176,27 @@ app.get("/api/images/*", async c => {
         });
       }
     }
-    return c.json({ error: "not found" }, 404);
+    const missHeaders = { "cache-control": `public, max-age=${IMAGE_MISS_CACHE_SECONDS}` };
+    if (edgeCache) {
+      const putPromise = Promise.resolve(
+        edgeCache.put(
+          negCacheUrl,
+          new Response(JSON.stringify({ error: "not found" }), {
+            status: 404,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": `public, max-age=${IMAGE_MISS_CACHE_SECONDS}`
+            }
+          })
+        )
+      ).catch(() => {});
+      try {
+        c.executionCtx?.waitUntil(putPromise);
+      } catch {
+        await putPromise;
+      }
+    }
+    return c.json({ error: "not found" }, 404, missHeaders);
   }
 
   const headers = new Headers();

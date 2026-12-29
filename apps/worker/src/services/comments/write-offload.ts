@@ -3,6 +3,7 @@ import {
   ensureRemoteCommentSchema,
   executeRemoteSql,
   executeRemoteSqlBatch,
+  executeRemoteSqlWriteWithSchemaRecovery,
   listReadableCommentOffloadTargets,
   type ExternalStorageTarget,
   type RemoteSqlStatement
@@ -120,14 +121,14 @@ function appendChunkedMultiRowSql(
   }
 }
 
-/** 按批 flush 写语句：Turso 一批只占 1 个 Workers 子请求；D1 REST 内部按条串行 */
+/** 按批 flush 写语句：Turso 一批只占 1 个 Workers 子请求；D1 REST 内部按条串行，遇 no such table 自动重建表重试一次 */
 async function flushRemoteStatements(
   target: ExternalStorageTarget,
   statements: RemoteSqlStatement[],
   size = REMOTE_WRITE_BATCH_SIZE
 ): Promise<void> {
   for (let i = 0; i < statements.length; i += size) {
-    await executeRemoteSqlBatch(target, statements.slice(i, i + size));
+    await executeRemoteSqlWriteWithSchemaRecovery(target, statements.slice(i, i + size));
   }
 }
 

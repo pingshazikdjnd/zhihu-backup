@@ -60,6 +60,7 @@ export function validateExternalTargetEndpoint(
 }
 
 const DEFAULT_REMOTE_SQL_TIMEOUT_MS = 10_000;
+const REMOTE_SCHEMA_TIMEOUT_MS = 25_000;
 
 function toTursoArg(p: unknown) {
   if (p === null || p === undefined) return { type: "null" };
@@ -171,12 +172,15 @@ async function executeD1Statement(
 ): Promise<RemoteSqlResult> {
   const ids = parseCloudflareD1DatabaseId(target.databaseId);
   if (!ids) throw new Error("跨账号 D1 需要按 AccountID/DatabaseID 填写数据库标识");
-  const base = (target.endpointUrl || "https://api.cloudflare.com")
+  const base = normalizeExternalEndpointUrl("cloudflare_d1", target.endpointUrl)
     .replace(/\/+$/, "")
     .replace(/\/client\/v4$/i, "");
   const url = `${base}/client/v4/accounts/${encodeURIComponent(ids.accId)}/d1/database/${encodeURIComponent(ids.dbId)}/query`;
   const urlErr = validateOutboundUrl(url, { allowLocalLoopback, allowHttpPublic: false });
   if (urlErr) throw new Error(`Cloudflare D1 请求地址不安全，已拦截：${urlErr}`);
+  const payload = params.length > 0
+    ? { sql, params: params.map(p => (p === undefined ? null : p)) }
+    : { sql };
   const res = await fetch(url, {
     method: "POST",
     redirect: "manual",
@@ -184,7 +188,7 @@ async function executeD1Statement(
       "Content-Type": "application/json",
       ...(target.authToken ? { Authorization: `Bearer ${target.authToken}` } : {})
     },
-    body: JSON.stringify({ sql, params: params.map(p => (p === undefined ? null : p)) }),
+    body: JSON.stringify(payload),
     signal
   });
   if (!res.ok) {
@@ -255,6 +259,11 @@ export async function executeRemoteSqlBatch(
       return results;
     }
     throw new Error(`外部存储类型 ${target.provider} 不支持远程 SQL`);
+  } catch (err) {
+    if (isNoSuchTableError(err)) {
+      initializedSchemaTargets.delete(remoteSchemaCacheKey(target));
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
     opts.signal?.removeEventListener("abort", onExternalAbort);
@@ -345,7 +354,7 @@ function remoteSchemaCacheKey(target: ExternalStorageTarget): string {
   return `${target.id}|${target.provider}|${target.endpointUrl}|${target.databaseId ?? ""}`;
 }
 
-function isNoSuchTableError(err: unknown): boolean {
+export function isNoSuchTableError(err: unknown): boolean {
   return /no such table/i.test(err instanceof Error ? err.message : String(err ?? ""));
 }
 
@@ -364,14 +373,32 @@ export async function ensureRemoteCommentSchema(
   if (endpointErr) throw new Error(`外部库连接地址不安全，已拦截：${endpointErr}`);
   const key = remoteSchemaCacheKey(target);
   if (initializedSchemaTargets.has(key)) return;
-  await executeRemoteSqlBatch(
-    target,
-    REMOTE_SCHEMA_STATEMENTS.map(sql => ({ sql })),
-    policy
-  );
+  const statements: RemoteSqlStatement[] = target.provider === "cloudflare_d1"
+    ? [{ sql: REMOTE_SCHEMA_STATEMENTS.map(s => s.trim().replace(/;+$/, "")).join(";\n") + ";" }]
+    : REMOTE_SCHEMA_STATEMENTS.map(sql => ({ sql }));
+  await executeRemoteSqlBatch(target, statements, {
+    ...policy,
+    timeoutMs: REMOTE_SCHEMA_TIMEOUT_MS
+  });
   initializedSchemaTargets.add(key);
   missingVersionedContentTableTargets.delete(key);
   remoteSchemaCacheGeneration += 1;
+}
+
+/** 远程 SQL 写入带 no such table 自愈：表重建后清缓存、重建 schema 并重试一次 */
+export async function executeRemoteSqlWriteWithSchemaRecovery(
+  target: ExternalStorageTarget,
+  statements: RemoteSqlStatement[],
+  opts: RemoteSqlOptions = {}
+): Promise<RemoteSqlResult[]> {
+  try {
+    return await executeRemoteSqlBatch(target, statements, opts);
+  } catch (err) {
+    if (!isNoSuchTableError(err)) throw err;
+    initializedSchemaTargets.delete(remoteSchemaCacheKey(target));
+    await ensureRemoteCommentSchema(target, opts);
+    return await executeRemoteSqlBatch(target, statements, opts);
+  }
 }
 
 export function resetRemoteSchemaCache(): void {
@@ -460,10 +487,14 @@ export async function putOffloadedContentHtml(
     });
     return;
   }
-  await executeRemoteSql(
+  await executeRemoteSqlWriteWithSchemaRecovery(
     target,
-    `INSERT OR REPLACE INTO content_blob_versions (pk, content_hash, content_html, updated_at) VALUES (?, ?, ?, ?)`,
-    [pk, hash, html, new Date().toISOString()],
+    [
+      {
+        sql: `INSERT OR REPLACE INTO content_blob_versions (pk, content_hash, content_html, updated_at) VALUES (?, ?, ?, ?)`,
+        params: [pk, hash, html, new Date().toISOString()]
+      }
+    ],
     policy
   );
   missingVersionedContentTableTargets.delete(remoteSchemaCacheKey(target));
@@ -474,11 +505,15 @@ export async function readOffloadedContentHtml(
   target: ExternalStorageTarget,
   pk: string,
   hash?: string,
-  policy?: ExternalTargetUrlPolicy
+  policy?: ExternalTargetUrlPolicy,
+  opts?: { allowLegacyFallback?: boolean }
 ): Promise<string | null> {
   if (validateExternalTargetEndpoint(target, policy)) return null;
+  const allowLegacyFallback = Boolean(opts?.allowLegacyFallback);
   if (isObjectStorageProvider(target.provider)) {
-    const candidates = hash ? [`html/${pk}/${hash}`, `html/${pk}`] : [`html/${pk}/latest`, `html/${pk}`];
+    const candidates = hash
+      ? (allowLegacyFallback ? [`html/${pk}/${hash}`, `html/${pk}`] : [`html/${pk}/${hash}`])
+      : [`html/${pk}/latest`, `html/${pk}`];
     for (const key of candidates) {
       const text = await getExternalObjectText(target, key, policy);
       if (text) return text;
@@ -492,11 +527,14 @@ export async function readOffloadedContentHtml(
   };
 
   if (hash) {
+    const legacySql = allowLegacyFallback
+      ? `SELECT content_html FROM content_blobs WHERE pk = ? AND (content_hash = ? OR content_hash IS NULL OR content_hash = '') LIMIT 1`
+      : `SELECT content_html FROM content_blobs WHERE pk = ? AND content_hash = ? LIMIT 1`;
     return queryVersionedWithLegacyFallback(
       target,
       policy,
       { sql: `SELECT content_html FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`, params: [pk, hash] },
-      { sql: `SELECT content_html FROM content_blobs WHERE pk = ? AND (content_hash = ? OR content_hash IS NULL OR content_hash = '') LIMIT 1`, params: [pk, hash] },
+      { sql: legacySql, params: [pk, hash] },
       extractHtml
     );
   }

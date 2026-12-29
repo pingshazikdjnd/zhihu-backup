@@ -18,6 +18,7 @@ import {
   cancelResponseBodyQuietly,
   getExternalTargetsRaw,
   isObjectStorageProvider,
+  isValidS3BucketName,
   maskTargetForClient,
   normalizeExternalEndpointUrl,
   normalizeOverflowThreshold,
@@ -528,6 +529,23 @@ function isSameOriginAndProvider(
   }
 }
 
+function requiresS3SigV4Credentials(provider: ExternalProviderType): boolean {
+  return provider === "backblaze_b2" || provider === "cloudflare_r2" || provider === "tigris";
+}
+
+function validateEndpointNoQueryOrHash(endpointUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(endpointUrl);
+  } catch {
+    return "连接地址必须是合法的 http://、https:// 或 Turso libsql:// URL";
+  }
+  if (parsed.search || parsed.hash) {
+    return "连接地址不允许包含查询参数（?）或锚点（#），请不要在连接地址中携带查询参数或凭据";
+  }
+  return null;
+}
+
 authRoutes.post("/external-targets", async c => {
   const authRes = await authorizeWrite(c);
   if (!authRes.ok) return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
@@ -547,21 +565,30 @@ authRoutes.post("/external-targets", async c => {
   if (!endpointUrl || !/^https?:\/\//i.test(endpointUrl)) {
     return c.json({ error: "连接地址必须是合法的 http://、https:// 或 Turso libsql:// URL" }, 400);
   }
+  const queryOrHashErr = validateEndpointNoQueryOrHash(endpointUrl);
+  if (queryOrHashErr) return c.json({ error: queryOrHashErr }, 400);
   const urlError = validateExternalTargetUrl(c, endpointUrl);
   if (urlError) return c.json({ error: urlError }, 400);
 
   const databaseId = typeof body.databaseId === "string" ? body.databaseId.trim() || undefined : undefined;
-  const accessKeyId = isObjectStorageProvider(provider) && typeof body.accessKeyId === "string"
+  const hasAccessKeyIdField = body.accessKeyId !== undefined;
+  const rawAccessKeyId = isObjectStorageProvider(provider) && typeof body.accessKeyId === "string"
     ? body.accessKeyId.trim() || undefined
     : undefined;
-  const region = isObjectStorageProvider(provider) && typeof body.region === "string"
+  const hasRegionField = body.region !== undefined;
+  const rawRegion = isObjectStorageProvider(provider) && typeof body.region === "string"
     ? body.region.trim() || undefined
     : undefined;
   if (provider === "cloudflare_d1" && !parseCloudflareD1DatabaseId(databaseId)) {
     return c.json({ error: "Cloudflare D1 数据库标识必须为合法的 AccountID/DatabaseID（十六进制或 UUID 格式）" }, 400);
   }
-  if (isObjectStorageProvider(provider) && !databaseId) {
-    return c.json({ error: "对象存储必须填写 Bucket 名称" }, 400);
+  if (isObjectStorageProvider(provider)) {
+    if (!databaseId) {
+      return c.json({ error: "对象存储必须填写 Bucket 名称" }, 400);
+    }
+    if (!isValidS3BucketName(databaseId)) {
+      return c.json({ error: "Bucket 名称不合法（仅允许 3~63 位字母、数字、点、连字符或下划线，且禁止包含 ..、/ 或空白）" }, 400);
+    }
   }
 
   const rawAuthToken = typeof body.authToken === "string" ? body.authToken.trim() : undefined;
@@ -581,6 +608,9 @@ authRoutes.post("/external-targets", async c => {
       const existingTarget = existingIdx >= 0 ? currentTargets[existingIdx] : undefined;
 
       const storageRole = normalizeStorageRole(body.storageRole, existingTarget?.storageRole ?? DEFAULT_STORAGE_ROLE);
+      if (isObjectStorageProvider(provider) && storageRole === "overflow") {
+        return c.json({ error: "对象存储仅支持分流（offload）或镜像（mirror）模式，不支持按评论行数触发的溢出模式（overflow）" }, 400);
+      }
       const overflowThresholdRows = normalizeOverflowThreshold(
         body.overflowThresholdRows,
         existingTarget?.overflowThresholdRows ?? DEFAULT_OVERFLOW_THRESHOLD_ROWS
@@ -594,6 +624,15 @@ authRoutes.post("/external-targets", async c => {
           return c.json({ error: "修改存储类型或连接地址 Origin 时禁止沿用旧密钥，请重新填写访问凭据" }, 400);
         }
         const finalToken = rawAuthToken ? rawAuthToken : (sameOrigin ? existing.authToken : undefined);
+        const finalAccessKeyId = isObjectStorageProvider(provider)
+          ? (hasAccessKeyIdField ? rawAccessKeyId : (sameOrigin ? existing.accessKeyId : undefined))
+          : undefined;
+        const finalRegion = isObjectStorageProvider(provider)
+          ? (hasRegionField ? rawRegion : (sameOrigin ? existing.region : undefined))
+          : undefined;
+        if (requiresS3SigV4Credentials(provider) && (!finalAccessKeyId || !finalToken)) {
+          return c.json({ error: `${provider} 必须同时填写 Access Key ID 与 Secret Access Key` }, 400);
+        }
         savedTarget = {
           ...existing,
           name,
@@ -604,8 +643,8 @@ authRoutes.post("/external-targets", async c => {
           overflowThresholdRows,
           endpointUrl,
           databaseId,
-          accessKeyId,
-          region,
+          accessKeyId: finalAccessKeyId,
+          region: finalRegion,
           authToken: finalToken,
           updatedAt: now
         };
@@ -617,6 +656,11 @@ authRoutes.post("/external-targets", async c => {
         if (currentTargets.length >= 10) {
           return c.json({ error: "外部存储目标已达到上限（最多 10 个）" }, 400);
         }
+        const finalAccessKeyId = isObjectStorageProvider(provider) ? rawAccessKeyId : undefined;
+        const finalRegion = isObjectStorageProvider(provider) ? rawRegion : undefined;
+        if (requiresS3SigV4Credentials(provider) && (!finalAccessKeyId || !rawAuthToken)) {
+          return c.json({ error: `${provider} 必须同时填写 Access Key ID 与 Secret Access Key` }, 400);
+        }
         savedTarget = {
           id: generatedId,
           name,
@@ -627,8 +671,8 @@ authRoutes.post("/external-targets", async c => {
           overflowThresholdRows,
           endpointUrl,
           databaseId,
-          accessKeyId,
-          region,
+          accessKeyId: finalAccessKeyId,
+          region: finalRegion,
           authToken: rawAuthToken || undefined,
           createdAt: now,
           updatedAt: now,
@@ -729,6 +773,10 @@ authRoutes.post("/external-targets/test", async c => {
   if (!endpointUrl || !/^https?:\/\//i.test(endpointUrl)) {
     return c.json({ ok: false, message: "连接地址必须是合法的 http://、https:// 或 Turso libsql:// URL" }, 400);
   }
+  const testQueryOrHashErr = validateEndpointNoQueryOrHash(endpointUrl);
+  if (testQueryOrHashErr) {
+    return c.json({ ok: false, message: testQueryOrHashErr }, 400);
+  }
 
   if (existing && !sameOrigin && !rawAuthToken && existing.authToken) {
     return c.json({ ok: false, message: "修改存储类型或连接地址 Origin 时禁止沿用旧密钥，请重新填写访问凭据" }, 400);
@@ -741,8 +789,16 @@ authRoutes.post("/external-targets/test", async c => {
   if (provider === "cloudflare_d1" && !parseCloudflareD1DatabaseId(databaseId)) {
     return c.json({ ok: false, message: "请按 AccountID/DatabaseID 格式填写合法的数据库标识" }, 400);
   }
-  if (isObjectStorageProvider(provider) && !databaseId) {
-    return c.json({ ok: false, message: "请填写 Bucket 名称" }, 400);
+  if (isObjectStorageProvider(provider)) {
+    if (!databaseId) {
+      return c.json({ ok: false, message: "请填写 Bucket 名称" }, 400);
+    }
+    if (!isValidS3BucketName(databaseId)) {
+      return c.json({ ok: false, message: "Bucket 名称不合法（仅允许 3~63 位字母、数字、点、连字符或下划线，且禁止包含 ..、/ 或空白）" }, 400);
+    }
+    if (requiresS3SigV4Credentials(provider) && (!accessKeyId || !authToken)) {
+      return c.json({ ok: false, message: `${provider} 必须同时填写 Access Key ID 与 Secret Access Key` }, 400);
+    }
   }
 
   const { ok: testOk, message: safeMsg, latencyMs } = await probeExternalTarget({
