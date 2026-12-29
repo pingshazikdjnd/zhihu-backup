@@ -695,9 +695,8 @@ async function localizeOneDetailed(
     if (stored && "ext" in stored) {
       return { localPath: `${IMAGE_API_PREFIX}${hash}.${stored.ext}` };
     }
-    if (stored && "error" in stored) {
-      lastError = stored.error;
-    }
+    // 每次候选失败都覆写 lastError，避免变体 404 残留导致回退原图遇瞬时超时被误判为永久 404 死图
+    lastError = stored && "error" in stored ? stored.error : "download failed";
     if (candidate !== sourceUrl) warnImage(`variant ${candidate} unavailable, fallback to original`);
   }
   return { localPath: null, lastError: lastError || "download failed" };

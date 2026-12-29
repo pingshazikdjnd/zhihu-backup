@@ -137,7 +137,7 @@ ingestRoutes.post("/content", async c => {
   // 避免 R2 写入失败时 D1 已更新 content_hash 留下悬空快照与虚假变更事件。
   // 弱数据源（storedHtml 与 mdToStore 均为空）不写 R2，保持 upsertContent 原有防覆盖旧正文逻辑。
   let htmlOffloadedTo: string | null = null;
-  let hadStoredBody = true;
+  let wroteBodyToStorage = false;
   if (bucket && (storedHtml || mdToStore)) {
     const targetHash = await computeContentHash(mdToStore, storedHtml, parsed.data.excerpt);
     const existingRow = await db
@@ -145,7 +145,7 @@ ingestRoutes.post("/content", async c => {
       .get<{ content_hash: string; content_md: string | null }>(pk)
       .catch(() => null);
     const isSameContentHash = existingRow?.content_hash === targetHash;
-    hadStoredBody = Boolean(existingRow?.content_md);
+    const hadStoredBody = Boolean(existingRow?.content_md);
 
     // 正文 hash 未变、库内已有已落盘正文且非强制修复：对象已按内容寻址安全落盘，跳过重复的 R2 HEAD 与远端 offload 探活；
     // 若此前由弱载荷建行（content_md 为空），即使短正文 hash 与摘要一致也必须补写 R2/外部库。
@@ -161,6 +161,7 @@ ingestRoutes.post("/content", async c => {
             if (!alreadyOffloaded) {
               await ensureRemoteCommentSchema(contentOffload, targetPolicy);
               await putOffloadedContentHtml(contentOffload, pk, targetHash, storedHtml, targetPolicy);
+              wroteBodyToStorage = true;
               if (forceRewriteBody) {
                 await bucket.delete(`html/${pk}/${targetHash}`);
               }
@@ -195,12 +196,14 @@ ingestRoutes.post("/content", async c => {
       if (storedHtml && !htmlOffloadedTo) {
         const wroteHtml = await putIfAbsent(`html/${pk}/${targetHash}`, storedHtml, "text/html; charset=utf-8", "html");
         if (wroteHtml) {
+          wroteBodyToStorage = true;
           const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
           await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins });
         }
       }
       if (mdToStore) {
-        await putIfAbsent(`md/${pk}/${targetHash}`, mdToStore, "text/plain; charset=utf-8", "md");
+        const wroteMd = await putIfAbsent(`md/${pk}/${targetHash}`, mdToStore, "text/plain; charset=utf-8", "md");
+        if (wroteMd) wroteBodyToStorage = true;
       }
     }
   }
@@ -229,9 +232,10 @@ ingestRoutes.post("/content", async c => {
     }
   }
 
-  // 外部镜像仅在新建、正文实质变更或弱载荷首次补全完整正文时触发，纯计数刷新不再重复推送整篇 HTML
+  // 外部镜像仅在新建、正文实质变更或本次实际补写了存储对象（如弱载荷首次补全）时触发；
+  // 纯图无字内容（content_md=""）重复同步因对象已存在（wroteBodyToStorage=false）不会重复转发。
   const hasFullBody = Boolean(storedHtml || mdToStore);
-  if (result.created || (hasFullBody && (result.changed || !hadStoredBody))) {
+  if (result.created || (hasFullBody && (result.changed || wroteBodyToStorage))) {
     triggerExternalForward(c, "contents", "/content", parsed.data, pk);
   }
 

@@ -3293,6 +3293,65 @@ test("PR #24 audit fixes: weak-payload short-body R2 backfill, permanent 404 ima
       .prepare(`SELECT status FROM image_tasks WHERE content_pk = 'answer:99302'`)
       .get();
     assert.equal(deadAfter.status, "failed", "Permanent 404 image task must stay failed even past 72h cooldown");
+
+    // Variant 404 + original URL transient network failure must NOT leak variant "HTTP 404" into last_error
+    env.DB.sqlite
+      .prepare(`INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('sync_config', ?, ?)`)
+      .run(JSON.stringify({ imageQuality: "720w" }), "2026-12-29T00:00:00.000Z");
+    const imagesMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "images.ts"), workerOverrides));
+    imagesMod.resetImageQualityCache();
+    globalThis.fetch = async url => {
+      const u = String(url);
+      if (u.includes("_720w.")) return new Response("Not Found", { status: 404 });
+      throw new Error("socket timeout");
+    };
+    const localized = await dbMod.dbContext.run(env.DB, () =>
+      imagesMod.localizeImageDetailed(
+        "https://picx.zhimg.com/v2-variant404-origtimeout-abcdef123456_r.jpg",
+        env.BUCKET,
+        "720w"
+      )
+    );
+    assert.equal(localized.localPath, null);
+    assert.equal(
+      localized.lastError,
+      "download failed",
+      "Original transient failure must overwrite variant HTTP 404 so valid original is not treated as permanent 404"
+    );
+
+    // Pure-image content (empty content_md) repeated resync must NOT re-trigger mirror forward when R2 already has body
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith("https://audit-mirror.example.com")) {
+        mirrorCalls.push({ url: urlStr, body: init?.body ? String(init.body) : "" });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new Uint8Array([137, 80, 78, 71]), {
+        status: 200,
+        headers: { "content-type": "image/png" }
+      });
+    };
+    const pureImgPayload = {
+      sourceType: "pin",
+      sourceId: "99304",
+      sourceUrl: "https://www.zhihu.com/pin/99304",
+      title: "",
+      contentHtml: "<p><img src=\"https://picx.zhimg.com/v2-pureimg-99304abcdef123456_r.jpg\" /></p>",
+      contentMd: "",
+      excerpt: ""
+    };
+    const pi1 = await callWorker(env, "/ingest/content", authJson("test-secret", pureImgPayload));
+    assert.equal(pi1.status, 200);
+    await flushWaitUntil();
+    const mirrorsAfterPi1 = mirrorCalls.length;
+    const pi2 = await callWorker(env, "/ingest/content", authJson("test-secret", pureImgPayload));
+    assert.equal(pi2.status, 200);
+    await flushWaitUntil();
+    assert.equal(
+      mirrorCalls.length,
+      mirrorsAfterPi1,
+      "Pure-image content resync with already-stored R2 body must skip redundant mirror forward"
+    );
   } finally {
     await flushWaitUntil();
     globalThis.fetch = origFetch;
