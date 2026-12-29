@@ -181,6 +181,7 @@ async function replaceCommentsByRootInner(
   let added = 0;
   let updated = 0;
   let deleted = 0;
+  let refreshed = 0;
   let r2Puts = 0;
 
   // 1) 根评论 upsert + 根级删除对账
@@ -343,6 +344,7 @@ async function replaceCommentsByRootInner(
       Number(exists.is_reviewing ?? 0) !== nextIsReviewing;
 
     if (needsRefresh) {
+      refreshed++;
       rootStmts.push(database.prepare(`
         UPDATE comments
         SET author_name = COALESCE(NULLIF(?, ''), author_name),
@@ -435,8 +437,10 @@ async function replaceCommentsByRootInner(
   // 评论区显式状态回写（例如 comment_v5 顶层 comment_status.type===1 闭评或重开）：
   // 仅在状态实际变化时更新 contents，绝不因闭评误删已归档评论；
   // 传入 open 时仅解除此前闭评（保留 restricted 限评），避免 comment_v5 的 type=0 冲掉 can_comment 限评提示。
+  let statusStmtIndex = -1;
   if (input.commentStatus) {
     const statusText = input.commentStatus === "open" ? null : ((input.commentStatusText || "").trim() || null);
+    statusStmtIndex = rootStmts.length;
     if (input.commentStatus === "open") {
       rootStmts.push(database.prepare(`
         UPDATE contents
@@ -459,7 +463,10 @@ async function replaceCommentsByRootInner(
     }
   }
 
-  await runBatchedStatements(database, rootStmts, ROOT_BATCH_SIZE);
+  const rootResults = await runBatchedStatements(database, rootStmts, ROOT_BATCH_SIZE);
+  const statusUpdated =
+    statusStmtIndex >= 0 &&
+    Number((rootResults[statusStmtIndex] as any)?.meta?.changes ?? (rootResults[statusStmtIndex] as any)?.changes ?? 0) > 0;
 
   // 2) 子评论写 R2；3) comment_threads 最后统一 upsert
   const threadStmts: any[] = [];
@@ -860,5 +867,5 @@ async function replaceCommentsByRootInner(
 
   await runBatchedStatements(database, threadStmts, ROOT_BATCH_SIZE);
 
-  return { added, updated, deleted, r2Puts, threadUpserts: threadStmts.length };
+  return { added, updated, deleted, refreshed, statusUpdated, r2Puts, threadUpserts: threadStmts.length };
 }

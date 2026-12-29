@@ -273,7 +273,7 @@ async function scheduledHandler(_event: any, env: Bindings, _ctx: any) {
   }
 
   // 分级滚动清理过期日志：comment.* 保留 90 天且上限 5,000 条，sync_runs 保留 90 天；
-  // content.* / collection.* 核心变更事件永久保留。单次限流 2,000 行，异常不影响同步主流程。
+  // content.* / collection.* 核心变更事件永久保留。评论事件最多清理 2,000 行，过期同步记录最多清理 500 行，异常不影响同步主流程。
   try {
     const pruned = await dbContext.run(env.DB, () => pruneStaleLogs());
     const totalPruned =

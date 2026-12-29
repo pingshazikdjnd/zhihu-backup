@@ -123,16 +123,16 @@ local-sync.bat                   Windows 手动双击运行本地同步快捷入
 
 ## 部署与配置指南
 
-### 1. 创建 Cloudflare D1 与应用全部 7 个迁移
+### 1. 创建 Cloudflare D1 与应用全部 11 个迁移
 
 1. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，在 **Storage & Databases → D1 SQL Database** 创建数据库 `zhihu-backup`。
 2. 复制输出的 **Database ID**，填入 `apps/worker/wrangler.toml` 的 `database_id`（占位符 `<你的 D1 database_id>`）。
-3. 执行 `apps/worker/migrations/` 下的全部 7 个迁移文件（`0000_schema.sql` ~ `0006_archived_comment_count.sql`）：
+3. 执行 `apps/worker/migrations/` 下的全部 11 个迁移文件（`0000_schema.sql` ~ `0010_status_tags_and_index_cleanup.sql`）：
    ```bash
    cd apps/worker
    npx wrangler d1 migrations apply zhihu-backup --remote
    ```
-   > 若使用网页端 D1 Console 手动建表，必须按文件名序号从 `0000` 到 `0006` 逐个完整执行。
+   > 若使用网页端 D1 Console 手动建表，必须按文件名序号从 `0000` 到 `0010` 逐个完整执行（`0010` 包含内容/评论状态标签必需字段，缺失将导致入库失败）。
 
 ### 2. 创建 R2 存储桶并部署 Worker
 

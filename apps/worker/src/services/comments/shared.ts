@@ -126,9 +126,12 @@ export function clampInt(value: number | undefined, fallback: number, min: numbe
 
 /** D1 单批语句数上限 50：超过就拆成多次 batch（每次 batch 计 1 个子请求） */
 export async function runBatchedStatements(database: D1Database, stmts: any[], size: number) {
+  const results: any[] = [];
   for (let i = 0; i < stmts.length; i += size) {
-    await database.batch(stmts.slice(i, i + size));
+    const batchResults = await database.batch(stmts.slice(i, i + size));
+    if (Array.isArray(batchResults)) results.push(...batchResults);
   }
+  return results;
 }
 
 export function normalizeChildComment(c: IngestChildCommentInput): ChildCommentRecord {
@@ -359,8 +362,14 @@ export async function readStoredChildThread(
             const children = parsed.children.filter(
               (c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string"
             );
-            const actualHash = await sha256(JSON.stringify({ children, complete: parsed.complete === true }));
-            return actualHash === expectedThreadHash;
+            const complete = parsed.complete === true;
+            const canonicalHash = await sha256(
+              JSON.stringify({ children: canonicalizeChildrenForHash(children), complete })
+            );
+            if (canonicalHash === expectedThreadHash) return true;
+            // 向后兼容迁移前未规范化的历史 thread_hash（以及零回复归档格式）
+            const legacyHash = await sha256(JSON.stringify({ children, complete }));
+            return legacyHash === expectedThreadHash;
           }
         })
       : await getR2TextWithEdgeCache(bucket, key, {

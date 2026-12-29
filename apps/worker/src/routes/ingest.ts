@@ -208,8 +208,10 @@ ingestRoutes.post("/content", async c => {
     bucket
   );
 
-  // 图片任务入队：仅在新建、正文变更或强制修复时执行，未变更重同步跳过 image_tasks 查询与死图反复复活
-  if (bucket && prepared.tasks.length && (result.created || result.changed || forceRewriteBody)) {
+  // 图片任务入队：即使正文未变更也需检查缺失或已过 72h 冷却的非永久失败任务，
+  // 防止首次入队遇瞬时异常被吞后图片永久无任务行且无法兜底回源；
+  // enqueueImageTasksDetailed 内部已对 done / 冷却期 failed / 永久 404/410 零写入跳过。
+  if (bucket && prepared.tasks.length) {
     let enqueued = 0;
     let hasPending = false;
     try {
@@ -305,13 +307,20 @@ ingestRoutes.post("/comments-by-root", async c => {
   );
   const offloadedCounts = (result as any)?.offloadedCounts;
   const hasCommentWrites =
+    Boolean((result as any)?.statusUpdated) ||
     (result.added || 0) +
       (result.updated || 0) +
       (result.deleted || 0) +
+      ((result as any)?.refreshed || 0) +
       (result.r2Puts || 0) +
       (result.threadUpserts || 0) +
-      (offloadedCounts ? (offloadedCounts.added || 0) + (offloadedCounts.updated || 0) + (offloadedCounts.deleted || 0) : 0) >
-    0;
+      (offloadedCounts
+        ? (offloadedCounts.added || 0) +
+          (offloadedCounts.updated || 0) +
+          (offloadedCounts.deleted || 0) +
+          (offloadedCounts.refreshed || 0)
+        : 0) >
+      0;
   if (hasCommentWrites) {
     triggerExternalForward(c, "comments", "/comments-by-root", parsed.data, parsed.data.contentPk);
   }

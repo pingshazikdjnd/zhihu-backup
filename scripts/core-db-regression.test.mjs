@@ -1,5 +1,6 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
@@ -106,6 +107,7 @@ const authMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "
 const dbMod = await import(await moduleUrlFor(path.join(workerSrc, "db.ts"), workerOverrides));
 const aiBudgetMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "ai-budget.ts"), workerOverrides));
 const commentsReadMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments", "read.ts"), workerOverrides));
+const commentsSharedMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments", "shared.ts"), workerOverrides));
 const s3ClientMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "s3-client.ts"), workerOverrides));
 
 function createMockD1() {
@@ -2764,4 +2766,338 @@ test("Migration 0010: redundant comment indexes dropped, partial parent index ac
 
   const rootsAfterClose = await (await callWorker(env, "/api/contents/answer:99101/root-comments?limit=20")).json();
   assert.equal(rootsAfterClose.data.find(r => r.id === "st-r1")?.is_deleted, 0, "Closing comments must preserve archived live roots");
+});
+
+test("PR #24 review fixes: upvotes status fields, status text clear, image task retry, cache hash, mirror forward, legacy remote read, and harvest CLI guard", async () => {
+  const env = makeEnv();
+
+  // 1) #6 & #12: comment_status change clears stale comment_status_text; /api/upvotes returns status fields
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(new Uint8Array([137, 80, 78, 71]), {
+      status: 200,
+      headers: { "content-type": "image/png" }
+    });
+    const c1 = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99201",
+        sourceUrl: "https://www.zhihu.com/question/99201/answer/99201",
+        title: "状态测试回答",
+        contentHtml: "<p>正文带图 <img src=\"https://picx.zhimg.com/v2-99201abcdef1234567890abcdef12345_r.jpg\" /></p>",
+        excerpt: "状态测试",
+        isCollapsed: true,
+        collapseReason: "折叠测试原因",
+        commentStatus: "closed",
+        commentStatusText: "评论区已关闭"
+      })
+    );
+    assert.equal(c1.status, 200);
+    await flushWaitUntil();
+
+    // Transition closed -> restricted WITHOUT commentStatusText must clear old "评论区已关闭"
+    const c2 = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99201",
+        sourceUrl: "https://www.zhihu.com/question/99201/answer/99201",
+        title: "状态测试回答",
+        contentHtml: "<p>正文带图 <img src=\"https://picx.zhimg.com/v2-99201abcdef1234567890abcdef12345_r.jpg\" /></p>",
+        excerpt: "状态测试",
+        commentStatus: "restricted"
+      })
+    );
+    assert.equal(c2.status, 200);
+    await flushWaitUntil();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  const detailRes = await (await callWorker(env, "/api/contents/answer:99201")).json();
+  assert.equal(detailRes.content.comment_status, "restricted");
+  assert.equal(detailRes.content.comment_status_text, null, "Switching commentStatus without new text must clear stale text");
+
+  // Upvote & verify /api/upvotes exposes all 4 status columns (#6)
+  const upPost = await callWorker(
+    env,
+    "/ingest/upvote",
+    authJson("test-secret", { contentPk: "answer:99201", upvoteTime: "2026-12-29T10:00:00.000Z" })
+  );
+  assert.equal(upPost.status, 200);
+  const upList = await (await callWorker(env, "/api/upvotes?page=1")).json();
+  const upItem = upList.data.find(x => x.pk === "answer:99201");
+  assert.ok(upItem, "Upvoted answer should appear in /api/upvotes");
+  assert.equal(upItem.is_collapsed, 1);
+  assert.equal(upItem.collapse_reason, "折叠测试原因");
+  assert.equal(upItem.comment_status, "restricted");
+  assert.equal(upItem.comment_status_text, null);
+
+  // 2) #7: Simulate initial image_tasks enqueue failure (no row in image_tasks); unchanged resync must recover it
+  env.DB.sqlite.prepare(`DELETE FROM image_tasks WHERE content_pk = 'answer:99201'`).run();
+  assert.equal(
+    env.DB.sqlite.prepare(`SELECT COUNT(*) AS n FROM image_tasks WHERE content_pk = 'answer:99201'`).get().n,
+    0
+  );
+  try {
+    globalThis.fetch = async () => new Response(new Uint8Array([137, 80, 78, 71]), {
+      status: 200,
+      headers: { "content-type": "image/png" }
+    });
+    const c3 = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99201",
+        sourceUrl: "https://www.zhihu.com/question/99201/answer/99201",
+        title: "状态测试回答",
+        contentHtml: "<p>正文带图 <img src=\"https://picx.zhimg.com/v2-99201abcdef1234567890abcdef12345_r.jpg\" /></p>",
+        excerpt: "状态测试",
+        commentStatus: "restricted"
+      })
+    );
+    assert.equal(c3.status, 200);
+    const c3Json = await c3.json();
+    assert.equal(c3Json.created, false);
+    assert.equal(c3Json.changed, false);
+    await flushWaitUntil();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  assert.equal(
+    env.DB.sqlite.prepare(`SELECT COUNT(*) AS n FROM image_tasks WHERE content_pk = 'answer:99201'`).get().n,
+    1,
+    "Unchanged content resync must re-enqueue missing image_tasks"
+  );
+
+  // 3) #10: readStoredChildThread cache validator must accept canonical thread_hash (with likes in R2 JSON)
+  const rIngest = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99201",
+      partial: true,
+      roots: [
+        {
+          id: "cache-root-1",
+          author: "根评论者",
+          content: "测试缓存校验",
+          likes: 10,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [
+            {
+              id: "cache-child-1",
+              parentId: "cache-root-1",
+              author: "楼中楼作者",
+              content: "带赞数的子评论",
+              likes: 42
+            }
+          ]
+        }
+      ]
+    })
+  );
+  assert.equal(rIngest.status, 200);
+  const threadRow = env.DB.sqlite
+    .prepare(`SELECT thread_hash FROM comment_threads WHERE root_id = 'cache-root-1'`)
+    .get();
+  assert.ok(threadRow?.thread_hash);
+
+  let r2GetCalls = 0;
+  const origGet = env.BUCKET.get.bind(env.BUCKET);
+  env.BUCKET.get = async key => {
+    r2GetCalls++;
+    return origGet(key);
+  };
+  const read1 = await commentsSharedMod.readStoredChildThread(env.BUCKET, "cache-root-1", {
+    threadHash: threadRow.thread_hash
+  });
+  const read2 = await commentsSharedMod.readStoredChildThread(env.BUCKET, "cache-root-1", {
+    threadHash: threadRow.thread_hash
+  });
+  assert.equal(read1.status, "ok");
+  assert.equal(read2.status, "ok");
+  assert.equal(r2GetCalls, 1, "Second read with canonical threadHash must hit in-memory cache (1 R2 GET total)");
+  env.BUCKET.get = origGet;
+
+  // 4) #8: Status-only comment write (closed + empty roots) and root isCollapsed refresh trigger mirror forward
+  const mirrorCalls = [];
+  const createMirrorRes = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Mirror Webhook",
+      provider: "webhook",
+      endpointUrl: "https://mirror.example.com",
+      authToken: "mirror-secret",
+      enabled: true,
+      storageRole: "mirror",
+      syncScopes: ["comments"]
+    })
+  );
+  assert.equal(createMirrorRes.status, 200);
+  try {
+    globalThis.fetch = async (url, init) => {
+      mirrorCalls.push({ url: String(url), method: init?.method || "GET" });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    // First closed-status write -> changes comment_status -> must forward
+    const st1 = await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99201",
+        partial: true,
+        commentStatus: "closed",
+        commentStatusText: "违反社区规范",
+        roots: []
+      })
+    );
+    assert.equal(st1.status, 200);
+    const st1Json = await st1.json();
+    assert.equal(st1Json.statusUpdated, true);
+    await flushWaitUntil();
+    assert.equal(mirrorCalls.length, 1, "Status-only closed update must trigger mirror forward");
+
+    // Identical repeat -> no status change -> must skip mirror
+    const st2 = await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99201",
+        partial: true,
+        commentStatus: "closed",
+        commentStatusText: "违反社区规范",
+        roots: []
+      })
+    );
+    assert.equal(st2.status, 200);
+    const st2Json = await st2.json();
+    assert.equal(st2Json.statusUpdated, false);
+    await flushWaitUntil();
+    assert.equal(mirrorCalls.length, 1, "Repeated identical closed status must skip mirror forward");
+
+    // Lightweight root isCollapsed flag toggle (unchanged hash) -> refreshed=1 -> must forward
+    const collapseToggle = await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99201",
+        partial: true,
+        roots: [
+          {
+            id: "cache-root-1",
+            author: "根评论者",
+            content: "测试缓存校验",
+            likes: 10,
+            isCollapsed: true,
+            childCount: 1,
+            isChildrenComplete: false,
+            children: []
+          }
+        ]
+      })
+    );
+    assert.equal(collapseToggle.status, 200);
+    const collapseJson = await collapseToggle.json();
+    assert.equal(collapseJson.refreshed, 1);
+    await flushWaitUntil();
+    assert.equal(mirrorCalls.length, 2, "Root isCollapsed lightweight refresh must trigger mirror forward");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 5) #9: Reading legacy remote comment DB missing is_collapsed / is_reviewing falls back cleanly
+  const legacyEnv = makeEnv();
+  const createLegacyRes = await callWorker(
+    legacyEnv,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Legacy Turso",
+      provider: "turso",
+      endpointUrl: "https://legacy-turso.example.com",
+      authToken: "turso-token",
+      enabled: true,
+      storageRole: "offload",
+      syncScopes: ["comments"]
+    })
+  );
+  assert.equal(createLegacyRes.status, 200);
+  const remoteSqls = [];
+  try {
+    globalThis.fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body || "{}"));
+      const sql = String(payload?.requests?.[0]?.stmt?.sql || "");
+      remoteSqls.push(sql);
+      if (sql.includes("is_collapsed")) {
+        return new Response(
+          JSON.stringify({
+            results: [{ type: "error", error: { message: "SQLite error: no such column: c.is_collapsed" } }]
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: {
+                type: "execute",
+                result: {
+                  cols: [
+                    { name: "id" },
+                    { name: "content_pk" },
+                    { name: "author_name" },
+                    { name: "content_md" },
+                    { name: "likes" },
+                    { name: "is_deleted" },
+                    { name: "child_count" },
+                    { name: "is_complete" }
+                  ],
+                  rows: [
+                    [
+                      { type: "text", value: "legacy-r1" },
+                      { type: "text", value: "answer:99202" },
+                      { type: "text", value: "老库用户" },
+                      { type: "text", value: "来自未升级远端库的根评论" },
+                      { type: "integer", value: "7" },
+                      { type: "integer", value: "0" },
+                      { type: "integer", value: "0" },
+                      { type: "integer", value: "1" }
+                    ]
+                  ]
+                }
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    };
+    const page = await dbMod.dbContext.run(legacyEnv.DB, () =>
+      commentsReadMod.listRootCommentsPage(legacyEnv.DB, "answer:99202", { limit: 20 }, legacyEnv.BUCKET)
+    );
+    assert.equal(Boolean(page.degraded), false, "Legacy remote fallback should succeed without degrading");
+    assert.equal(page.data.length, 1);
+    assert.equal(page.data[0].id, "legacy-r1");
+    assert.equal(page.data[0].is_collapsed, 0);
+    assert.equal(page.data[0].is_reviewing, 0);
+    assert.ok(remoteSqls.some(s => s.includes("is_collapsed")) && remoteSqls.some(s => !s.includes("is_collapsed")));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 6) #13: full-local-harvest.mjs must reject removed --repair-images --dry-run before running migrations/harvest
+  const cliRes = spawnSync(
+    process.execPath,
+    [path.join(repoRoot, "scripts", "full-local-harvest.mjs"), "--repair-images", "--dry-run"],
+    { encoding: "utf8", timeout: 10_000 }
+  );
+  assert.equal(cliRes.status, 2, "Removed --repair-images --dry-run flags must exit with code 2");
+  assert.match(cliRes.stderr, /repair-local-images\.mjs/, "Error message must point user to replacement script");
 });

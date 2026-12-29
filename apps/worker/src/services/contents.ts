@@ -370,11 +370,14 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
     profileChanges.push("折叠原因更新");
   }
   const safeCommentStatus = input.commentStatus !== undefined ? input.commentStatus : (existing.comment_status || null);
+  const commentStatusChanged = (existing.comment_status || null) !== safeCommentStatus;
   const safeCommentStatusText =
-    input.commentStatus === "open"
+    safeCommentStatus === "open"
       ? null
       : input.commentStatusText !== undefined
       ? ((input.commentStatusText || "").trim() || null)
+      : commentStatusChanged
+      ? null
       : (existing.comment_status_text || null);
   if ((existing.comment_status || null) !== safeCommentStatus) {
     // 只有切入或切出「闭评(closed)」才发变更事件；限评(restricted)/open 静默落库，避免赞同流首次回填刷屏事件

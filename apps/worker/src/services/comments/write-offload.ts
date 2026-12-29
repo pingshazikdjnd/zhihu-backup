@@ -266,6 +266,8 @@ export async function replaceCommentsByRootOffloaded(
   let added = 0;
   let updated = 0;
   let deleted = 0;
+  let refreshed = 0;
+  let statusUpdated = false;
 
   // 1) 根评论 upsert + 删除对账（SQLite 目标合并多行 INSERT 与 IN 删除，单句参数 <= 90）
   const rootStatements: RemoteSqlStatement[] = [];
@@ -378,6 +380,7 @@ export async function replaceCommentsByRootOffloaded(
       Number(exists.is_reviewing ?? 0) !== nextIsReviewing;
 
     if (needsRefresh) {
+      refreshed++;
       rootStatements.push({
         sql: `
         UPDATE comments
@@ -501,14 +504,13 @@ export async function replaceCommentsByRootOffloaded(
   if (input.commentStatus) {
     const statusText = input.commentStatus === "open" ? null : ((input.commentStatusText || "").trim() || null);
     try {
-      if (input.commentStatus === "open") {
-        await env.DB.prepare(`
+      const statusRes = input.commentStatus === "open"
+        ? await env.DB.prepare(`
           UPDATE contents
           SET comment_status = 'open', comment_status_text = NULL
           WHERE pk = ? AND comment_status = 'closed'
-        `).bind(input.contentPk).run();
-      } else {
-        await env.DB.prepare(`
+        `).bind(input.contentPk).run()
+        : await env.DB.prepare(`
           UPDATE contents
           SET comment_status = ?, comment_status_text = ?
           WHERE pk = ?
@@ -520,6 +522,8 @@ export async function replaceCommentsByRootOffloaded(
           input.commentStatus,
           statusText
         ).run();
+      if (Number((statusRes as any)?.meta?.changes ?? (statusRes as any)?.changes ?? 0) > 0) {
+        statusUpdated = true;
       }
     } catch { /* 主库状态标签更新失败不阻塞外部库评论写入 */ }
   }
@@ -718,7 +722,7 @@ export async function replaceCommentsByRootOffloaded(
       }
       if (!hasChildren) continue;
       const incomingHash = await sha256(JSON.stringify({
-        children,
+        children: canonicalizeChildrenForHash(children),
         childCount,
         complete: root.isChildrenComplete,
         ...(isChildrenClosed ? { closed: true } : {})
@@ -1356,9 +1360,11 @@ export async function replaceCommentsByRootOffloaded(
     added: 0,
     updated: 0,
     deleted: 0,
+    refreshed: 0,
+    statusUpdated,
     r2Puts: 0,
     threadUpserts: 0,
     offloadedTo: target.name,
-    offloadedCounts: { added, updated, deleted }
+    offloadedCounts: { added, updated, deleted, refreshed }
   };
 }

@@ -14,6 +14,13 @@ const fmtNum = (n: any) => {
   return String(num);
 };
 
+function formatCommentStatusTag(status: "closed" | "restricted", rawText: unknown): string {
+  const base = status === "closed" ? "评论区已关闭" : "评论权限受限";
+  const text = typeof rawText === "string" ? rawText.trim() : "";
+  if (!text || text === base) return base;
+  return `${base}：${text}`;
+}
+
 export default function ContentDetailPage() {
   const { pk = "" } = useParams();
   const handleBack = useSafeBack("/contents");
@@ -181,10 +188,10 @@ export default function ContentDetailPage() {
             </span>
           )}
           {c.comment_status === "closed" && (
-            <span className="detail-tag red">{c.comment_status_text || "评论区已关闭"}</span>
+            <span className="detail-tag red">{formatCommentStatusTag("closed", c.comment_status_text)}</span>
           )}
           {c.comment_status === "restricted" && (
-            <span className="detail-tag orange">{c.comment_status_text || "评论权限受限"}</span>
+            <span className="detail-tag orange">{formatCommentStatusTag("restricted", c.comment_status_text)}</span>
           )}
           {c.is_labeled === 1 && <span className="detail-tag orange">存在争议/特定标签</span>}
         </div>
@@ -236,10 +243,10 @@ export default function ContentDetailPage() {
         <div className="comment-section-title">
           <span>评论区</span>
           {c.comment_status === "closed" && (
-            <span className="detail-tag red" style={{ marginRight: 0 }}>{c.comment_status_text || "评论区已关闭"}</span>
+            <span className="detail-tag red" style={{ marginRight: 0 }}>{formatCommentStatusTag("closed", c.comment_status_text)}</span>
           )}
           {c.comment_status === "restricted" && (
-            <span className="detail-tag orange" style={{ marginRight: 0 }}>{c.comment_status_text || "评论权限受限"}</span>
+            <span className="detail-tag orange" style={{ marginRight: 0 }}>{formatCommentStatusTag("restricted", c.comment_status_text)}</span>
           )}
           <button className="btn-ghost" onClick={() => syncCommentsLive()} style={{ padding: "4px 10px", fontSize: 12 }}>
             如何刷新

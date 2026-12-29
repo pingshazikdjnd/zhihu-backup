@@ -114,10 +114,36 @@ const opts = {
   // 知乎 40352 滑窗风控冷却：默认休息 10 分钟再自动续跑
   cooldownSeconds: 600,
   waitWorkerSeconds: 120,
-  help: false
+  help: false,
+  removedArgs: []
 };
 
+function matchRemovedRepairArg(arg) {
+  if (
+    arg === "--repair-images" ||
+    arg === "--image-scan-only" ||
+    arg === "--dry-run" ||
+    arg.startsWith("--image-batch-size=") ||
+    arg.startsWith("--image-max-batches=")
+  ) {
+    return "图片补采/只读扫描已拆分为独立脚本，请改用：node scripts/repair-local-images.mjs（支持 --dry-run / --scan-only / --batch-size / --max-batches）或 node scripts/download-images-direct.mjs";
+  }
+  if (
+    arg === "--repair-comments" ||
+    arg.startsWith("--repair-batch-size=") ||
+    arg.startsWith("--repair-max=")
+  ) {
+    return "存量评论补采已拆分为独立脚本，请改用：node scripts/run-comment-repair.mjs";
+  }
+  return "";
+}
+
 for (const arg of process.argv.slice(2)) {
+  const removedHint = matchRemovedRepairArg(arg);
+  if (removedHint) {
+    opts.removedArgs.push({ arg, hint: removedHint });
+    continue;
+  }
   if (arg === "--init-fresh" || arg === "--init") opts.initFresh = true;
   else if (arg === "--reset-progress") opts.resetProgress = true;
   else if (arg === "--push-policy") opts.pushPolicy = true;
@@ -1527,6 +1553,14 @@ function stopHeartbeat() {
 async function main() {
   if (opts.help) {
     printHelp();
+    return;
+  }
+  if (opts.removedArgs.length > 0) {
+    const flags = opts.removedArgs.map(x => x.arg).join(" ");
+    const hints = [...new Set(opts.removedArgs.map(x => x.hint))];
+    console.error(`❌ 拒绝执行：已移除旧参数 ${flags}（避免误入迁移或全量采集流程）。`);
+    for (const hint of hints) console.error(`   👉 ${hint}`);
+    process.exitCode = 2;
     return;
   }
   if (!acquireInstanceLock()) {

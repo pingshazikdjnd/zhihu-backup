@@ -823,6 +823,15 @@ async function fetchRootMergeBatch(
     const result = await executeRemoteSql(target, buildRemoteRootCommentsSql(liveOnly, withKeyset), params);
     return { rows: normalizeRemoteRootRows(result.rows), failed: false };
   } catch (err) {
+    if (isMissingCommentStatusColumnError(err)) {
+      try {
+        const fallback = await executeRemoteSql(target, buildLegacyRemoteRootCommentsSql(liveOnly, withKeyset), params);
+        return { rows: normalizeRemoteRootRows(fallback.rows), failed: false };
+      } catch (fallbackErr) {
+        console.warn(`[comments] 外部扩容库兼容读取根评论失败 (${target.name}):`, fallbackErr);
+        return { rows: [], failed: true };
+      }
+    }
     console.warn(`[comments] 外部扩容库读取根评论失败 (${target.name}):`, err);
     return { rows: [], failed: true };
   }
@@ -870,9 +879,15 @@ export async function listRootComments(
   return data;
 }
 
+function isMissingCommentStatusColumnError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /no such column\s*:\s*(?:[a-z_]+\.)?(?:is_collapsed|is_reviewing)\b/i.test(msg);
+}
+
 // 与主 D1 查询同构：外部库的 comments 存根评论行，comment_threads 存子评论数与预览
-function buildRemoteRootCommentsSql(liveOnly: boolean, withKeyset = false): string {
+function buildRemoteRootCommentsSql(liveOnly: boolean, withKeyset = false, includeStatusColumns = true): string {
   const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
+  const statusColsSql = includeStatusColumns ? " c.is_collapsed, c.is_reviewing," : "";
   const childCountSelectSql = liveOnly
     ? `CASE
          WHEN t.root_id IS NOT NULL THEN COALESCE(c.child_count, 0)
@@ -887,7 +902,7 @@ function buildRemoteRootCommentsSql(liveOnly: boolean, withKeyset = false): stri
   return `
   SELECT c.id, c.content_pk, c.author_name, c.author_avatar, c.be_replied,
          c.content_md, c.img_url, c.time_text, c.location, c.likes,
-         c.is_author, c.is_top, c.is_featured, c.is_deleted, c.is_collapsed, c.is_reviewing, c.comment_hash,
+         c.is_author, c.is_top, c.is_featured, c.is_deleted,${statusColsSql} c.comment_hash,
          c.first_seen_at, c.last_seen_at,
          ${childCountSelectSql} AS child_count,
          COALESCE(t.is_complete, 0) AS is_complete,
@@ -900,6 +915,10 @@ function buildRemoteRootCommentsSql(liveOnly: boolean, withKeyset = false): stri
   ORDER BY c.is_top DESC, c.likes DESC, c.id DESC
   LIMIT ? OFFSET ?
 `;
+}
+
+function buildLegacyRemoteRootCommentsSql(liveOnly: boolean, withKeyset = false): string {
+  return buildRemoteRootCommentsSql(liveOnly, withKeyset, false);
 }
 
 function normalizeRemoteRootRows(rows: Record<string, any>[]): RootCommentRow[] {
