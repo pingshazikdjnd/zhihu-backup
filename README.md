@@ -2,7 +2,7 @@
 
 把自己在知乎上的**回答、专栏文章、想法（pin）、评论（含楼中楼防删归档）、收藏夹、赞同记录与关注答主内容**完整备份到自己的云端数据库与对象存储中，随时免代理直连浏览、全文检索、按问题归档、查看版本快照与防和谐风险评估。
 
-后端 API 与存储跑在 **Cloudflare Workers + D1 + R2 + Workers AI**（支持挂载 Turso / 跨账号 D1 / Supabase / S3 / Webhook 外部多云存储），前端托管在 **Cloudflare Pages**（通过 `public/_worker.js` 的 **Service Binding 同源反代**直通 Worker，绕开对 `*.workers.dev` 的访问干扰），采集主力采用 **本地全量/增量同步脚本（零 Apify 额度消耗）**，并保留可选的 **Apify Actor** 云端抓取实现。
+后端 API 与存储跑在 **Cloudflare Workers + D1 + R2 + Workers AI**（支持挂载同账号多 D1 / Turso / Backblaze B2 / 外部 R2 / Tigris / Supabase / 通用 S3 / Webhook 外部多云存储），前端托管在 **Cloudflare Pages**（通过 `public/_worker.js` 的 **Service Binding 同源反代**直通 Worker，绕开对 `*.workers.dev` 的访问干扰），采集主力采用 **本地全量/增量同步脚本（零 Apify 额度消耗）**，并保留可选的 **Apify Actor** 云端抓取实现。
 
 ---
 
@@ -24,10 +24,11 @@
   - 后台通过 `waitUntil` 单飞 drain 与 `POST /ingest/image-batch`（路由单批上限 8 张，配合并发闸门 4 与流式写 R2）异步下载；支持 **原图（`original`）/ 高质量 `_1440w`（`high`）/ 省空间 `_720w`（`compressed`）** 三档质量（尺寸变体 404 时自动回退原图）。
   - 本地对象尚未下载完成时，访问 `GET /api/images/*` 会安全 `302` 重定向至任务表记录的原始知乎图床外链；`.svg` 强制附件下载与沙箱 CSP。
 - **外部数据库与多云存储扩展**：
-  - 在「设置」页面支持挂载最多 **10 个** 外部存储节点，支持 **Turso（libSQL HTTP）**、**跨账号 Cloudflare D1**、**Supabase**、**S3 / R2 兼容对象存储** 与 **Webhook**。
-  - 支持三种工作模式：
-    - `offload`（直接分流扩容）：勾选范围只写外部库，主 D1 / 主 R2 零写入，读取时透明回源。
-    - `overflow`（主库满额自动溢出）：主 D1 `comments` 行数达到阈值（默认 `1,500,000` 行）后自动切换为外部扩容分流。
+  - 在「设置」页面支持挂载最多 **15 个** 外部存储节点，同时支持 **纯 Cloudflare 同账号多 D1 分库（第 2~10 个 500MB D1）** 与 **多云免费拼装（Turso 5GB / 跨账号 D1 / Backblaze B2 10GB / 外部 R2 10GB / Tigris 5GB / Supabase / 通用 S3 / Webhook）**。
+  - 支持四种工作模式与多库自动顺延：
+    - `offload`（直接分流扩容）：勾选范围只写外部库，主 D1 / 主 R2 零写入，读取时透明回源；配置多个 `offload` 库时，前序库写满或故障会自动顺延至下一库，全部失败则无损降级回主库。
+    - `overflow`（主库满额自动溢出）：主 D1 `comments` 行数达到阈值（默认 `450,000` 行，适配 CF 免费单库 500MB 上限）后自动切换为外部扩容分流。
+    - `archive`（已满只读归档）：已写满的 500MB D1 分片或 10GB 对象存储桶一键封存为只读，停止写入新数据但继续参与网页透明回读。
     - `mirror`（双写灾备镜像）：主库照写，同时异步复制一份到外部库。
   - 外部配置采用 D1 `updated_at` + R2 `onlyIf` ETag 双层 CAS 乐观锁，并内置 SSRF 防护（生产环境拦截内网/回环/元数据地址）。
 - **关注的人与自动抢救（`/following`）**：
@@ -105,7 +106,8 @@ scripts/
   repair-local-images.mjs        存量正文缺失图片重扫描入队与本地 Worker 批量补采
   download-images-direct.mjs     纯 Node 并发直下本地图片（绕开 workerd 内存限制，需先停 workerd）
   verify-local-harvest.mjs       100% 只读本地 D1/R2 跨库对账与 Cloudflare 免费额度体检器
-  upload-to-cloudflare.mjs       本地备份导出与三阶段安全上云脚本（--dry-run / --export-only / --execute-remote）
+  upload-to-cloudflare.mjs       本地备份导出与安全上云脚本（支持单库 / 纯 CF 多 D1 分片 / Turso+B2 多云直传）
+  lib/federated-upload.mjs       纯 CF 多 D1 分片导出、Turso Hrana 批量直传与 S3 SigV4 上传辅助模块
   auto-sync-silent.vbs           Windows 计划任务后台静默启动器（日志写 logs/auto-sync.log）
   smoke-test.sh                  本地 Worker 端到端接口冒烟测试
   core-db-regression.test.mjs    数据库写入、分流、防删归档、状态标签与定时日志裁剪核心回归测试
@@ -123,6 +125,16 @@ local-sync.bat                   Windows 手动双击运行本地同步快捷入
 
 ## 部署与配置指南
 
+### 免费存储方案选型（按数据量自由选择）
+
+| 方案 | 所需账号 | 免费容量 | 适用场景 |
+|---|---|---|---|
+| **纯本地运行** | 零云端账号 | 仅受本机硬盘限制 | 数据量大（数 GB+），日常只在本机通过 `wrangler dev` + 前端浏览 |
+| **纯 Cloudflare 免费全家桶** | 仅 1 个 CF 账号 | D1 **5 GB**（10 库 × 500 MB）+ R2 **10 GB** | 不想折腾第三方账号；主 D1 存核心表，第 2~10 个 D1 在 `/settings` 挂为评论分片（写满一键点「封存只读」切下一库）。注意免费版全账号共享每日 10 万行写 |
+| **多云免费拼装（推荐大库）** | CF + Turso + B2 / Tigris | CF D1 核心 500 MB + **Turso 5 GB 单库**（1000 万写/月）+ CF R2 10 GB + **B2 10 GB** + **Tigris 5 GB** | 评论数百万行希望一次灌完、图片超 10 GB；所有外部库在 `/settings` 填凭据即用，旧数据零搬迁、透明回读 |
+
+> 已有本地备份想直接上云？先运行 `node scripts/upload-to-cloudflare.mjs`（100% 只读预检），脚本会自动给出上述三种路线的分片估算与对应命令，详见 [运维与本地采集手册](docs/OPERATIONS.md#42-多模式打包与安全上云scriptsupload-to-cloudflaremjs)。
+
 ### 1. 创建 Cloudflare D1 与应用全部 11 个迁移
 
 1. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，在 **Storage & Databases → D1 SQL Database** 创建数据库 `zhihu-backup`。
@@ -130,7 +142,7 @@ local-sync.bat                   Windows 手动双击运行本地同步快捷入
 3. 执行 `apps/worker/migrations/` 下的全部 11 个迁移文件（`0000_schema.sql` ~ `0010_status_tags_and_index_cleanup.sql`）：
    ```bash
    cd apps/worker
-   npx wrangler d1 migrations apply zhihu-backup --remote
+   pnpm exec wrangler d1 migrations apply zhihu-backup --remote
    ```
    > 若使用网页端 D1 Console 手动建表，必须按文件名序号从 `0000` 到 `0010` 逐个完整执行（`0010` 包含内容/评论状态标签必需字段，缺失将导致入库失败）。
 
@@ -140,10 +152,10 @@ local-sync.bat                   Windows 手动双击运行本地同步快捷入
 2. 检查并按需调整 `apps/worker/wrangler.toml` 的 `[vars]`，然后在 `apps/worker` 下部署：
    ```bash
    cd apps/worker
-   npx wrangler login
-   npx wrangler deploy
+   pnpm exec wrangler login
+   pnpm exec wrangler deploy
    ```
-3. 通过 `npx wrangler secret put <KEY>`（或在控制台 Variables and Secrets）注入敏感配置。完整环境变量如下（对照 [apps/worker/src/types.ts](apps/worker/src/types.ts)）：
+3. 通过 `pnpm exec wrangler secret put <KEY>`（或在控制台 Variables and Secrets）注入敏感配置。完整环境变量如下（对照 [apps/worker/src/types.ts](apps/worker/src/types.ts)）：
 
 | 类别 | 名称 | 必填 | 说明 |
 |---|---|---|---|
@@ -168,9 +180,9 @@ local-sync.bat                   Windows 手动双击运行本地同步快捷入
 当前 `apps/worker/wrangler.toml` 中明确配置了 `crons = []`——**云端 Apify 定时触发已停用**，默认采用本地同步（`scripts/local-sync.mjs`）或本地全量采集（`scripts/full-local-harvest.mjs`）以节省云端写入配额与 Apify 额度，同时避免云端和本地任务并发双写。
 
 如需重新启用云端定时同步：
-1. 将最新 `apps/apify-crawler` 推送至 Apify 构建镜像（`APIFY_TOKEN=<你的 Token> npx --yes apify-cli push`，Actor 建议超时 `43200` 秒、内存 `4096` MB）。
+1. 将最新 `apps/apify-crawler` 推送至 Apify 构建镜像（`APIFY_TOKEN=<你的 Token> pnpm dlx apify-cli push`，Actor 建议超时 `43200` 秒、内存 `4096` MB）。
 2. 在 Worker 配置好 `APIFY_TOKEN`、`APIFY_ACTOR_ID`、`WORKER_URL`、`API_SECRET` 与 `ZHIHU_USERNAME`。
-3. 将 `apps/worker/wrangler.toml` 的 `[triggers]` 改回 `crons = ["0 2,14 * * *"]`（UTC 时间，对应北京时间每天 10:00 / 22:00）并重新执行 `npx wrangler deploy`。
+3. 将 `apps/worker/wrangler.toml` 的 `[triggers]` 改回 `crons = ["0 2,14 * * *"]`（UTC 时间，对应北京时间每天 10:00 / 22:00）并重新执行 `pnpm exec wrangler deploy`。
 
 ### 3. 部署 Cloudflare Pages 与绑定 Service Binding
 
@@ -199,10 +211,10 @@ pnpm install
 # 2) 配置本地 Worker 密钥（apps/worker/.dev.vars）
 #    例如写入：API_SECRET=test-secret
 cd apps/worker
-npx wrangler d1 migrations apply zhihu-backup --local
+pnpm exec wrangler d1 migrations apply zhihu-backup --local
 
 # 3) 启动本地 Worker（推荐端口 18787，与 apps/web/vite.config.ts 的 /api 代理目标一致）
-npx wrangler dev --local --port 18787
+pnpm exec wrangler dev --local --port 18787
 ```
 
 另开终端在仓库根目录启动前端开发服务器：
@@ -246,7 +258,7 @@ bash scripts/smoke-test.sh
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
 | `GET` | `/api/health` | 始终公开 | 服务健康检查（返回 `{"ok":true}`） |
-| `GET` | `/api/images/*` | 始终公开 | 从 R2 读取 `images/{sha256}.{ext}`（不可变长缓存）；对象未落盘时安全 `302` 回退任务表原始 `https://*.zhimg.com` 链接；`.svg` 强制附件下载与沙箱 CSP |
+| `GET` | `/api/images/*` | 始终公开 | 优先从主 R2 读取 `images/{sha256}.{ext}`，未命中时透明回读外部对象存储（B2 / 外部 R2 / Tigris / S3，附不可变长缓存）；对象未落盘时安全 `302` 回退任务表原始 `https://*.zhimg.com` 链接；`.svg` 强制附件下载与沙箱 CSP |
 
 ### 内容与双层评论
 
@@ -292,13 +304,13 @@ bash scripts/smoke-test.sh
 | `GET` | `/api/auth/zhihu-status` | 始终公开 | 查询 Cookie 存在/来源/过期小时数、口令来源、游标、策略配置、外部目标数与上次 Apify 状态（不回传敏感明文） |
 | `POST` | `/api/auth/zhihu-cookie` | 操作密码 / `API_SECRET` | 保存知乎 Cookie 到 D1（校验含 `z_c0` 且长度限制 20000） |
 | `POST` | `/api/auth/zhihu-cookie/clear` | 操作密码 / `API_SECRET` | 清除 D1 中保存的 Cookie |
-| `POST` | `/api/auth/write-token` | 白名单 Origin + 当前密码（空环境首次除外） | 在线初始化或修改操作密码（4–128 字符，支持 `COOKIE_WRITE_TOKEN` / `API_SECRET` 应急恢复） |
+| `POST` | `/api/auth/write-token` | 白名单 Origin + 当前密码（空环境首次除外） | 在线初始化或修改操作密码（8–128 字符；D1 未设密码时可用 `COOKIE_WRITE_TOKEN` 兜底，已设 D1 密码后仅当前密码或 `API_SECRET` 可应急重置） |
 | `GET` | `/api/auth/settings` | 默认公开 / 可选 `READ_AUTH` | 读取同步策略、图片质量、AI 模型与反代配置（仅回传 `hasFallbackAiKey`） |
 | `POST` | `/api/auth/settings` | 操作密码 / `API_SECRET` | 更新同步策略与 AI/反代配置（双写 D1 + R2 `meta/sync_config.json`，Key 独立存 D1） |
 | `GET` | `/api/auth/external-targets` | 默认公开 / 可选 `READ_AUTH` | 外部多云存储节点列表（`authToken` 脱敏为 `maskedToken`） |
-| `POST` | `/api/auth/external-targets` | 操作密码 / `API_SECRET` | 新增或编辑外部存储节点（上限 10 个，含 CAS 乐观锁与 SSRF 校验） |
+| `POST` | `/api/auth/external-targets` | 操作密码 / `API_SECRET` | 新增或编辑外部存储节点（上限 15 个，支持 `offload`/`overflow`/`archive`/`mirror`，含 CAS 乐观锁与 SSRF 校验） |
 | `POST` | `/api/auth/external-targets/delete` | 操作密码 / `API_SECRET` | 删除指定外部存储节点（CAS 乐观锁保护） |
-| `POST` | `/api/auth/external-targets/test` | 操作密码 / `API_SECRET` | 真实连通性探测（支持 Turso / 跨账号 D1 / Supabase / S3 / Webhook） |
+| `POST` | `/api/auth/external-targets/test` | 操作密码 / `API_SECRET` | 真实连通性探测（支持同账号/跨账号 D1 / Turso / Backblaze B2 / 外部 R2 / Tigris / Supabase / S3 / Webhook） |
 
 ### 云端触发与爬虫入库协同
 
@@ -326,7 +338,7 @@ bash scripts/smoke-test.sh
 ## 文档导航
 
 - [系统架构设计与数据契约](docs/ARCHITECTURE.md) — D1/R2 存储结构、双层评论与防删归档状态机、图片异步管线、R2 两层边缘缓存、外部多云联邦、AI 路由预算、风控与安全边界
-- [运维与本地采集手册](docs/OPERATIONS.md) — 日常增量同步、全新全量重扒、存量评论/图片补采、只读体检、三阶段打包上云与常见排障
+- [运维与本地采集手册](docs/OPERATIONS.md) — 日常增量同步、全新全量重扒、存量评论/图片/赞同补采、只读体检、多模式打包上云与常见排障
 - [更新日志](CHANGELOG.md) — 版本演进与主要架构/安全性改进记录
 - [发版与自动部署指南](docs/RELEASING.md) — GitHub App 机器人 + Changesets 自动发版、production 审批部署与配置清单
 - [知乎字段审计（2026-11-01）](docs/知乎字段审计-2026-11-01/README.md) — 知乎各接口真实返回字段实测证据与对比分析

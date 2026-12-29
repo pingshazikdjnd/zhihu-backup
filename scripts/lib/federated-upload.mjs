@@ -1,0 +1,1023 @@
+/**
+ * 联邦上云与多 D1 分片辅助模块（零第三方依赖，仅用 Node 内置 crypto/fs/path）
+ *
+ * 支撑开源版的两种免费上云路线：
+ *   1. 纯 Cloudflare 多 D1 分片：将 comments + comment_threads 按 content_pk 聚合切分为多个 ≤ maxShardMb 的分片目录，
+ *      每个分片自带与 apps/worker/src/services/external-storage/remote-sql.ts 严格对齐的建表 SQL。
+ *   2. 多云免费拼装：
+ *      - 评论直传 Turso（Hrana /v2/pipeline 批量写入 + 按 rowid/targetKey 隔离断点续传）；
+ *      - 图片/对象直传 Backblaze B2 / 外部 Cloudflare R2 / Tigris / 通用 S3（AWS4-HMAC-SHA256 UNSIGNED-PAYLOAD + 分桶断点续传）。
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+
+/** 与 apps/worker/src/services/external-storage/remote-sql.ts 逐表一致的外部库 Schema */
+export const REMOTE_SHARD_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS comments (
+  id TEXT PRIMARY KEY,
+  content_pk TEXT NOT NULL,
+  parent_comment_id TEXT,
+  author_name TEXT,
+  author_avatar TEXT,
+  be_replied TEXT,
+  content_md TEXT,
+  img_url TEXT,
+  time_text TEXT,
+  location TEXT,
+  likes INTEGER NOT NULL DEFAULT 0,
+  is_author INTEGER NOT NULL DEFAULT 0,
+  is_top INTEGER NOT NULL DEFAULT 0,
+  is_featured INTEGER NOT NULL DEFAULT 0,
+  comment_hash TEXT NOT NULL,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  is_deleted INTEGER NOT NULL DEFAULT 0,
+  is_collapsed INTEGER NOT NULL DEFAULT 0,
+  is_reviewing INTEGER NOT NULL DEFAULT 0,
+  deleted_at TEXT,
+  child_count INTEGER NOT NULL DEFAULT 0
+)`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_comments_parent_nonnull ON comments(parent_comment_id) WHERE parent_comment_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_comments_root_rank ON comments(content_pk, parent_comment_id, is_deleted, is_top DESC, is_featured DESC, likes DESC, id ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_comments_root_rank_v2 ON comments(content_pk, parent_comment_id, is_top DESC, likes DESC, id DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_comments_root_live_rank ON comments(content_pk, parent_comment_id, is_deleted, is_top DESC, likes DESC, id DESC)`,
+  `CREATE TABLE IF NOT EXISTS comment_threads (
+  root_id TEXT PRIMARY KEY,
+  content_pk TEXT NOT NULL,
+  r2_key TEXT NOT NULL,
+  child_count INTEGER NOT NULL DEFAULT 0,
+  is_complete INTEGER NOT NULL DEFAULT 0,
+  thread_hash TEXT NOT NULL DEFAULT '',
+  incoming_hash TEXT NOT NULL DEFAULT '',
+  preview_json TEXT NOT NULL DEFAULT '[]',
+  synced_at TEXT NOT NULL
+)`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_comment_threads_content ON comment_threads(content_pk)`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_comment_threads_incomplete ON comment_threads(content_pk, is_complete, root_id)`,
+  `CREATE TABLE IF NOT EXISTS child_comment_blobs (
+  root_id TEXT PRIMARY KEY,
+  content_pk TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  complete INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+)`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_child_comment_blobs_content ON child_comment_blobs(content_pk)`,
+  `CREATE TABLE IF NOT EXISTS content_blobs (
+  pk TEXT PRIMARY KEY,
+  content_hash TEXT NOT NULL,
+  content_html TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)`,
+  `CREATE TABLE IF NOT EXISTS content_blob_versions (
+  pk TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  content_html TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (pk, content_hash)
+)`
+];
+
+export const CORE_D1_TABLES = [
+  "contents",
+  "image_tasks",
+  "content_versions",
+  "collections",
+  "collection_items",
+  "collection_snapshots",
+  "upvotes",
+  "followed_users",
+  "change_events",
+  "app_settings",
+  "sync_runs"
+];
+
+export const COMMENT_D1_TABLES = ["comments", "comment_versions", "comment_threads"];
+
+/**
+ * 估算 SQLite 实际占盘系数（基于真实 UTF-8 字节量 + B-tree 页与 4 个复合索引，按实测 1.74GB D1 校准）
+ */
+const SHARD_SQLITE_OVERHEAD_FACTOR = 1.6;
+const SHARD_ROW_FIXED_BYTES = 240;
+const D1_HARD_LIMIT_WARNING_BYTES = 480 * 1024 * 1024;
+const MAX_TURSO_PIPELINE_BYTES = 1_500_000;
+
+export function redactSecrets(text, secrets = []) {
+  let out = String(text ?? "");
+  for (const s of secrets) {
+    const val = String(s || "").trim();
+    if (val && val.length >= 4) {
+      out = out.split(val).join("***");
+    }
+  }
+  return out;
+}
+
+function parseRetryAfterHeaderMs(res) {
+  const raw = res?.headers?.get?.("retry-after");
+  if (!raw) return 0;
+  const secs = Number(raw);
+  if (Number.isFinite(secs) && secs >= 0) return Math.min(secs * 1000, 60_000);
+  const dt = Date.parse(raw);
+  if (Number.isFinite(dt)) return Math.max(0, Math.min(dt - Date.now(), 60_000));
+  return 0;
+}
+
+export function normalizeEtagStrict(raw) {
+  if (raw === null || raw === undefined) return "";
+  const s = String(raw).trim().replace(/^W\//i, "").replace(/^"+|"+$/g, "").trim();
+  return s;
+}
+
+export function normalizeTursoTargetKey(rawUrl) {
+  const normalized = String(rawUrl || "")
+    .trim()
+    .replace(/^libsql:\/\//i, "https://")
+    .replace(/\/+$/, "");
+  try {
+    const u = new URL(normalized);
+    return `${u.protocol}//${u.host}${u.pathname}`.replace(/\/+$/, "");
+  } catch {
+    return normalized;
+  }
+}
+
+export function resolveS3DoneLogPath(bundleDir, endpointUrl, bucket) {
+  let normalized = String(endpointUrl || "").trim().replace(/\/+$/, "");
+  try {
+    const u = new URL(normalized);
+    normalized = `${u.protocol}//${u.host}${u.pathname}`.replace(/\/+$/, "");
+  } catch {
+    /* keep raw */
+  }
+  const cleanBucket = String(bucket || "").trim().replace(/^\/+|\/+$/g, "");
+  const fp = crypto.createHash("sha256").update(`${normalized}|${cleanBucket}`).digest("hex").slice(0, 12);
+  return path.join(bundleDir, `s3-done-${fp}.log`);
+}
+
+/**
+ * 规划纯 Cloudflare 多 D1 评论分片：按 content_pk 聚合装箱，确保同一篇回答/文章的评论
+ * 尽量落在同一个 D1 分片内（网页翻评论只查 1 个分片，省子请求与延迟）。
+ * 使用 length(CAST(col AS BLOB)) 精确统计 UTF-8 字节数（中文 3 字节/字），避免低估导致冲破 500MB。
+ */
+export function planCommentShards(d1, { maxShardMb = 360 } = {}) {
+  const maxBytes = Math.max(20, Number(maxShardMb) || 360) * 1024 * 1024;
+  const hasComments = !!d1
+    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comments'")
+    .get();
+  if (!hasComments) return [];
+  const hasThreads = !!d1
+    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='comment_threads'")
+    .get();
+
+  // 使用 NOT INDEXED 强制线性顺序扫描表页，避免 SQLite 按 content_pk 索引做数百万次随机回表拖慢大库预检
+  const commentStats = d1
+    .prepare(
+      `SELECT content_pk, COUNT(*) AS cnt,
+              COALESCE(SUM(
+                COALESCE(length(CAST(content_md AS BLOB)), 0) + COALESCE(length(CAST(author_name AS BLOB)), 0) +
+                COALESCE(length(CAST(author_avatar AS BLOB)), 0) + COALESCE(length(CAST(img_url AS BLOB)), 0) +
+                COALESCE(length(CAST(time_text AS BLOB)), 0) + COALESCE(length(CAST(location AS BLOB)), 0)
+              ), 0) AS raw_bytes
+       FROM comments NOT INDEXED
+       GROUP BY content_pk`
+    )
+    .all();
+
+  const threadByPk = new Map();
+  if (hasThreads) {
+    const threadStats = d1
+      .prepare(
+        `SELECT content_pk, COUNT(*) AS cnt,
+                COALESCE(SUM(
+                  COALESCE(length(CAST(preview_json AS BLOB)), 0) + COALESCE(length(CAST(r2_key AS BLOB)), 0)
+                ), 0) AS raw_bytes
+         FROM comment_threads NOT INDEXED
+         GROUP BY content_pk`
+      )
+      .all();
+    for (const row of threadStats) {
+      threadByPk.set(row.content_pk, { cnt: Number(row.cnt) || 0, rawBytes: Number(row.raw_bytes) || 0 });
+    }
+  }
+
+  const allPks = new Map();
+  for (const row of commentStats) {
+    const t = threadByPk.get(row.content_pk) || { cnt: 0, rawBytes: 0 };
+    const commentRows = Number(row.cnt) || 0;
+    const threadRows = t.cnt;
+    const rawBytes = (Number(row.raw_bytes) || 0) + t.rawBytes;
+    const estSqliteBytes = Math.round(
+      rawBytes * SHARD_SQLITE_OVERHEAD_FACTOR + (commentRows + threadRows) * SHARD_ROW_FIXED_BYTES
+    );
+    allPks.set(row.content_pk, {
+      contentPk: row.content_pk,
+      commentRows,
+      threadRows,
+      rawBytes,
+      estSqliteBytes
+    });
+  }
+  for (const [pk, t] of threadByPk.entries()) {
+    if (allPks.has(pk)) continue;
+    const estSqliteBytes = Math.round(t.rawBytes * SHARD_SQLITE_OVERHEAD_FACTOR + t.cnt * SHARD_ROW_FIXED_BYTES);
+    allPks.set(pk, {
+      contentPk: pk,
+      commentRows: 0,
+      threadRows: t.cnt,
+      rawBytes: t.rawBytes,
+      estSqliteBytes
+    });
+  }
+
+  const groups = Array.from(allPks.values()).sort((a, b) => (a.contentPk < b.contentPk ? -1 : a.contentPk > b.contentPk ? 1 : 0));
+  if (!groups.length) return [];
+
+  const shards = [];
+  let current = null;
+  const openShard = () => {
+    current = {
+      index: shards.length + 1,
+      name: `shard-${String(shards.length + 1).padStart(2, "0")}`,
+      contentPks: [],
+      commentRows: 0,
+      threadRows: 0,
+      estimatedSqliteBytes: 0,
+      oversized: false
+    };
+    shards.push(current);
+  };
+
+  for (const g of groups) {
+    if (!current || (current.contentPks.length > 0 && current.estimatedSqliteBytes + g.estSqliteBytes > maxBytes)) {
+      openShard();
+    }
+    current.contentPks.push(g.contentPk);
+    current.commentRows += g.commentRows;
+    current.threadRows += g.threadRows;
+    current.estimatedSqliteBytes += g.estSqliteBytes;
+    if (current.estimatedSqliteBytes > maxBytes || current.estimatedSqliteBytes > D1_HARD_LIMIT_WARNING_BYTES) {
+      current.oversized = true;
+    }
+  }
+
+  return shards;
+}
+
+/**
+ * 导出纯 Cloudflare 多 D1 评论分片目录（O(1) 增量字节计数，无 O(N^2) 字符串重扫）：
+ *   data/cf-upload-bundle/d1-shards/shard-01/0000_schema.sql
+ *   data/cf-upload-bundle/d1-shards/shard-01/chunk-0001.sql ...
+ */
+export function exportCommentShards({
+  d1,
+  shardRootDir,
+  shardPlans,
+  chunkRows,
+  chunkBytes,
+  maxStatementBytes,
+  maxSingleRowHardBytes,
+  sqlLiteral,
+  quoteIdent,
+  tableInfo,
+  atomicWrite
+}) {
+  fs.rmSync(shardRootDir, { recursive: true, force: true });
+  fs.mkdirSync(shardRootDir, { recursive: true });
+
+  const commentCols = tableInfo(d1, "comments").map(c => c.name);
+  const threadCols = tableInfo(d1, "comment_threads").map(c => c.name);
+  const allowedCommentCols = new Set([
+    "id", "content_pk", "parent_comment_id", "author_name", "author_avatar", "be_replied",
+    "content_md", "img_url", "time_text", "location", "likes", "is_author", "is_top",
+    "is_featured", "comment_hash", "first_seen_at", "last_seen_at", "is_deleted",
+    "is_collapsed", "is_reviewing", "deleted_at", "child_count"
+  ]);
+  const allowedThreadCols = new Set([
+    "root_id", "content_pk", "r2_key", "child_count", "is_complete",
+    "thread_hash", "incoming_hash", "preview_json", "synced_at"
+  ]);
+  const exportCommentCols = commentCols.filter(c => allowedCommentCols.has(c));
+  const exportThreadCols = threadCols.filter(c => allowedThreadCols.has(c));
+
+  const pkToShard = new Map();
+  for (const plan of shardPlans) {
+    for (const pk of plan.contentPks) pkToShard.set(pk, plan.index);
+  }
+
+  const writers = new Map();
+  const shardSummaries = new Map();
+
+  for (const plan of shardPlans) {
+    const dir = path.join(shardRootDir, plan.name);
+    fs.mkdirSync(dir, { recursive: true });
+    const schemaFile = path.join(dir, "0000_schema.sql");
+    const schemaSql =
+      `-- generated by scripts/upload-to-cloudflare.mjs (cf-sharded)\n` +
+      `-- ${plan.name}: ${plan.contentPks.length} contents, ${plan.commentRows} comments, ${plan.threadRows} threads\n\n` +
+      REMOTE_SHARD_SCHEMA_STATEMENTS.map(s => `${s};`).join("\n\n") +
+      "\n";
+    fs.writeFileSync(schemaFile, schemaSql, "utf8");
+
+    const summary = {
+      index: plan.index,
+      name: plan.name,
+      dir,
+      schemaFile,
+      contentCount: plan.contentPks.length,
+      commentRows: 0,
+      threadRows: 0,
+      estimatedSqliteBytes: plan.estimatedSqliteBytes,
+      oversized: Boolean(plan.oversized),
+      chunks: []
+    };
+    shardSummaries.set(plan.index, summary);
+
+    let chunkSeq = 0;
+    const makeTableWriter = (table, cols) => {
+      const columnSql = cols.map(quoteIdent).join(", ");
+      const prefix = `INSERT OR REPLACE INTO ${quoteIdent(table)} (${columnSql}) VALUES\n  `;
+      const prefixBytes = Buffer.byteLength(prefix);
+      const sepBytes = 4; // ",\n  "
+      let lines = [];
+      let curChunkRows = 0;
+      let flushedBytes = 0;
+      let stmtParts = [];
+      let stmtBodyBytes = 0;
+
+      const flushStmt = () => {
+        if (!stmtParts.length) return;
+        lines.push(`${prefix}${stmtParts.join(",\n  ")};`);
+        flushedBytes += prefixBytes + stmtBodyBytes + 2; // ";" + "\n"
+        stmtParts = [];
+        stmtBodyBytes = 0;
+      };
+      const flushChunk = () => {
+        flushStmt();
+        if (!curChunkRows) return;
+        chunkSeq += 1;
+        const name = `chunk-${String(chunkSeq).padStart(4, "0")}.sql`;
+        const file = path.join(dir, name);
+        const content =
+          `-- generated by scripts/upload-to-cloudflare.mjs (cf-sharded ${plan.name})\n` +
+          `-- table=${table} rows=${curChunkRows}\n` +
+          lines.join("\n") +
+          "\n";
+        fs.writeFileSync(file, content, "utf8");
+        const bytes = Buffer.byteLength(content);
+        const sha256 = crypto.createHash("sha256").update(content).digest("hex");
+        summary.chunks.push({ name, file, table, rows: curChunkRows, bytes, sha256 });
+        lines = [];
+        curChunkRows = 0;
+        flushedBytes = 0;
+      };
+      return {
+        addRow(valuesSql) {
+          const rowSql = `(${valuesSql})`;
+          const rowBytes = Buffer.byteLength(rowSql);
+          const singleBytes = prefixBytes + rowBytes + 1;
+          if (singleBytes > maxSingleRowHardBytes) {
+            throw new Error(`分片 ${plan.name} 表 ${table} 存在单行 INSERT 超过 D1 100 KB 上限的记录（${singleBytes} B）`);
+          }
+          const nextStmtBodyBytes = stmtParts.length ? stmtBodyBytes + sepBytes + rowBytes : rowBytes;
+          const nextStmtTotalBytes = prefixBytes + nextStmtBodyBytes + 1;
+
+          if (stmtParts.length > 0 && (nextStmtTotalBytes > maxStatementBytes || stmtParts.length >= 500)) {
+            flushStmt();
+          }
+          const stmtAfterFlushBytes = prefixBytes + (stmtParts.length ? stmtBodyBytes + sepBytes + rowBytes : rowBytes) + 1;
+          if (curChunkRows > 0 && (curChunkRows >= chunkRows || flushedBytes + stmtAfterFlushBytes > chunkBytes)) {
+            flushChunk();
+          }
+          stmtBodyBytes = stmtParts.length ? stmtBodyBytes + sepBytes + rowBytes : rowBytes;
+          stmtParts.push(rowSql);
+          curChunkRows += 1;
+          if (curChunkRows === 1 && prefixBytes + stmtBodyBytes + 1 > chunkBytes) flushChunk();
+        },
+        finish: flushChunk
+      };
+    };
+
+    writers.set(plan.index, {
+      comments: exportCommentCols.length ? makeTableWriter("comments", exportCommentCols) : null,
+      threads: exportThreadCols.length ? makeTableWriter("comment_threads", exportThreadCols) : null
+    });
+  }
+
+  if (exportCommentCols.length > 0) {
+    const selectSql = `SELECT ${exportCommentCols.map(quoteIdent).join(", ")} FROM comments ORDER BY rowid`;
+    for (const row of d1.prepare(selectSql).iterate()) {
+      const idx = pkToShard.get(row.content_pk);
+      if (!idx) continue;
+      const w = writers.get(idx)?.comments;
+      if (!w) continue;
+      w.addRow(exportCommentCols.map(c => sqlLiteral(row[c])).join(", "));
+      shardSummaries.get(idx).commentRows += 1;
+    }
+    for (const w of writers.values()) w.comments?.finish();
+  }
+
+  if (exportThreadCols.length > 0) {
+    const selectSql = `SELECT ${exportThreadCols.map(quoteIdent).join(", ")} FROM comment_threads ORDER BY rowid`;
+    for (const row of d1.prepare(selectSql).iterate()) {
+      const idx = pkToShard.get(row.content_pk);
+      if (!idx) continue;
+      const w = writers.get(idx)?.threads;
+      if (!w) continue;
+      w.addRow(exportThreadCols.map(c => sqlLiteral(row[c])).join(", "));
+      shardSummaries.get(idx).threadRows += 1;
+    }
+    for (const w of writers.values()) w.threads?.finish();
+  }
+
+  const summaries = Array.from(shardSummaries.values()).sort((a, b) => a.index - b.index);
+  const metaPath = path.join(shardRootDir, "shards-meta.json");
+  atomicWrite(
+    metaPath,
+    JSON.stringify(
+      {
+        generatedAt: new Date().toISOString(),
+        shardCount: summaries.length,
+        shards: summaries.map(s => ({
+          index: s.index,
+          name: s.name,
+          contentCount: s.contentCount,
+          commentRows: s.commentRows,
+          threadRows: s.threadRows,
+          chunkCount: s.chunks.length,
+          estimatedSqliteBytes: s.estimatedSqliteBytes,
+          oversized: s.oversized
+        }))
+      },
+      null,
+      2
+    )
+  );
+  return { metaPath, shards: summaries };
+}
+
+// ---------------------------------------------------------------------------
+// S3 兼容对象存储直传（Backblaze B2 / 外部 Cloudflare R2 / Tigris / 通用 S3）
+// 签名算法与 apps/worker/src/services/external-storage/s3-client.ts 逐字节一致
+// ---------------------------------------------------------------------------
+function encodeRfc3986(value) {
+  return encodeURIComponent(value).replace(/[!'()*]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function encodeS3Path(pathname) {
+  return pathname
+    .split("/")
+    .map(seg => {
+      if (!seg) return "";
+      try {
+        return encodeRfc3986(decodeURIComponent(seg));
+      } catch {
+        return encodeRfc3986(seg);
+      }
+    })
+    .join("/");
+}
+
+function buildCanonicalQuery(url) {
+  const entries = [];
+  url.searchParams.forEach((v, k) => entries.push([encodeRfc3986(k), encodeRfc3986(v)]));
+  entries.sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : a[0] < b[0] ? -1 : 1));
+  return entries.map(([k, v]) => `${k}=${v}`).join("&");
+}
+
+export function resolveS3RegionNode(endpointUrl, explicitRegion = "") {
+  const explicit = String(explicitRegion || "").trim();
+  if (explicit) return explicit;
+  try {
+    const host = new URL(endpointUrl).hostname.toLowerCase();
+    const b2 = host.match(/^s3\.([a-z0-9-]+)\.backblazeb2\.com$/);
+    if (b2?.[1]) return b2[1];
+    if (host.endsWith(".r2.cloudflarestorage.com") || host.endsWith(".tigris.dev")) return "auto";
+  } catch {
+    /* ignore */
+  }
+  return "us-east-1";
+}
+
+export function buildS3ObjectUrlNode(endpointUrl, bucket, objectKey) {
+  const base = String(endpointUrl || "").trim().replace(/\/+$/, "");
+  const cleanBucket = String(bucket || "").trim().replace(/^\/+|\/+$/g, "");
+  if (!base || !cleanBucket) throw new Error("缺少 S3_ENDPOINT 或 S3_BUCKET");
+  const cleanKey = String(objectKey || "").replace(/^\/+/, "");
+  const encodedKey = cleanKey.split("/").map(encodeRfc3986).join("/");
+  return `${base}/${encodeRfc3986(cleanBucket)}/${encodedKey}`;
+}
+
+export function signS3RequestNode({ method, url, accessKeyId, secretAccessKey, region, headers = {}, now = new Date() }) {
+  const parsed = new URL(url);
+  const pad = n => String(n).padStart(2, "0");
+  const dateStamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}`;
+  const amzDate = `${dateStamp}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}Z`;
+  const payloadHash = "UNSIGNED-PAYLOAD";
+
+  // 使用标准 Headers 归一化头名大小写，与 Worker 侧 s3-client.ts 逐字节对齐，避免重复 x-amz-* 键
+  const hdrs = new Headers(headers);
+  hdrs.set("x-amz-date", amzDate);
+  hdrs.set("x-amz-content-sha256", payloadHash);
+
+  const canonicalList = [["host", parsed.host]];
+  hdrs.forEach((v, k) => {
+    const lower = k.toLowerCase();
+    if (lower.startsWith("x-amz-")) {
+      canonicalList.push([lower, String(v).trim().replace(/\s+/g, " ")]);
+    }
+  });
+  canonicalList.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const canonicalHeaders = canonicalList.map(([k, v]) => `${k}:${v}\n`).join("");
+  const signedHeaders = canonicalList.map(([k]) => k).join(";");
+
+  const canonicalRequest = [
+    method.toUpperCase(),
+    encodeS3Path(parsed.pathname),
+    buildCanonicalQuery(parsed),
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash
+  ].join("\n");
+
+  const hashHex = crypto.createHash("sha256").update(canonicalRequest).digest("hex");
+  const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
+  const stringToSign = ["AWS4-HMAC-SHA256", amzDate, credentialScope, hashHex].join("\n");
+
+  const hmac = (key, data) => crypto.createHmac("sha256", key).update(data).digest();
+  const kDate = hmac(`AWS4${secretAccessKey}`, dateStamp);
+  const kRegion = hmac(kDate, region);
+  const kService = hmac(kRegion, "s3");
+  const kSigning = hmac(kService, "aws4_request");
+  const signature = hmac(kSigning, stringToSign).toString("hex");
+
+  hdrs.set(
+    "Authorization",
+    `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`
+  );
+  const outHeaders = {};
+  hdrs.forEach((v, k) => {
+    outHeaders[k] = v;
+  });
+  return outHeaders;
+}
+
+export async function uploadManifestToS3({
+  manifest,
+  prefixes,
+  endpoint,
+  bucket,
+  accessKeyId,
+  secretAccessKey,
+  region,
+  concurrency = 12,
+  doneLogPath,
+  runPool,
+  withRetry,
+  fmtInt,
+  fmtBytes,
+  isInterrupted = () => false
+}) {
+  const effectiveRegion = resolveS3RegionNode(endpoint, region);
+  const prefixSet = new Set((prefixes || ["images"]).map(p => String(p).trim().replace(/\/+$/, "")).filter(Boolean));
+  const selected = manifest.filter(m => {
+    const p = String(m.key || "").split("/")[0] || "";
+    return prefixSet.size === 0 || prefixSet.has(p);
+  });
+
+  const doneSet = new Set();
+  if (fs.existsSync(doneLogPath)) {
+    for (const line of fs.readFileSync(doneLogPath, "utf8").split("\n")) {
+      const t = line.trim();
+      if (t) doneSet.add(t);
+    }
+  }
+  const identityOf = rec => {
+    const etag = normalizeEtagStrict(rec.etag);
+    // 严格要求非空 etag 才参与续传去重，防止缺 etag 时因 size 相同误跳过变更内容
+    return etag ? `${rec.key}\t${etag}` : "";
+  };
+  const todo = selected.filter(m => {
+    const id = identityOf(m);
+    return !id || !doneSet.has(id);
+  });
+  console.log("");
+  console.log("=".repeat(74));
+  console.log(`S3 兼容对象存储直传（${bucket} · Region: ${effectiveRegion}）`);
+  console.log("=".repeat(74));
+  console.log(`  筛选前缀：${[...prefixSet].join(", ") || "(全部)"}`);
+  console.log(`  进度文件：${doneLogPath}`);
+  console.log(`  对象总数：${fmtInt(selected.length)} 个，已完成 ${fmtInt(selected.length - todo.length)} 个，待传 ${fmtInt(todo.length)} 个`);
+  if (!todo.length) return { uploaded: 0, skipped: selected.length, bytes: 0 };
+
+  let uploaded = 0;
+  let bytes = 0;
+  let lastLog = Date.now();
+  const started = Date.now();
+  const doneFd = fs.openSync(doneLogPath, "a");
+
+  try {
+    await runPool(todo, concurrency, async rec => {
+      if (isInterrupted()) return;
+      if (!fs.existsSync(rec.blobPath)) throw new Error(`blob 不存在：${rec.blobPath}`);
+      const body = fs.readFileSync(rec.blobPath);
+      const url = buildS3ObjectUrlNode(endpoint, bucket, rec.key);
+      await withRetry(
+        async () => {
+          const headers = signS3RequestNode({
+            method: "PUT",
+            url,
+            accessKeyId,
+            secretAccessKey,
+            region: effectiveRegion,
+            headers: {
+              "Content-Type": rec.contentType || "application/octet-stream",
+              "Content-Length": String(body.byteLength)
+            }
+          });
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 120_000);
+          try {
+            const res = await fetch(url, {
+              method: "PUT",
+              redirect: "manual",
+              headers,
+              body,
+              signal: controller.signal
+            });
+            if (!res.ok) {
+              const txt = await res.text().catch(() => "");
+              const safeTxt = redactSecrets(txt.slice(0, 180), [accessKeyId, secretAccessKey]);
+              const err = new Error(`S3 PUT ${res.status}: ${safeTxt}`);
+              if ((res.status >= 300 && res.status < 400) || (res.status >= 400 && res.status < 500 && res.status !== 429 && res.status !== 408)) {
+                err.fatal = true;
+              }
+              const retryMs = parseRetryAfterHeaderMs(res);
+              if (retryMs > 0) err.retryAfterMs = retryMs;
+              throw err;
+            }
+            // 释放/取消响应体，避免 Node undici 561k 次 PUT 连接池泄露
+            await res.body?.cancel?.().catch(() => {});
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+        { attempts: 4, label: `S3 PUT ${rec.key}` }
+      );
+      const identity = identityOf(rec);
+      if (identity) {
+        fs.writeSync(doneFd, `${identity}\n`);
+        doneSet.add(identity);
+      }
+      uploaded += 1;
+      bytes += body.byteLength;
+      if (Date.now() - lastLog > 3000) {
+        const pct = ((uploaded / todo.length) * 100).toFixed(1);
+        const speed = bytes / Math.max(1, (Date.now() - started) / 1000);
+        console.log(`  ${fmtInt(uploaded)} / ${fmtInt(todo.length)}（${pct}%）  ${fmtBytes(bytes)}  ${fmtBytes(speed)}/s`);
+        lastLog = Date.now();
+      }
+    });
+  } finally {
+    try {
+      fs.closeSync(doneFd);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  console.log(`  S3 上传完成：新传 ${fmtInt(uploaded)} 个 / ${fmtBytes(bytes)}`);
+  return { uploaded, skipped: selected.length - todo.length, bytes };
+}
+
+// ---------------------------------------------------------------------------
+// Turso (LibSQL) Hrana /v2/pipeline 批量直传评论（按 targetKey + rowid 断点续传 + 体积限流）
+// ---------------------------------------------------------------------------
+export function toTursoArg(v) {
+  if (v === null || v === undefined) return { type: "null" };
+  if (typeof v === "bigint") return { type: "integer", value: v.toString() };
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return { type: "null" };
+    return Number.isSafeInteger(v) ? { type: "integer", value: String(v) } : { type: "float", value: v };
+  }
+  if (typeof v === "boolean") return { type: "integer", value: v ? "1" : "0" };
+  if (v instanceof Uint8Array || Buffer.isBuffer(v)) {
+    return { type: "blob", base64: Buffer.from(v).toString("base64") };
+  }
+  return { type: "text", value: String(v) };
+}
+
+async function execTursoPipeline(baseUrl, authToken, statements, timeoutMs = 45_000) {
+  const normalized = normalizeTursoTargetKey(baseUrl);
+  const url = `${normalized}/v2/pipeline`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      redirect: "manual",
+      headers: {
+        "Content-Type": "application/json",
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {})
+      },
+      body: JSON.stringify({
+        requests: [
+          ...statements.map(s => ({
+            type: "execute",
+            stmt: { sql: s.sql, args: (s.params || []).map(toTursoArg) }
+          })),
+          { type: "close" }
+        ]
+      }),
+      signal: controller.signal
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      const err = new Error(`Turso HTTP ${res.status}: ${redactSecrets(txt.slice(0, 180), [authToken])}`);
+      if ((res.status >= 300 && res.status < 400) || (res.status >= 400 && res.status < 500 && res.status !== 429 && res.status !== 408)) {
+        err.fatal = true;
+      }
+      const retryMs = parseRetryAfterHeaderMs(res);
+      if (retryMs > 0) err.retryAfterMs = retryMs;
+      throw err;
+    }
+    const json = await res.json();
+    const results = Array.isArray(json?.results) ? json.results : [];
+    for (let i = 0; i < statements.length; i++) {
+      const r = results[i];
+      if (!r || r.type === "error") {
+        const msg = redactSecrets(JSON.stringify(r?.error || r || "missing").slice(0, 180), [authToken]);
+        throw new Error(`Turso SQL 错误[${i}]: ${msg}`);
+      }
+    }
+    return results;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function estimateStatementBytes(stmt) {
+  let total = Buffer.byteLength(stmt.sql || "") + 64;
+  for (const p of stmt.params || []) {
+    if (p === null || p === undefined) total += 16;
+    else if (typeof p === "string") total += Buffer.byteLength(p) + 24;
+    else if (p instanceof Uint8Array || Buffer.isBuffer(p)) total += Math.ceil(p.byteLength * 1.4) + 24;
+    else total += 32;
+  }
+  return total;
+}
+
+export async function uploadCommentsToTurso({
+  d1,
+  r2,
+  r2BlobDir,
+  tursoUrl,
+  authToken,
+  includeChildBlobs = false,
+  allowMissingBlobs = false,
+  batchRows = 200,
+  progressPath,
+  atomicWrite,
+  withRetry,
+  fmtInt,
+  tableInfo,
+  quoteIdent,
+  isInterrupted
+}) {
+  if (!tursoUrl || !authToken) {
+    throw new Error("直传 Turso 需要配置环境变量 TURSO_URL 和 TURSO_AUTH_TOKEN");
+  }
+  const targetKey = normalizeTursoTargetKey(tursoUrl);
+  let progress;
+  if (fs.existsSync(progressPath)) {
+    progress = JSON.parse(fs.readFileSync(progressPath, "utf8"));
+    if (progress.targetKey && progress.targetKey !== targetKey) {
+      throw new Error(
+        `Turso 断点文件目标库不匹配：进度记录为 ${progress.targetKey}，当前 TURSO_URL 为 ${targetKey}。` +
+          `若确认要同步到新库，请先删除 ${progressPath} 后重试。`
+      );
+    }
+    progress.targetKey = targetKey;
+  } else {
+    progress = { targetKey, commentsLastRowid: 0, threadsLastRowid: 0, childBlobsLastKey: "", schemaDone: false };
+  }
+
+  console.log("");
+  console.log("=".repeat(74));
+  console.log(`Turso (LibSQL) 评论与楼中楼直传（${targetKey}）`);
+  console.log("=".repeat(74));
+
+  if (!progress.schemaDone) {
+    console.log("  1) 初始化 Turso 远程表结构与索引...");
+    await withRetry(
+      () => execTursoPipeline(tursoUrl, authToken, REMOTE_SHARD_SCHEMA_STATEMENTS.map(sql => ({ sql }))),
+      { attempts: 3, label: "Turso schema init" }
+    );
+    for (const alterSql of [
+      `ALTER TABLE comments ADD COLUMN is_collapsed INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE comments ADD COLUMN is_reviewing INTEGER NOT NULL DEFAULT 0`
+    ]) {
+      try {
+        await execTursoPipeline(tursoUrl, authToken, [{ sql: alterSql }]);
+      } catch (err) {
+        if (!/duplicate column/i.test(String(err?.message || err))) throw err;
+      }
+    }
+    progress.schemaDone = true;
+    atomicWrite(progressPath, JSON.stringify(progress, null, 2));
+  }
+
+  const streamTable = async (table, allowedCols, progressKey) => {
+    const existingCols = tableInfo(d1, table).map(c => c.name).filter(c => allowedCols.has(c));
+    if (!existingCols.length) return 0;
+    const totalRow = d1.prepare(`SELECT COUNT(*) AS c FROM ${quoteIdent(table)} WHERE rowid > ?`).get(progress[progressKey] || 0);
+    const total = Number(totalRow?.c || 0);
+    console.log(`  2) 同步 ${table}：待传 ${fmtInt(total)} 行（从 rowid > ${progress[progressKey] || 0} 续传）`);
+    if (total === 0) return 0;
+
+    const colSql = existingCols.map(quoteIdent).join(", ");
+    const placeholders = `(${existingCols.map(() => "?").join(", ")})`;
+    const rowsPerStmt = Math.max(1, Math.floor(88 / existingCols.length));
+
+    let sent = 0;
+    let lastLog = Date.now();
+    const started = Date.now();
+    const selectStmt = d1.prepare(
+      `SELECT rowid AS __rowid, ${colSql} FROM ${quoteIdent(table)} WHERE rowid > ? ORDER BY rowid ASC LIMIT ?`
+    );
+
+    while (!isInterrupted()) {
+      const rows = selectStmt.all(progress[progressKey] || 0, batchRows);
+      if (!rows.length) break;
+
+      // 按 1.5MB 字节上限拆分 Hrana pipeline，防止热帖大行导致请求体超限或超时
+      let idx = 0;
+      while (idx < rows.length && !isInterrupted()) {
+        const stmts = [];
+        let batchBytes = 0;
+        let lastRowid = progress[progressKey] || 0;
+        let batchRowCount = 0;
+
+        while (idx < rows.length) {
+          const chunk = rows.slice(idx, idx + rowsPerStmt);
+          const valsSql = new Array(chunk.length).fill(placeholders).join(", ");
+          const params = [];
+          for (const r of chunk) {
+            for (const c of existingCols) params.push(r[c] ?? null);
+          }
+          const stmt = {
+            sql: `INSERT OR REPLACE INTO ${quoteIdent(table)} (${colSql}) VALUES ${valsSql}`,
+            params
+          };
+          const stmtBytes = estimateStatementBytes(stmt);
+          if (stmts.length > 0 && batchBytes + stmtBytes > MAX_TURSO_PIPELINE_BYTES) {
+            break;
+          }
+          stmts.push(stmt);
+          batchBytes += stmtBytes;
+          lastRowid = chunk[chunk.length - 1].__rowid;
+          batchRowCount += chunk.length;
+          idx += chunk.length;
+        }
+
+        if (stmts.length) {
+          await withRetry(() => execTursoPipeline(tursoUrl, authToken, stmts), {
+            attempts: 4,
+            label: `Turso ${table} batch`
+          });
+          progress[progressKey] = lastRowid;
+          atomicWrite(progressPath, JSON.stringify(progress, null, 2));
+          sent += batchRowCount;
+        }
+      }
+
+      if (Date.now() - lastLog > 3000 || sent >= total) {
+        const rate = sent / Math.max(1, (Date.now() - started) / 1000);
+        console.log(`     ${table}: ${fmtInt(sent)} / ${fmtInt(total)}（${Math.round(rate)} 行/秒）`);
+        lastLog = Date.now();
+      }
+    }
+    return sent;
+  };
+
+  const commentAllowed = new Set([
+    "id", "content_pk", "parent_comment_id", "author_name", "author_avatar", "be_replied",
+    "content_md", "img_url", "time_text", "location", "likes", "is_author", "is_top",
+    "is_featured", "comment_hash", "first_seen_at", "last_seen_at", "is_deleted",
+    "is_collapsed", "is_reviewing", "deleted_at", "child_count"
+  ]);
+  const threadAllowed = new Set([
+    "root_id", "content_pk", "r2_key", "child_count", "is_complete",
+    "thread_hash", "incoming_hash", "preview_json", "synced_at"
+  ]);
+
+  const sentComments = await streamTable("comments", commentAllowed, "commentsLastRowid");
+  const sentThreads = isInterrupted() ? 0 : await streamTable("comment_threads", threadAllowed, "threadsLastRowid");
+
+  let sentBlobs = 0;
+  if (includeChildBlobs && !isInterrupted()) {
+    if (!r2) {
+      throw new Error("指定了 --turso-include-child-blobs 但找不到本地 R2 SQLite，无法读取 childcomments/*.json");
+    }
+    const threadMetaStmt = d1.prepare(`SELECT content_pk, is_complete FROM comment_threads WHERE root_id = ?`);
+    const rootPkStmt = d1.prepare(`SELECT content_pk FROM comments WHERE id = ?`);
+    const totalBlobs = Number(
+      r2.prepare(`SELECT COUNT(*) AS c FROM _mf_objects WHERE key LIKE 'childcomments/%.json' AND key > ?`).get(progress.childBlobsLastKey || "")?.c || 0
+    );
+    console.log(`  3) 同步 child_comment_blobs：待传 ${fmtInt(totalBlobs)} 个楼中楼 JSON`);
+    const pageStmt = r2.prepare(
+      `SELECT key, blob_id, size FROM _mf_objects WHERE key LIKE 'childcomments/%.json' AND key > ? ORDER BY key ASC LIMIT 200`
+    );
+
+    const nowIso = new Date().toISOString();
+    let missingCount = 0;
+    while (!isInterrupted()) {
+      const pageRows = pageStmt.all(progress.childBlobsLastKey || "");
+      if (!pageRows.length) break;
+
+      let idx = 0;
+      while (idx < pageRows.length && !isInterrupted()) {
+        const stmts = [];
+        let batchBytes = 0;
+        let lastKey = progress.childBlobsLastKey || "";
+
+        while (idx < pageRows.length) {
+          const obj = pageRows[idx];
+          const rootId = String(obj.key).slice("childcomments/".length, -".json".length);
+          const blobId = String(obj.blob_id || "").trim();
+          const blobFile = blobId ? path.join(r2BlobDir, blobId) : "";
+          let st = null;
+          try {
+            st = blobFile ? fs.statSync(blobFile) : null;
+          } catch {
+            st = null;
+          }
+          const expectedSize = obj.size == null ? null : Number(obj.size);
+          const sizeBad = expectedSize !== null && (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || !st || st.size !== expectedSize);
+          if (!rootId || !st || !st.isFile() || sizeBad) {
+            missingCount += 1;
+            if (!allowMissingBlobs) {
+              throw new Error(`楼中楼 blob 缺失或损坏：${obj.key}（如需跳过请显式加 --allow-missing-blobs）`);
+            }
+            lastKey = obj.key;
+            idx += 1;
+            continue;
+          }
+          const payloadJson = fs.readFileSync(blobFile, "utf8");
+          let parsedPayload = null;
+          try {
+            parsedPayload = JSON.parse(payloadJson);
+          } catch {
+            missingCount += 1;
+            if (!allowMissingBlobs) {
+              throw new Error(`楼中楼 JSON 损坏无法解析：${obj.key}（如需跳过请显式加 --allow-missing-blobs）`);
+            }
+            lastKey = obj.key;
+            idx += 1;
+            continue;
+          }
+          const tMeta = threadMetaStmt.get(rootId);
+          const contentPk = tMeta?.content_pk || rootPkStmt.get(rootId)?.content_pk || "";
+          const complete = tMeta
+            ? (Number(tMeta.is_complete) === 1 || Number(tMeta.is_complete) === 2 ? 1 : parsedPayload?.complete === true ? 1 : 0)
+            : (parsedPayload?.complete === true ? 1 : 0);
+          const stmt = {
+            sql: `INSERT OR REPLACE INTO child_comment_blobs (root_id, content_pk, payload_json, complete, updated_at) VALUES (?, ?, ?, ?, ?)`,
+            params: [rootId, contentPk, payloadJson, complete, nowIso]
+          };
+          const stmtBytes = estimateStatementBytes(stmt);
+          if (stmts.length > 0 && (stmts.length >= 40 || batchBytes + stmtBytes > MAX_TURSO_PIPELINE_BYTES)) {
+            break;
+          }
+          stmts.push(stmt);
+          batchBytes += stmtBytes;
+          lastKey = obj.key;
+          idx += 1;
+        }
+
+        if (stmts.length) {
+          await withRetry(() => execTursoPipeline(tursoUrl, authToken, stmts), {
+            attempts: 4,
+            label: "Turso child_comment_blobs batch"
+          });
+          sentBlobs += stmts.length;
+        }
+        if (lastKey && lastKey !== progress.childBlobsLastKey) {
+          progress.childBlobsLastKey = lastKey;
+          atomicWrite(progressPath, JSON.stringify(progress, null, 2));
+        }
+      }
+      if (sentBlobs > 0 && (sentBlobs % 400 === 0 || sentBlobs >= totalBlobs)) {
+        console.log(`     child_comment_blobs: ${fmtInt(sentBlobs)} / ${fmtInt(totalBlobs)}`);
+      }
+    }
+    if (missingCount > 0) {
+      console.warn(`  [WARN] 已跳过 ${fmtInt(missingCount)} 个缺失或损坏的楼中楼 blob（--allow-missing-blobs）`);
+    }
+  }
+
+  console.log(`  Turso 直传完成：comments ${fmtInt(sentComments)} 行，comment_threads ${fmtInt(sentThreads)} 行` +
+    (includeChildBlobs ? `，child_comment_blobs ${fmtInt(sentBlobs)} 个` : "（楼中楼保留在主 R2 透明回读）"));
+  return { sentComments, sentThreads, sentBlobs };
+}

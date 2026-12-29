@@ -29,7 +29,7 @@ import {
   hasOffloadedContentHtml,
   isLocalDevRequest,
   localDevContext,
-  resolveActiveOffloadTarget,
+  resolveActiveOffloadTargets,
   ensureRemoteCommentSchema,
   putOffloadedContentHtml,
   validateExternalTargetUrl,
@@ -152,8 +152,8 @@ ingestRoutes.post("/content", async c => {
     if (!isSameContentHash || !hadStoredBody || forceRewriteBody) {
       if (storedHtml) {
         const targetPolicy = { allowLocalLoopback: isLocalDevRequest(c) };
-        const contentOffload = await resolveActiveOffloadTarget(c.env.BUCKET, "contents", targetPolicy).catch(() => null);
-        if (contentOffload) {
+        const contentOffloads = await resolveActiveOffloadTargets(c.env.BUCKET, "contents", targetPolicy).catch(() => []);
+        for (const contentOffload of contentOffloads) {
           try {
             const alreadyOffloaded = !forceRewriteBody && isSameContentHash
               ? await hasOffloadedContentHtml(contentOffload, pk, targetHash, targetPolicy).catch(() => false)
@@ -162,19 +162,23 @@ ingestRoutes.post("/content", async c => {
               await ensureRemoteCommentSchema(contentOffload, targetPolicy);
               await putOffloadedContentHtml(contentOffload, pk, targetHash, storedHtml, targetPolicy);
               wroteBodyToStorage = true;
-              if (forceRewriteBody) {
-                await bucket.delete(`html/${pk}/${targetHash}`);
-              }
-              const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
-              await purgeR2EdgeCache(`html/${pk}/${targetHash}`, { cacheOrigins });
-              await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins });
             }
             htmlOffloadedTo = contentOffload.name;
+            break;
           } catch (err) {
-            // 外部库不可用时绝不能丢正文：降级回主 R2
-            console.warn("[ingest] content offload failed, fallback to main R2:", err);
+            // 当前外部库不可用或满额时自动顺延下一库，全部失败则无损降级回主 R2
+            console.warn(`[ingest] content offload failed (${contentOffload.name}), trying next/fallback:`, err);
             htmlOffloadedTo = null;
           }
+        }
+        // 外部写入已成功后独立执行旧主 R2 清理与边缘缓存失效，避免清缓存失败误触发重复顺延写入
+        if (htmlOffloadedTo) {
+          if (forceRewriteBody) {
+            await bucket.delete(`html/${pk}/${targetHash}`).catch(() => {});
+          }
+          const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+          await purgeR2EdgeCache(`html/${pk}/${targetHash}`, { cacheOrigins }).catch(() => {});
+          await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins }).catch(() => {});
         }
       }
 

@@ -45,12 +45,14 @@ export function normalizeExternalEndpointUrl(
  * 外部库工作模式：
  * - offload  ：直接分流扩容（主 D1 / 主 R2 零写入，读时透明回源）
  * - overflow ：主库满额溢出（主 D1 comments 行数达到阈值后切换为 offload）
+ * - archive  ：已满只读归档（不再写入任何新数据，继续参与网页透明回读；适合 500MB D1 或 10GB 桶写满后封存）
  * - mirror   ：双写灾备（主库照写，异步复制一份到外部库）
  */
-export type ExternalStorageRole = "offload" | "overflow" | "mirror";
+export type ExternalStorageRole = "offload" | "overflow" | "archive" | "mirror";
 
 export const DEFAULT_STORAGE_ROLE: ExternalStorageRole = "offload";
-export const DEFAULT_OVERFLOW_THRESHOLD_ROWS = 1_500_000;
+export const DEFAULT_OVERFLOW_THRESHOLD_ROWS = 450_000;
+export const MAX_EXTERNAL_TARGETS = 15;
 const MAX_OVERFLOW_THRESHOLD_ROWS = 1_000_000_000;
 
 export type ExternalStorageTarget = {
@@ -111,7 +113,7 @@ export const VALID_SYNC_SCOPES = new Set<ExternalSyncScope>([
   "upvotes"
 ]);
 
-export const VALID_STORAGE_ROLES = new Set<ExternalStorageRole>(["offload", "overflow", "mirror"]);
+export const VALID_STORAGE_ROLES = new Set<ExternalStorageRole>(["offload", "overflow", "archive", "mirror"]);
 
 export function normalizeStorageRole(
   value: unknown,

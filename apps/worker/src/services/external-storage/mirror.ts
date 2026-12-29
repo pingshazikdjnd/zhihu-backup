@@ -44,6 +44,7 @@ export async function forwardToExternalTargets(
     const matched = targets.filter(t => {
       if (!t.enabled || !t.syncScopes || !t.syncScopes.includes(scope)) return false;
       const role = t.storageRole || "offload";
+      if (role === "archive") return false;
       if (role === "mirror") return true;
       return !supportsSyncOffload(t, scope);
     });

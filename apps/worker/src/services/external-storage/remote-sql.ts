@@ -98,10 +98,10 @@ function fromTursoCell(cell: any): any {
   }
 }
 
-function parseTursoExecuteResult(first: any, index: number): RemoteSqlResult {
+function parseTursoExecuteResult(first: any, index: number, secret?: string): RemoteSqlResult {
   if (!first) throw new Error(`Turso 返回缺少 results[${index}]`);
   if (first.type === "error") {
-    throw new Error(`Turso SQL 错误: ${JSON.stringify(first.error ?? first).slice(0, 180)}`);
+    throw new Error(`Turso SQL 错误: ${redactSecret(JSON.stringify(first.error ?? first).slice(0, 180), secret)}`);
   }
   const result = first.response?.result ?? {};
   const cols: Array<{ name?: string }> = Array.isArray(result.cols) ? result.cols : [];
@@ -160,7 +160,7 @@ async function executeTursoBatch(
     if (signal.aborted) throw err;
   }
   const results = Array.isArray(json?.results) ? json.results : [];
-  return statements.map((_, i) => parseTursoExecuteResult(results[i], i));
+  return statements.map((_, i) => parseTursoExecuteResult(results[i], i, target.authToken));
 }
 
 async function executeD1Statement(
@@ -532,10 +532,10 @@ export async function readOffloadedContentHtml(
   pk: string,
   hash?: string,
   policy?: ExternalTargetUrlPolicy,
-  opts?: { allowLegacyFallback?: boolean }
+  opts?: { allowLegacyFallback?: boolean; exactHashOnly?: boolean }
 ): Promise<string | null> {
   if (validateExternalTargetEndpoint(target, policy)) return null;
-  const allowLegacyFallback = Boolean(opts?.allowLegacyFallback);
+  const allowLegacyFallback = opts?.exactHashOnly ? false : Boolean(opts?.allowLegacyFallback);
   if (isObjectStorageProvider(target.provider)) {
     const candidates = hash
       ? (allowLegacyFallback ? [`html/${pk}/${hash}`, `html/${pk}`] : [`html/${pk}/${hash}`])

@@ -39,6 +39,14 @@ async function readOffloadedHtml(
   } catch {
     return null;
   }
+  // 有明确 hash 时先跨全部外部库（活跃库优先于归档库）跑一轮精确 hash 匹配，
+  // 防止旧归档库里的无 hash 遗留对象遮蔽新库里的最新版本。
+  if (hash) {
+    for (const target of targets) {
+      const html = await readOffloadedContentHtml(target, pk, hash, policy, { exactHashOnly: true }).catch(() => null);
+      if (html) return html;
+    }
+  }
   for (const target of targets) {
     const html = await readOffloadedContentHtml(target, pk, hash || undefined, policy, {
       allowLegacyFallback: true

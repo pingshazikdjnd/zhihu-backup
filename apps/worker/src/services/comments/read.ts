@@ -3,7 +3,7 @@ import {
   executeRemoteSql,
   listReadableCommentOffloadTargets,
   listReadableCommentOffloadTargetsWithStatus,
-  resolveActiveOffloadTarget,
+  resolveActiveOffloadTargets,
   type ExternalStorageTarget
 } from "../external-storage/index.js";
 import {
@@ -319,15 +319,16 @@ export async function listRootCommentsPage(
   //    对外 offset 契约保持不变：返回全局（主库 + 全部可读外库）去重排序后的
   //    [offset, offset+limit) 切片。任何深度的翻页都走同一条归并路径，
   //    不再有 offset=1000 处的割裂分支，也不会先 OFFSET 再去重。
-  const activeTarget = bucket
-    ? await resolveActiveOffloadTarget(bucket, "comments").catch(() => null)
-    : null;
+  const activeTargets = bucket
+    ? await resolveActiveOffloadTargets(bucket, "comments").catch(() => [])
+    : [];
+  const activeTargetIds = new Set(activeTargets.map(t => t.id));
 
   const sources: RootMergeSource[] = [
     {
       index: 0,
       isMain: true,
-      isActiveSource: activeTarget === null,
+      isActiveSource: activeTargets.length === 0,
       target: null,
       cursor: null,
       buffer: [],
@@ -337,7 +338,7 @@ export async function listRootCommentsPage(
     ...offloadTargets.map((target, i) => ({
       index: i + 1,
       isMain: false,
-      isActiveSource: activeTarget?.id === target.id,
+      isActiveSource: activeTargetIds.has(target.id),
       target,
       cursor: null as RootSortKey | null,
       buffer: [] as RootCommentRow[],
@@ -1138,9 +1139,12 @@ export async function probeIncompleteLiveRoot(
     }
   }
 
-  const activeOffloadTarget = bucket
-    ? await withDatabaseContext(() => resolveActiveOffloadTarget(bucket, "comments")).catch(() => null)
-    : null;
+  const activeOffloadTargets = bucket
+    ? await withDatabaseContext(() => resolveActiveOffloadTargets(bucket, "comments")).catch(() => [])
+    : [];
+  const activeOffloadTargetIds = new Set(activeOffloadTargets.map(t => t.id));
+  // 只读归档库（archive）已封存停写，不参与未完成活根重试判定，避免因历史残余 is_complete=0 导致爬虫无限重抓
+  const reconcilableOffloadTargets = offloadTargets.filter(t => t.storageRole !== "archive");
 
   /** 汇总未完成活根；同一根出现在多个非活跃库时取最新状态，任一库时间未知则保持 null */
   const mergeIncompleteRows = mergeIncompleteRootTimestamps;
@@ -1193,8 +1197,8 @@ export async function probeIncompleteLiveRoot(
     console.warn(`[comments] hasIncompleteLiveRoot probe failed (${target.name || target.id}):`, err);
   };
 
-  // 分支 A：当前实际写入库是主 D1（例如所有外部库都是未达阈值的 overflow）。
-  if (!activeOffloadTarget) {
+  // 分支 A：当前实际写入库是主 D1（例如所有外部库都是未达阈值的 overflow 或已封存的 archive）。
+  if (activeOffloadTargets.length === 0) {
     // A1) 主 D1 自己还有未完成活根：立即触发重试，非活跃外部库的旧副本无权屏蔽。
     try {
       const row = await database.prepare(hasAnySql).bind(contentPk).first<{ has_any?: number }>();
@@ -1204,12 +1208,12 @@ export async function probeIncompleteLiveRoot(
       return "unknown";
     }
 
-    // A2) 再看非活跃外部库残留的未完成活根。
+    // A2) 再看非归档的闲置外部库残留的未完成活根。
     // 并发 + 短超时：闲置外库挂起时总等待封顶为单次超时，绝不能拖死读探测。
     const unresolved = new Map<string, number | null>();
     let inactiveRemoteFailed = false;
     const inactiveSettled = await Promise.allSettled(
-      offloadTargets.map(target =>
+      reconcilableOffloadTargets.map(target =>
         executeRemoteSql(target, rootRowsSql, [contentPk], { timeoutMs: INACTIVE_REMOTE_PROBE_TIMEOUT_MS })
       )
     );
@@ -1218,7 +1222,7 @@ export async function probeIncompleteLiveRoot(
         mergeIncompleteRows(outcome.value.rows as IncompleteRootRow[], unresolved);
       } else {
         inactiveRemoteFailed = true;
-        warnProbeFailure(offloadTargets[index], outcome.reason);
+        warnProbeFailure(reconcilableOffloadTargets[index], outcome.reason);
       }
     });
     if (unresolved.size === 0) return inactiveRemoteFailed ? "unknown" : "complete";
@@ -1235,17 +1239,24 @@ export async function probeIncompleteLiveRoot(
     return unresolved.size > 0 ? "incomplete" : inactiveRemoteFailed ? "unknown" : "complete";
   }
 
-  // 分支 B：当前实际写入库是某个外部库。
-  // B1) 实际写入库存在未完成活根或探测不可达：立即触发重试。
-  try {
-    const result = await executeRemoteSql(activeOffloadTarget, hasAnySql, [contentPk]);
-    if (result.rows.length > 0) return "incomplete";
-  } catch (err) {
-    warnProbeFailure(activeOffloadTarget, err);
-    return "incomplete";
+  // 分支 B：当前实际写入库为一个或多个活跃外部库（含顺延备库）。
+  // B1) 任一活跃库存在未完成活根，或全部活跃库均不可达：立即触发重试。
+  const activeProbes = await Promise.allSettled(
+    activeOffloadTargets.map(target => executeRemoteSql(target, hasAnySql, [contentPk]))
+  );
+  let activeSucceeded = 0;
+  for (let i = 0; i < activeProbes.length; i++) {
+    const outcome = activeProbes[i];
+    if (outcome.status === "fulfilled") {
+      activeSucceeded += 1;
+      if (outcome.value.rows.length > 0) return "incomplete";
+    } else {
+      warnProbeFailure(activeOffloadTargets[i], outcome.reason);
+    }
   }
+  if (activeSucceeded === 0) return "incomplete";
 
-  // B2) 收集所有非活跃库（主 D1 + 其余外部库）的未完成活根。
+  // B2) 收集所有非归档、非活跃库（主 D1 + 其余非 archive 外部库）的未完成活根。
   const unresolved = new Map<string, number | null>();
   let mainProbeFailed = false;
   let inactiveRemoteFailed = false;
@@ -1256,7 +1267,7 @@ export async function probeIncompleteLiveRoot(
     mainProbeFailed = true;
     console.warn("[comments] hasIncompleteLiveRoot main probe failed:", err);
   }
-  const inactiveTargets = offloadTargets.filter(target => target.id !== activeOffloadTarget.id);
+  const inactiveTargets = reconcilableOffloadTargets.filter(target => !activeOffloadTargetIds.has(target.id));
   // 并发 + 短超时：单个闲置外库挂起只跳过该库，绝不让整个读探测等到 N × 超时。
   const inactiveSettled = await Promise.allSettled(
     inactiveTargets.map(target =>
@@ -1273,18 +1284,24 @@ export async function probeIncompleteLiveRoot(
   });
   if (unresolved.size === 0) return (mainProbeFailed || inactiveRemoteFailed) ? "unknown" : "complete";
 
-  // B3) 仅用实际写入库的收敛证据剔除；失败时同样保守触发重试。
+  // B3) 用全部活跃写入库（含顺延备库）的收敛证据剔除；全部失败时保守触发重试。
   const { sql, params } = buildSettledQuery(Array.from(unresolved.keys()));
-  try {
-    const result = await executeRemoteSql(activeOffloadTarget, sql, params);
-    applySettledRows(result.rows as SettledRootRow[], unresolved);
-  } catch (err) {
-    console.warn(
-      `[comments] hasIncompleteLiveRoot convergence probe failed (${activeOffloadTarget.name || activeOffloadTarget.id}):`,
-      err
-    );
-    return "incomplete";
-  }
+  const settledProbes = await Promise.allSettled(
+    activeOffloadTargets.map(target => executeRemoteSql(target, sql, params))
+  );
+  let settledSucceeded = 0;
+  settledProbes.forEach((outcome, index) => {
+    if (outcome.status === "fulfilled") {
+      settledSucceeded += 1;
+      applySettledRows(outcome.value.rows as SettledRootRow[], unresolved);
+    } else {
+      console.warn(
+        `[comments] hasIncompleteLiveRoot convergence probe failed (${activeOffloadTargets[index].name || activeOffloadTargets[index].id}):`,
+        outcome.reason
+      );
+    }
+  });
+  if (settledSucceeded === 0) return "incomplete";
   return unresolved.size > 0 ? "incomplete" : (mainProbeFailed || inactiveRemoteFailed) ? "unknown" : "complete";
 }
 

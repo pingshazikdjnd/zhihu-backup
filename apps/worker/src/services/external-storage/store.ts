@@ -4,6 +4,7 @@ import {
   DEFAULT_STORAGE_ROLE,
   EXTERNAL_TARGETS_KEY,
   ExternalTargetsConflictError,
+  MAX_EXTERNAL_TARGETS,
   R2_EXTERNAL_TARGETS_KEY,
   VALID_PROVIDERS,
   VALID_SYNC_SCOPES,
@@ -217,7 +218,7 @@ export async function readExternalTargetsWithVersion(
       lastTestOk: raw.lastTestOk ?? null,
       lastTestMsg: raw.lastTestMsg ?? null
     });
-    if (cleaned.length >= 10) break;
+    if (cleaned.length >= MAX_EXTERNAL_TARGETS) break;
   }
 
   const allReadsFailed = Boolean(d1ReadErr) && (!bucket || Boolean(r2ReadErr));
@@ -254,7 +255,7 @@ export async function saveExternalTargetsRaw(
   targets: ExternalStorageTarget[],
   opts?: { expectedUpdatedAt?: string | null; expectedR2Etag?: string | null; expectedR2UpdatedMs?: number }
 ): Promise<void> {
-  const saved = targets.slice(0, 10);
+  const saved = targets.slice(0, MAX_EXTERNAL_TARGETS);
   const payload = JSON.stringify(saved);
   const expectedMs = parseIsoMs(opts?.expectedUpdatedAt);
   const rawExpectedR2Ms = Number(opts?.expectedR2UpdatedMs ?? cachedExternalTargets?.r2UpdatedMs ?? 0);
@@ -566,15 +567,17 @@ export function supportsSyncOffload(target: ExternalStorageTarget, scope: Extern
   return scope === "comments" ? sqlite : false;
 }
 
-export async function resolveActiveOffloadTarget(
+export async function resolveActiveOffloadTargets(
   bucket: any,
   scope: ExternalSyncScope,
   policy?: ExternalTargetUrlPolicy
-): Promise<ExternalStorageTarget | null> {
+): Promise<ExternalStorageTarget[]> {
   const { targets, configVersion } = await readExternalTargetsWithVersion(bucket).catch(() => ({
     targets: [] as ExternalStorageTarget[],
     configVersion: ""
   }));
+  const active: ExternalStorageTarget[] = [];
+  let cachedMainCount: number | null = null;
   for (const target of targets) {
     if (!target.enabled) continue;
     if (!Array.isArray(target.syncScopes) || !target.syncScopes.includes(scope)) continue;
@@ -585,27 +588,60 @@ export async function resolveActiveOffloadTarget(
       continue;
     }
     const role = target.storageRole || DEFAULT_STORAGE_ROLE;
-    if (role === "offload") return target;
-    if (role === "mirror") continue;
+    if (role === "offload") {
+      active.push(target);
+      continue;
+    }
+    if (role === "mirror" || role === "archive") continue;
     // 图片或对象存储不按主 D1 评论行数驱动 overflow，避免图片路径误打 comments COUNT(*)
     if (scope === "images" || isObjectStorageProvider(target.provider)) continue;
     const threshold = normalizeOverflowThreshold(target.overflowThresholdRows);
-    if ((await getMainCommentRowCount(bucket, configVersion)) >= threshold) return target;
+    if (cachedMainCount === null) {
+      cachedMainCount = await getMainCommentRowCount(bucket, configVersion);
+    }
+    if (cachedMainCount >= threshold) active.push(target);
   }
-  return null;
+  return active;
+}
+
+export async function resolveActiveOffloadTarget(
+  bucket: any,
+  scope: ExternalSyncScope,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget | null> {
+  const active = await resolveActiveOffloadTargets(bucket, scope, policy);
+  return active[0] ?? null;
+}
+
+/**
+ * 可读目标排序：活跃写入库（offload/overflow）优先于已满只读归档（archive），
+ * 同级内按最新添加倒序优先，避免旧归档分片的陈旧快照遮蔽新分片的更新。
+ */
+function sortReadableTargets(targets: ExternalStorageTarget[]): ExternalStorageTarget[] {
+  const rank = (role: string | undefined): number => {
+    if (role === "offload" || role === "overflow" || !role) return 0;
+    if (role === "archive") return 1;
+    return 2;
+  };
+  return targets
+    .map((target, index) => ({ target, index, r: rank(target.storageRole) }))
+    .sort((a, b) => (a.r !== b.r ? a.r - b.r : b.index - a.index))
+    .map(item => item.target);
 }
 
 function filterReadableCommentOffloadTargets(
   targets: ExternalStorageTarget[],
   policy?: ExternalTargetUrlPolicy
 ): ExternalStorageTarget[] {
-  return targets.filter(t =>
-    t.enabled &&
-    Array.isArray(t.syncScopes) &&
-    t.syncScopes.includes("comments") &&
-    (t.provider === "turso" || t.provider === "cloudflare_d1") &&
-    (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror" &&
-    !validateExternalTargetEndpoint(t, policy)
+  return sortReadableTargets(
+    targets.filter(t =>
+      t.enabled &&
+      Array.isArray(t.syncScopes) &&
+      t.syncScopes.includes("comments") &&
+      (t.provider === "turso" || t.provider === "cloudflare_d1") &&
+      (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror" &&
+      !validateExternalTargetEndpoint(t, policy)
+    )
   );
 }
 
@@ -643,13 +679,15 @@ export async function listReadableContentOffloadTargets(
   policy?: ExternalTargetUrlPolicy
 ): Promise<ExternalStorageTarget[]> {
   const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
-  return targets.filter(t =>
-    t.enabled &&
-    Array.isArray(t.syncScopes) &&
-    t.syncScopes.includes("contents") &&
-    (t.provider === "turso" || t.provider === "cloudflare_d1" || isObjectStorageProvider(t.provider)) &&
-    (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror" &&
-    !validateExternalTargetEndpoint(t, policy)
+  return sortReadableTargets(
+    targets.filter(t =>
+      t.enabled &&
+      Array.isArray(t.syncScopes) &&
+      t.syncScopes.includes("contents") &&
+      (t.provider === "turso" || t.provider === "cloudflare_d1" || isObjectStorageProvider(t.provider)) &&
+      (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror" &&
+      !validateExternalTargetEndpoint(t, policy)
+    )
   );
 }
 
@@ -659,12 +697,14 @@ export async function listReadableImageOffloadTargets(
   policy?: ExternalTargetUrlPolicy
 ): Promise<ExternalStorageTarget[]> {
   const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
-  return targets.filter(t =>
-    t.enabled &&
-    Array.isArray(t.syncScopes) &&
-    t.syncScopes.includes("images") &&
-    isObjectStorageProvider(t.provider) &&
-    !validateExternalTargetEndpoint(t, policy)
+  return sortReadableTargets(
+    targets.filter(t =>
+      t.enabled &&
+      Array.isArray(t.syncScopes) &&
+      t.syncScopes.includes("images") &&
+      isObjectStorageProvider(t.provider) &&
+      !validateExternalTargetEndpoint(t, policy)
+    )
   );
 }
 

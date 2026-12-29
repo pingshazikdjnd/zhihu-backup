@@ -139,7 +139,8 @@ async function flushRemoteStatements(
 export async function replaceCommentsByRootOffloaded(
   input: IngestCommentsByRootInput,
   target: ExternalStorageTarget,
-  env: CommentsRootWriteEnv
+  env: CommentsRootWriteEnv,
+  failedTargetIds?: Set<string>
 ) {
   const now = new Date().toISOString();
   await ensureRemoteCommentSchema(target);
@@ -527,129 +528,8 @@ export async function replaceCommentsByRootOffloaded(
 
   await flushRemoteStatements(target, rootStatements);
 
-  if (input.commentStatus) {
-    const hasExplicitStatusText = input.commentStatusText !== undefined;
-    const statusText = input.commentStatus === "open" ? null : ((input.commentStatusText || "").trim() || null);
-    try {
-      const statusRes = input.commentStatus === "open"
-        ? await env.DB.prepare(`
-          UPDATE contents
-          SET comment_status = 'open', comment_status_text = NULL
-          WHERE pk = ? AND comment_status = 'closed'
-        `).bind(input.contentPk).run()
-        : !hasExplicitStatusText
-        ? await env.DB.prepare(`
-          UPDATE contents
-          SET comment_status = ?, comment_status_text = NULL
-          WHERE pk = ? AND COALESCE(comment_status, '') != ?
-        `).bind(
-          input.commentStatus,
-          input.contentPk,
-          input.commentStatus
-        ).run()
-        : await env.DB.prepare(`
-          UPDATE contents
-          SET comment_status = ?, comment_status_text = ?
-          WHERE pk = ?
-            AND (COALESCE(comment_status, '') != ? OR COALESCE(comment_status_text, '') != COALESCE(?, ''))
-        `).bind(
-          input.commentStatus,
-          statusText,
-          input.contentPk,
-          input.commentStatus,
-          statusText
-        ).run();
-      if (Number((statusRes as any)?.meta?.changes ?? (statusRes as any)?.changes ?? 0) > 0) {
-        statusUpdated = true;
-      }
-    } catch { /* 主库状态标签更新失败不阻塞外部库评论写入 */ }
-  }
-
-  // 2) 楼中楼 JSON + 线程索引写外部库
-  // 防删归档模式：原站评论被整体清空时，绝不删除外部库残余楼中楼/线程索引或主 R2 旧对象，
-  // 只软删主库遗留活跃根评论并将 archived_comment_count 单调推高、现网 comment_count 置 0。
-  if (!input.partial && input.roots.length === 0 && (!input.allRootIds || input.allRootIds.length === 0)) {
-    const archivedChildMap = new Map<string, number>();
-    for (const row of existingRoots) {
-      archivedChildMap.set(
-        row.id,
-        Math.max(Number(existingThreads.get(row.id)?.child_count ?? 0), Number(row.child_count ?? 0))
-      );
-    }
-    for (const [rootId, th] of existingThreads) {
-      if (!archivedChildMap.has(rootId)) {
-        archivedChildMap.set(rootId, Number(th.child_count ?? 0));
-      }
-    }
-    let archivedTotal = archivedChildMap.size;
-    for (const cCount of archivedChildMap.values()) archivedTotal += cCount;
-    try {
-      const mainCleanupStmts: any[] = [
-        env.DB.prepare(`
-          UPDATE comments
-          SET is_deleted = 1, deleted_at = ?, last_seen_at = ?
-          WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 0
-        `).bind(now, now, input.contentPk),
-        env.DB.prepare(`
-          UPDATE contents
-          SET archived_comment_count = MAX(COALESCE(archived_comment_count, 0), comment_count, ?),
-              comment_count = 0
-          WHERE pk = ?
-        `).bind(archivedTotal, input.contentPk)
-      ];
-      await runBatchedStatements(env.DB, mainCleanupStmts, ROOT_BATCH_SIZE);
-    } catch { /* 主库状态更新失败不阻塞外部库已完成的软删归档 */ }
-  } else if (!input.partial) {
-    try {
-      const liveMainRootsRes = await env.DB.prepare(
-        `SELECT id FROM comments WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 0`
-      ).bind(input.contentPk).all<{ id: string }>();
-      const staleMainRootIds: string[] = [];
-      for (const row of liveMainRootsRes.results ?? []) {
-        if (row.id && !incomingRootIds.has(String(row.id))) {
-          staleMainRootIds.push(String(row.id));
-        }
-      }
-      if (staleMainRootIds.length > 0) {
-        const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 2;
-        const mainUpdateStmts: any[] = [];
-        for (let i = 0; i < staleMainRootIds.length; i += maxIdsPerChunk) {
-          const chunk = staleMainRootIds.slice(i, i + maxIdsPerChunk);
-          const placeholders = chunk.map(() => "?").join(", ");
-          mainUpdateStmts.push(
-            env.DB.prepare(
-              `UPDATE comments SET is_deleted = 1, deleted_at = ?, last_seen_at = ? WHERE id IN (${placeholders})`
-            ).bind(now, now, ...chunk)
-          );
-        }
-        await runBatchedStatements(env.DB, mainUpdateStmts, ROOT_BATCH_SIZE);
-      }
-    } catch (err) {
-      console.warn(`[comments] replaceCommentsByRootOffloaded: failed to reconcile stale main D1 roots for pk=${input.contentPk}`, err);
-    }
-  }
-
-  // 外部库收到显式墓碑（isDeleted=true）时，同步软删主 D1 中可能残留的旧活根（保留归档原字段），
-  // 防止 live_only=1 读出主 D1 陈旧活根并反复破坏爬虫增量早停。
-  const explicitDeletedRootIds = prepared.filter(p => p.root.isDeleted === true).map(p => p.root.id);
-  if (explicitDeletedRootIds.length > 0) {
-    try {
-      const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 3;
-      const mainDeletedStmts: any[] = [];
-      for (let i = 0; i < explicitDeletedRootIds.length; i += maxIdsPerChunk) {
-        const chunk = explicitDeletedRootIds.slice(i, i + maxIdsPerChunk);
-        const placeholders = chunk.map(() => "?").join(", ");
-        mainDeletedStmts.push(
-          env.DB.prepare(
-            `UPDATE comments SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), last_seen_at = ? WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 0 AND id IN (${placeholders})`
-          ).bind(now, now, input.contentPk, ...chunk)
-        );
-      }
-      await runBatchedStatements(env.DB, mainDeletedStmts, ROOT_BATCH_SIZE);
-    } catch (err) {
-      console.warn(`[comments] replaceCommentsByRootOffloaded: failed to soft-delete explicit tombstones in main D1 for pk=${input.contentPk}`, err);
-    }
-  }
+  // 2) 楼中楼 JSON + 线程索引写外部库（主 D1 状态同步与旧根对账推迟到全部外部写语句成功落盘之后执行，
+  // 避免外部库写满/超时触发顺延或降级回主库时提前破坏主库状态）
 
   // 在进入根循环前向本地主 D1 按本批处于迁移过渡期的根（外部尚无线程或 is_complete !== 1）查询旧楼中楼历史，
   // 无论本次 children 为空还是非空，均合并主 D1 旧扁平子评论与主 R2 历史后再执行防删归档，避免被外部新快照遮蔽。
@@ -1314,7 +1194,7 @@ export async function replaceCommentsByRootOffloaded(
   // 任何非活跃库查询异常都在探测内部吞掉，绝不影响当前写入；无匹配时保持 0 外部库写入。
   if (confirmedFastPathRoots.size > 0 || alreadyDeletedRoots.length > 0) {
     const otherReadableTargets = (await listReadableCommentOffloadTargets(env.BUCKET).catch(() => []))
-      .filter(t => t.id !== target.id);
+      .filter(t => t.id !== target.id && !failedTargetIds?.has(t.id));
     const candidateIds = Array.from(new Set([
       ...confirmedFastPathRoots.keys(),
       ...alreadyDeletedRoots.map(row => row.id)
@@ -1439,6 +1319,129 @@ export async function replaceCommentsByRootOffloaded(
   }
 
   await flushRemoteStatements(target, childStatements);
+
+  // 3) 全部外部写语句已确认成功落盘后，再执行主 D1 状态标签同步与防删对账，
+  // 确保外部库中途报错顺延下一库或降级回主库时不会留下半截主库修改。
+  if (input.commentStatus) {
+    const hasExplicitStatusText = input.commentStatusText !== undefined;
+    const statusText = input.commentStatus === "open" ? null : ((input.commentStatusText || "").trim() || null);
+    try {
+      const statusRes = input.commentStatus === "open"
+        ? await env.DB.prepare(`
+          UPDATE contents
+          SET comment_status = 'open', comment_status_text = NULL
+          WHERE pk = ? AND comment_status = 'closed'
+        `).bind(input.contentPk).run()
+        : !hasExplicitStatusText
+        ? await env.DB.prepare(`
+          UPDATE contents
+          SET comment_status = ?, comment_status_text = NULL
+          WHERE pk = ? AND COALESCE(comment_status, '') != ?
+        `).bind(
+          input.commentStatus,
+          input.contentPk,
+          input.commentStatus
+        ).run()
+        : await env.DB.prepare(`
+          UPDATE contents
+          SET comment_status = ?, comment_status_text = ?
+          WHERE pk = ?
+            AND (COALESCE(comment_status, '') != ? OR COALESCE(comment_status_text, '') != COALESCE(?, ''))
+        `).bind(
+          input.commentStatus,
+          statusText,
+          input.contentPk,
+          input.commentStatus,
+          statusText
+        ).run();
+      if (Number((statusRes as any)?.meta?.changes ?? (statusRes as any)?.changes ?? 0) > 0) {
+        statusUpdated = true;
+      }
+    } catch { /* 主库状态标签更新失败不阻塞外部库评论写入 */ }
+  }
+
+  if (!input.partial && input.roots.length === 0 && (!input.allRootIds || input.allRootIds.length === 0)) {
+    const archivedChildMap = new Map<string, number>();
+    for (const row of existingRoots) {
+      archivedChildMap.set(
+        row.id,
+        Math.max(Number(existingThreads.get(row.id)?.child_count ?? 0), Number(row.child_count ?? 0))
+      );
+    }
+    for (const [rootId, th] of existingThreads) {
+      if (!archivedChildMap.has(rootId)) {
+        archivedChildMap.set(rootId, Number(th.child_count ?? 0));
+      }
+    }
+    let archivedTotal = archivedChildMap.size;
+    for (const cCount of archivedChildMap.values()) archivedTotal += cCount;
+    try {
+      const mainCleanupStmts: any[] = [
+        env.DB.prepare(`
+          UPDATE comments
+          SET is_deleted = 1, deleted_at = ?, last_seen_at = ?
+          WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 0
+        `).bind(now, now, input.contentPk),
+        env.DB.prepare(`
+          UPDATE contents
+          SET archived_comment_count = MAX(COALESCE(archived_comment_count, 0), comment_count, ?),
+              comment_count = 0
+          WHERE pk = ?
+        `).bind(archivedTotal, input.contentPk)
+      ];
+      await runBatchedStatements(env.DB, mainCleanupStmts, ROOT_BATCH_SIZE);
+    } catch { /* 主库状态更新失败不阻塞外部库已完成的软删归档 */ }
+  } else if (!input.partial) {
+    try {
+      const liveMainRootsRes = await env.DB.prepare(
+        `SELECT id FROM comments WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 0`
+      ).bind(input.contentPk).all<{ id: string }>();
+      const staleMainRootIds: string[] = [];
+      for (const row of liveMainRootsRes.results ?? []) {
+        if (row.id && !incomingRootIds.has(String(row.id))) {
+          staleMainRootIds.push(String(row.id));
+        }
+      }
+      if (staleMainRootIds.length > 0) {
+        const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 2;
+        const mainUpdateStmts: any[] = [];
+        for (let i = 0; i < staleMainRootIds.length; i += maxIdsPerChunk) {
+          const chunk = staleMainRootIds.slice(i, i + maxIdsPerChunk);
+          const placeholders = chunk.map(() => "?").join(", ");
+          mainUpdateStmts.push(
+            env.DB.prepare(
+              `UPDATE comments SET is_deleted = 1, deleted_at = ?, last_seen_at = ? WHERE id IN (${placeholders})`
+            ).bind(now, now, ...chunk)
+          );
+        }
+        await runBatchedStatements(env.DB, mainUpdateStmts, ROOT_BATCH_SIZE);
+      }
+    } catch (err) {
+      console.warn(`[comments] replaceCommentsByRootOffloaded: failed to reconcile stale main D1 roots for pk=${input.contentPk}`, err);
+    }
+  }
+
+  // 外部库收到显式墓碑（isDeleted=true）时，同步软删主 D1 中可能残留的旧活根（保留归档原字段），
+  // 防止 live_only=1 读出主 D1 陈旧活根并反复破坏爬虫增量早停。
+  const explicitDeletedRootIds = prepared.filter(p => p.root.isDeleted === true).map(p => p.root.id);
+  if (explicitDeletedRootIds.length > 0) {
+    try {
+      const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 3;
+      const mainDeletedStmts: any[] = [];
+      for (let i = 0; i < explicitDeletedRootIds.length; i += maxIdsPerChunk) {
+        const chunk = explicitDeletedRootIds.slice(i, i + maxIdsPerChunk);
+        const placeholders = chunk.map(() => "?").join(", ");
+        mainDeletedStmts.push(
+          env.DB.prepare(
+            `UPDATE comments SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), last_seen_at = ? WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 0 AND id IN (${placeholders})`
+          ).bind(now, now, input.contentPk, ...chunk)
+        );
+      }
+      await runBatchedStatements(env.DB, mainDeletedStmts, ROOT_BATCH_SIZE);
+    } catch (err) {
+      console.warn(`[comments] replaceCommentsByRootOffloaded: failed to soft-delete explicit tombstones in main D1 for pk=${input.contentPk}`, err);
+    }
+  }
 
   // 主 D1 写入 0 行、主 R2 PUT 0 次。
   // added/updated/deleted 回答的是「主 D1 写了几行」，这里必须是 0：

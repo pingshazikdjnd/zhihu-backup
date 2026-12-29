@@ -6,7 +6,7 @@ import {
   resetImageQualityCache,
   type PreparedImageTask
 } from "./images.js";
-import { listImageMirrorTargets, resolveActiveOffloadTarget } from "./external-storage/index.js";
+import { listImageMirrorTargets, resolveActiveOffloadTargets } from "./external-storage/index.js";
 
 export { resetImageQualityCache };
 
@@ -218,31 +218,37 @@ export async function processImageBatch(
   limit: number = IMAGE_TASK_BATCH_DEFAULT_LIMIT
 ): Promise<ImageBatchResult> {
   const parsedLimit = Number.isFinite(limit) ? Math.trunc(limit) : IMAGE_TASK_BATCH_DEFAULT_LIMIT;
-  const take = Math.min(Math.max(parsedLimit, 1), IMAGE_TASK_BATCH_MAX_LIMIT);
+  const requestedTake = Math.min(Math.max(parsedLimit, 1), IMAGE_TASK_BATCH_MAX_LIMIT);
+
+  // 先解析外部图片存储目标：开启外部对象存储分流/双写时每张图会多出 HEAD/PUT 子请求，
+  // 自动将单批上限钳制为 4，防止触碰 Cloudflare Workers Free 50 子请求上限。
+  const [offloadTargets, mirrorTargets] = await Promise.all([
+    resolveActiveOffloadTargets(bucket, "images").catch(() => []),
+    listImageMirrorTargets(bucket).catch(() => [])
+  ]);
+  const take = offloadTargets.length + mirrorTargets.length > 0 ? Math.min(requestedTake, 4) : requestedTake;
 
   const rows = await claimImageTasks(take);
   const summary: ImageBatchResult = { claimed: rows.length, done: 0, failed: 0, retry: 0 };
   if (!rows.length) return summary;
 
-  // 质量设置与外部图片存储目标整批只解析一次，避免每张图重复查询配置或触发溢出计数
   const quality = await getImageQualitySetting(bucket);
-  const [offloadTarget, mirrorTargets] = await Promise.all([
-    resolveActiveOffloadTarget(bucket, "images").catch(() => null),
-    listImageMirrorTargets(bucket).catch(() => [])
-  ]);
+  const failedOffloadIds = new Set<string>();
 
   // 与下载并发保持一致地分批：每组 ≤ IMAGE_FETCH_CONCURRENCY 条完成下载后立刻持久化，
   // 避免后续分组卡死中断时把前面已上传 R2 的任务留在 processing 等 10 分钟陈旧窗口重领
   for (let i = 0; i < rows.length; i += IMAGE_FETCH_CONCURRENCY) {
     const chunk = rows.slice(i, i + IMAGE_FETCH_CONCURRENCY);
     const chunkOps: Array<{ stmt: unknown; kind: "done" | "failed" | "retry" }> = [];
+    const activeOffloads = offloadTargets.filter(t => !failedOffloadIds.has(t.id));
     await Promise.all(chunk.map(async row => {
       const controller = new AbortController();
       const timeoutTimer = setTimeout(() => controller.abort(), 25_000);
       try {
         const localized = await localizeImageDetailed(row.image_url, bucket, quality, controller.signal, {
-          offloadTarget,
-          mirrorTargets
+          offloadTargets: activeOffloads,
+          mirrorTargets,
+          onOffloadFailure: targetId => failedOffloadIds.add(targetId)
         });
         const now = new Date().toISOString();
         if (localized.localPath) {

@@ -48,6 +48,14 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import {
+  CORE_D1_TABLES,
+  exportCommentShards,
+  planCommentShards,
+  resolveS3DoneLogPath,
+  uploadCommentsToTurso,
+  uploadManifestToS3
+} from "./lib/federated-upload.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -59,10 +67,13 @@ const R2_BLOB_DIR = path.join(WORKER_DIR, ".wrangler", "state", "v3", "r2", "zhi
 
 const BUNDLE_DIR = path.join(ROOT, "data", "cf-upload-bundle");
 const CHUNK_DIR = path.join(BUNDLE_DIR, "d1-chunks");
+const SHARD_ROOT_DIR = path.join(BUNDLE_DIR, "d1-shards");
 const WIPE_SQL_PATH = path.join(BUNDLE_DIR, "0000_wipe_remote_tables.sql");
 const MANIFEST_PATH = path.join(BUNDLE_DIR, "r2-manifest.jsonl");
 const PROGRESS_PATH = path.join(BUNDLE_DIR, "upload-progress.json");
 const R2_DONE_LOG = path.join(BUNDLE_DIR, "r2-done.log");
+const TURSO_PROGRESS_PATH = path.join(BUNDLE_DIR, "turso-progress.json");
+const S3_DONE_LOG = path.join(BUNDLE_DIR, "s3-done.log");
 const BUNDLE_META_PATH = path.join(BUNDLE_DIR, "bundle-meta.json");
 
 const DB_NAME = "zhihu-backup";
@@ -158,19 +169,32 @@ function isPreservedRemoteR2Key(key) {
 // CLI
 // ---------------------------------------------------------------------------
 const argv = process.argv.slice(2);
+const VALID_PROFILES = new Set(["full", "cf-core", "cf-sharded", "federated"]);
 const opts = {
   dryRun: false,
   exportOnly: false,
   executeRemote: false,
   confirmWipeRemote: false,
   skipR2Wipe: false,
+  wipeUnlistedR2Prefixes: false,
   forceWipe: false,
   allowMissingBlobs: false,
   json: false,
   help: false,
   concurrency: 16,
   chunkRows: 2000,
-  chunkMb: 5
+  chunkMb: 5,
+  profile: "full",
+  maxShardMb: 360,
+  r2Prefixes: null,
+  skipDoneImageTasks: null,
+  executeShard: null,
+  targetDb: "",
+  uploadTurso: false,
+  tursoIncludeChildBlobs: false,
+  tursoBatchRows: 200,
+  uploadS3: false,
+  s3Prefixes: ["images"]
 };
 
 for (const arg of argv) {
@@ -179,11 +203,52 @@ for (const arg of argv) {
   else if (arg === "--execute-remote") opts.executeRemote = true;
   else if (arg === "--confirm-wipe-remote") opts.confirmWipeRemote = true;
   else if (arg === "--skip-r2-wipe") opts.skipR2Wipe = true;
+  else if (arg === "--wipe-unlisted-r2-prefixes") opts.wipeUnlistedR2Prefixes = true;
   else if (arg === "--force-wipe") opts.forceWipe = true;
   else if (arg === "--allow-missing-blobs") opts.allowMissingBlobs = true;
+  else if (arg === "--skip-done-image-tasks") opts.skipDoneImageTasks = true;
+  else if (arg === "--upload-turso") opts.uploadTurso = true;
+  else if (arg === "--turso-include-child-blobs") opts.tursoIncludeChildBlobs = true;
+  else if (arg === "--upload-s3") opts.uploadS3 = true;
   else if (arg === "--json") opts.json = true;
   else if (arg === "--help" || arg === "-h") opts.help = true;
-  else if (arg.startsWith("--concurrency=")) opts.concurrency = Math.max(1, Math.min(64, Number(arg.split("=")[1]) || 16));
+  else if (arg.startsWith("--profile=")) {
+    const p = arg.split("=")[1] || "";
+    if (!VALID_PROFILES.has(p)) {
+      console.error(`[FATAL] 无效的 --profile=${p}（可选：full | cf-core | cf-sharded | federated）`);
+      process.exit(2);
+    }
+    opts.profile = p;
+  } else if (arg.startsWith("--max-shard-mb=")) {
+    opts.maxShardMb = Math.max(20, Math.min(480, Number(arg.split("=")[1]) || 360));
+  } else if (arg.startsWith("--r2-prefixes=")) {
+    const raw = arg.slice("--r2-prefixes=".length);
+    const list = raw.split(",").map(s => s.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean);
+    if (!list.length || list.some(p => p.includes("/"))) {
+      console.error("[FATAL] --r2-prefixes 必须为非空的顶级前缀名（逗号分隔、不含 /），例如 --r2-prefixes=html,childcomments");
+      process.exit(2);
+    }
+    opts.r2Prefixes = list;
+  } else if (arg.startsWith("--s3-prefixes=")) {
+    const raw = arg.slice("--s3-prefixes=".length);
+    const list = raw.split(",").map(s => s.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean);
+    if (!list.length || list.some(p => p.includes("/"))) {
+      console.error("[FATAL] --s3-prefixes 必须为非空的顶级前缀名（逗号分隔、不含 /），例如 --s3-prefixes=images");
+      process.exit(2);
+    }
+    opts.s3Prefixes = list;
+  } else if (arg.startsWith("--execute-shard=")) {
+    const n = Number(arg.split("=")[1]);
+    if (!Number.isInteger(n) || n <= 0) {
+      console.error(`[FATAL] --execute-shard 必须为正整数（如 --execute-shard=1）`);
+      process.exit(2);
+    }
+    opts.executeShard = n;
+  } else if (arg.startsWith("--target-db=")) {
+    opts.targetDb = arg.slice("--target-db=".length).trim();
+  } else if (arg.startsWith("--turso-batch-rows=")) {
+    opts.tursoBatchRows = Math.max(20, Math.min(1000, Number(arg.split("=")[1]) || 200));
+  } else if (arg.startsWith("--concurrency=")) opts.concurrency = Math.max(1, Math.min(64, Number(arg.split("=")[1]) || 16));
   else if (arg.startsWith("--chunk-rows=")) opts.chunkRows = Math.max(1, Number(arg.split("=")[1]) || 2000);
   else if (arg.startsWith("--chunk-mb=")) opts.chunkMb = Math.max(1, Number(arg.split("=")[1]) || 5);
   else {
@@ -192,29 +257,56 @@ for (const arg of argv) {
   }
 }
 
-if (!opts.dryRun && !opts.exportOnly && !opts.executeRemote) opts.dryRun = true;
+const isDedicatedAction = opts.executeShard !== null || opts.uploadTurso || opts.uploadS3;
+if (!opts.dryRun && !opts.exportOnly && !opts.executeRemote && !isDedicatedAction) opts.dryRun = true;
+const effectiveSkipDoneImageTasks =
+  opts.skipDoneImageTasks !== null ? opts.skipDoneImageTasks : opts.profile !== "full";
+const effectiveMainTables = opts.profile === "full" ? EXPORT_TABLES : CORE_D1_TABLES;
+const effectiveR2PrefixSet = opts.r2Prefixes ? new Set(opts.r2Prefixes) : null;
 
 if (opts.help) {
-  console.log(`本地备份上云工具
+  console.log(`本地备份上云工具（支持纯 Cloudflare 单库/多 D1 分库 + 多云免费拼装）
 
-默认（无参数）与 --dry-run：纯只读预检，不写文件、不发网络请求
---export-only：生成 data/cf-upload-bundle 下的 D1 分片 SQL 与 R2 清单
---execute-remote --confirm-wipe-remote：清空线上并断点续传上云（两个 flag 缺一不可）
+默认（无参数）与 --dry-run：纯只读预检 + 开源部署路线自动评估（不写文件、不联网）
+--export-only：生成 data/cf-upload-bundle 下的主 D1 分片 SQL、评论分片（cf-sharded）与 R2 清单
+--execute-remote --confirm-wipe-remote：清空线上主 D1/R2 并断点续传导入（两个 flag 缺一不可）
 
-可选：
-  --concurrency=16   R2 上传并发
-  --chunk-rows=2000  分片最大行数
-  --chunk-mb=5       分片最大 MB
-  --skip-r2-wipe     跳过清空线上 R2（无 API 凭据时）
-  --force-wipe       已有进度也强制重新清空线上（危险）
-  --allow-missing-blobs  --export-only 存在缺失 blob 时仍生成 bundle（默认 fail-closed 退出 1）
-  --json             预检 JSON 输出
+开源上云档位 (--profile)：
+  --profile=full        单 D1 全量导入（默认，适合总 D1 ≤ 450MB）
+  --profile=cf-core     仅主 D1 核心表（不含评论表），适合轻量上云或后续增量走外部库
+  --profile=cf-sharded  纯 Cloudflare 多 D1 分库：主 D1 放核心表，评论自动切为 ≤360MB 的多个分片目录
+  --profile=federated   多云免费拼装：主 D1 放核心表，评论直传 Turso，图片直传 B2/外部 R2/Tigris
+
+分片与联邦直传命令：
+  --execute-shard=N --target-db=<name>   将 d1-shards/shard-NN 断点续传导入第 N 个 CF D1 库
+  --upload-turso                         将本地评论 + comment_threads 批量直传 Turso（需 TURSO_URL / TURSO_AUTH_TOKEN）
+    --turso-include-child-blobs          同时把 R2 childcomments/*.json 写入 Turso child_comment_blobs 表
+    --turso-batch-rows=200               每批 Hrana pipeline 行数
+  --upload-s3                            将指定前缀 R2 对象直传 B2/外部 R2/Tigris（需 S3_ENDPOINT/S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY）
+    --s3-prefixes=images                 上传到外部 S3 的前缀列表（逗号分隔，默认 images）
+
+其他选项：
+  --max-shard-mb=360        cf-sharded 每个评论分片的目标上限 MB（默认 360，安全低于 CF 500MB）
+  --r2-prefixes=html,childcomments  限制主 R2 仅打包/上传指定顶级前缀（--execute-remote 默认也仅清空这些前缀）
+  --wipe-unlisted-r2-prefixes       --execute-remote 时连同未列入 --r2-prefixes 的线上 R2 前缀一并清空（危险）
+  --skip-done-image-tasks   跳过已完成的历史 image_tasks（非 full 档默认开启）
+  --concurrency=16          R2 / S3 上传并发
+  --chunk-rows=2000         分片最大行数
+  --chunk-mb=5              分片最大 MB
+  --skip-r2-wipe            跳过清空线上 R2（无 API 凭据时）
+  --force-wipe              已有进度也强制重新清空线上（危险）
+  --allow-missing-blobs     --export-only 存在缺失 blob 时仍生成 bundle
+  --json                    预检 JSON 输出
 `);
   process.exit(0);
 }
 
-if (opts.exportOnly && opts.executeRemote) {
-  console.error("[FATAL] --export-only 与 --execute-remote 不能同时使用。");
+if ([opts.exportOnly, opts.executeRemote, opts.executeShard !== null, opts.uploadTurso, opts.uploadS3].filter(Boolean).length > 1) {
+  console.error("[FATAL] --export-only / --execute-remote / --execute-shard / --upload-turso / --upload-s3 每次只能执行其中一种模式。");
+  process.exit(2);
+}
+if (opts.executeShard !== null && !opts.targetDb) {
+  console.error("[FATAL] --execute-shard=N 必须配合 --target-db=<CF D1 数据库名> 使用。");
   process.exit(2);
 }
 if (opts.executeRemote && !opts.confirmWipeRemote) {
@@ -363,18 +455,19 @@ if (!r2File && !opts.dryRun && !opts.exportOnly) {
   console.warn("[WARN] 未找到本地 R2 Miniflare SQLite（execute 模式仅使用 bundle，可忽略）");
 }
 
-function readTableEstimates(db) {
+function readTableEstimates(db, tableList = EXPORT_TABLES) {
   const out = [];
-  for (const table of EXPORT_TABLES) {
+  for (const table of tableList) {
     if (!tableExists(db, table)) continue;
     const cols = tableInfo(db, table);
     if (!cols.length) continue;
     const expr = cols
       .map((c) => `COALESCE(length(CAST(${quoteIdent(c.name)} AS TEXT)), 0)`)
       .join(" + ");
+    const whereClause = table === "image_tasks" && effectiveSkipDoneImageTasks ? " WHERE status != 'done'" : "";
     let row;
     try {
-      row = db.prepare(`SELECT COUNT(*) AS c, COALESCE(SUM(${expr}), 0) AS bytes FROM ${quoteIdent(table)}`).get();
+      row = db.prepare(`SELECT COUNT(*) AS c, COALESCE(SUM(${expr}), 0) AS bytes FROM ${quoteIdent(table)}${whereClause}`).get();
     } catch {
       row = { c: 0, bytes: 0 };
     }
@@ -393,13 +486,14 @@ function readTableEstimates(db) {
   return out;
 }
 
-function readR2Summary(db) {
+function readR2Summary(db, prefixFilterSet = null) {
   const rows = safeAll(db, "SELECT key, size FROM _mf_objects");
   const summary = {
     totalCount: 0,
     totalBytes: 0,
     prefixes: {},
-    skippedPreservedCount: 0
+    skippedPreservedCount: 0,
+    skippedFilteredCount: 0
   };
   for (const row of rows) {
     // 与 --export-only 清单口径一致：受保护的远端运行态对象不会被导出，
@@ -408,9 +502,13 @@ function readR2Summary(db) {
       summary.skippedPreservedCount += 1;
       continue;
     }
+    const prefix = String(row.key).split("/")[0] || "(none)";
+    if (prefixFilterSet && !prefixFilterSet.has(prefix)) {
+      summary.skippedFilteredCount += 1;
+      continue;
+    }
     summary.totalCount += 1;
     summary.totalBytes += row.size;
-    const prefix = String(row.key).split("/")[0] || "(none)";
     if (!summary.prefixes[prefix]) summary.prefixes[prefix] = { count: 0, bytes: 0 };
     summary.prefixes[prefix].count += 1;
     summary.prefixes[prefix].bytes += row.size;
@@ -425,11 +523,15 @@ if (opts.dryRun) {
   const d1 = openReadonly(d1File.file);
   const r2 = r2File ? openReadonly(r2File.file) : null;
 
-  const tables = readTableEstimates(d1);
+  const tables = readTableEstimates(d1, effectiveMainTables);
+  const coreTablesSummary = opts.profile === "full" ? tables.filter(t => CORE_D1_TABLES.includes(t.table)) : tables;
+  const coreRows = coreTablesSummary.reduce((a, t) => a + t.rows, 0);
+  const coreEstSqliteBytes = Math.round(coreTablesSummary.reduce((a, t) => a + t.textBytes, 0) * 1.65 + coreRows * 140);
+  const shardPlans = planCommentShards(d1, { maxShardMb: opts.maxShardMb });
   const totalRows = tables.reduce((a, t) => a + t.rows, 0);
   const estimatedSqlBytes = tables.reduce((a, t) => a + t.estimatedSqlBytes, 0);
   const estimatedChunks = tables.reduce((a, t) => a + t.estimatedChunks, 0);
-  const r2Summary = r2 ? readR2Summary(r2) : { totalCount: 0, totalBytes: 0, prefixes: {}, skippedPreservedCount: 0 };
+  const r2Summary = r2 ? readR2Summary(r2, effectiveR2PrefixSet) : { totalCount: 0, totalBytes: 0, prefixes: {}, skippedPreservedCount: 0, skippedFilteredCount: 0 };
 
   const pageSize = d1.pragma("page_size", { simple: true }) || 0;
   const pageCount = d1.pragma("page_count", { simple: true }) || 0;
@@ -464,6 +566,33 @@ if (opts.dryRun) {
 
   const bundleExists = fs.existsSync(MANIFEST_PATH) && fs.existsSync(CHUNK_DIR);
 
+  const oversizedShards = shardPlans.filter(s => s.oversized);
+  if (oversizedShards.length > 0) {
+    warnings.push(
+      `发现 ${oversizedShards.length} 个评论分片预估超过上限（${oversizedShards.map(s => `${s.name}:${fmtBytes(s.estimatedSqliteBytes)}`).join(", ")}），` +
+        "单篇超大热帖可能逼近 CF D1 单库 500 MB 上限，建议改用 --profile=federated（Turso 5 GB 单库）。"
+    );
+  }
+
+  const profileCommands =
+    opts.profile === "cf-sharded"
+      ? [
+          `node scripts/upload-to-cloudflare.mjs --export-only --profile=cf-sharded --max-shard-mb=${opts.maxShardMb}`,
+          "node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote",
+          "node scripts/upload-to-cloudflare.mjs --execute-shard=1 --target-db=zhihu-comments-1"
+        ]
+      : opts.profile === "federated"
+      ? [
+          "node scripts/upload-to-cloudflare.mjs --export-only --profile=federated --r2-prefixes=html,childcomments",
+          "node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote",
+          "node scripts/upload-to-cloudflare.mjs --upload-turso",
+          "node scripts/upload-to-cloudflare.mjs --upload-s3 --s3-prefixes=images"
+        ]
+      : [
+          `node scripts/upload-to-cloudflare.mjs --export-only${opts.profile !== "full" ? ` --profile=${opts.profile}` : ""}`,
+          "node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote"
+        ];
+
   const result = {
     mode: "dry-run",
     generatedAt: new Date().toISOString(),
@@ -476,13 +605,30 @@ if (opts.dryRun) {
       bundleExists
     },
     d1: {
+      profile: opts.profile,
       tables,
       totalRows,
       estimatedSqlBytes,
       estimatedChunks,
       chunkRows: opts.chunkRows,
       chunkMb: opts.chunkMb,
-      statementMaxBytes: MAX_STATEMENT_BYTES
+      statementMaxBytes: MAX_STATEMENT_BYTES,
+      coreOnlyEstimate: {
+        rows: coreRows,
+        estimatedSqliteBytes: coreEstSqliteBytes
+      },
+      commentShardPlan: {
+        maxShardMb: opts.maxShardMb,
+        shardCount: shardPlans.length,
+        shards: shardPlans.map(s => ({
+          name: s.name,
+          contentCount: s.contentPks.length,
+          commentRows: s.commentRows,
+          threadRows: s.threadRows,
+          estimatedSqliteBytes: s.estimatedSqliteBytes,
+          oversized: Boolean(s.oversized)
+        }))
+      }
     },
     r2: r2Summary,
     credentials: {
@@ -500,10 +646,7 @@ if (opts.dryRun) {
       totalSeconds: d1Seconds + r2Seconds
     },
     warnings,
-    commands: [
-      "node scripts/upload-to-cloudflare.mjs --export-only",
-      "node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote"
-    ]
+    commands: profileCommands
   };
 
   if (opts.json) {
@@ -532,7 +675,24 @@ if (opts.dryRun) {
   console.log(
     `  合计：${fmtInt(totalRows)} 行，${fmtBytes(estimatedSqlBytes)}，预计 ${fmtInt(estimatedChunks)} 个分片（每片 ≤${opts.chunkRows} 行 / ≤${opts.chunkMb} MB，单条 INSERT ≤90 KB）`
   );
-  console.log(`  D1 当前逻辑大小：${fmtBytes(d1Bytes)}（Cloudflare D1 免费 5 GB）`);
+  console.log(`  D1 当前逻辑大小：${fmtBytes(d1Bytes)}（Cloudflare D1 免费单库 500 MB / 同账号 10 库共 5 GB）`);
+  console.log("");
+
+  console.log("  开源免费上云档位评估（当前档位：--profile=" + opts.profile + "）：");
+  console.log(`    · 核心主库（不含评论）：约 ${fmtInt(coreRows)} 行 / ${fmtBytes(coreEstSqliteBytes)}（远低于单 D1 500 MB 上限）`);
+  if (shardPlans.length > 0) {
+    console.log(
+      `    · 纯 CF 多 D1 分片（--profile=cf-sharded，每片 ≤${opts.maxShardMb} MB）：评论需拆 ${shardPlans.length} 个分片库（共需 ${shardPlans.length + 1}/10 个免费 D1）`
+    );
+    for (const s of shardPlans.slice(0, 10)) {
+      console.log(
+        `        - ${s.name}: ${fmtInt(s.contentPks.length)} 篇内容 / ${fmtInt(s.commentRows)} 根评论 / ${fmtInt(s.threadRows)} 线程 / 预估 ${fmtBytes(s.estimatedSqliteBytes)}`
+      );
+    }
+    console.log(
+      `    · 多云免费拼装（--profile=federated）：主 D1 放核心表 + Turso 5 GB 单库一次性直传全部评论 + B2/外部 R2/Tigris 放图片`
+    );
+  }
   console.log("");
 
   console.log("二、R2 待上传对象预估（来自本地 _mf_objects 活跃对象，已排除磁盘孤立 blob）");
@@ -563,10 +723,35 @@ if (opts.dryRun) {
   console.log("");
 
   console.log("六、后续命令（当前预检没有执行任何一步）");
-  console.log("  1) 本地打包（只读本地库，生成 SQL 分片与 R2 清单，不联网）：");
-  console.log("     node scripts/upload-to-cloudflare.mjs --export-only");
-  console.log("  2) 等人工确认后真上云（清空线上 D1/R2 + 断点续传导入）：");
-  console.log("     node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote");
+  if (opts.profile === "cf-sharded") {
+    console.log("  [纯 Cloudflare 多 D1 路线]");
+    console.log(`  1) 导出主 D1 核心表 + 评论分片（每片 ≤${opts.maxShardMb} MB）：`);
+    console.log(`     node scripts/upload-to-cloudflare.mjs --export-only --profile=cf-sharded --max-shard-mb=${opts.maxShardMb}`);
+    console.log("  2) 上传主 D1 核心表 + 主 R2：");
+    console.log("     node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote");
+    console.log("  3) 按序上传各评论分片 D1（撞每日 10 万行限额后次日重跑自动续传），并在 /settings 填为 Cloudflare D1：");
+    console.log("     node scripts/upload-to-cloudflare.mjs --execute-shard=1 --target-db=zhihu-comments-1");
+  } else if (opts.profile === "federated") {
+    console.log("  [多云免费拼装路线：CF 主 D1 + Turso 评论 + B2/外部 R2/Tigris 图片]");
+    console.log("  1) 仅导出主 D1 核心表 + 主 R2（图片走 B2 时可加 --r2-prefixes=html,childcomments）：");
+    console.log("     node scripts/upload-to-cloudflare.mjs --export-only --profile=federated --r2-prefixes=html,childcomments");
+    console.log("  2) 上传主 D1 核心表 + 主 R2：");
+    console.log("     node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote");
+    console.log("  3) 批量直传全部评论到 Turso（需设置 TURSO_URL / TURSO_AUTH_TOKEN）：");
+    console.log("     node scripts/upload-to-cloudflare.mjs --upload-turso");
+    console.log("  4) 直传图片到 Backblaze B2 / 外部 R2 / Tigris（需设置 S3_ENDPOINT / S3_BUCKET / S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY）：");
+    console.log("     node scripts/upload-to-cloudflare.mjs --upload-s3 --s3-prefixes=images");
+  } else {
+    console.log("  1) 本地打包（只读本地库，生成 SQL 分片与 R2 清单，不联网）：");
+    console.log(`     node scripts/upload-to-cloudflare.mjs --export-only${opts.profile !== "full" ? ` --profile=${opts.profile}` : ""}`);
+    console.log("  2) 等人工确认后真上云（清空线上 D1/R2 + 断点续传导入）：");
+    console.log("     node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote");
+    if (d1Bytes > D1_FREE_DB_LIMIT * 0.9) {
+      console.log("  提示：当前 D1 已超免费单库 500 MB，建议改用：");
+      console.log("     · 纯 CF 多 D1：node scripts/upload-to-cloudflare.mjs --dry-run --profile=cf-sharded");
+      console.log("     · 多云免费拼装：node scripts/upload-to-cloudflare.mjs --dry-run --profile=federated");
+    }
+  }
   if (!hasApi) {
     console.log("  注意：未配置 CF_ACCOUNT_ID/CF_API_TOKEN 时，R2 无法枚举线上旧对象，");
     console.log("        执行第 2 步需追加 --skip-r2-wipe，或先配置 API 凭据。");
@@ -605,6 +790,13 @@ function cleanupExportArtifacts() {
   } catch {
     /* ignore */
   }
+  try {
+    if (fs.existsSync(SHARD_ROOT_DIR)) {
+      fs.rmSync(SHARD_ROOT_DIR, { recursive: true, force: true });
+    }
+  } catch {
+    /* ignore */
+  }
 }
 
 if (opts.exportOnly) {
@@ -616,6 +808,7 @@ if (opts.exportOnly) {
   for (const f of fs.readdirSync(CHUNK_DIR)) {
     if (f.endsWith(".sql")) fs.rmSync(path.join(CHUNK_DIR, f), { force: true });
   }
+  fs.rmSync(SHARD_ROOT_DIR, { recursive: true, force: true });
   fs.rmSync(PROGRESS_PATH, { force: true });
   fs.rmSync(R2_DONE_LOG, { force: true });
   // 上一轮的清单 / 清空 SQL / 元信息同样必须先删：导出中途失败时不得残留旧产物
@@ -772,13 +965,14 @@ if (opts.exportOnly) {
   }
 
   try {
-    for (const table of EXPORT_TABLES) {
+    for (const table of effectiveMainTables) {
       if (!tableExists(d1, table)) continue;
       const cols = tableInfo(d1, table);
       if (!cols.length) continue;
 
       const writer = makeChunkWriter(table, cols);
-      const rows = d1.prepare(`SELECT * FROM ${quoteIdent(table)} ORDER BY rowid`).iterate();
+      const whereSql = table === "image_tasks" && effectiveSkipDoneImageTasks ? " WHERE status != 'done'" : "";
+      const rows = d1.prepare(`SELECT * FROM ${quoteIdent(table)}${whereSql} ORDER BY rowid`).iterate();
       let skippedSettings = 0;
       for (const row of rows) {
         if (table === "app_settings" && !shouldExportAppSetting(row.key)) {
@@ -791,6 +985,28 @@ if (opts.exportOnly) {
       writer.finish();
       if (table === "app_settings" && skippedSettings) {
         console.log(`  app_settings：已跳过 ${skippedSettings} 个非白名单键（不打印键值）`);
+      }
+    }
+    if (opts.profile === "cf-sharded") {
+      const shardPlans = planCommentShards(d1, { maxShardMb: opts.maxShardMb });
+      const exportedShards = exportCommentShards({
+        d1,
+        shardRootDir: SHARD_ROOT_DIR,
+        shardPlans,
+        chunkRows: opts.chunkRows,
+        chunkBytes: CHUNK_BYTES,
+        maxStatementBytes: MAX_STATEMENT_BYTES,
+        maxSingleRowHardBytes: MAX_SINGLE_STATEMENT_HARD_BYTES,
+        sqlLiteral,
+        quoteIdent,
+        tableInfo,
+        atomicWrite
+      });
+      console.log(`  纯 CF 评论分片：共 ${exportedShards.shards.length} 个分片目录（${SHARD_ROOT_DIR}）`);
+      for (const s of exportedShards.shards) {
+        console.log(
+          `    ${s.name}: ${fmtInt(s.contentCount)} 篇 / ${fmtInt(s.commentRows)} 评论 / ${fmtInt(s.threadRows)} 线程 / ${s.chunks.length} 片 / 预估 ${fmtBytes(s.estimatedSqliteBytes)}`
+        );
       }
     }
     d1.exec("COMMIT");
@@ -843,6 +1059,10 @@ if (opts.exportOnly) {
   for (const row of manifestRows) {
     if (isPreservedRemoteR2Key(row.key)) {
       skippedPreservedR2 += 1;
+      continue;
+    }
+    const rowPrefix = String(row.key).split("/")[0] || "(none)";
+    if (effectiveR2PrefixSet && !effectiveR2PrefixSet.has(rowPrefix)) {
       continue;
     }
     const blobId = typeof row.blob_id === "string" ? row.blob_id.trim() : "";
@@ -924,6 +1144,9 @@ if (opts.exportOnly) {
 
   const meta = {
     generatedAt: new Date().toISOString(),
+    profile: opts.profile,
+    r2Prefixes: opts.r2Prefixes ? [...opts.r2Prefixes] : null,
+    skipDoneImageTasks: effectiveSkipDoneImageTasks,
     source: { d1Path: d1File.file, r2Path: r2File ? r2File.file : null, r2BlobDir: R2_BLOB_DIR },
     d1: {
       tables: chunkMeta.length
@@ -1262,6 +1485,240 @@ function loadProgress() {
   }
 }
 
+function sortChunkFileNamesNumeric(files) {
+  return [...files].sort((a, b) => {
+    const na = Number((/^chunk-(\d+)\.sql$/.exec(a) || [])[1] || 0);
+    const nb = Number((/^chunk-(\d+)\.sql$/.exec(b) || [])[1] || 0);
+    return na - nb || a.localeCompare(b);
+  });
+}
+
+let interrupted = false;
+let sigintCount = 0;
+let activeSigintFlush = null;
+process.on("SIGINT", () => {
+  sigintCount += 1;
+  interrupted = true;
+  if (sigintCount === 1) {
+    console.warn("\n[WARN] 收到 Ctrl+C，将在当前批次落盘后优雅保存进度并退出（再按一次 Ctrl+C 立即强退）...");
+    if (activeSigintFlush) {
+      try {
+        activeSigintFlush();
+      } catch {
+        /* ignore */
+      }
+    }
+    return;
+  }
+  console.warn("\n[WARN] 再次收到 Ctrl+C，立即退出...");
+  process.exit(130);
+});
+
+// ---------------------------------------------------------------------------
+// 模式三 A：导入单个纯 Cloudflare D1 评论分片（--execute-shard=N --target-db=...）
+// ---------------------------------------------------------------------------
+if (opts.executeShard !== null) {
+  const shardName = `shard-${String(opts.executeShard).padStart(2, "0")}`;
+  const shardDir = path.join(SHARD_ROOT_DIR, shardName);
+  const schemaPath = path.join(shardDir, "0000_schema.sql");
+  if (!fs.existsSync(shardDir) || !fs.existsSync(schemaPath)) {
+    console.error(`[FATAL] 找不到分片目录或建表文件：${shardDir}`);
+    console.error("        请先执行：node scripts/upload-to-cloudflare.mjs --export-only --profile=cf-sharded");
+    process.exit(1);
+  }
+  const shardChunks = sortChunkFileNamesNumeric(
+    fs.readdirSync(shardDir).filter(f => /^chunk-\d+\.sql$/.test(f))
+  );
+  // 按目标数据库名隔离进度文件，切换 --target-db 到新库时绝不误复用旧库完成记录
+  const safeDbSlug = opts.targetDb.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 64) || "default";
+  const shardProgressPath = path.join(shardDir, `progress.${safeDbSlug}.json`);
+  const shardProgress = fs.existsSync(shardProgressPath)
+    ? JSON.parse(fs.readFileSync(shardProgressPath, "utf8"))
+    : { targetDb: opts.targetDb, schemaDone: false, chunks: {} };
+  if (shardProgress.targetDb && shardProgress.targetDb !== opts.targetDb) {
+    console.error(`[FATAL] 进度文件目标库冲突：记录为 ${shardProgress.targetDb}，当前为 ${opts.targetDb}。`);
+    process.exit(1);
+  }
+  shardProgress.targetDb = opts.targetDb;
+
+  console.log("");
+  console.log("=".repeat(74));
+  console.log(`纯 Cloudflare 多 D1 评论分片导入：${shardName} → ${opts.targetDb}`);
+  console.log("=".repeat(74));
+  console.log(`  分片 SQL 数：${fmtInt(shardChunks.length)} 个，进度文件：${shardProgressPath}`);
+
+  if (!shardProgress.schemaDone) {
+    process.stdout.write("  初始化分片表结构与索引 (0000_schema.sql) ... ");
+    await withRetry(
+      async () => {
+        const r = await runWrangler(["d1", "execute", opts.targetDb, "--remote", "--file", schemaPath, "--yes"], {
+          timeoutMs: 10 * 60 * 1000
+        });
+        if (r.code !== 0) throw new Error(`wrangler 退出码 ${r.code}：${(r.stderr || r.stdout).slice(-600)}`);
+        return r;
+      },
+      { attempts: 3, label: `${shardName} schema` }
+    );
+    shardProgress.schemaDone = true;
+    atomicWrite(shardProgressPath, JSON.stringify(shardProgress, null, 2));
+    console.log("OK");
+  }
+
+  let imported = 0;
+  let skipped = 0;
+  for (let i = 0; i < shardChunks.length && !interrupted; i++) {
+    const name = shardChunks[i];
+    const file = path.join(shardDir, name);
+    const sha = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    if (shardProgress.chunks[name]?.sha256 === sha) {
+      skipped += 1;
+      continue;
+    }
+    const label = `[${i + 1}/${shardChunks.length}] ${shardName}/${name}`;
+    process.stdout.write(`  ${label} ... `);
+    const started = Date.now();
+    await withRetry(
+      async () => {
+        const r = await runWrangler(["d1", "execute", opts.targetDb, "--remote", "--file", file, "--yes"], {
+          timeoutMs: 15 * 60 * 1000
+        });
+        if (r.code !== 0) throw new Error(`wrangler 退出码 ${r.code}：${(r.stderr || r.stdout).slice(-600)}`);
+        return r;
+      },
+      { attempts: 3, label }
+    );
+    shardProgress.chunks[name] = { sha256: sha, at: new Date().toISOString(), ms: Date.now() - started };
+    atomicWrite(shardProgressPath, JSON.stringify(shardProgress, null, 2));
+    imported += 1;
+    console.log(`OK（${((Date.now() - started) / 1000).toFixed(1)} 秒）`);
+  }
+  console.log(`\n分片 ${shardName} ${interrupted ? "已安全暂停（可重跑续传）" : "完成"}：新导入 ${fmtInt(imported)} 片，跳过 ${fmtInt(skipped)} 片。`);
+  if (!interrupted) {
+    console.log("下一步：在 Web 设置页 → 外部数据库与多云存储扩展 中添加该 D1（写满后点「封存只读」即可透明回读）。");
+  }
+  process.exit(interrupted ? 130 : 0);
+}
+
+// ---------------------------------------------------------------------------
+// 模式三 B：评论直传 Turso（--upload-turso）
+// ---------------------------------------------------------------------------
+if (opts.uploadTurso) {
+  const tursoUrl = (process.env.TURSO_URL || process.env.TURSO_DATABASE_URL || "").trim();
+  const tursoToken = (process.env.TURSO_AUTH_TOKEN || "").trim();
+  if (opts.tursoIncludeChildBlobs && !r2File) {
+    console.error(`[FATAL] 指定了 --turso-include-child-blobs 但找不到本地 R2 SQLite：${R2_STATE_DIR}`);
+    process.exit(1);
+  }
+  fs.mkdirSync(BUNDLE_DIR, { recursive: true });
+  const d1 = openReadonly(d1File.file);
+  const r2 = opts.tursoIncludeChildBlobs && r2File ? openReadonly(r2File.file) : null;
+  try {
+    await uploadCommentsToTurso({
+      d1,
+      r2,
+      r2BlobDir: R2_BLOB_DIR,
+      tursoUrl,
+      authToken: tursoToken,
+      includeChildBlobs: opts.tursoIncludeChildBlobs,
+      allowMissingBlobs: opts.allowMissingBlobs,
+      batchRows: opts.tursoBatchRows,
+      progressPath: TURSO_PROGRESS_PATH,
+      atomicWrite,
+      withRetry,
+      fmtInt,
+      tableInfo,
+      quoteIdent,
+      isInterrupted: () => interrupted
+    });
+  } finally {
+    d1.close();
+    if (r2) r2.close();
+  }
+  process.exit(interrupted ? 130 : 0);
+}
+
+// ---------------------------------------------------------------------------
+// 模式三 C：图片/指定前缀直传 Backblaze B2 / 外部 R2 / Tigris / S3（--upload-s3）
+// ---------------------------------------------------------------------------
+if (opts.uploadS3) {
+  const s3Endpoint = (process.env.S3_ENDPOINT || "").trim();
+  const s3Bucket = (process.env.S3_BUCKET || "").trim();
+  const s3AccessKeyId = (process.env.S3_ACCESS_KEY_ID || "").trim();
+  const s3SecretAccessKey = (process.env.S3_SECRET_ACCESS_KEY || "").trim();
+  const s3Region = (process.env.S3_REGION || "").trim();
+  if (!s3Endpoint || !s3Bucket || !s3AccessKeyId || !s3SecretAccessKey) {
+    console.error("[FATAL] --upload-s3 需要配置环境变量：S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY（可选 S3_REGION）");
+    process.exit(2);
+  }
+  if (!r2File) {
+    console.error(`[FATAL] 找不到本地 R2 Miniflare SQLite：${R2_STATE_DIR}`);
+    process.exit(1);
+  }
+  fs.mkdirSync(BUNDLE_DIR, { recursive: true });
+  const r2 = openReadonly(r2File.file);
+  try {
+    const rows = safeAll(r2, "SELECT key, blob_id, size, etag, http_metadata FROM _mf_objects ORDER BY key");
+    const prefixSet = new Set(opts.s3Prefixes);
+    const manifestForS3 = [];
+    const missingBlobs = [];
+    for (const row of rows) {
+      if (isPreservedRemoteR2Key(row.key)) continue;
+      const prefix = String(row.key || "").split("/")[0] || "";
+      if (prefixSet.size > 0 && !prefixSet.has(prefix)) continue;
+      const blobId = typeof row.blob_id === "string" ? row.blob_id.trim() : "";
+      if (!blobId) {
+        missingBlobs.push({ key: row.key, reason: "empty_blob_id" });
+        continue;
+      }
+      const blobPath = path.join(R2_BLOB_DIR, blobId);
+      let st = null;
+      try {
+        st = fs.statSync(blobPath);
+      } catch {
+        st = null;
+      }
+      const expectedSize = row.size == null ? null : Number(row.size);
+      const badSize = expectedSize !== null && (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || !st || st.size !== expectedSize);
+      if (!st || !st.isFile() || badSize) {
+        missingBlobs.push({ key: row.key, reason: !st ? "missing" : "size_mismatch" });
+        continue;
+      }
+      let contentType = "application/octet-stream";
+      try {
+        contentType = JSON.parse(row.http_metadata || "{}").contentType || contentType;
+      } catch {
+        /* ignore */
+      }
+      manifestForS3.push({ key: row.key, blobPath, size: st.size, etag: row.etag || null, contentType });
+    }
+    if (missingBlobs.length > 0 && !opts.allowMissingBlobs) {
+      console.error(`[FATAL] ${fmtInt(missingBlobs.length)} 个本地 R2 blob 缺失或大小不匹配（默认 fail-closed 中止，确认可放弃可加 --allow-missing-blobs）：`);
+      for (const m of missingBlobs.slice(0, 8)) console.error(`    - ${m.key} (${m.reason})`);
+      process.exit(1);
+    }
+    const targetDoneLogPath = resolveS3DoneLogPath(BUNDLE_DIR, s3Endpoint, s3Bucket);
+    await uploadManifestToS3({
+      manifest: manifestForS3,
+      prefixes: opts.s3Prefixes,
+      endpoint: s3Endpoint,
+      bucket: s3Bucket,
+      accessKeyId: s3AccessKeyId,
+      secretAccessKey: s3SecretAccessKey,
+      region: s3Region,
+      concurrency: CONCURRENCY,
+      doneLogPath: targetDoneLogPath,
+      runPool,
+      withRetry,
+      fmtInt,
+      fmtBytes,
+      isInterrupted: () => interrupted
+    });
+  } finally {
+    r2.close();
+  }
+  process.exit(interrupted ? 130 : 0);
+}
+
 const progress = loadProgress();
 // 旧版 progress 的 doneKeys 是裸 key：原样保留用于 anyImported/计数兼容，
 // 但只有 key+etag 身份才会被 isR2DoneForManifest 认可（裸 key 无法证明内容未变）。
@@ -1325,17 +1782,7 @@ function markR2Done(key, bytes, etag) {
   return true;
 }
 
-let interrupted = false;
-process.on("SIGINT", () => {
-  interrupted = true;
-  console.warn("\n[WARN] 收到 Ctrl+C，正在保存进度后退出...");
-  try {
-    saveProgress(true);
-  } catch {
-    /* ignore */
-  }
-  process.exit(130);
-});
+activeSigintFlush = () => saveProgress(true);
 
 // ---- 前置检查 ----
 try {
@@ -1344,10 +1791,9 @@ if (!fs.existsSync(MANIFEST_PATH)) {
   console.error("        请先执行：node scripts/upload-to-cloudflare.mjs --export-only");
   process.exit(1);
 }
-const chunkFiles = fs
-  .readdirSync(CHUNK_DIR)
-  .filter((f) => /^chunk-\d+\.sql$/.test(f))
-  .sort();
+const chunkFiles = sortChunkFileNamesNumeric(
+  fs.readdirSync(CHUNK_DIR).filter((f) => /^chunk-\d+\.sql$/.test(f))
+);
 if (!chunkFiles.length) {
   console.error(`[FATAL] ${CHUNK_DIR} 下没有分片 SQL，请先 --export-only。`);
   process.exit(1);
@@ -1356,6 +1802,19 @@ if (!fs.existsSync(WIPE_SQL_PATH)) {
   console.error(`[FATAL] 找不到清空 SQL：${WIPE_SQL_PATH}，请先 --export-only。`);
   process.exit(1);
 }
+
+let bundleMeta = null;
+try {
+  if (fs.existsSync(BUNDLE_META_PATH)) {
+    bundleMeta = JSON.parse(fs.readFileSync(BUNDLE_META_PATH, "utf8"));
+  }
+} catch {
+  bundleMeta = null;
+}
+const bundleProfile = bundleMeta?.profile || "full";
+const bundleR2Prefixes = Array.isArray(bundleMeta?.r2Prefixes) && bundleMeta.r2Prefixes.length > 0
+  ? bundleMeta.r2Prefixes
+  : null;
 
 const manifest = fs
   .readFileSync(MANIFEST_PATH, "utf8")
@@ -1368,6 +1827,7 @@ console.log("");
 console.log("=".repeat(74));
 console.log("Cloudflare 真上云 · 清空线上 + 断点续传");
 console.log("=".repeat(74));
+console.log(`Bundle 档位：${bundleProfile}${bundleR2Prefixes ? `（R2 仅限前缀：${bundleR2Prefixes.join(", ")}）` : ""}`);
 console.log(`D1 分片：${fmtInt(chunkFiles.length)} 个`);
 console.log(`R2 对象：${fmtInt(manifest.length)} 个 / ${fmtBytes(manifest.reduce((a, m) => a + m.size, 0))}`);
 console.log(`并发：R2 ${HAS_API ? CONCURRENCY : WRANGLER_CONCURRENCY}，模式：${HAS_API ? "Cloudflare REST API" : "wrangler CLI 回退"}`);
@@ -1428,7 +1888,18 @@ if (shouldWipe) {
       );
     }
     console.log("  A2. 枚举并删除线上 R2 旧对象 ...");
-    const remoteAll = await listRemoteObjects("");
+    // 安全保护：当 bundle 仅导出了部分 R2 前缀（--r2-prefixes=...）时，默认只清空这些前缀下的旧对象，
+    // 防止在未加 --wipe-unlisted-r2-prefixes 时误删线上其他前缀（例如尚未迁移或保留在主 R2 的 images/）。
+    let remoteAll = [];
+    if (bundleR2Prefixes && !opts.wipeUnlistedR2Prefixes) {
+      console.log(`     已按 bundle 前缀限定清空范围：${bundleR2Prefixes.join(", ")}（未列入前缀保持不动）`);
+      for (const p of bundleR2Prefixes) {
+        const listed = await listRemoteObjects(`${p}/`);
+        remoteAll.push(...listed);
+      }
+    } else {
+      remoteAll = await listRemoteObjects("");
+    }
     const remote = remoteAll.filter((obj) => !isPreservedRemoteR2Key(obj?.key));
     const skippedProtected = remoteAll.length - remote.length;
     console.log(

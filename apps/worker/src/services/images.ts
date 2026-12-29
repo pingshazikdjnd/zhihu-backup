@@ -8,8 +8,9 @@ import {
 import {
   headExternalObject,
   listImageMirrorTargets,
+  listReadableImageOffloadTargets,
   putExternalObject,
-  resolveActiveOffloadTarget,
+  resolveActiveOffloadTargets,
   type ExternalStorageTarget
 } from "./external-storage/index.js";
 
@@ -452,8 +453,9 @@ async function fetchImage(
   sourceUrl: string,
   signal?: AbortSignal,
   slotToken: number | null = null,
-  offloadTarget: ExternalStorageTarget | null = null,
-  mirrorTargets: ExternalStorageTarget[] = []
+  offloadTargets: ExternalStorageTarget[] = [],
+  mirrorTargets: ExternalStorageTarget[] = [],
+  onOffloadFailure?: (targetId: string) => void
 ): Promise<{ ext: string } | { error: string } | null> {
   if (signal?.aborted) return null;
 
@@ -513,10 +515,11 @@ async function fetchImage(
     const key = `${IMAGE_KEY_PREFIX}${hash}.${ext}`;
 
     // urlExt 存在时调用方已 HEAD 过；无扩展名时这里补一次，命中就不必再消费响应体
+    const primaryOffload = offloadTargets[0] ?? null;
     if (!urlExt) {
       const existsInMain = Boolean(await bucket.head(key).catch(() => null));
-      const existsInOffload = !existsInMain && offloadTarget
-        ? await headExternalObject(offloadTarget, key, undefined, signal)
+      const existsInOffload = !existsInMain && primaryOffload
+        ? await headExternalObject(primaryOffload, key, undefined, signal)
         : false;
       if (existsInMain || existsInOffload) {
         await cancelResponseBody(res);
@@ -532,8 +535,8 @@ async function fetchImage(
     };
 
     // 若配置了外部对象存储（Backblaze B2 / 外部 R2 / Tigris / S3）分流或双写：
-    // 先在 MAX_IMAGE_BYTES 上限内读入内存字节，确保外部写入失败时可无损降级回写主 R2，且保证精确 Content-Length。
-    if (offloadTarget || mirrorTargets.length > 0) {
+    // 先在 MAX_IMAGE_BYTES 上限内读入内存字节，支持多桶顺延重试；全部失败时无损降级回写主 R2。
+    if (offloadTargets.length > 0 || mirrorTargets.length > 0) {
       const buffered = await readBodyWithLimit(body, MAX_IMAGE_BYTES);
       clearTimeout(timer);
       if (!buffered) {
@@ -543,16 +546,18 @@ async function fetchImage(
       renewImageSlot(slotToken);
       // 外部对象存储有独立的 15s 超时（S3_REQUEST_TIMEOUT_MS），不再复用知乎下载的 10s controller.signal
       let uploadedToOffload = false;
-      if (offloadTarget) {
+      for (const target of offloadTargets) {
         try {
-          await putExternalObject(offloadTarget, key, buffered, {
+          await putExternalObject(target, key, buffered, {
             contentType: storedContentType,
             contentLength: buffered.byteLength,
             signal
           });
           uploadedToOffload = true;
+          break;
         } catch (err) {
-          warnImage(`offload image to ${offloadTarget.name} failed, fallback to main R2`, err);
+          onOffloadFailure?.(target.id);
+          warnImage(`offload image to ${target.name} failed, trying next/fallback`, err);
         }
       }
       if (!uploadedToOffload) {
@@ -625,15 +630,17 @@ async function localizeOneDetailed(
   quality: ImageQuality,
   signal?: AbortSignal,
   slotToken: number | null = null,
-  offloadTarget?: ExternalStorageTarget | null,
-  mirrorTargets?: ExternalStorageTarget[]
+  offloadTargets?: ExternalStorageTarget[],
+  mirrorTargets?: ExternalStorageTarget[],
+  onOffloadFailure?: (targetId: string) => void
 ): Promise<{ localPath: string | null; lastError?: string }> {
   // 哈希吃归一化后的身份串而不是完整 URL：图床子域/签名/尺寸抖动不能换来新 key
   const hash = await sha256(imageIdentity(sourceUrl));
   const urlExt = extensionFromUrl(sourceUrl);
-  const resolvedOffload = offloadTarget !== undefined
-    ? offloadTarget
-    : await resolveActiveOffloadTarget(bucket, "images").catch(() => null);
+  const resolvedOffloads = offloadTargets !== undefined
+    ? offloadTargets
+    : await resolveActiveOffloadTargets(bucket, "images").catch(() => []);
+  const primaryOffload = resolvedOffloads[0] ?? null;
   const resolvedMirrors = mirrorTargets !== undefined
     ? mirrorTargets
     : await listImageMirrorTargets(bucket).catch(() => []);
@@ -642,7 +649,7 @@ async function localizeOneDetailed(
   if (urlExt) {
     const expectedKey = `${IMAGE_KEY_PREFIX}${hash}.${urlExt}`;
     if (await bucket.head(expectedKey)) return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
-    if (resolvedOffload && (await headExternalObject(resolvedOffload, expectedKey, undefined, signal))) {
+    if (primaryOffload && (await headExternalObject(primaryOffload, expectedKey, undefined, signal))) {
       return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
     }
 
@@ -691,8 +698,9 @@ async function localizeOneDetailed(
       sourceUrl,
       signal,
       slotToken,
-      resolvedOffload,
-      resolvedMirrors
+      resolvedOffloads,
+      resolvedMirrors,
+      onOffloadFailure
     );
     if (stored && "ext" in stored) {
       return { localPath: `${IMAGE_API_PREFIX}${hash}.${stored.ext}` };
@@ -708,6 +716,20 @@ async function localizeOneDetailed(
     }
     if (candidate !== sourceUrl) warnImage(`variant ${candidate} unavailable, fallback to original`);
   }
+  // 知乎图床下载失败（例如历史原图外链过期）时，再检查已归档/其余可读外部桶是否早已存有该图，
+  // 命中即核销成功，避免已安全存放在 archive 桶里的旧图被误标 failed。
+  if (urlExt && !signal?.aborted) {
+    const expectedKey = `${IMAGE_KEY_PREFIX}${hash}.${urlExt}`;
+    const readableOthers = (await listReadableImageOffloadTargets(bucket).catch(() => []))
+      .filter(t => t.id !== primaryOffload?.id)
+      .slice(0, 4);
+    for (const target of readableOthers) {
+      if (signal?.aborted) break;
+      if (await headExternalObject(target, expectedKey, undefined, signal)) {
+        return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
+      }
+    }
+  }
   return {
     localPath: null,
     lastError: allPermanentMissing
@@ -722,10 +744,11 @@ async function localizeOne(
   quality: ImageQuality,
   signal?: AbortSignal,
   slotToken: number | null = null,
-  offloadTarget?: ExternalStorageTarget | null,
-  mirrorTargets?: ExternalStorageTarget[]
+  offloadTargets?: ExternalStorageTarget[],
+  mirrorTargets?: ExternalStorageTarget[],
+  onOffloadFailure?: (targetId: string) => void
 ): Promise<string | null> {
-  return (await localizeOneDetailed(sourceUrl, bucket, quality, signal, slotToken, offloadTarget, mirrorTargets)).localPath;
+  return (await localizeOneDetailed(sourceUrl, bucket, quality, signal, slotToken, offloadTargets, mirrorTargets, onOffloadFailure)).localPath;
 }
 
 /** 供图片任务队列调用：下载单张图片并返回站内路径与终端错误（供识别 404/410 永久死图） */
@@ -736,7 +759,9 @@ export async function localizeImageDetailed(
   signal?: AbortSignal,
   extTargets?: {
     offloadTarget?: ExternalStorageTarget | null;
+    offloadTargets?: ExternalStorageTarget[];
     mirrorTargets?: ExternalStorageTarget[];
+    onOffloadFailure?: (targetId: string) => void;
   }
 ): Promise<{ localPath: string | null; lastError?: string }> {
   if (!isZhihuImageUrl(sourceUrl)) return { localPath: null, lastError: "unsupported url" };
@@ -744,14 +769,20 @@ export async function localizeImageDetailed(
   const slotToken = await acquireImageSlot(signal);
   if (slotToken === null) return { localPath: null, lastError: "aborted" };
   try {
+    const resolvedOffloads = extTargets?.offloadTargets !== undefined
+      ? extTargets.offloadTargets
+      : extTargets?.offloadTarget !== undefined
+      ? (extTargets.offloadTarget ? [extTargets.offloadTarget] : [])
+      : undefined;
     return await localizeOneDetailed(
       sourceUrl,
       bucket,
       quality,
       signal,
       slotToken,
-      extTargets?.offloadTarget,
-      extTargets?.mirrorTargets
+      resolvedOffloads,
+      extTargets?.mirrorTargets,
+      extTargets?.onOffloadFailure
     );
   } finally {
     releaseImageSlot(slotToken);
@@ -766,7 +797,9 @@ export async function localizeImage(
   signal?: AbortSignal,
   extTargets?: {
     offloadTarget?: ExternalStorageTarget | null;
+    offloadTargets?: ExternalStorageTarget[];
     mirrorTargets?: ExternalStorageTarget[];
+    onOffloadFailure?: (targetId: string) => void;
   }
 ): Promise<string | null> {
   return (await localizeImageDetailed(sourceUrl, bucket, qualityOverride, signal, extTargets)).localPath;

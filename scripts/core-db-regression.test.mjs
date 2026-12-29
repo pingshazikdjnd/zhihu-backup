@@ -4199,3 +4199,286 @@ test("PR24 final audit: explicit isDeleted tombstones preserve archived root & c
     remoteDb.close();
   }
 });
+
+test("External storage archive role (read-only) & ordered multi-target write rollover", async () => {
+  authMod.invalidateExternalTargetsCache();
+  authMod.resetRemoteSchemaCache();
+  const env = makeEnv();
+
+  // 1. Seed 3 external targets for contents:
+  //    - Target 1: archive (read-only, holds historical HTML, must NEVER receive writes)
+  //    - Target 2: offload (simulated quota-full 500 error on write -> must roll over to Target 3)
+  //    - Target 3: offload (healthy active target -> receives new write)
+  const saveTarget = body =>
+    callWorker(env, "/api/auth/external-targets", authJson("test-secret", body));
+
+  assert.equal((await saveTarget({
+    name: "Shard #1 Archived",
+    provider: "turso",
+    endpointUrl: "https://shard1-archive.turso.io",
+    authToken: "tok-1",
+    storageRole: "archive",
+    syncScopes: ["contents", "comments"]
+  })).status, 200);
+
+  assert.equal((await saveTarget({
+    name: "Shard #2 Full",
+    provider: "turso",
+    endpointUrl: "https://shard2-full.turso.io",
+    authToken: "tok-2",
+    storageRole: "offload",
+    syncScopes: ["contents"]
+  })).status, 200);
+
+  assert.equal((await saveTarget({
+    name: "Shard #3 Active",
+    provider: "turso",
+    endpointUrl: "https://shard3-active.turso.io",
+    authToken: "tok-3",
+    storageRole: "offload",
+    syncScopes: ["contents"]
+  })).status, 200);
+
+  // Also add an archived B2 image bucket holding a historical image
+  assert.equal((await saveTarget({
+    name: "B2 Archived Images",
+    provider: "backblaze_b2",
+    endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+    databaseId: "zhihu-old-b2",
+    accessKeyId: "004keyold",
+    authToken: "secret-old",
+    storageRole: "archive",
+    syncScopes: ["images"]
+  })).status, 200);
+
+  const shard1Writes = [];
+  const shard3Blobs = new Map();
+  const archivedImgKey = `${"b".repeat(64)}.png`;
+  const archivedPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 7, 8, 9]);
+  let b2PutCalled = false;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    const method = (init.method || "GET").toUpperCase();
+    if (url.startsWith("https://shard1-archive.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      const results = reqBody.requests.map(r => {
+        if (r.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = r.stmt.sql;
+        if (/^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER)\b/i.test(sql)) {
+          shard1Writes.push(sql);
+        }
+        if (/SELECT content_html FROM content_blob_versions/i.test(sql)) {
+          const pk = r.stmt.args?.[0]?.value;
+          const hit = pk === "answer:77001" ? "<p>From Archived Shard #1</p>" : null;
+          return {
+            type: "ok",
+            response: {
+              type: "execute",
+              result: {
+                cols: [{ name: "content_html" }],
+                rows: hit ? [[{ type: "text", value: hit }]] : []
+              }
+            }
+          };
+        }
+        return { type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } };
+      });
+      return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.startsWith("https://shard2-full.turso.io/v2/pipeline")) {
+      return new Response("database quota exceeded", { status: 500 });
+    }
+    if (url.startsWith("https://shard3-active.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      const results = reqBody.requests.map(r => {
+        if (r.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = r.stmt.sql;
+        const args = (r.stmt.args || []).map(a => a.value ?? null);
+        if (/INSERT OR REPLACE INTO content_blob_versions/i.test(sql)) {
+          shard3Blobs.set(`${args[0]}|${args[1]}`, args[2]);
+          return { type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: 1 } } };
+        }
+        if (/SELECT content_html FROM content_blob_versions/i.test(sql)) {
+          const hit = shard3Blobs.get(`${args[0]}|${args[1]}`);
+          return {
+            type: "ok",
+            response: {
+              type: "execute",
+              result: {
+                cols: [{ name: "content_html" }],
+                rows: hit ? [[{ type: "text", value: hit }]] : []
+              }
+            }
+          };
+        }
+        return { type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } };
+      });
+      return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.startsWith("https://s3.us-west-004.backblazeb2.com/zhihu-old-b2/")) {
+      if (method === "PUT") {
+        b2PutCalled = true;
+        return new Response(null, { status: 200 });
+      }
+      if (method === "GET" && url.endsWith(`/images/${archivedImgKey}`)) {
+        return new Response(archivedPng, { status: 200, headers: { "content-type": "image/png" } });
+      }
+      return new Response("Not Found", { status: 404 });
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    // Write new content: skips Shard #1 (archive), fails on Shard #2, rolls over cleanly to Shard #3
+    const ingestRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "77002",
+        title: "顺延切库测试",
+        sourceUrl: "https://www.zhihu.com/question/77000/answer/77002",
+        contentHtml: "<p>Rolled over to Shard #3</p>"
+      })
+    );
+    assert.equal(ingestRes.status, 200);
+    const ingestBody = await ingestRes.json();
+    assert.equal(ingestBody.offloadedTo, "Shard #3 Active");
+    assert.equal(shard1Writes.length, 0, "Archived target must never receive writes");
+
+    // Seed metadata row for historical content stored in Archived Shard #1 -> transparent readback works
+    await env.DB.prepare(
+      `INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_hash, first_seen_at, last_seen_at)
+       VALUES ('answer:77001', 'answer', '77001', '归档旧回答', 'https://www.zhihu.com/question/77000/answer/77001', '', 'hash-old', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
+    ).run();
+    const oldDetail = await (await callWorker(env, "/api/contents/answer%3A77001")).json();
+    assert.equal(oldDetail.content.content_html, "<p>From Archived Shard #1</p>");
+
+    const newDetail = await (await callWorker(env, "/api/contents/answer%3A77002")).json();
+    assert.equal(newDetail.content.content_html, "<p>Rolled over to Shard #3</p>");
+
+    // Archived B2 image bucket remains readable via /api/images/* without receiving writes
+    const imgRes = await callWorker(env, `/api/images/${archivedImgKey}`);
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get("content-type"), "image/png");
+    assert.equal(b2PutCalled, false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Federated uploader helper: comment shard planning, export integrity, and S3 SigV4 signing", async () => {
+  const fedMod = await import(pathToFileURL(path.join(repoRoot, "scripts", "lib", "federated-upload.mjs")).href);
+  const env = makeEnv();
+  const db = env.DB.sqlite;
+
+  for (let i = 1; i <= 3; i++) {
+    db.prepare(
+      `INSERT INTO contents (pk, source_type, source_id, title, source_url, content_hash, first_seen_at, last_seen_at)
+       VALUES (?, 'answer', ?, ?, ?, 'h', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
+    ).run(`answer:${i}`, String(i), `T${i}`, `https://www.zhihu.com/question/1/answer/${i}`);
+    for (let j = 1; j <= 4; j++) {
+      const cid = `c-${i}-${j}`;
+      db.prepare(
+        `INSERT INTO comments (id, content_pk, content_md, comment_hash, first_seen_at, last_seen_at, is_collapsed, is_reviewing)
+         VALUES (?, ?, ?, 'ch', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?, 0)`
+      ).run(cid, `answer:${i}`, `正文评论内容-${i}-${j}-`.repeat(10), j === 1 ? 1 : 0);
+      db.prepare(
+        `INSERT INTO comment_threads (root_id, content_pk, r2_key, child_count, is_complete, synced_at)
+         VALUES (?, ?, ?, 1, 1, '2026-01-01T00:00:00Z')`
+      ).run(cid, `answer:${i}`, `childcomments/${cid}.json`);
+    }
+  }
+
+  const plans = fedMod.planCommentShards(db, { maxShardMb: 20 });
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0].commentRows, 12);
+  assert.equal(plans[0].threadRows, 12);
+
+  const shardOutDir = path.join(tempDir, "test-shards");
+  const exported = fedMod.exportCommentShards({
+    d1: db,
+    shardRootDir: shardOutDir,
+    shardPlans: plans,
+    chunkRows: 5,
+    chunkBytes: 1024 * 1024,
+    maxStatementBytes: 90 * 1024,
+    maxSingleRowHardBytes: 98 * 1024,
+    sqlLiteral: v => (v === null || v === undefined ? "NULL" : typeof v === "number" ? String(v) : `'${String(v).replace(/'/g, "''")}'`),
+    quoteIdent: n => `"${String(n).replace(/"/g, '""')}"`,
+    tableInfo: (conn, t) => conn.prepare(`PRAGMA table_info("${t}")`).all(),
+    atomicWrite: (f, c) => writeFileSync(f, c, "utf8")
+  });
+  assert.equal(exported.shards.length, 1);
+  assert.ok(exported.shards[0].chunks.length >= 2);
+
+  // Execute exported schema + chunks into a clean standalone SQLite DB
+  const replay = new Database(":memory:");
+  replay.exec(readFileSync(exported.shards[0].schemaFile, "utf8"));
+  for (const ch of exported.shards[0].chunks) {
+    replay.exec(readFileSync(ch.file, "utf8"));
+  }
+  assert.equal(replay.prepare(`SELECT COUNT(*) AS n FROM comments`).get().n, 12);
+  assert.equal(replay.prepare(`SELECT COUNT(*) AS n FROM comments WHERE is_collapsed = 1`).get().n, 3);
+  assert.equal(replay.prepare(`SELECT COUNT(*) AS n FROM comment_threads`).get().n, 12);
+  replay.close();
+
+  // Verify S3 region inference & EXACT byte-for-byte SigV4 signature parity with Worker s3-client.ts
+  assert.equal(fedMod.resolveS3RegionNode("https://s3.us-west-004.backblazeb2.com"), "us-west-004");
+  assert.equal(fedMod.resolveS3RegionNode("https://acc123.r2.cloudflarestorage.com"), "auto");
+  assert.equal(fedMod.resolveS3RegionNode("https://fly.storage.tigris.dev"), "auto");
+  const testDate = new Date("2026-12-29T00:00:00Z");
+  const s3Url = fedMod.buildS3ObjectUrlNode("https://s3.us-west-004.backblazeb2.com", "my-bucket", "images/测试 1(a).png") + "?partNumber=1&uploadId=u-9";
+  const signedNode = fedMod.signS3RequestNode({
+    method: "PUT",
+    url: s3Url,
+    accessKeyId: "key123",
+    secretAccessKey: "sec456",
+    region: "us-west-004",
+    headers: { "Content-Type": "image/png", "X-Amz-Meta-Note": "ok" },
+    now: testDate
+  });
+  const signedWorker = await authMod.signS3Request({
+    method: "PUT",
+    url: s3Url,
+    accessKeyId: "key123",
+    secretAccessKey: "sec456",
+    region: "us-west-004",
+    headers: { "Content-Type": "image/png", "X-Amz-Meta-Note": "ok" },
+    now: testDate
+  });
+  assert.equal(signedNode.authorization || signedNode.Authorization, signedWorker.get("Authorization"), "Node SigV4 must match Worker s3-client byte-for-byte");
+  assert.equal(signedNode["x-amz-content-sha256"], "UNSIGNED-PAYLOAD");
+
+  // Verify secret redaction, per-target S3 done log scoping, and Turso blob encoding + target mismatch guard
+  assert.equal(fedMod.redactSecrets("err tok-secret-999 and ak-1234", ["tok-secret-999", "ak-1234"]), "err *** and ***");
+  assert.notEqual(
+    fedMod.resolveS3DoneLogPath(tempDir, "https://s3.us-west-004.backblazeb2.com", "bucket-a"),
+    fedMod.resolveS3DoneLogPath(tempDir, "https://s3.us-west-004.backblazeb2.com", "bucket-b")
+  );
+  assert.deepEqual(fedMod.toTursoArg(Buffer.from([1, 2, 3])), { type: "blob", base64: "AQID" });
+
+  // Verify Turso targetKey mismatch fails fast (never silently skips a new target DB)
+  const badProgressPath = path.join(tempDir, "turso-mismatch.json");
+  writeFileSync(badProgressPath, JSON.stringify({ targetKey: "https://old-db.turso.io", schemaDone: true, commentsLastRowid: 999 }), "utf8");
+  await assert.rejects(
+    () =>
+      fedMod.uploadCommentsToTurso({
+        d1: db,
+        r2: null,
+        r2BlobDir: tempDir,
+        tursoUrl: "libsql://new-db.turso.io",
+        authToken: "secret-tok",
+        progressPath: badProgressPath,
+        atomicWrite: (f, c) => writeFileSync(f, c, "utf8"),
+        withRetry: fn => fn(),
+        fmtInt: n => String(n),
+        tableInfo: (conn, t) => conn.prepare(`PRAGMA table_info("${t}")`).all(),
+        quoteIdent: n => `"${String(n).replace(/"/g, '""')}"`,
+        isInterrupted: () => false
+      }),
+    /目标库不匹配/
+  );
+});

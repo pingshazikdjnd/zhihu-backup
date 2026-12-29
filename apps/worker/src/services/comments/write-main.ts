@@ -4,7 +4,7 @@ import { withKeyLock } from "../lock.js";
 import { purgeR2EdgeCache } from "../../utils/r2-cache.js";
 import {
   listReadableCommentOffloadTargets,
-  resolveActiveOffloadTarget
+  resolveActiveOffloadTargets
 } from "../external-storage/index.js";
 import type { IngestCommentsByRootInput, IngestRootCommentInput } from "shared";
 import {
@@ -57,17 +57,21 @@ async function replaceCommentsByRootInner(
   input: IngestCommentsByRootInput,
   env: CommentsRootWriteEnv
 ) {
-  // 扩容分流：命中外部分流库时，整批评论（根评论 + 线程索引 + 楼中楼 JSON）只写外部库，
-  // 主 D1 的 comments / comment_threads / change_events 与主 R2 的 childcomments/* 全部跳过。
-  const offloadTarget = await resolveActiveOffloadTarget(env.BUCKET, "comments").catch(() => null);
-  // 活跃分流库写入失败降级回主 D1 时，本次绝不回头探测该故障外库（探测只会再等一次超时）
+  // 扩容分流：按序尝试已启用的外部 SQLite 扩容库（支持纯 CF 多 D1 或 Turso 顺延切库）；
+  // 命中时整批评论（根评论 + 线程索引 + 楼中楼 JSON）只写外部库，主 D1/R2 零写入；
+  // 某外部库写满/限流/超时时自动顺延到下一个启用库，全部失败再无损降级回主库。
+  const offloadTargets = (await resolveActiveOffloadTargets(env.BUCKET, "comments").catch(() => []))
+    .filter(t => t.provider === "turso" || t.provider === "cloudflare_d1");
+  // 活跃分流库全部写入失败降级回主 D1 时，本次绝不回头探测故障外库（探测只会再等一次超时）
   let offloadWriteFailed = false;
-  if (offloadTarget && (offloadTarget.provider === "turso" || offloadTarget.provider === "cloudflare_d1")) {
+  const failedTargetIds = new Set<string>();
+  for (const target of offloadTargets) {
     try {
-      return await replaceCommentsByRootOffloaded(input, offloadTarget, env);
+      return await replaceCommentsByRootOffloaded(input, target, env, failedTargetIds);
     } catch (err) {
       offloadWriteFailed = true;
-      console.warn(`[comments] 外部扩容库写入失败 (${offloadTarget.name})，降级写回主库:`, err);
+      failedTargetIds.add(target.id);
+      console.warn(`[comments] 外部扩容库写入失败 (${target.name})，尝试顺延下一库或降级写回主库:`, err);
     }
   }
 
@@ -876,11 +880,12 @@ async function replaceCommentsByRootInner(
   // 「已确认收敛却命中快路径」时按需探测非活跃库（主 D1 是实际写入目标时即全部可读外部库）：
   // 只有对方存在更晚的未完成活根，才追加一条轻量 synced_at / last_seen_at 刷新；
   // 无外部目标或无更晚记录时保持 0 额外写入（重复同步的零写回归不受影响）。
-  // 只有当 offloadTarget === null（主 D1 本身就是当前实际写入目标，例如未达阈值的 overflow）时才去探测非活跃外部库；
+  // 只有当 offloadTargets.length === 0（主 D1 本身就是当前实际写入目标，例如未达阈值的 overflow）时才去探测非活跃外部库；
   // 若本次是从刚失败的活跃外库降级回主 D1，直接跳过外部库探测，避免对刚故障的外部库再等一次超时。
   if (
     !offloadWriteFailed &&
-    offloadTarget === null &&
+    !offloadWriteFailed &&
+    offloadTargets.length === 0 &&
     (confirmedFastPathRoots.size > 0 || alreadyDeletedRoots.length > 0)
   ) {
     const readableTargets = await listReadableCommentOffloadTargets(env.BUCKET).catch(() => []);

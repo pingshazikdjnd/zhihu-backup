@@ -13,6 +13,7 @@ import {
   DEFAULT_OVERFLOW_THRESHOLD_ROWS,
   DEFAULT_STORAGE_ROLE,
   ExternalTargetsConflictError,
+  MAX_EXTERNAL_TARGETS,
   VALID_PROVIDERS,
   VALID_SYNC_SCOPES,
   cancelResponseBodyQuietly,
@@ -653,8 +654,8 @@ authRoutes.post("/external-targets", async c => {
         if (requestedId) {
           return c.json({ error: "目标外部存储源不存在或已被删除，请刷新后重试", conflict: true }, 409);
         }
-        if (currentTargets.length >= 10) {
-          return c.json({ error: "外部存储目标已达到上限（最多 10 个）" }, 400);
+        if (currentTargets.length >= MAX_EXTERNAL_TARGETS) {
+          return c.json({ error: `外部存储目标已达到上限（最多 ${MAX_EXTERNAL_TARGETS} 个）` }, 400);
         }
         const finalAccessKeyId = isObjectStorageProvider(provider) ? rawAccessKeyId : undefined;
         const finalRegion = isObjectStorageProvider(provider) ? rawRegion : undefined;
