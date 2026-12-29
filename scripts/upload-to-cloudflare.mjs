@@ -1622,7 +1622,7 @@ console.log(`  总耗时：${fmtDuration((Date.now() - uploadStarted) / 1000 + 0
 console.log(`  进度文件：${PROGRESS_PATH}`);
 console.log("");
 console.log("建议线上抽检（只读）：");
-console.log(`  cd apps/worker && npx wrangler d1 execute ${DB_NAME} --remote --command "SELECT COUNT(*) FROM contents"`);
+console.log(`  cd apps/worker && pnpm exec wrangler d1 execute ${DB_NAME} --remote --command "SELECT COUNT(*) FROM contents"`);
 console.log("");
 } catch (err) {
   console.error("");

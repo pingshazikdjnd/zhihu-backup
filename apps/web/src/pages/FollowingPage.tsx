@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../lib/api.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
+import { DetailSkeleton, FeedCardSkeleton } from "../components/Skeleton.js";
+import VirtualList from "../components/VirtualList.js";
 import { assessContentRisk, safeSetWriteToken } from "../lib/ai-assess.js";
 import { requestWriteToken } from "../lib/password-prompt.js";
-import { formatDateZh } from "../lib/format.js";
+import { formatDateZh, isDuplicateExcerpt, stripHtmlToText, stripLeadingEmoji } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
 import { followingStore, getStoreGeneration, isStoreFresh, recommendStore } from "../lib/store.js";
 
@@ -15,43 +17,22 @@ const fmtNum = (n: any) => {
 };
 
 const fmtDate = (val: any) => formatDateZh(val);
-
-const stripHtml = (html: string) =>
-  html ? html.replace(/<[^>]+>/g, "").substring(0, 150) + "..." : "";
+const getFollowedUserKey = (u: any) => String(u.url_token);
+const getFollowingContentKey = (item: any) => String(item.pk);
 
 function RiskBadges({ item }: { item: any }) {
   if (!item) return null;
   const level = item.risk_level;
   const score = Number(item.risk_score) || 0;
-  const tags: string[] = Array.isArray(item.risk_tags) ? item.risk_tags : [];
+  const tags: string[] = Array.isArray(item.risk_tags)
+    ? item.risk_tags.map((t: string) => stripLeadingEmoji(t)).filter(Boolean)
+    : [];
 
   return (
     <>
-      {level === "high" && (
-        <span
-          className="detail-tag"
-          style={{ background: "rgba(220,38,38,0.1)", color: "#dc2626", fontWeight: 600 }}
-        >
-          🔴 易和谐 {score}分
-        </span>
-      )}
-      {level === "medium" && (
-        <span
-          className="detail-tag"
-          style={{ background: "rgba(217,119,6,0.12)", color: "#b45309", fontWeight: 500 }}
-        >
-          🟠 敏感 {score}分
-        </span>
-      )}
-      {tags.slice(0, 2).map((t, i) => (
-        <span
-          key={i}
-          className="detail-tag"
-          style={{ background: "rgba(100,116,139,0.1)", color: "#475569" }}
-        >
-          {t}
-        </span>
-      ))}
+      {level === "high" && <span className="quiet-pill is-red">高危 {score} 分</span>}
+      {level === "medium" && <span className="quiet-pill is-orange">敏感 {score} 分</span>}
+      {tags[0] && <span className="quiet-pill">{tags[0]}</span>}
     </>
   );
 }
@@ -118,11 +99,13 @@ function FollowingHome() {
   const aiLoadingSetRef = useRef<Set<string>>(new Set());
   // 关注列表与动态流共用 loading/error，因此共用一个请求序号：
   // 切 tab/搜索/切换 onlyRisk 时旧回包不得再覆盖新列表或清掉新请求的 loading
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
   const listReqRef = useRef(0);
   const userSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // 记录最后一次成功写回列表的筛选条件，切回已缓存 Tab 时若条件已变则自动重拉
+  // 记录最后一次成功写回列表的筛选条件，切回已缓存 Tab 时若条件已变（含防抖中途切走）则自动重拉
   const lastLoadedUsersKeyRef = useRef<string | null>(
-    followingStore.users.length > 0 ? `${followingStore.userQ}\0${followingStore.userModeFilter}` : null
+    followingStore.users.length > 0 && followingStore.usersLoadedKey ? followingStore.usersLoadedKey : null
   );
 
   useEffect(() => () => {
@@ -162,7 +145,9 @@ function FollowingHome() {
       followingStore.summary = res.summary || null;
       followingStore.usersFetchedAt = Date.now();
       followingStore.fetchedAt = followingStore.usersFetchedAt;
-      lastLoadedUsersKeyRef.current = `${q}\0${mode}`;
+      const loadedKey = `${q}\0${mode}`;
+      followingStore.usersLoadedKey = loadedKey;
+      lastLoadedUsersKeyRef.current = loadedKey;
     } catch (e: any) {
       if (seq !== listReqRef.current) return;
       setError(e?.message || "加载关注列表失败");
@@ -198,7 +183,7 @@ function FollowingHome() {
               })
             ];
       const nextTotal = typeof res.total === "number" ? res.total : nextItems.length;
-      const nextHasMore = nextItems.length < nextTotal && incoming.length > 0;
+      const nextHasMore = incoming.length >= 30 && page * 30 < nextTotal;
       const now = Date.now();
       if (onlyRisk) {
         setRiskFeed(nextItems);
@@ -235,6 +220,9 @@ function FollowingHome() {
 
   const handleRefresh = () => {
     followingStore.fetchedAt = 0;
+    for (const k of Object.keys(followingStore.userDetailCache)) {
+      delete followingStore.userDetailCache[k];
+    }
     if (activeTab === "users") {
       followingStore.usersFetchedAt = 0;
       loadUsers(userQ, modeFilter);
@@ -293,8 +281,11 @@ function FollowingHome() {
     setTogglingToken(u.url_token);
     try {
       await postUserModeWithAuth(u.url_token, nextMode);
-      await loadUsers(userQ, modeFilter);
       delete followingStore.userDetailCache[u.url_token];
+      followingStore.usersFetchedAt = 0;
+      if (activeTabRef.current === "users") {
+        await loadUsers(userQ, modeFilter);
+      }
     } catch (e: any) {
       if (e?.message !== "已取消密码验证") {
         alert(`切换失败: ${e?.message || e}`);
@@ -341,19 +332,28 @@ function FollowingHome() {
         </div>
       )}
 
-      <div className="card" style={{ marginBottom: 10, padding: "14px 18px" }}>
-        <h1 style={{ fontSize: 18, margin: 0 }}>我关注的人</h1>
-        {summary && (
-          <div style={{ marginTop: 8, fontSize: 13, color: "var(--zhihu-meta)", lineHeight: 1.8 }}>
-            共关注 <strong>{summary.total_followed_users}</strong> 位答主 · 已开启全量备份{" "}
-            <strong style={{ color: "var(--zhihu-blue)" }}>{summary.full_mode_users}</strong> 人 · 库内已收录他们{" "}
-            <strong>{fmtNum(summary.total_backed_up_items)}</strong> 篇内容
-            <br />
-            📊 <strong>备份策略与容量预估</strong>：默认开启 <strong>「🛡️ 高危易和谐 + 深度精品自动抢救模式」</strong>（扫描关注答主的回答并只自动备份有被夹风险或高收藏比的精品，跳过普通水贴）；若将全部{" "}
-            {summary.total_followed_users} 人都设为全量备份，则总计需抓取{" "}
-            <strong>{fmtNum(summary.total_zhihu_all_items)}</strong> 篇。
-          </div>
-        )}
+      <div className="page-header">
+        <div className="page-header-main">
+          <h1 className="page-title">关注答主</h1>
+          <p
+            className="page-subtitle"
+            title={summary ? `默认自动抢救高危与高质回答；若全部 ${summary.total_followed_users} 人开启全量备份共需抓取 ${fmtNum(summary.total_zhihu_all_items)} 篇` : undefined}
+          >
+            {summary
+              ? `共 ${summary.total_followed_users} 位答主 · 全量备份 ${summary.full_mode_users} 人 · 已收录 ${fmtNum(summary.total_backed_up_items)} 篇内容`
+              : "管理关注答主的精选抢救与全量备份策略"}
+          </p>
+        </div>
+        <div className="page-actions">
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={handleRefresh}
+            disabled={loading}
+          >
+            ↻ 刷新
+          </button>
+        </div>
       </div>
 
       <div className="tab-bar">
@@ -364,7 +364,7 @@ function FollowingHome() {
             followingStore.activeTab = "users";
           }}
         >
-          👥 关注答主 ({summary?.total_followed_users ?? users.length})
+          关注答主{summary?.total_followed_users != null && <span style={{ marginLeft: 6, fontSize: 12, color: "var(--zhihu-meta)", fontWeight: 400 }}>{summary.total_followed_users}</span>}
         </button>
         <button
           className={`tab ${activeTab === "feed" ? "active" : ""}`}
@@ -373,7 +373,7 @@ function FollowingHome() {
             followingStore.activeTab = "feed";
           }}
         >
-          🌊 关注动态流
+          关注动态
         </button>
         <button
           className={`tab ${activeTab === "risk" ? "active" : ""}`}
@@ -382,163 +382,155 @@ function FollowingHome() {
             followingStore.activeTab = "risk";
           }}
         >
-          ⚠️ 高危易和谐回答
+          高危预警
         </button>
 
-        <div className="tab-right" style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-          {activeTab === "users" && (
-            <>
-              <select
-                value={modeFilter}
-                onChange={e => {
-                  const v = e.target.value as "" | "full" | "backed";
-                  if (userSearchTimerRef.current) {
-                    clearTimeout(userSearchTimerRef.current);
+        {activeTab === "users" && (
+          <div className="tab-right">
+            <select
+              className="toolbar-select"
+              value={modeFilter}
+              onChange={e => {
+                const v = e.target.value as "" | "full" | "backed";
+                if (userSearchTimerRef.current) {
+                  clearTimeout(userSearchTimerRef.current);
+                  userSearchTimerRef.current = null;
+                }
+                setModeFilter(v);
+                followingStore.userModeFilter = v;
+                loadUsers(userQ, v);
+              }}
+            >
+              <option value="">全部答主</option>
+              <option value="backed">库内已有回答</option>
+              <option value="full">已开启全量备份</option>
+            </select>
+            <input
+              className="search-input"
+              type="search"
+              placeholder="搜索答主昵称或简介…"
+              value={userQ}
+              onChange={e => {
+                const val = e.target.value;
+                setUserQ(val);
+                followingStore.userQ = val;
+                if (userSearchTimerRef.current) {
+                  clearTimeout(userSearchTimerRef.current);
+                  userSearchTimerRef.current = null;
+                }
+                if (val.trim() === "") {
+                  loadUsers("", modeFilter);
+                } else {
+                  userSearchTimerRef.current = setTimeout(() => {
                     userSearchTimerRef.current = null;
-                  }
-                  setModeFilter(v);
-                  followingStore.userModeFilter = v;
-                  loadUsers(userQ, v);
-                }}
-                style={{ padding: "6px 10px", borderRadius: 6, border: "1px solid var(--zhihu-border)", fontSize: 13 }}
-              >
-                <option value="">全部答主</option>
-                <option value="backed">库内已有回答</option>
-                <option value="full">已开启全量备份</option>
-              </select>
-              <input
-                className="search-input"
-                type="search"
-                placeholder="搜索关注答主昵称/简介..."
-                value={userQ}
-                onChange={e => {
-                  const val = e.target.value;
-                  setUserQ(val);
-                  followingStore.userQ = val;
-                  if (userSearchTimerRef.current) {
-                    clearTimeout(userSearchTimerRef.current);
-                    userSearchTimerRef.current = null;
-                  }
-                  if (val.trim() === "") {
-                    loadUsers("", modeFilter);
-                  } else {
-                    userSearchTimerRef.current = setTimeout(() => {
-                      userSearchTimerRef.current = null;
-                      loadUsers(val, modeFilter);
-                    }, 300);
-                  }
-                }}
-                onKeyDown={e => {
-                  if (e.key === "Enter") {
-                    if (userSearchTimerRef.current) clearTimeout(userSearchTimerRef.current);
-                    loadUsers(userQ, modeFilter);
-                  }
-                }}
-              />
-            </>
-          )}
-          <button
-            type="button"
-            className="btn-ghost"
-            onClick={handleRefresh}
-            disabled={loading}
-            style={{ padding: "4px 10px", fontSize: 12 }}
-          >
-            ↻ 刷新
-          </button>
-        </div>
+                    loadUsers(val, modeFilter);
+                  }, 300);
+                }
+              }}
+              onKeyDown={e => {
+                if (e.key === "Enter") {
+                  if (userSearchTimerRef.current) clearTimeout(userSearchTimerRef.current);
+                  loadUsers(userQ, modeFilter);
+                }
+              }}
+            />
+          </div>
+        )}
       </div>
 
       {activeTab === "users" && (
         <div className="cards">
-          {users.map(u => {
-            const isFull = u.sync_mode === "full";
-            const totalZhihu = (u.answer_count || 0) + (u.articles_count || 0);
-            return (
-              <div className="card" key={u.url_token} style={{ cursor: "default" }}>
-                <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                  <Link
-                    to={`/following/${encodeURIComponent(u.url_token)}`}
-                    style={{ display: "flex", alignItems: "center", gap: 12, textDecoration: "none", color: "inherit", flex: "1 1 240px" }}
-                  >
-                    {u.avatar_url && (
-                      <img
-                        src={u.avatar_url}
-                        alt=""
-                        referrerPolicy="no-referrer"
-                        style={{ width: 44, height: 44, borderRadius: "50%", objectFit: "cover", flexShrink: 0 }}
-                      />
-                    )}
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 16, color: "var(--zhihu-blue)" }}>
-                        {u.name}
-                      </div>
-                      {u.headline && (
-                        <div style={{ fontSize: 13, color: "var(--zhihu-meta)", marginTop: 2 }}>
-                          {u.headline}
+          {loading && users.length === 0 ? (
+            <FeedCardSkeleton count={5} />
+          ) : (
+            <VirtualList
+              items={users}
+              getKey={getFollowedUserKey}
+              estimateHeight={132}
+              className="cards"
+              renderItem={u => {
+                const isFull = u.sync_mode === "full";
+                const totalZhihu = (u.answer_count || 0) + (u.articles_count || 0);
+                return (
+                  <div className="card" style={{ cursor: "default" }}>
+                    <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                      <Link
+                        to={`/following/${encodeURIComponent(u.url_token)}`}
+                        style={{ display: "flex", alignItems: "center", gap: 12, textDecoration: "none", color: "inherit", flex: "1 1 240px" }}
+                      >
+                        {u.avatar_url && (
+                          <img
+                            src={u.avatar_url}
+                            alt=""
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            decoding="async"
+                            style={{ width: 44, height: 44, borderRadius: "50%", objectFit: "cover", flexShrink: 0 }}
+                          />
+                        )}
+                        <div>
+                          <div style={{ fontWeight: 600, fontSize: 16, color: "var(--zhihu-blue)" }}>
+                            {u.name}
+                          </div>
+                          {u.headline && (
+                            <div style={{ fontSize: 13, color: "var(--zhihu-meta)", marginTop: 2 }}>
+                              {u.headline}
+                            </div>
+                          )}
                         </div>
-                      )}
+                      </Link>
+
+                      <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className={`card-action-btn ${isFull ? "is-active" : ""}`}
+                          disabled={togglingToken === u.url_token}
+                          onClick={() => handleToggleMode(u)}
+                          title={
+                            isFull
+                              ? `当前为全量备份（${u.answer_count} 回答 + ${u.articles_count} 文章），点击切回精选抢救模式`
+                              : `当前为精选抢救模式，点击切换为全量备份（共 ${totalZhihu} 篇）`
+                          }
+                          style={{ height: 30, padding: "0 12px" }}
+                        >
+                          {togglingToken === u.url_token
+                            ? "切换中…"
+                            : isFull
+                            ? "全量备份中 · 切回精选"
+                            : "开启全量备份"}
+                        </button>
+                        <span style={{ fontSize: 12, color: "var(--zhihu-meta)" }}>
+                          知乎共 {fmtNum(totalZhihu)} 篇（{u.answer_count} 回答 / {u.articles_count} 文章）
+                        </span>
+                      </div>
                     </div>
-                  </Link>
 
-                  <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
-                    <button
-                      type="button"
-                      disabled={togglingToken === u.url_token}
-                      onClick={() => handleToggleMode(u)}
-                      style={{
-                        padding: "6px 12px",
-                        borderRadius: 6,
-                        border: isFull ? "1px solid #16a34a" : "1px solid var(--zhihu-border, #d1d5db)",
-                        background: isFull ? "rgba(22,163,74,0.1)" : "#fff",
-                        color: isFull ? "#16a34a" : "var(--zhihu-text)",
-                        fontSize: 12,
-                        fontWeight: 600,
-                        cursor: "pointer"
-                      }}
-                    >
-                      {togglingToken === u.url_token
-                        ? "切换中…"
-                        : isFull
-                        ? `✅ 已开启全量备份（共 ${totalZhihu} 篇）· 点击切回精选`
-                        : `开启全量备份（将抓取全部 ${totalZhihu} 篇）`}
-                    </button>
-                    <span style={{ fontSize: 11, color: "var(--zhihu-meta)" }}>
-                      {isFull
-                        ? `将备份该答主全部 ${u.answer_count} 回答 + ${u.articles_count} 文章`
-                        : `默认仅自动抢救高危易和谐与高质回答（知乎共 ${u.answer_count} 回答 / ${u.articles_count} 文章）`}
-                    </span>
+                    <div className="card-footer" style={{ marginTop: 12, gap: 16 }}>
+                      <Link
+                        to={`/following/${encodeURIComponent(u.url_token)}`}
+                        className="dash-more-link"
+                        style={{ fontWeight: 500 }}
+                      >
+                        已备份 {u.backed_up_count} 篇 →
+                      </Link>
+                      {u.upvoted_count > 0 && (
+                        <span className="stat">赞同 <span className="stat-num">{u.upvoted_count}</span></span>
+                      )}
+                      {u.faved_count > 0 && (
+                        <span className="stat">收藏 <span className="stat-num">{u.faved_count}</span></span>
+                      )}
+                      <span className="footer-right">
+                        关注者 {fmtNum(u.follower_count)}
+                        {u.latest_content_time ? ` · 最近收录 ${fmtDate(u.latest_content_time)}` : ""}
+                      </span>
+                    </div>
                   </div>
-                </div>
-
-                <div className="card-footer" style={{ marginTop: 12 }}>
-                  <Link
-                    to={`/following/${encodeURIComponent(u.url_token)}`}
-                    className="stat"
-                    style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500, textDecoration: "none" }}
-                  >
-                    已备份 {u.backed_up_count} 篇 →
-                  </Link>
-                  {u.upvoted_count > 0 && (
-                    <span className="detail-tag" style={{ background: "var(--zhihu-blue-bg)", color: "var(--zhihu-blue)" }}>
-                      我赞同过 {u.upvoted_count} 篇
-                    </span>
-                  )}
-                  {u.faved_count > 0 && (
-                    <span className="detail-tag" style={{ background: "rgba(46,125,50,0.08)", color: "#2e7d32" }}>
-                      我收藏过 {u.faved_count} 篇
-                    </span>
-                  )}
-                  <span className="footer-right">
-                    关注者 {fmtNum(u.follower_count)}
-                    {u.latest_content_time ? ` · 最近收录 ${fmtDate(u.latest_content_time)}` : ""}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
-          {loading && <p className="loading-state">加载中...</p>}
-          {!loading && users.length === 0 && (
+                );
+              }}
+            />
+          )}
+          {loading && users.length > 0 && <p className="loading-state">加载中...</p>}
+          {!loading && !error && users.length === 0 && (
             <p className="empty-state">暂无匹配的关注答主</p>
           )}
         </div>
@@ -552,109 +544,108 @@ function FollowingHome() {
         const currentHasMore = isRiskTab ? riskFeedHasMore : feedHasMore;
         return (
           <div className="cards">
-            {currentList.map(item => {
-              const aiRes = aiResults[item.pk];
-              const isDegraded = Boolean(aiRes?.degraded);
-              return (
-                <article className="card" key={item.pk}>
-                  <Link className="card-main-link" to={`/contents/${encodeURIComponent(item.pk)}`}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
-                      <div className="card-author" style={{ marginBottom: 0 }}>
-                        {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
-                        <span className="author-name">{item.author_name}</span>
-                        {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
-                      </div>
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        <RiskBadges item={item} />
-                      </div>
-                    </div>
+            {loading && currentList.length === 0 ? (
+              <FeedCardSkeleton count={4} />
+            ) : (
+              <VirtualList
+                items={currentList}
+                getKey={getFollowingContentKey}
+                estimateHeight={184}
+                className="cards"
+                renderItem={item => {
+                  const aiRes = aiResults[item.pk];
+                  const isDegraded = Boolean(aiRes?.degraded);
+                  const titleText = item.question_title || item.title;
+                  return (
+                    <article className="card">
+                      <Link className="card-main-link" to={`/contents/${encodeURIComponent(item.pk)}`}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+                          <div className="card-author" style={{ marginBottom: 0 }}>
+                            {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
+                            <span className="author-name">{item.author_name}</span>
+                            {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
+                          </div>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            <RiskBadges item={item} />
+                          </div>
+                        </div>
 
-                    <h3 style={{ margin: "6px 0" }}>{item.question_title || item.title}</h3>
-                    {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
-                  </Link>
+                        <h3 style={{ margin: "6px 0" }}>{titleText}</h3>
+                        {item.excerpt && !isDuplicateExcerpt(titleText, item.excerpt) && (
+                          <p className="card-excerpt">{stripHtmlToText(item.excerpt, 150)}</p>
+                        )}
+                      </Link>
 
-                  {aiRes && (
-                    <div
-                      style={{
-                        marginTop: 10,
-                        padding: "10px 14px",
-                        borderRadius: 8,
-                        background: isDegraded ? "rgba(234,88,12,0.06)" : "rgba(0,102,255,0.05)",
-                        border: isDegraded ? "1px solid rgba(234,88,12,0.35)" : "1px solid rgba(0,102,255,0.18)",
-                        fontSize: 13,
-                        lineHeight: 1.7,
-                        whiteSpace: "pre-line"
-                      }}
-                    >
-                      {isDegraded && aiRes.warning && (
+                      {aiRes && (
                         <div
-                          role="alert"
                           style={{
-                            marginBottom: 8,
-                            padding: "6px 10px",
+                            marginTop: 10,
+                            padding: "10px 14px",
                             borderRadius: 6,
-                            background: "rgba(220,38,38,0.1)",
-                            color: "#b91c1c",
-                            fontWeight: 600,
-                            fontSize: 12
+                            background: isDegraded ? "var(--zhihu-orange-bg)" : "var(--zhihu-blue-bg)",
+                            border: isDegraded ? "1px solid var(--zhihu-orange)" : "1px solid var(--zhihu-border)",
+                            fontSize: 13,
+                            lineHeight: 1.7,
+                            whiteSpace: "pre-line"
                           }}
                         >
-                          ⚠️ {aiRes.warning}
+                          {isDegraded && aiRes.warning && (
+                            <div
+                              role="alert"
+                              style={{
+                                marginBottom: 8,
+                                padding: "6px 10px",
+                                borderRadius: 4,
+                                background: "var(--zhihu-red-bg)",
+                                color: "var(--zhihu-red)",
+                                fontWeight: 600,
+                                fontSize: 12
+                              }}
+                            >
+                              {aiRes.warning}
+                            </div>
+                          )}
+                          <div style={{ fontWeight: 600, color: isDegraded ? "var(--zhihu-orange)" : "var(--zhihu-blue)", marginBottom: 4 }}>
+                            {isDegraded
+                              ? "AI 引擎暂不可用（已降级为本地规则分析）"
+                              : typeof aiRes.model === "string" && aiRes.model.startsWith("fallback:")
+                              ? `备用 AI 风险与价值鉴定（${aiRes.model.slice("fallback:".length)}）`
+                              : "AI 风险与价值鉴定"}
+                          </div>
+                          {aiRes.analysis}
                         </div>
                       )}
-                      <div style={{ fontWeight: 600, color: isDegraded ? "#c2410c" : "var(--zhihu-blue)", marginBottom: 4 }}>
-                        {isDegraded
-                          ? "⚠️ AI 引擎暂不可用（已降级为本地规则分析）"
-                          : "🤖 Workers AI 风险与价值鉴定"}
-                      </div>
-                      {aiRes.analysis}
-                    </div>
-                  )}
 
-                  <div className="card-footer" style={{ marginTop: 10 }}>
-                    <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                      ▲ {fmtNum(item.voteup_count)}
-                    </span>
-                    {item.upvote_time && (
-                      <span className="detail-tag" style={{ background: "var(--zhihu-blue-bg)", color: "var(--zhihu-blue)" }}>
-                        我赞同过
-                      </span>
-                    )}
-                    {Boolean(item.in_favorites) && (
-                      <span className="detail-tag" style={{ background: "rgba(46,125,50,0.08)", color: "#2e7d32" }}>
-                        已收藏
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      onClick={e => (isDegraded ? handleReassessAi(e, item.pk) : handleAiAssess(e, item.pk))}
-                      disabled={Boolean(aiLoadingPks[item.pk])}
-                      style={{
-                        padding: "2px 10px",
-                        borderRadius: 4,
-                        border: isDegraded ? "1px solid #ea580c" : "1px solid var(--zhihu-blue)",
-                        background: "#fff",
-                        color: isDegraded ? "#c2410c" : "var(--zhihu-blue)",
-                        fontSize: 12,
-                        cursor: "pointer"
-                      }}
-                    >
-                      {aiLoadingPks[item.pk]
-                        ? "AI 鉴定中…"
-                        : isDegraded
-                        ? "🔄 重新鉴定"
-                        : aiRes
-                        ? "✅ 已鉴定"
-                        : "🛡️ AI 风险鉴定"}
-                    </button>
-                    <span className="footer-right">
-                      {fmtDate(item.updated_time || item.created_time || item.last_seen_at)}
-                    </span>
-                  </div>
-                </article>
-              );
-            })}
-            {loading && <p className="loading-state">加载中...</p>}
+                      <div className="card-footer" style={{ marginTop: 12, gap: 14 }}>
+                        <span className="card-vote-pill">▲ {fmtNum(item.voteup_count)}</span>
+                        {item.upvote_time && <span className="stat">已赞同</span>}
+                        {Boolean(item.in_favorites) && <span className="stat">已收藏</span>}
+                        <span className="stat" style={{ fontSize: 12 }}>
+                          {fmtDate(item.updated_time || item.created_time || item.last_seen_at)}
+                        </span>
+                        <div className="card-footer-actions">
+                          <button
+                            type="button"
+                            className={`card-action-btn ${isDegraded ? "is-warn" : aiRes ? "is-active" : ""}`}
+                            onClick={e => (isDegraded ? handleReassessAi(e, item.pk) : handleAiAssess(e, item.pk))}
+                            disabled={Boolean(aiLoadingPks[item.pk])}
+                          >
+                            {aiLoadingPks[item.pk]
+                              ? "鉴定中…"
+                              : isDegraded
+                              ? "重新鉴定"
+                              : aiRes
+                              ? "已鉴定"
+                              : "AI 鉴定"}
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                }}
+              />
+            )}
+            {loading && currentList.length > 0 && <p className="loading-state">加载中...</p>}
             {currentHasMore && (
               <div style={{ textAlign: "center", padding: "12px 0" }}>
                 <button
@@ -667,7 +658,7 @@ function FollowingHome() {
                 </button>
               </div>
             )}
-            {!loading && currentList.length === 0 && (
+            {!loading && !error && currentList.length === 0 && (
               <p className="empty-state">暂无相关回答记录</p>
             )}
           </div>
@@ -685,7 +676,7 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   const [total, setTotal] = useState(cached?.total ?? (cached?.data?.total || 0));
   const [hasMore, setHasMore] = useState(Boolean(cached?.hasMore));
   const [onlyRisk, setOnlyRisk] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!cached?.data);
   const [loadError, setLoadError] = useState("");
   const [toggling, setToggling] = useState(false);
   // 每次请求独立序号；onlyRisk 切换或 urlToken 改变后，旧响应不得覆盖新数据/loading/error
@@ -694,6 +685,29 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   urlTokenRef.current = urlToken;
   const dataRef = useRef<any>(data);
   dataRef.current = data;
+
+  useEffect(() => {
+    const savedY = followingStore.userDetailCache[urlToken]?.scrollPosition || 0;
+    let scrollTimer: ReturnType<typeof setTimeout> | null = null;
+    if (savedY > 0) {
+      scrollTimer = setTimeout(() => {
+        scrollTimer = null;
+        window.scrollTo(0, savedY);
+      }, 0);
+    } else {
+      window.scrollTo(0, 0);
+    }
+    const handleScroll = () => {
+      if (followingStore.userDetailCache[urlToken]) {
+        followingStore.userDetailCache[urlToken].scrollPosition = window.scrollY;
+      }
+    };
+    window.addEventListener("scroll", handleScroll, { passive: true });
+    return () => {
+      if (scrollTimer !== null) clearTimeout(scrollTimer);
+      window.removeEventListener("scroll", handleScroll);
+    };
+  }, [urlToken]);
 
   useEffect(() => () => {
     // 卸载时作废在途请求，避免回包后继续 setState
@@ -738,7 +752,7 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
               })
             ];
       const nextTotal = typeof res.total === "number" ? res.total : nextList.length;
-      const nextHasMore = nextList.length < nextTotal && incoming.length > 0;
+      const nextHasMore = incoming.length >= 50 && targetPage * 50 < nextTotal;
       const nextData = { ...res, data: nextList };
       dataRef.current = nextData;
       setData(nextData);
@@ -746,12 +760,14 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
       setTotal(nextTotal);
       setHasMore(nextHasMore);
       if (!riskOnly) {
+        const existingEntry = followingStore.userDetailCache[requestToken];
         followingStore.userDetailCache[requestToken] = {
           data: nextData,
           page: targetPage,
           total: nextTotal,
           hasMore: nextHasMore,
-          scrollPosition: followingStore.userDetailCache[requestToken]?.scrollPosition || 0
+          scrollPosition: existingEntry?.scrollPosition || 0,
+          fetchedAt: targetPage === 1 ? Date.now() : (existingEntry?.fetchedAt ?? Date.now())
         };
       }
     } catch (e: any) {
@@ -763,6 +779,23 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   };
 
   useEffect(() => {
+    const entry = followingStore.userDetailCache[urlToken];
+    if (!onlyRisk && entry?.data) {
+      // 命中缓存时先展示首屏，同时递增序号防旧请求覆写；若缓存已过期则后台重验证第 1 页（期间 loading=true 禁止分页并发交错）
+      seqRef.current++;
+      dataRef.current = entry.data;
+      setData(entry.data);
+      setPage(entry.page || 1);
+      setTotal(entry.total ?? (entry.data?.total || 0));
+      setHasMore(Boolean(entry.hasMore));
+      setLoadError("");
+      if (!isStoreFresh(entry.fetchedAt ?? 0)) {
+        loadDetail(false, 1);
+        return;
+      }
+      setLoading(false);
+      return;
+    }
     loadDetail(onlyRisk);
   }, [urlToken, onlyRisk]);
 
@@ -785,6 +818,8 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
       await postUserModeWithAuth(urlToken, nextMode);
       followingStore.users = [];
       followingStore.summary = null;
+      followingStore.usersLoadedKey = "";
+      delete followingStore.userDetailCache[urlToken];
       // loadDetail 自己 catch 并展示 loadError，避免这里再弹一次“切换失败”
       await loadDetail(onlyRisk);
     } catch (e: any) {
@@ -797,14 +832,15 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   };
 
   if (!data?.user) {
-    if (loading) return <div className="loading-state">加载中...</div>;
+    if (loading) return <DetailSkeleton />;
     return (
       <div className="loading-state">
         <p style={{ marginBottom: 12 }}>{loadError || "未找到该答主"}</p>
         <ReadAuthNotice error={loadError} />
         <button
+          type="button"
+          className="btn-primary"
           onClick={() => loadDetail(onlyRisk)}
-          style={{ padding: "8px 20px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}
         >
           重试
         </button>
@@ -842,6 +878,8 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
                 src={u.avatar_url}
                 alt=""
                 referrerPolicy="no-referrer"
+                loading="lazy"
+                decoding="async"
                 style={{ width: 56, height: 56, borderRadius: "50%", objectFit: "cover" }}
               />
             )}
@@ -864,7 +902,7 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
               {toggling
                 ? "保存中…"
                 : isFull
-                ? `✅ 已设全量备份（共 ${totalZhihu} 篇）· 点击切回精选`
+                ? `已设全量备份（共 ${totalZhihu} 篇）· 点击切回精选`
                 : `开启全量备份（将抓取全部 ${totalZhihu} 篇）`}
             </button>
             <button
@@ -878,42 +916,54 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
               }}
               style={{ fontSize: 12, padding: "5px 10px" }}
             >
-              {onlyRisk ? "显示全部已备份回答" : "⚠️ 只看该答主高危易和谐回答"}
+              {onlyRisk ? "显示全部已备份回答" : "只看该答主高危易和谐回答"}
             </button>
           </div>
         </div>
       </div>
 
       <div className="cards">
-        {(data.data || []).map((item: any) => (
-          <Link className="card" key={item.pk} to={`/contents/${encodeURIComponent(item.pk)}`}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
-              <h3 style={{ margin: 0, flex: "1 1 240px" }}>{item.question_title || item.title}</h3>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                <RiskBadges item={item} />
-              </div>
-            </div>
-            {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
-            <div className="card-footer">
-              <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                ▲ {fmtNum(item.voteup_count)}
-              </span>
-              {item.upvote_time && (
-                <span className="detail-tag" style={{ background: "var(--zhihu-blue-bg)", color: "var(--zhihu-blue)" }}>
-                  我赞同于 {fmtDate(item.upvote_time)}
-                </span>
-              )}
-              {Boolean(item.in_favorites) && (
-                <span className="detail-tag" style={{ background: "rgba(46,125,50,0.08)", color: "#2e7d32" }}>
-                  收藏中
-                </span>
-              )}
-              <span className="footer-right">
-                {fmtDate(item.updated_time || item.created_time || item.last_seen_at)}
-              </span>
-            </div>
-          </Link>
-        ))}
+        <VirtualList
+          items={data.data || []}
+          getKey={getFollowingContentKey}
+          estimateHeight={156}
+          className="cards"
+          renderItem={(item: any) => {
+            const titleText = item.question_title || item.title;
+            const excerptText = item.excerpt && !isDuplicateExcerpt(titleText, item.excerpt)
+              ? stripHtmlToText(item.excerpt, 150)
+              : "";
+            return (
+              <Link className="card" to={`/contents/${encodeURIComponent(item.pk)}`}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+                  <h3 style={{ margin: 0, flex: "1 1 240px" }}>{titleText}</h3>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <RiskBadges item={item} />
+                  </div>
+                </div>
+                {excerptText && <p className="card-excerpt">{excerptText}</p>}
+                <div className="card-footer">
+                  <span className="card-vote-pill">
+                    ▲ {fmtNum(item.voteup_count)}
+                  </span>
+                  {item.upvote_time && (
+                    <span className="detail-tag blue">
+                      我赞同于 {fmtDate(item.upvote_time)}
+                    </span>
+                  )}
+                  {Boolean(item.in_favorites) && (
+                    <span className="detail-tag" style={{ background: "var(--zhihu-green-bg)", color: "var(--zhihu-green)" }}>
+                      收藏中
+                    </span>
+                  )}
+                  <span className="footer-right">
+                    {fmtDate(item.updated_time || item.created_time || item.last_seen_at)}
+                  </span>
+                </div>
+              </Link>
+            );
+          }}
+        />
         {loading && <p className="loading-state">加载中...</p>}
         {hasMore && (
           <div style={{ textAlign: "center", padding: "12px 0" }}>
@@ -927,7 +977,7 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
             </button>
           </div>
         )}
-        {!loading && (data.data || []).length === 0 && (
+        {!loading && !loadError && (data.data || []).length === 0 && (
           <p className="empty-state">
             {onlyRisk ? "该答主暂无命中高危易和谐特征的已备份回答" : "暂未收录该答主的回答，下次自动同步时将按所选策略抓取"}
           </p>

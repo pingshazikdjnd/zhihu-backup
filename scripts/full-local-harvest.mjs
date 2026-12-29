@@ -225,38 +225,71 @@ function emptyProgress() {
   };
 }
 
+function parseProgressText(text) {
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== "object" || !parsed.stages || typeof parsed.stages !== "object") {
+    throw new Error("进度文件结构无效（缺少 stages）");
+  }
+  const base = emptyProgress();
+  for (const stage of STAGES) {
+    if (!parsed.stages[stage.id]) parsed.stages[stage.id] = base.stages[stage.id];
+  }
+  return { ...base, ...parsed, stages: { ...base.stages, ...parsed.stages } };
+}
+
+function readFileWithLockRetry(filePath, maxAttempts = 5) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return fs.readFileSync(filePath, "utf8");
+    } catch (err) {
+      const code = err?.code || "";
+      if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < maxAttempts) {
+        sleepSync(60 * attempt);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 function readProgress() {
-  if (!fs.existsSync(PROGRESS_PATH)) return emptyProgress();
+  const bakPath = `${PROGRESS_PATH}.bak`;
+  const tryRecoverBak = (reason) => {
+    if (!fs.existsSync(bakPath)) return null;
+    try {
+      const recovered = parseProgressText(readFileWithLockRetry(bakPath));
+      console.warn(`⚠️ ${reason}，已从合法备份 ${bakPath} 恢复进度`);
+      return recovered;
+    } catch (bakErr) {
+      console.warn(`⚠️ 尝试从 ${bakPath} 恢复失败（${bakErr?.message || bakErr}），本轮按空进度继续`);
+      return null;
+    }
+  };
+
+  if (!fs.existsSync(PROGRESS_PATH)) {
+    return tryRecoverBak("主进度文件缺失") || emptyProgress();
+  }
   let text = "";
   try {
-    text = fs.readFileSync(PROGRESS_PATH, "utf8");
+    text = readFileWithLockRetry(PROGRESS_PATH);
   } catch (err) {
-    console.warn(`⚠️ 读取进度文件失败（${err?.code || err?.message || err}），本轮按空进度继续`);
-    return emptyProgress();
+    const reason = `读取进度文件失败（${err?.code || err?.message || err}）`;
+    return tryRecoverBak(reason) || (console.warn(`⚠️ ${reason}，本轮按空进度继续`), emptyProgress());
   }
   try {
-    const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object" || !parsed.stages) {
-      throw new Error("进度文件结构无效（缺少 stages）");
-    }
-    // 兼容旧文件：补齐新增阶段/字段
-    const base = emptyProgress();
-    for (const stage of STAGES) {
-      if (!parsed.stages[stage.id]) parsed.stages[stage.id] = base.stages[stage.id];
-    }
-    return { ...base, ...parsed, stages: { ...base.stages, ...parsed.stages } };
+    return parseProgressText(text);
   } catch (err) {
-    // 解析失败不能直接丢掉旧进度：先备份损坏文件，方便人工恢复
+    // 解析失败不能直接丢掉旧进度：直接落盘已读出的损坏原文，避免二次读盘撞锁或 TOCTOU
     const backup = `${PROGRESS_PATH}.corrupt-${timestampSlug()}.bak`;
     try {
-      fs.copyFileSync(PROGRESS_PATH, backup);
-      console.warn(`⚠️ 进度文件解析失败（${err?.message || err}），已备份到 ${backup}，本轮按空进度继续`);
+      fs.writeFileSync(backup, text, "utf8");
+      console.warn(`⚠️ 进度文件解析失败（${err?.message || err}），已备份损坏文件到 ${backup}`);
     } catch (copyErr) {
       console.warn(
-        `⚠️ 进度文件解析失败（${err?.message || err}），且备份失败（${copyErr?.message || copyErr}），本轮按空进度继续`
+        `⚠️ 进度文件解析失败（${err?.message || err}），且备份损坏文件失败（${copyErr?.message || copyErr}）`
       );
     }
-    return emptyProgress();
+    return tryRecoverBak("主进度文件损坏") || emptyProgress();
   }
 }
 
@@ -273,17 +306,84 @@ function writeProgress(progress) {
   latestProgress = progress;
   progress.updatedAt = new Date().toISOString();
   fs.mkdirSync(LOGS_DIR, { recursive: true });
-  const tmp = `${PROGRESS_PATH}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(progress, null, 2), "utf8");
+  const payload = JSON.stringify(progress, null, 2);
+  const tmp = `${PROGRESS_PATH}.${process.pid}.tmp`;
+  const bak = `${PROGRESS_PATH}.bak`;
+  fs.writeFileSync(tmp, payload, "utf8");
   const maxAttempts = 5;
-  for (let attempt = 1; ; attempt++) {
-    try {
-      fs.renameSync(tmp, PROGRESS_PATH);
-      return;
-    } catch (err) {
-      if (attempt >= maxAttempts) throw err;
-      sleepSync(50);
+  const clearBakQuietly = () => {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        fs.rmSync(bak, { force: true });
+        return;
+      } catch (err) {
+        const code = err?.code || "";
+        if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < maxAttempts) {
+          sleepSync(60 * attempt);
+          continue;
+        }
+        return;
+      }
     }
+  };
+  const commitBakWithRetry = (bakTmp) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        fs.renameSync(bakTmp, bak);
+        return;
+      } catch (err) {
+        const code = err?.code || "";
+        if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < maxAttempts) {
+          sleepSync(60 * attempt);
+          continue;
+        }
+        if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+          fs.copyFileSync(bakTmp, bak);
+          return;
+        }
+        throw err;
+      }
+    }
+  };
+  try {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        fs.renameSync(tmp, PROGRESS_PATH);
+        clearBakQuietly();
+        return;
+      } catch (err) {
+        const code = err?.code || "";
+        if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < maxAttempts) {
+          sleepSync(60 * attempt);
+          continue;
+        }
+        if (code === "EPERM" || code === "EBUSY" || code === "EACCES") {
+          const bakTmp = `${bak}.${process.pid}.tmp`;
+          try {
+            if (fs.existsSync(PROGRESS_PATH)) {
+              // 单次带锁重试读入并校验有效后再原子落盘 .bak，避免 TOCTOU 或中途中断写坏旧备份
+              const prevText = readFileWithLockRetry(PROGRESS_PATH, maxAttempts);
+              parseProgressText(prevText);
+              fs.writeFileSync(bakTmp, prevText, "utf8");
+              commitBakWithRetry(bakTmp);
+            }
+          } catch { /* ignore */ } finally {
+            try {
+              if (fs.existsSync(bakTmp)) fs.unlinkSync(bakTmp);
+            } catch { /* ignore */ }
+          }
+          fs.copyFileSync(tmp, PROGRESS_PATH);
+          clearBakQuietly();
+          return;
+        }
+        if (attempt >= maxAttempts) throw err;
+        sleepSync(50);
+      }
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch { /* ignore */ }
   }
 }
 
@@ -370,7 +470,7 @@ async function localRequest(pathname, init = {}, secret = "", timeoutMs = 20_000
 
 async function localHealthy() {
   try {
-    const { res } = await fetchJson(`${LOCAL_WORKER_URL}/api/stats`, {}, 5_000);
+    const { res } = await fetchJson(`${LOCAL_WORKER_URL}/api/health`, {}, 5_000);
     return res.ok;
   } catch {
     return false;
@@ -438,6 +538,7 @@ function parseStatsPayload(json) {
     answers: count(json.total_answers),
     articles: count(json.total_articles),
     comments: count(json.total_comments),
+    comments_watermark: knownCount(json.comments_max_rowid),
     collections: count(json.total_collections),
     collection_items: count(json.total_collection_items),
     upvotes: count(json.total_upvotes),
@@ -926,8 +1027,8 @@ function isUnhumanRisk(tail) {
   return /40352|account\/unhuman|unhuman/i.test(String(tail || ""));
 }
 
-/** 本轮正向进展：contents / comments / collection_items / upvotes / followed_users 任一增长 */
-const STATS_PROGRESS_KEYS = ["contents", "comments", "collection_items", "upvotes", "followed_users"];
+/** 本轮正向进展：contents / comments / comments_watermark / collection_items / upvotes / followed_users 任一增长 */
+const STATS_PROGRESS_KEYS = ["contents", "comments", "comments_watermark", "collection_items", "upvotes", "followed_users"];
 
 function diffStatsProgress(before, after) {
   if (!after) return { grown: [], comparable: false };

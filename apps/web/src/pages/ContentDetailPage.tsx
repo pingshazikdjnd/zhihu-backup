@@ -6,6 +6,7 @@ import { useSafeBack } from "../lib/navigation.js";
 import { sanitizeHtml } from "../lib/sanitize.js";
 import CommentTree from "../components/CommentTree.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
+import { DetailSkeleton, TimelineSkeleton } from "../components/Skeleton.js";
 
 const fmtNum = (n: any) => {
   const num = Number(n) || 0;
@@ -31,6 +32,8 @@ export default function ContentDetailPage() {
   const [commentLoading, setCommentLoading] = useState(false);
   // 每次切换 pk 自增，旧请求回来时据此丢弃，避免串台
   const requestIdRef = useRef(0);
+  // 评论重试独立序号：避免连续点击“重试加载评论”时并发竞态覆写
+  const commentReqSeqRef = useRef(0);
 
   // 云端 /sync-comments-live 已加 Bearer 鉴权（浏览器不该持有 API_SECRET），
   // 而且 Cloudflare 的出站 IP 抓知乎会被风控。抓取统一交给 Apify。
@@ -42,28 +45,30 @@ export default function ContentDetailPage() {
   // 实时刷新统计数字已移除：云端 /sync-live 需要 Bearer 鉴权，
   // 且 CF 出站抓知乎不可用。统计由 Apify 同步时一并更新。
 
-  const loadRootComments = useCallback(async (reqId: number) => {
+  const loadRootComments = useCallback(async (reqId: number, signal?: AbortSignal) => {
+    const commentSeq = ++commentReqSeqRef.current;
     setCommentError("");
     setCommentLoading(true);
     try {
-      const res = await fetchRootComments(pk, { limit: 20, offset: 0 });
-      if (requestIdRef.current !== reqId) return;
+      const res = await fetchRootComments(pk, { limit: 20, offset: 0, signal });
+      if (requestIdRef.current !== reqId || commentReqSeqRef.current !== commentSeq) return;
       setComments(res.data || []);
       setCommentsHasMore(typeof res.hasMore === "boolean" ? res.hasMore : undefined);
       // degraded 时后端本就不签发 nextCursor，这里自然为 undefined
       setCommentsNextCursor(typeof res.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined);
       setCommentsDegraded(Boolean(res.degraded));
     } catch (e: any) {
-      if (requestIdRef.current !== reqId) return;
+      if (requestIdRef.current !== reqId || commentReqSeqRef.current !== commentSeq || signal?.aborted) return;
       setCommentError(e?.message || "评论加载失败");
     } finally {
-      if (requestIdRef.current === reqId) setCommentLoading(false);
+      if (requestIdRef.current === reqId && commentReqSeqRef.current === commentSeq) setCommentLoading(false);
     }
   }, [pk]);
 
   useEffect(() => {
     if (!pk) return;
     const reqId = ++requestIdRef.current;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     setDetail(null);
     setComments([]);
     setCommentsHasMore(undefined);
@@ -75,18 +80,25 @@ export default function ContentDetailPage() {
     setCommentError("");
 
     // 正文与评论解耦：任一失败只影响自己那一块
-    api(`/api/contents/${encodeURIComponent(pk)}`)
+    api(`/api/contents/${encodeURIComponent(pk)}`, controller ? { signal: controller.signal } : undefined)
       .then(res => {
         if (requestIdRef.current === reqId) setDetail(res);
       })
       .catch(e => {
-        if (requestIdRef.current === reqId) setError(e?.message || "加载失败");
+        if (requestIdRef.current === reqId && !controller?.signal.aborted) {
+          setError(e?.message || "加载失败");
+        }
       })
       .finally(() => {
         if (requestIdRef.current === reqId) setLoading(false);
       });
 
-    loadRootComments(reqId);
+    loadRootComments(reqId, controller?.signal);
+    return () => {
+      requestIdRef.current++;
+      commentReqSeqRef.current++;
+      controller?.abort();
+    };
   }, [pk, loadRootComments]);
 
   // 不再自动触发实时同步：
@@ -116,7 +128,7 @@ export default function ContentDetailPage() {
       const el = document.getElementById(id);
       if (el) {
         el.scrollIntoView({ behavior: "smooth", block: "center" });
-        el.style.backgroundColor = "rgba(5, 109, 232, 0.08)";
+        el.style.backgroundColor = "var(--zhihu-blue-bg)";
         el.style.transition = "background-color 0.5s";
         scheduleTimer(() => {
           el.style.backgroundColor = "transparent";
@@ -137,10 +149,10 @@ export default function ContentDetailPage() {
     };
   }, [comments]);
 
-  if (loading) return <div className="loading-state">加载中…</div>;
+  if (loading) return <DetailSkeleton />;
   if (error) {
     return (
-      <div className="card" style={{ color: "#dc2626", fontSize: 14 }}>
+      <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14 }}>
         内容加载失败：{error}
         <ReadAuthNotice error={error} />
       </div>
@@ -189,9 +201,9 @@ export default function ContentDetailPage() {
 
         <div className="action-bar">
           <span className="vote-btn">▲ 赞同 <span className="stat-num">{fmtNum(c.voteup_count)}</span></span>
-          <span className="stat">💬 <span className="stat-num">{fmtNum(c.comment_count)}</span> 条评论</span>
-          <span className="stat">⭐ <span className="stat-num">{fmtNum(c.favorite_count)}</span> 收藏</span>
-          {Number(c.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(c.visit_count)}</span> 浏览</span>}
+          <span className="stat">评论 <span className="stat-num">{fmtNum(c.comment_count)}</span></span>
+          <span className="stat">收藏 <span className="stat-num">{fmtNum(c.favorite_count)}</span></span>
+          {Number(c.visit_count) > 0 && <span className="stat">浏览 <span className="stat-num">{fmtNum(c.visit_count)}</span></span>}
         </div>
       </div>
 
@@ -213,34 +225,40 @@ export default function ContentDetailPage() {
       <div className="card">
         <div className="comment-section-title">
           <span>评论区</span>
-          <button className="btn-ghost" onClick={() => syncCommentsLive()}>
-            ℹ️ 如何刷新
+          <button className="btn-ghost" onClick={() => syncCommentsLive()} style={{ padding: "4px 10px", fontSize: 12 }}>
+            如何刷新
           </button>
           {syncMsg && <span style={{ fontSize: 13, color: "var(--zhihu-meta)", fontWeight: 400 }}>{syncMsg}</span>}
         </div>
         {commentError && (
-          <div style={{ fontSize: 13, color: "#dc2626", marginBottom: 10, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <div style={{ fontSize: 13, color: "var(--zhihu-red)", marginBottom: 10, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <span>评论加载失败：{commentError}</span>
             <button
               type="button"
               className="btn-ghost"
+              disabled={commentLoading}
               onClick={() => loadRootComments(requestIdRef.current)}
             >
-              重试加载评论
+              {commentLoading ? "加载中…" : "重试加载评论"}
             </button>
+            <ReadAuthNotice error={commentError} />
           </div>
         )}
         {commentLoading && comments.length === 0 && (
-          <p className="loading-state">评论加载中…</p>
+          <div style={{ marginTop: 12 }}>
+            <TimelineSkeleton count={4} />
+          </div>
         )}
-        <CommentTree
-          key={pk}
-          comments={comments}
-          contentPk={pk}
-          initialHasMore={commentsHasMore}
-          initialNextCursor={commentsNextCursor}
-          initialDegraded={commentsDegraded}
-        />
+        {!(commentLoading && comments.length === 0) && !(commentError && comments.length === 0) && (
+          <CommentTree
+            key={pk}
+            comments={comments}
+            contentPk={pk}
+            initialHasMore={commentsHasMore}
+            initialNextCursor={commentsNextCursor}
+            initialDegraded={commentsDegraded}
+          />
+        )}
       </div>
     </>
   );

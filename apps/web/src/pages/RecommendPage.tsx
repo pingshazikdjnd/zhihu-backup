@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib/api.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
+import { FeedCardSkeleton } from "../components/Skeleton.js";
 import { assessContentRisk } from "../lib/ai-assess.js";
-import { formatDateZh } from "../lib/format.js";
+import { formatDateZh, isDuplicateExcerpt, stripHtmlToText, stripLeadingEmoji } from "../lib/format.js";
 import { getStoreGeneration, isStoreFresh, recommendStore } from "../lib/store.js";
 
 const fmtNum = (n: any) => {
@@ -13,9 +14,6 @@ const fmtNum = (n: any) => {
 };
 
 const fmtDate = (val: any) => formatDateZh(val);
-
-const stripHtml = (html: string) =>
-  html ? html.replace(/<[^>]+>/g, "").substring(0, 160) + "..." : "";
 
 export default function RecommendPage() {
   const [channel, setChannel] = useState<"mix" | "risk" | "authors" | "classic">(recommendStore.channel);
@@ -27,7 +25,7 @@ export default function RecommendPage() {
   const [aiLoadingPks, setAiLoadingPks] = useState<Record<string, boolean>>({});
   const aiLoadingSetRef = useRef<Set<string>>(new Set());
   const [similarMap, setSimilarMap] = useState<Record<string, any[]>>(recommendStore.similarCache);
-  const [similarLoadingPk, setSimilarLoadingPk] = useState<string | null>(null);
+  const [similarLoadingPks, setSimilarLoadingPks] = useState<Record<string, boolean>>({});
   const [similarError, setSimilarError] = useState<Record<string, string>>({});
   const reqIdRef = useRef(0);
   // 每个 pk 独立序号：并行查找不同条目时，旧响应/旧 finally 不得覆盖新结果或清掉别人的 loading
@@ -124,6 +122,7 @@ export default function RecommendPage() {
     e.preventDefault();
     e.stopPropagation();
     if (similarMap[pk]) {
+      delete recommendStore.similarCache[pk];
       setSimilarMap(prev => {
         const copy = { ...prev };
         delete copy[pk];
@@ -131,10 +130,11 @@ export default function RecommendPage() {
       });
       return;
     }
+    if (similarLoadingPks[pk]) return;
     const seq = (similarSeqRef.current[pk] || 0) + 1;
     similarSeqRef.current[pk] = seq;
     const gen = getStoreGeneration();
-    setSimilarLoadingPk(pk);
+    setSimilarLoadingPks(prev => ({ ...prev, [pk]: true }));
     setSimilarError(prev => {
       if (!prev[pk]) return prev;
       const next = { ...prev };
@@ -147,15 +147,21 @@ export default function RecommendPage() {
       // 清除口令（clearAllStores）之后，旧响应不得回灌 similarCache
       if (gen !== getStoreGeneration()) return;
       // store 写入必须在 updater 之外：updater 必须是纯函数（StrictMode 会双调用）
-      recommendStore.similarCache[pk] = res.data || [];
-      setSimilarMap(prev => ({ ...prev, [pk]: res.data || [] }));
+      const rows = Array.isArray(res?.data) ? res.data : [];
+      recommendStore.similarCache[pk] = rows;
+      setSimilarMap(prev => ({ ...prev, [pk]: rows }));
     } catch (err: any) {
       if (similarSeqRef.current[pk] !== seq) return;
       setSimilarError(prev => ({ ...prev, [pk]: err?.message || "查找相似回答失败" }));
     } finally {
       // 只结束自己这个 pk 的 loading；并行查找其它条目时不能被旧请求提前清掉
       if (similarSeqRef.current[pk] === seq) {
-        setSimilarLoadingPk(prev => (prev === pk ? null : prev));
+        setSimilarLoadingPks(prev => {
+          if (!prev[pk]) return prev;
+          const next = { ...prev };
+          delete next[pk];
+          return next;
+        });
       }
     }
   };
@@ -169,22 +175,22 @@ export default function RecommendPage() {
         </div>
       )}
 
-      <div className="card" style={{ marginBottom: 10, padding: "14px 18px" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-          <div>
-            <h1 style={{ fontSize: 18, margin: 0 }}>个性化推荐与防和谐预警</h1>
-            <p style={{ margin: "6px 0 0", color: "var(--zhihu-meta)", fontSize: 13 }}>
-              基于你的赞同/收藏偏好与关注答主做规则打分，可手动点击「AI 鉴定」调用 Cloudflare Workers AI 做风险鉴定
-              {stats ? ` · 候选池中发现 ${stats.high_risk_count} 篇高危易和谐、${stats.medium_risk_count} 篇中度敏感回答` : ""}
-            </p>
-          </div>
+      <div className="page-header">
+        <div className="page-header-main">
+          <h1 className="page-title">推荐与风控</h1>
+          <p className="page-subtitle">
+            按赞同、收藏与关注偏好做规则召回
+            {stats ? ` · 候选池高危 ${stats.high_risk_count} 篇 · 中危 ${stats.medium_risk_count} 篇` : ""}
+          </p>
+        </div>
+        <div className="page-actions">
           <button
             type="button"
             className="btn-primary"
             disabled={loading}
             onClick={() => fetchRecommend(channel, Date.now())}
           >
-            {loading ? "刷新中…" : "🔄 换一批"}
+            {loading ? "刷新中…" : "换一批"}
           </button>
         </div>
       </div>
@@ -194,84 +200,68 @@ export default function RecommendPage() {
           className={`tab ${channel === "mix" ? "active" : ""}`}
           onClick={() => handleChannelChange("mix")}
         >
-          ✨ 猜你想看
+          猜你想看
         </button>
         <button
           className={`tab ${channel === "risk" ? "active" : ""}`}
           onClick={() => handleChannelChange("risk")}
         >
-          ⚠️ 高危易和谐榜 {stats?.high_risk_count ? `(${stats.high_risk_count})` : ""}
+          高危预警{stats?.high_risk_count ? ` (${stats.high_risk_count})` : ""}
         </button>
         <button
           className={`tab ${channel === "authors" ? "active" : ""}`}
           onClick={() => handleChannelChange("authors")}
         >
-          🔥 偏爱与关注答主
+          关注偏爱
         </button>
         <button
           className={`tab ${channel === "classic" ? "active" : ""}`}
           onClick={() => handleChannelChange("classic")}
         >
-          💎 绝版与深度神贴
+          深度精选
         </button>
       </div>
 
       <div className="cards">
         {items.map(item => {
-          const tags: string[] = Array.isArray(item.risk_tags) ? item.risk_tags : [];
+          const tags: string[] = Array.isArray(item.risk_tags)
+            ? item.risk_tags.map((t: string) => stripLeadingEmoji(t)).filter(Boolean)
+            : [];
+          const reasonText = stripLeadingEmoji(item.recommend_reason);
+          const titleText = item.question_title || item.title || item.pk;
+          const excerptText = item.excerpt && !isDuplicateExcerpt(titleText, item.excerpt)
+            ? stripHtmlToText(item.excerpt, 150)
+            : "";
           const aiRes = aiResults[item.pk];
           const isDegraded = Boolean(aiRes?.degraded);
           return (
             <article className="card" key={item.pk}>
               <Link className="card-main-link" to={`/contents/${encodeURIComponent(item.pk)}`}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
-                  <span
-                    className="detail-tag"
-                    style={{
-                      background: item.risk_level === "high" ? "rgba(220,38,38,0.1)" : "var(--zhihu-blue-bg)",
-                      color: item.risk_level === "high" ? "#dc2626" : "var(--zhihu-blue)",
-                      fontWeight: 600
-                    }}
-                  >
-                    {item.recommend_reason}
-                  </span>
-
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {item.risk_score >= 28 && (
-                      <span
-                        className="detail-tag"
-                        style={{
-                          background: item.risk_level === "high" ? "rgba(220,38,38,0.1)" : "rgba(217,119,6,0.12)",
-                          color: item.risk_level === "high" ? "#dc2626" : "#b45309",
-                          fontWeight: 600
-                        }}
-                      >
-                        和谐风险 {item.risk_score}分
-                      </span>
-                    )}
-                    {tags.slice(0, 2).map((t, idx) => (
-                      <span
-                        key={idx}
-                        className="detail-tag"
-                        style={{ background: "rgba(100,116,139,0.1)", color: "#475569" }}
-                      >
-                        {t}
-                      </span>
-                    ))}
-                  </div>
+                <div className="card-eyebrow">
+                  {reasonText && (
+                    <span className={`quiet-pill ${item.risk_level === "high" ? "is-red" : "is-blue"}`}>
+                      {reasonText}
+                    </span>
+                  )}
+                  {item.risk_score >= 28 && (
+                    <span className={`quiet-pill ${item.risk_level === "high" ? "is-red" : "is-orange"}`}>
+                      风险 {item.risk_score} 分
+                    </span>
+                  )}
+                  {tags[0] && <span>{tags[0]}</span>}
                 </div>
 
-                <h3 style={{ marginBottom: 8 }}>{item.question_title || item.title}</h3>
+                <h3 style={{ marginBottom: 8 }}>{titleText}</h3>
 
                 {item.author_name && (
                   <div className="card-author">
-                    {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
+                    {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
                     <span className="author-name">{item.author_name}</span>
                     {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
                   </div>
                 )}
 
-                {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
+                {excerptText && <p className="card-excerpt">{excerptText}</p>}
               </Link>
 
               {aiRes && (
@@ -279,9 +269,9 @@ export default function RecommendPage() {
                   style={{
                     marginTop: 10,
                     padding: "10px 14px",
-                    borderRadius: 8,
-                    background: isDegraded ? "rgba(234,88,12,0.06)" : "rgba(0,102,255,0.05)",
-                    border: isDegraded ? "1px solid rgba(234,88,12,0.35)" : "1px solid rgba(0,102,255,0.18)",
+                    borderRadius: 6,
+                    background: isDegraded ? "var(--zhihu-orange-bg)" : "var(--zhihu-blue-bg)",
+                    border: isDegraded ? "1px solid var(--zhihu-orange)" : "1px solid var(--zhihu-border)",
                     fontSize: 13,
                     lineHeight: 1.7,
                     whiteSpace: "pre-line"
@@ -293,20 +283,22 @@ export default function RecommendPage() {
                       style={{
                         marginBottom: 8,
                         padding: "6px 10px",
-                        borderRadius: 6,
-                        background: "rgba(220,38,38,0.1)",
-                        color: "#b91c1c",
+                        borderRadius: 4,
+                        background: "var(--zhihu-red-bg)",
+                        color: "var(--zhihu-red)",
                         fontWeight: 600,
                         fontSize: 12
                       }}
                     >
-                      ⚠️ {aiRes.warning}
+                      {aiRes.warning}
                     </div>
                   )}
-                  <div style={{ fontWeight: 600, color: isDegraded ? "#c2410c" : "var(--zhihu-blue)", marginBottom: 4 }}>
+                  <div style={{ fontWeight: 600, color: isDegraded ? "var(--zhihu-orange)" : "var(--zhihu-blue)", marginBottom: 4 }}>
                     {isDegraded
-                      ? "⚠️ AI 引擎暂不可用（已降级为本地规则分析）"
-                      : `🤖 Cloudflare Workers AI 风险与核心价值鉴定（模型：${aiRes.model}）`}
+                      ? "AI 引擎暂不可用（已降级为本地规则分析）"
+                      : typeof aiRes.model === "string" && aiRes.model.startsWith("fallback:")
+                      ? `备用 AI 风险与价值鉴定（${aiRes.model.slice("fallback:".length)}）`
+                      : `AI 风险与价值鉴定${aiRes.model ? `（${aiRes.model}）` : ""}`}
                   </div>
                   {aiRes.analysis}
                 </div>
@@ -317,13 +309,13 @@ export default function RecommendPage() {
                   style={{
                     marginTop: 10,
                     padding: "10px 14px",
-                    borderRadius: 8,
-                    background: "#f8fafc",
-                    border: "1px solid var(--zhihu-border-light, #e2e8f0)",
+                    borderRadius: 6,
+                    background: "var(--zhihu-surface-subtle)",
+                    border: "1px solid var(--zhihu-border-light)",
                     fontSize: 13
                   }}
                 >
-                  <div style={{ fontWeight: 600, marginBottom: 6 }}>🔍 库内关联 / 相似回答：</div>
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>库内关联 / 相似回答</div>
                   {similarMap[item.pk].length === 0 ? (
                     <div style={{ color: "var(--zhihu-meta)" }}>未找到其他相似回答</div>
                   ) : (
@@ -353,10 +345,9 @@ export default function RecommendPage() {
                   style={{
                     marginTop: 10,
                     padding: "10px 14px",
-                    borderRadius: 8,
-                    background: "rgba(220,38,38,0.06)",
-                    border: "1px solid rgba(220,38,38,0.2)",
-                    color: "#dc2626",
+                    borderRadius: 6,
+                    background: "var(--zhihu-red-bg)",
+                    color: "var(--zhihu-red)",
                     fontSize: 13
                   }}
                 >
@@ -365,66 +356,43 @@ export default function RecommendPage() {
                 </div>
               )}
 
-              <div className="card-footer" style={{ marginTop: 10 }}>
-                <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                  ▲ {fmtNum(item.voteup_count)}
-                </span>
-                {item.upvote_time && (
-                  <span className="detail-tag" style={{ background: "var(--zhihu-blue-bg)", color: "var(--zhihu-blue)" }}>
-                    我赞同过
-                  </span>
-                )}
-                {Boolean(item.in_favorites) && (
-                  <span className="detail-tag" style={{ background: "rgba(46,125,50,0.08)", color: "#2e7d32" }}>
-                    已收藏
-                  </span>
-                )}
-                <button
-                  type="button"
-                  onClick={e => (isDegraded ? handleReassessAi(e, item.pk) : handleAiAssess(e, item.pk))}
-                  disabled={Boolean(aiLoadingPks[item.pk])}
-                  style={{
-                    padding: "2px 10px",
-                    borderRadius: 4,
-                    border: isDegraded ? "1px solid #ea580c" : "1px solid var(--zhihu-blue)",
-                    background: "#fff",
-                    color: isDegraded ? "#c2410c" : "var(--zhihu-blue)",
-                    fontSize: 12,
-                    cursor: "pointer"
-                  }}
-                >
-                  {aiLoadingPks[item.pk]
-                    ? "AI 鉴定中…"
-                    : isDegraded
-                    ? "🔄 重新鉴定"
-                    : aiRes
-                    ? "✅ 已鉴定"
-                    : "🛡️ AI 风险鉴定"}
-                </button>
-                <button
-                  type="button"
-                  onClick={e => handleFindSimilar(e, item.pk)}
-                  disabled={similarLoadingPk === item.pk}
-                  style={{
-                    padding: "2px 10px",
-                    borderRadius: 4,
-                    border: "1px solid var(--zhihu-border, #cbd5e1)",
-                    background: "#fff",
-                    color: "var(--zhihu-text)",
-                    fontSize: 12,
-                    cursor: "pointer"
-                  }}
-                >
-                  {similarLoadingPk === item.pk ? "查找中…" : similarMap[item.pk] ? "收起相似" : "🔍 找相似"}
-                </button>
-                <span className="footer-right">
+              <div className="card-footer" style={{ marginTop: 12, gap: 14 }}>
+                <span className="card-vote-pill">▲ {fmtNum(item.voteup_count)}</span>
+                {item.upvote_time && <span className="stat">已赞同</span>}
+                {Boolean(item.in_favorites) && <span className="stat">已收藏</span>}
+                <span className="stat" style={{ fontSize: 12 }}>
                   {fmtDate(item.upvote_time || item.updated_time || item.last_seen_at)}
                 </span>
+                <div className="card-footer-actions">
+                  <button
+                    type="button"
+                    className={`card-action-btn ${isDegraded ? "is-warn" : aiRes ? "is-active" : ""}`}
+                    onClick={e => (isDegraded ? handleReassessAi(e, item.pk) : handleAiAssess(e, item.pk))}
+                    disabled={Boolean(aiLoadingPks[item.pk])}
+                  >
+                    {aiLoadingPks[item.pk]
+                      ? "鉴定中…"
+                      : isDegraded
+                      ? "重新鉴定"
+                      : aiRes
+                      ? "已鉴定"
+                      : "AI 鉴定"}
+                  </button>
+                  <button
+                    type="button"
+                    className="card-action-btn"
+                    onClick={e => handleFindSimilar(e, item.pk)}
+                    disabled={Boolean(similarLoadingPks[item.pk])}
+                  >
+                    {similarLoadingPks[item.pk] ? "查找中…" : similarMap[item.pk] ? "收起相似" : "找相似"}
+                  </button>
+                </div>
               </div>
             </article>
           );
         })}
-        {loading && <p className="loading-state">正在智能召回推荐内容...</p>}
+        {loading && items.length === 0 && <FeedCardSkeleton count={4} />}
+        {loading && items.length > 0 && <p className="loading-state">正在智能召回推荐内容...</p>}
         {!loading && !error && items.length === 0 && (
           <p className="empty-state">当前频道暂无推荐内容</p>
         )}

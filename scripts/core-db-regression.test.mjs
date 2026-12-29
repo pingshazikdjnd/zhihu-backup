@@ -1,0 +1,2364 @@
+import { afterEach, test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createRequire } from "node:module";
+import Database from "better-sqlite3";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const workerSrc = path.join(repoRoot, "apps", "worker", "src");
+const migrationsDir = path.join(repoRoot, "apps", "worker", "migrations");
+const sharedIndexPath = path.join(repoRoot, "packages", "shared", "src", "index.ts");
+
+const tsRequire = createRequire(path.join(repoRoot, "apps", "worker", "package.json"));
+const tsModule = await import(pathToFileURL(tsRequire.resolve("typescript")).href);
+const ts = tsModule.default ?? tsModule;
+
+const zodRequire = createRequire(path.join(repoRoot, "packages", "shared", "package.json"));
+const zodPkgPath = zodRequire.resolve("zod/package.json");
+const zodUrl = pathToFileURL(
+  existsSync(path.join(path.dirname(zodPkgPath), "index.js"))
+    ? path.join(path.dirname(zodPkgPath), "index.js")
+    : zodRequire.resolve("zod")
+).href;
+
+const honoUrl = pathToFileURL(tsRequire.resolve("hono")).href;
+const honoCorsUrl = pathToFileURL(tsRequire.resolve("hono/cors")).href;
+
+const tempDir = mkdtempSync(path.join(os.tmpdir(), "zhihu-core-test-"));
+process.on("exit", () => {
+  try {
+    rmSync(tempDir, { recursive: true, force: true });
+  } catch { /* ignore */ }
+});
+
+const moduleCache = new Map();
+
+function resolveRelativeTs(spec, fromFile) {
+  if (!spec.startsWith(".")) return null;
+  const base = path.resolve(path.dirname(fromFile), spec);
+  const candidate = base.endsWith(".js") ? `${base.slice(0, -3)}.ts` : base;
+  return existsSync(candidate) ? candidate : null;
+}
+
+async function moduleUrlFor(file, overrides = new Map()) {
+  const abs = path.resolve(file);
+  if (moduleCache.has(abs)) return moduleCache.get(abs);
+
+  const promise = (async () => {
+    const source = readFileSync(abs, "utf8");
+    const transpiled = ts.transpileModule(source, {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        esModuleInterop: true,
+        isolatedModules: true
+      },
+      fileName: abs
+    }).outputText;
+
+    const specRe = /(\bfrom\s*)(["'])([^"'\n]+)\2/g;
+    const specs = new Set([...transpiled.matchAll(specRe)].map(m => m[3]));
+    const replacements = new Map();
+
+    for (const spec of specs) {
+      if (spec.startsWith(".")) {
+        const target = resolveRelativeTs(spec, abs);
+        if (!target) throw new Error(`Cannot resolve ${spec} from ${abs}`);
+        replacements.set(spec, await moduleUrlFor(target, overrides));
+      } else if (overrides.has(spec)) {
+        replacements.set(spec, overrides.get(spec));
+      } else if (spec === "zod") {
+        replacements.set(spec, zodUrl);
+      } else if (spec.startsWith("node:")) {
+        replacements.set(spec, spec);
+      } else {
+        throw new Error(`Unexpected bare import "${spec}" in ${abs}`);
+      }
+    }
+
+    const rewritten = transpiled.replace(
+      specRe,
+      (_m, prefix, quote, spec) => `${prefix}${quote}${replacements.get(spec)}${quote}`
+    );
+    const hash = createHash("sha256").update(rewritten).digest("hex").slice(0, 16);
+    const outPath = path.join(tempDir, `${hash}-${path.basename(abs).replace(/[^a-zA-Z0-9._-]/g, "_")}.mjs`);
+    if (!existsSync(outPath)) writeFileSync(outPath, rewritten, "utf8");
+    return pathToFileURL(outPath).href;
+  })();
+
+  moduleCache.set(abs, promise);
+  return promise;
+}
+
+const sharedUrl = await moduleUrlFor(sharedIndexPath);
+const workerOverrides = new Map([
+  ["hono", honoUrl],
+  ["hono/cors", honoCorsUrl],
+  ["shared", sharedUrl]
+]);
+
+const workerEntry = await import(await moduleUrlFor(path.join(workerSrc, "index.ts"), workerOverrides));
+const authMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "auth.ts"), workerOverrides));
+const dbMod = await import(await moduleUrlFor(path.join(workerSrc, "db.ts"), workerOverrides));
+const aiBudgetMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "ai-budget.ts"), workerOverrides));
+const commentsReadMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments", "read.ts"), workerOverrides));
+const s3ClientMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "s3-client.ts"), workerOverrides));
+
+function createMockD1() {
+  const sqlite = new Database(":memory:");
+  sqlite.pragma("foreign_keys = ON");
+  const migrationFiles = readdirSync(migrationsDir).filter(f => f.endsWith(".sql")).sort();
+  for (const file of migrationFiles) {
+    sqlite.exec(readFileSync(path.join(migrationsDir, file), "utf8"));
+  }
+
+  function makeStmt(sql, bound = []) {
+    return {
+      _sql: sql,
+      _bound: bound,
+      bind(...params) {
+        return makeStmt(sql, params.map(v => (v === undefined ? null : v)));
+      },
+      async first() {
+        const row = sqlite.prepare(sql).get(...bound);
+        return row === undefined ? null : row;
+      },
+      async all() {
+        return { results: sqlite.prepare(sql).all(...bound) };
+      },
+      async run() {
+        const info = sqlite.prepare(sql).run(...bound);
+        return { success: true, meta: { changes: info.changes, last_row_id: info.lastInsertRowid } };
+      }
+    };
+  }
+
+  return {
+    sqlite,
+    prepare(sql) {
+      return makeStmt(sql, []);
+    },
+    async batch(stmts) {
+      const tx = sqlite.transaction(list =>
+        list.map(s => {
+          const stmt = sqlite.prepare(s._sql);
+          if (/^\s*SELECT\b/i.test(s._sql)) {
+            return { results: stmt.all(...s._bound) };
+          }
+          const info = stmt.run(...s._bound);
+          return { success: true, meta: { changes: info.changes } };
+        })
+      );
+      return tx(stmts);
+    }
+  };
+}
+
+function createMockR2() {
+  const store = new Map();
+  let seq = 1;
+  return {
+    store,
+    async get(key) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        etag: entry.etag,
+        httpEtag: `"${entry.etag}"`,
+        size: Buffer.byteLength(entry.body),
+        uploaded: entry.uploaded,
+        customMetadata: entry.customMetadata || {},
+        httpMetadata: entry.httpMetadata || {},
+        body: entry.body,
+        async text() {
+          return typeof entry.body === "string" ? entry.body : Buffer.from(entry.body).toString("utf8");
+        },
+        writeHttpMetadata(headers) {
+          if (entry.httpMetadata?.contentType) {
+            headers.set("content-type", entry.httpMetadata.contentType);
+          }
+        }
+      };
+    },
+    async head(key) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        etag: entry.etag,
+        httpEtag: `"${entry.etag}"`,
+        size: Buffer.byteLength(entry.body),
+        customMetadata: entry.customMetadata || {}
+      };
+    },
+    async put(key, body, opts = {}) {
+      const existing = store.get(key);
+      if (opts.onlyIf?.etagDoesNotMatch === "*" && existing) return null;
+      if (opts.onlyIf?.etagMatches && (!existing || existing.etag !== opts.onlyIf.etagMatches)) return null;
+      const etag = `etag-${seq++}`;
+      const normalized = typeof body === "string" || Buffer.isBuffer(body)
+        ? body
+        : Buffer.from(body instanceof ArrayBuffer ? body : await new Response(body).arrayBuffer());
+      store.set(key, {
+        body: normalized,
+        etag,
+        uploaded: new Date(),
+        httpMetadata: opts.httpMetadata || {},
+        customMetadata: opts.customMetadata || {}
+      });
+      return { key, etag };
+    },
+    async delete(key) {
+      store.delete(key);
+    }
+  };
+}
+
+function makeEnv(extra = {}) {
+  authMod.invalidateExternalTargetsCache();
+  authMod.invalidateMainCommentCountCache();
+  authMod.resetRemoteSchemaCache();
+  authMod.resetMirrorSchemaCache();
+  aiBudgetMod.resetAiBudgetCache();
+  const DB = createMockD1();
+  const BUCKET = createMockR2();
+  return {
+    DB,
+    BUCKET,
+    API_SECRET: "test-secret",
+    ALLOWED_ORIGIN: "https://zhihu-backup.pages.dev",
+    ZHIHU_USERNAME: "tester",
+    ...extra
+  };
+}
+
+const pendingWaitUntil = new Set();
+
+function callWorker(env, pathname, init = {}) {
+  const req = new Request(`https://zhihu-backup.pages.dev${pathname}`, init);
+  const ctx = {
+    waitUntil(promise) {
+      const tracked = Promise.resolve(promise)
+        .catch(() => {})
+        .finally(() => pendingWaitUntil.delete(tracked));
+      pendingWaitUntil.add(tracked);
+    }
+  };
+  return workerEntry.default.fetch(req, env, ctx);
+}
+
+async function flushWaitUntil() {
+  while (pendingWaitUntil.size > 0) {
+    await Promise.allSettled(Array.from(pendingWaitUntil));
+  }
+}
+
+afterEach(async () => {
+  await flushWaitUntil();
+});
+
+function authJson(secret, body, extraHeaders = {}) {
+  return {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${secret}`,
+      ...extraHeaders
+    },
+    body: JSON.stringify(body)
+  };
+}
+
+test("D1 migrations apply cleanly and /api/health + auth fail-closed work", async () => {
+  const env = makeEnv();
+  const health = await callWorker(env, "/api/health");
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { ok: true });
+
+  const unauthIngest = await callWorker(env, "/ingest/content", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}"
+  });
+  assert.equal(unauthIngest.status, 401);
+
+  const readAuthEnv = makeEnv({ READ_AUTH_REQUIRED: "true" });
+  const deniedRead = await callWorker(readAuthEnv, "/api/contents");
+  assert.equal(deniedRead.status, 401);
+  const allowedRead = await callWorker(readAuthEnv, "/api/contents", {
+    headers: { authorization: "Bearer test-secret" }
+  });
+  assert.equal(allowedRead.status, 200);
+});
+
+test("D1 + R2 content ingest: stores HTML in R2, rewrites Zhihu images, skips duplicate writes", async () => {
+  const env = makeEnv();
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://pic1.zhimg.com/")) {
+      return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+        status: 200,
+        headers: { "content-type": "image/jpeg" }
+      });
+    }
+    return origFetch(input);
+  };
+  const payload = {
+    sourceType: "answer",
+    sourceId: "10001",
+    title: "测试问题",
+    questionId: "20001",
+    questionTitle: "测试问题",
+    sourceUrl: "https://www.zhihu.com/question/20001/answer/10001",
+    authorName: "答主A",
+    authorUrlToken: "author-a",
+    excerpt: "这是一段摘要",
+    contentHtml: `<p>正文内容</p><img src="https://pic1.zhimg.com/v2-abc123_720w.jpg" />`,
+    voteupCount: 120,
+    commentCount: 5,
+    favoriteCount: 30
+  };
+
+  try {
+    const res1 = await callWorker(env, "/ingest/content", authJson("test-secret", payload));
+    assert.equal(res1.status, 200);
+    const body1 = await res1.json();
+    assert.equal(body1.created, true);
+    await flushWaitUntil();
+
+    const row = env.DB.sqlite.prepare(`SELECT pk, content_hash, content_html FROM contents WHERE pk = ?`).get("answer:10001");
+    assert.ok(row?.content_hash);
+    assert.equal(row.content_html, "");
+
+    const r2Obj = await env.BUCKET.get(`html/answer:10001/${row.content_hash}`);
+    assert.ok(r2Obj, "HTML must be stored in R2 at html/{pk}/{hash}");
+    const storedHtml = await r2Obj.text();
+    assert.match(storedHtml, /\/api\/images\/[a-f0-9]{64}\.jpg/);
+
+    const taskCount = env.DB.sqlite.prepare(`SELECT COUNT(*) AS n FROM image_tasks WHERE content_pk = ?`).get("answer:10001").n;
+    assert.equal(taskCount, 1);
+
+    const res2 = await callWorker(env, "/ingest/content", authJson("test-secret", payload));
+    assert.equal(res2.status, 200);
+    const body2 = await res2.json();
+    assert.equal(body2.created, false);
+    assert.equal(body2.changed, false);
+    await flushWaitUntil();
+
+    const detailRes = await callWorker(env, "/api/contents/answer%3A10001");
+    assert.equal(detailRes.status, 200);
+    const detail = await detailRes.json();
+    assert.match(detail.content.content_html, /\/api\/images\/[a-f0-9]{64}\.jpg/);
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("D1 + R2 dual-layer comments: archive merge, soft-delete, closed freeze, pagination", async () => {
+  const env = makeEnv();
+  const cRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "30001",
+      title: "评论测试",
+      sourceUrl: "https://www.zhihu.com/question/30000/answer/30001",
+      contentHtml: "<p>body</p>",
+      voteupCount: 10,
+      commentCount: 2
+    })
+  );
+  assert.equal(cRes.status, 200);
+
+  const batch1 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:30001",
+      partial: false,
+      roots: [
+        {
+          id: "r1",
+          author: "根评论1",
+          content: "主楼1",
+          likes: 50,
+          childCount: 2,
+          isChildrenComplete: true,
+          children: [
+            { id: "c1", parentId: "r1", author: "回复1", content: "子回复1", likes: 5 },
+            { id: "c2", parentId: "r1", author: "回复2", content: "子回复2", likes: 3 }
+          ]
+        },
+        {
+          id: "r2",
+          author: "闭评根",
+          content: "主楼2",
+          likes: 20,
+          childCount: 1,
+          isChildrenComplete: false,
+          isChildrenClosed: true,
+          children: []
+        }
+      ]
+    })
+  );
+  assert.equal(batch1.status, 200);
+  assert.ok(await env.BUCKET.get("childcomments/r1.json"));
+
+  // Second full sync deletes c2 and r2 on Zhihu -> c2 must be archived as isDeleted, r2 soft-deleted
+  const batch2 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:30001",
+      partial: false,
+      roots: [
+        {
+          id: "r1",
+          author: "根评论1",
+          content: "主楼1",
+          likes: 55,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [{ id: "c1", parentId: "r1", author: "回复1", content: "子回复1", likes: 6 }]
+        }
+      ]
+    })
+  );
+  assert.equal(batch2.status, 200);
+
+  const rootRes = await callWorker(env, "/api/contents/answer%3A30001/root-comments?limit=50&live_only=1");
+  assert.equal(rootRes.status, 200);
+  const rootBody = await rootRes.json();
+  assert.equal(rootBody.data.length, 1);
+  assert.equal(rootBody.data[0].id, "r1");
+  assert.equal(rootBody.has_incomplete_roots, false);
+
+  const childRes = await callWorker(env, "/api/contents/answer%3A30001/comments/r1/children");
+  assert.equal(childRes.status, 200);
+  const childBody = await childRes.json();
+  assert.equal(childBody.data.length, 2);
+  const archived = childBody.data.find(c => c.id === "c2");
+  assert.equal(archived?.isDeleted, true);
+});
+
+test("Crawler ingest contracts: collections, upvotes, followed-users, sync-state, distributed sync-lock", async () => {
+  const env = makeEnv();
+
+  // Distributed lock acquire -> 409 contention -> release
+  const acq1 = await callWorker(
+    env,
+    "/ingest/sync-lock/acquire",
+    authJson("test-secret", { ownerId: "crawler-1", source: "local" })
+  );
+  assert.equal(acq1.status, 200);
+
+  const acq2 = await callWorker(
+    env,
+    "/ingest/sync-lock/acquire",
+    authJson("test-secret", { ownerId: "crawler-2", source: "local" })
+  );
+  assert.equal(acq2.status, 409);
+
+  // Wrong x-sync-owner rejected with 409
+  const badOwner = await callWorker(
+    env,
+    "/ingest/sync-state",
+    authJson(
+      "test-secret",
+      { key: "upvotes_cursor", value: "https://www.zhihu.com/api/v3/moments/tester/activities?offset=20" },
+      { "x-sync-owner": "crawler-2" }
+    )
+  );
+  assert.equal(badOwner.status, 409);
+
+  // Valid owner updates cursor, followed users, collection snapshot, upvote
+  const curRes = await callWorker(
+    env,
+    "/ingest/sync-state",
+    authJson(
+      "test-secret",
+      { key: "upvotes_cursor", value: "https://www.zhihu.com/api/v3/moments/tester/activities?offset=20" },
+      { "x-sync-owner": "crawler-1" }
+    )
+  );
+  assert.equal(curRes.status, 200);
+
+  const stateRes = await callWorker(env, "/ingest/sync-state", {
+    headers: { authorization: "Bearer test-secret" }
+  });
+  assert.equal(stateRes.status, 200);
+  const state = await stateRes.json();
+  assert.equal(state.upvotesCursor, "https://www.zhihu.com/api/v3/moments/tester/activities?offset=20");
+
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "40001",
+      title: "赞同测试",
+      sourceUrl: "https://www.zhihu.com/question/40000/answer/40001",
+      contentHtml: "<p>hi</p>"
+    })
+  );
+  const upRes = await callWorker(
+    env,
+    "/ingest/upvote",
+    authJson("test-secret", { contentPk: "answer:40001", upvoteTime: "2026-12-01T00:00:00Z" })
+  );
+  assert.equal(upRes.status, 200);
+
+  const collRes = await callWorker(
+    env,
+    "/ingest/collection-snapshot",
+    authJson("test-secret", {
+      collection: { id: "col1", title: "收藏夹1" },
+      items: [
+        {
+          sourceType: "answer",
+          sourceId: "40001",
+          title: "赞同测试",
+          sourceUrl: "https://www.zhihu.com/question/40000/answer/40001"
+        }
+      ]
+    })
+  );
+  assert.equal(collRes.status, 200);
+
+  const rel = await callWorker(
+    env,
+    "/ingest/sync-lock/release",
+    authJson("test-secret", { ownerId: "crawler-1", status: "success" })
+  );
+  assert.equal(rel.status, 200);
+});
+
+test("External storage federation: CRUD, token masking, SSRF blocking, Turso offload & transparent read", async () => {
+  authMod.invalidateExternalTargetsCache();
+  authMod.resetRemoteSchemaCache();
+  const env = makeEnv();
+
+  // SSRF blocked on cloud metadata IP
+  const ssrfRes = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "BadTarget",
+      provider: "turso",
+      endpointUrl: "http://169.254.169.254/latest/meta-data",
+      syncScopes: ["contents"]
+    })
+  );
+  assert.equal(ssrfRes.status, 400);
+
+  // Create valid HTTPS Turso offload target
+  const createRes = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Turso Primary",
+      provider: "turso",
+      endpointUrl: "https://mock-db.turso.io",
+      authToken: "secret-turso-token-1234",
+      storageRole: "offload",
+      syncScopes: ["contents"]
+    })
+  );
+  assert.equal(createRes.status, 200);
+  const created = await createRes.json();
+  assert.equal(created.target.hasToken, true);
+  assert.equal("authToken" in created.target, false);
+  assert.match(created.target.maskedToken, /1234$/);
+
+  // Mock Turso HTTP pipeline for content offload write + read
+  const remoteBlobs = new Map();
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith("https://mock-db.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      const results = reqBody.requests.map(r => {
+        if (r.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = r.stmt.sql;
+        const args = (r.stmt.args || []).map(a => a.value ?? null);
+        if (/INSERT OR REPLACE INTO content_blob_versions/i.test(sql)) {
+          remoteBlobs.set(`${args[0]}|${args[1]}`, args[2]);
+          return { type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: 1 } } };
+        }
+        if (/SELECT content_html FROM content_blob_versions/i.test(sql)) {
+          const hit = remoteBlobs.get(`${args[0]}|${args[1]}`);
+          return {
+            type: "ok",
+            response: {
+              type: "execute",
+              result: {
+                cols: [{ name: "content_html" }],
+                rows: hit ? [[{ type: "text", value: hit }]] : []
+              }
+            }
+          };
+        }
+        return { type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } };
+      });
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    return origFetch(url, init);
+  };
+
+  try {
+    const ingestRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "50001",
+        title: "外库正文",
+        sourceUrl: "https://www.zhihu.com/question/50000/answer/50001",
+        contentHtml: "<p>Stored in Turso</p>"
+      })
+    );
+    assert.equal(ingestRes.status, 200);
+    const ingestBody = await ingestRes.json();
+    assert.equal(ingestBody.offloadedTo, "Turso Primary");
+    assert.equal(env.BUCKET.store.size, 1, "Main R2 only has external_storage_targets.json, 0 html/ writes");
+
+    const detailRes = await callWorker(env, "/api/contents/answer%3A50001");
+    assert.equal(detailRes.status, 200);
+    const detail = await detailRes.json();
+    assert.equal(detail.content.content_html, "<p>Stored in Turso</p>");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Lean AI & recommend: Workers AI -> OpenAI fallback -> rule fallback + crawler evaluate-following contract", async () => {
+  const env = makeEnv({
+    AI: {
+      async run() {
+        return { response: "<think>hidden</think>1. 【和谐风险鉴定】：中风险\n2. 【核心看点提炼】：观点扎实\n3. 【归档建议】：建议留存" };
+      }
+    }
+  });
+
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "60001",
+      title: "AI 鉴定测试",
+      sourceUrl: "https://www.zhihu.com/question/60000/answer/60001",
+      contentHtml: "<p>深度长文内容</p>",
+      voteupCount: 500,
+      commentCount: 0,
+      favoriteCount: 200
+    })
+  );
+
+  // Recommend feed works
+  const feedRes = await callWorker(env, "/api/recommend?channel=mix&limit=10");
+  assert.equal(feedRes.status, 200);
+  const feedBody = await feedRes.json();
+  assert.ok(Array.isArray(feedBody.data));
+
+  // Single-article Workers AI assess + R2 cache hit on second call
+  const assess1 = await callWorker(env, "/api/recommend/ai-assess", authJson("test-secret", { pk: "answer:60001" }));
+  assert.equal(assess1.status, 200);
+  const a1 = await assess1.json();
+  assert.equal(a1.ok, true);
+  assert.equal(a1.cached, false);
+  assert.doesNotMatch(a1.ai.analysis, /<think>/);
+
+  const assess2 = await callWorker(env, "/api/recommend/ai-assess", authJson("test-secret", { pk: "answer:60001" }));
+  const a2 = await assess2.json();
+  assert.equal(a2.cached, true);
+
+  // Crawler /api/recommend/evaluate-following falls back cleanly to OpenAI compatible API, then rules
+  const fallbackEnv = makeEnv({
+    FALLBACK_AI_BASE_URL: "https://fallback-ai.example.com/v1",
+    FALLBACK_AI_API_KEY: "sk-test",
+    FALLBACK_AI_MODEL: "deepseek-v4.1-flash"
+  });
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url) === "https://fallback-ai.example.com/v1/chat/completions") {
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: `[{"id":1,"worth":true,"risk":82,"reason":"高赞敏感讨论"}]` } }]
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    return origFetch(url);
+  };
+
+  try {
+    const evalRes = await callWorker(
+      fallbackEnv,
+      "/api/recommend/evaluate-following",
+      authJson("test-secret", {
+        sensitivity: "standard",
+        items: [{ sourceId: "9001", sourceType: "answer", title: "测试", excerpt: "摘要", riskScore: 30 }]
+      })
+    );
+    assert.equal(evalRes.status, 200);
+    const evalBody = await evalRes.json();
+    assert.equal(evalBody.ok, true);
+    assert.equal(evalBody.model, "fallback:deepseek-v4.1-flash");
+    assert.equal(evalBody.results[0].worth, true);
+    assert.equal(evalBody.results[0].risk, 82);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Pure rule fallback when neither Workers AI nor fallback AI is configured
+  const ruleOnlyEnv = makeEnv();
+  const ruleRes = await callWorker(
+    ruleOnlyEnv,
+    "/api/recommend/evaluate-following",
+    authJson("test-secret", {
+      sensitivity: "standard",
+      items: [{ sourceId: "9002", sourceType: "answer", title: "高危", riskScore: 45 }]
+    })
+  );
+  assert.equal(ruleRes.status, 200);
+  const ruleBody = await ruleRes.json();
+  assert.equal(ruleBody.model, "rule-fallback");
+  assert.equal(ruleBody.results[0].worth, true);
+});
+
+test("Image route enforces path safety and SVG sandbox headers", async () => {
+  const env = makeEnv();
+  await env.BUCKET.put("images/not-a-hash.png", "should-never-be-read", {
+    httpMetadata: { contentType: "image/png" }
+  });
+  let bucketGetCalls = 0;
+  const origGet = env.BUCKET.get;
+  env.BUCKET.get = async (...args) => {
+    bucketGetCalls += 1;
+    return origGet(...args);
+  };
+
+  const nonHash = await callWorker(env, "/api/images/not-a-hash.png");
+  assert.equal(nonHash.status, 404);
+  const encodedTraversal = await callWorker(env, "/api/images/%2e%2e%2fsecret.png");
+  assert.equal(encodedTraversal.status, 404);
+  const badPath = await callWorker(env, "/api/images/../../etc/passwd");
+  assert.equal(badPath.status, 404);
+  assert.equal(bucketGetCalls, 0, "Invalid image object names must be rejected before calling BUCKET.get");
+
+  env.BUCKET.get = origGet;
+  const svgKey = `${"a".repeat(64)}.svg`;
+  await env.BUCKET.put(`images/${svgKey}`, "<svg></svg>", {
+    httpMetadata: { contentType: "image/svg+xml" }
+  });
+  const svgRes = await callWorker(env, `/api/images/${svgKey}`);
+  assert.equal(svgRes.status, 200);
+  assert.equal(svgRes.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+  assert.equal(svgRes.headers.get("content-disposition"), "attachment");
+});
+
+test("External object storage (Backblaze B2 / R2 / Tigris): SigV4 probe, image offload write, and transparent read-through", async () => {
+  const env = makeEnv();
+  const mockS3Objects = new Map();
+  const seenAuthHeaders = [];
+  let failNextPut = false;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    const method = (init.method || "GET").toUpperCase();
+    const headers = new Headers(init.headers);
+
+    // 模拟 Backblaze B2 S3 桶
+    if (url.startsWith("https://s3.us-west-004.backblazeb2.com/zhihu-img-ext")) {
+      const auth = headers.get("authorization") || "";
+      seenAuthHeaders.push({ method, url, auth, sha: headers.get("x-amz-content-sha256") || "" });
+      const parsed = new URL(url);
+      if (method === "GET" && parsed.searchParams.get("list-type") === "2") {
+        assert.match(auth, /^AWS4-HMAC-SHA256 Credential=004testkey\/\d{8}\/us-west-004\/s3\/aws4_request/);
+        return new Response("<ListBucketResult></ListBucketResult>", { status: 200 });
+      }
+      const key = parsed.pathname.replace(/^\/zhihu-img-ext\//, "");
+      if (method === "HEAD") {
+        return new Response(null, { status: mockS3Objects.has(key) ? 200 : 404 });
+      }
+      if (method === "PUT") {
+        if (failNextPut) {
+          failNextPut = false;
+          return new Response("Internal Error", { status: 500 });
+        }
+        const buf = new Uint8Array(await new Response(init.body).arrayBuffer());
+        mockS3Objects.set(key, {
+          bytes: buf,
+          contentType: headers.get("content-type") || "application/octet-stream",
+          etag: '"mock-b2-etag"'
+        });
+        return new Response(null, { status: 200 });
+      }
+      if (method === "GET") {
+        const stored = mockS3Objects.get(key);
+        if (!stored) return new Response("Not Found", { status: 404 });
+        return new Response(stored.bytes, {
+          status: 200,
+          headers: { "content-type": stored.contentType, etag: stored.etag }
+        });
+      }
+    }
+
+    // 模拟 Tigris S3 桶探测
+    if (url.startsWith("https://fly.storage.tigris.dev/zhihu-tigris")) {
+      const auth = headers.get("authorization") || "";
+      assert.match(auth, /^AWS4-HMAC-SHA256 Credential=tid_123\/\d{8}\/auto\/s3\/aws4_request/);
+      return new Response("<ListBucketResult></ListBucketResult>", { status: 200 });
+    }
+
+    // 模拟知乎图床图片下载
+    if (url.startsWith("https://picx.zhimg.com/")) {
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+      return new Response(pngBytes, {
+        status: 200,
+        headers: { "content-type": "image/png", "content-length": String(pngBytes.byteLength) }
+      });
+    }
+
+    return origFetch(input, init);
+  };
+
+  try {
+    // 1. 验证 Turso libsql:// 自动归一化保存
+    const tursoSave = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "Turso 测试库",
+        provider: "turso",
+        endpointUrl: "libsql://demo-user.turso.io",
+        authToken: "turso-jwt",
+        syncScopes: ["comments"],
+        storageRole: "offload",
+        enabled: false
+      })
+    );
+    assert.equal(tursoSave.status, 200);
+    const tursoBody = await tursoSave.json();
+    assert.equal(tursoBody.target.endpointUrl, "https://demo-user.turso.io");
+
+    // 2. 验证 Tigris 默认 Endpoint 与 auto Region 探测
+    const tigrisProbe = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", {
+        provider: "tigris",
+        endpointUrl: "",
+        databaseId: "zhihu-tigris",
+        accessKeyId: "tid_123",
+        authToken: "tsec_456"
+      })
+    );
+    assert.equal(tigrisProbe.status, 200);
+    const tigrisProbeBody = await tigrisProbe.json();
+    assert.equal(tigrisProbeBody.ok, true);
+    assert.match(tigrisProbeBody.message, /Region: auto/);
+
+    // 3. 保存 Backblaze B2 图片分流桶并探测连通性
+    const b2Save = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "Backblaze B2 图片桶",
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "zhihu-img-ext",
+        accessKeyId: "004testkey",
+        authToken: "K004testsecret",
+        syncScopes: ["images"],
+        storageRole: "offload",
+        enabled: true
+      })
+    );
+    assert.equal(b2Save.status, 200);
+    const b2Saved = await b2Save.json();
+    assert.equal(b2Saved.target.accessKeyId, "004testkey");
+
+    const b2Probe = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", { id: b2Saved.target.id })
+    );
+    assert.equal(b2Probe.status, 200);
+    const b2ProbeBody = await b2Probe.json();
+    assert.equal(b2ProbeBody.ok, true);
+    assert.match(b2ProbeBody.message, /Region: us-west-004/);
+
+    const callAndWait = async (pathname, init = {}) => {
+      const pending = [];
+      const req = new Request(`https://zhihu-backup.pages.dev${pathname}`, init);
+      const res = await workerEntry.default.fetch(req, env, {
+        waitUntil(p) {
+          pending.push(Promise.resolve(p));
+        }
+      });
+      await Promise.allSettled(pending);
+      return res;
+    };
+
+    // 4. 入库含知乎图片的正文（waitUntil 自动消费图片队列）-> 确认图片落入外部 B2 而非主 R2
+    const ingestRes = await callAndWait(
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "88001",
+        sourceUrl: "https://www.zhihu.com/question/88001/answer/88001",
+        title: "B2 图片分流测试",
+        contentHtml: `<p>测试图片</p><img src="https://picx.zhimg.com/v2-b2offloadtest.png" />`
+      })
+    );
+    assert.equal(ingestRes.status, 200);
+
+    // 若后台 drain 未覆盖完则补跑一次 batch（确保幂等且队列归零）
+    await callAndWait("/ingest/image-batch", authJson("test-secret", { limit: 10 }));
+
+    assert.equal(mockS3Objects.size, 1, "Image must be written to external B2 bucket");
+    const [storedKey] = Array.from(mockS3Objects.keys());
+    assert.match(storedKey, /^images\/[a-f0-9]{64}\.png$/);
+    assert.equal(await env.BUCKET.head(storedKey), null, "Main R2 must not store offloaded image");
+    assert.ok(
+      seenAuthHeaders.some(h => h.method === "PUT" && /^AWS4-HMAC-SHA256 /.test(h.auth) && h.sha === "UNSIGNED-PAYLOAD"),
+      "External PUT must carry AWS SigV4 UNSIGNED-PAYLOAD signature"
+    );
+
+    // 5. 浏览器经 /api/images/* 读取：主 R2 未命中时透明回读外部 B2
+    const imgName = storedKey.slice("images/".length);
+    const imgRes = await callAndWait(`/api/images/${imgName}`);
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get("content-type"), "image/png");
+    assert.equal(imgRes.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    const gotBytes = new Uint8Array(await imgRes.arrayBuffer());
+    assert.equal(gotBytes[0], 0x89);
+    assert.equal(gotBytes[1], 0x50);
+
+    // 6. 外部 B2 写入故障时，自动无损降级回写主 R2
+    failNextPut = true;
+    const ingestFallback = await callAndWait(
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "88002",
+        sourceUrl: "https://www.zhihu.com/question/88002/answer/88002",
+        title: "B2 故障降级测试",
+        contentHtml: `<p>降级</p><img src="https://picx.zhimg.com/v2-b2fallbacktest.png" />`
+      })
+    );
+    assert.equal(ingestFallback.status, 200);
+    await callAndWait("/ingest/image-batch", authJson("test-secret", { limit: 10 }));
+    assert.equal(mockS3Objects.size, 1, "Failed external PUT must not corrupt B2 map");
+    const fallbackTask = await env.DB.prepare(
+      `SELECT object_key, status FROM image_tasks WHERE content_pk = 'answer:88002'`
+    ).first();
+    assert.equal(fallbackTask?.status, "done");
+    assert.ok(await env.BUCKET.head(fallbackTask.object_key), "Failed external PUT must fall back to main R2");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Audit hardening: IPv6 transition SSRF, S3 test-config isolation, fallbackAiModel clear, private child Cache-Control, and /api/changes", async () => {
+  const env = makeEnv({ READ_AUTH_REQUIRED: "true" });
+
+  // 1. IPv6 transition prefixes (SIIT, 6to4, Teredo, NAT64) must be blocked by SSRF validation
+  for (const badUrl of [
+    "https://[::ffff:0:169.254.169.254]/v2",
+    "https://[2002:a9fe:a9fe::]/v2",
+    "https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/v2",
+    "https://[64:ff9b::169.254.169.254]/v2"
+  ]) {
+    const res = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "SSRF Probe",
+        provider: "webhook",
+        endpointUrl: badUrl
+      })
+    );
+    assert.equal(res.status, 400, `SSRF URL must be rejected: ${badUrl}`);
+  }
+
+  // 2. Clearing fallbackAiModel via empty string resets stored override instead of keeping old value
+  const setModelRes = await callWorker(
+    env,
+    "/api/auth/settings",
+    authJson("test-secret", { fallbackAiModel: "custom-model-v1" })
+  );
+  assert.equal(setModelRes.status, 200);
+  assert.equal((await setModelRes.json()).syncConfig.fallbackAiModel, "custom-model-v1");
+
+  const clearModelRes = await callWorker(
+    env,
+    "/api/auth/settings",
+    authJson("test-secret", { fallbackAiModel: "" })
+  );
+  assert.equal(clearModelRes.status, 200);
+  assert.equal((await clearModelRes.json()).syncConfig.fallbackAiModel, "");
+
+  // 3. Testing unsaved S3 accessKeyId change must NOT overwrite persisted lastTest* or leak key cross-origin
+  const seenProbeAuths = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    const headers = new Headers(init.headers);
+    seenProbeAuths.push({ url, auth: headers.get("authorization") || "" });
+    return new Response("<ListBucketResult></ListBucketResult>", { status: 200 });
+  };
+  try {
+    const createRes = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "B2 Guard Test",
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "bucket-a",
+        accessKeyId: "secret-key-id-1",
+        authToken: "secret-access-key-1",
+        syncScopes: ["images"],
+        storageRole: "offload",
+        enabled: true
+      })
+    );
+    assert.equal(createRes.status, 200);
+    const saved = (await createRes.json()).target;
+
+    // Draft test with different accessKeyId must NOT persist lastTestAt on saved target
+    const draftTestRes = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", {
+        id: saved.id,
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "bucket-a",
+        accessKeyId: "unsaved-key-id-2"
+      })
+    );
+    assert.equal(draftTestRes.status, 200);
+    const draftBody = await draftTestRes.json();
+    assert.equal(draftBody.target, undefined, "Unsaved accessKeyId change must not mutate saved lastTest*");
+
+    // Cross-origin test omitting accessKeyId must NOT leak saved accessKeyId and must reject missing SigV4 credentials on B2
+    seenProbeAuths.length = 0;
+    const crossOriginTest = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", {
+        id: saved.id,
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.eu-central-003.backblazeb2.com",
+        databaseId: "bucket-b",
+        authToken: "new-secret"
+      })
+    );
+    assert.equal(crossOriginTest.status, 400);
+    assert.equal(seenProbeAuths.length, 0, "Cross-origin B2 probe missing accessKeyId must be rejected before outbound fetch");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 4. Child comments route must send Cache-Control: no-store under READ_AUTH_REQUIRED="true"
+  const childRes = await callWorker(env, "/api/contents/answer%3A1/comments/root-1/children", {
+    headers: { authorization: "Bearer test-secret" }
+  });
+  assert.equal(childRes.status, 200);
+  assert.equal(childRes.headers.get("cache-control"), "no-store");
+
+  // 5. /api/changes?exclude_comments=true&only_comments=true returns empty array & respects READ_AUTH_REQUIRED
+  const conflictChanges = await callWorker(env, "/api/changes?exclude_comments=true&only_comments=true", {
+    headers: { authorization: "Bearer test-secret" }
+  });
+  assert.equal(conflictChanges.status, 200);
+  assert.deepEqual((await conflictChanges.json()).data, []);
+  assert.equal(conflictChanges.headers.get("cache-control"), null);
+
+  // 6. Round 2 security hardening: SSRF internal/single-label/octal hosts, fallback AI key cross-origin isolation, and Turso probe strict JSON
+  const ssrfMod = await import(await moduleUrlFor(path.join(workerSrc, "utils", "ssrf.ts")));
+  assert.equal(ssrfMod.isPrivateOrLoopbackHost("host.docker.internal"), true);
+  assert.equal(ssrfMod.isPrivateOrLoopbackHost("printer.local"), true);
+  assert.equal(ssrfMod.isPrivateOrLoopbackHost("redis"), true);
+  assert.equal(ssrfMod.isPrivateOrLoopbackHost("0177.0.0.1"), true);
+  assert.equal(ssrfMod.validateOutboundUrl("https://api.deepseek.com/v1", { allowLocalLoopback: false }), null);
+
+  const envWithFallback = {
+    ...env,
+    FALLBACK_AI_BASE_URL: "https://api.deepseek.com/v1",
+    FALLBACK_AI_API_KEY: "env-secret-key"
+  };
+  const blockedAiOriginChange = await callWorker(envWithFallback, "/api/auth/settings", {
+    method: "POST",
+    headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
+    body: JSON.stringify({ fallbackAiBaseUrl: "https://evil.example.com/v1" })
+  });
+  assert.equal(blockedAiOriginChange.status, 400);
+
+  const syncStateRes = await callWorker(env, "/ingest/sync-state", {
+    headers: { authorization: "Bearer test-secret" }
+  });
+  assert.equal(syncStateRes.status, 200);
+  assert.equal(syncStateRes.headers.get("cache-control"), "no-store");
+
+  const savedFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response("<html>not hrana</html>", { status: 200 });
+    const badTursoRes = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", {
+        provider: "turso",
+        endpointUrl: "libsql://demo.turso.io",
+        authToken: "tok"
+      })
+    );
+    assert.equal(badTursoRes.status, 200);
+    assert.equal((await badTursoRes.json()).ok, false);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test("Batch 1 [P0-1 & P1-4]: S3 traversal/query rejection, strict SigV4 credentials, and /api/images negative cache", async () => {
+  const env = makeEnv();
+
+  // P0-1: buildS3Url fail-closed checks
+  assert.equal(
+    authMod.buildS3Url({
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com?token=leak",
+      databaseId: "valid-bucket"
+    }, "images/a.png"),
+    null
+  );
+  assert.equal(
+    authMod.buildS3Url({
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com#frag",
+      databaseId: "valid-bucket"
+    }, "images/a.png"),
+    null
+  );
+  for (const badBucket of ["..", ".", "../secret", "a/b", "a..b", "my bucket", "a"]) {
+    assert.equal(
+      authMod.buildS3Url({
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: badBucket
+      }, "images/a.png"),
+      null,
+      `buildS3Url must reject bucket: ${badBucket}`
+    );
+  }
+  for (const badKey of ["", "images/../secret.png", "images/./a.png", "images//a.png", "images/a.png/"]) {
+    assert.equal(
+      authMod.buildS3Url({
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "valid-bucket"
+      }, badKey),
+      null,
+      `buildS3Url must reject key: ${badKey}`
+    );
+  }
+  assert.equal(
+    authMod.buildS3Url({
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "valid.bucket-1"
+    }, "images/a.png"),
+    "https://s3.us-west-004.backblazeb2.com/valid.bucket-1/images/a.png"
+  );
+
+  // P0-1: routes reject query/hash endpoints and invalid buckets on save & test
+  for (const badEndpoint of [
+    "https://s3.us-west-004.backblazeb2.com?sig=secret",
+    "https://s3.us-west-004.backblazeb2.com#hash"
+  ]) {
+    const saveBad = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "Bad Endpoint",
+        provider: "backblaze_b2",
+        endpointUrl: badEndpoint,
+        databaseId: "valid-bucket",
+        accessKeyId: "ak",
+        authToken: "sk"
+      })
+    );
+    assert.equal(saveBad.status, 400);
+    const testBad = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", {
+        provider: "backblaze_b2",
+        endpointUrl: badEndpoint,
+        databaseId: "valid-bucket",
+        accessKeyId: "ak",
+        authToken: "sk"
+      })
+    );
+    assert.equal(testBad.status, 400);
+  }
+
+  for (const badBucket of ["../escape", "foo/bar", "bad..bucket", "has space"]) {
+    const saveBadBucket = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "Bad Bucket",
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: badBucket,
+        accessKeyId: "ak",
+        authToken: "sk"
+      })
+    );
+    assert.equal(saveBadBucket.status, 400);
+    const testBadBucket = await callWorker(
+      env,
+      "/api/auth/external-targets/test",
+      authJson("test-secret", {
+        provider: "backblaze_b2",
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: badBucket,
+        accessKeyId: "ak",
+        authToken: "sk"
+      })
+    );
+    assert.equal(testBadBucket.status, 400);
+  }
+
+  // P1-4: B2/R2/Tigris missing accessKeyId or authToken must be rejected (never degrade to Bearer)
+  for (const provider of ["backblaze_b2", "cloudflare_r2", "tigris"]) {
+    const missingAk = await callWorker(
+      env,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: `${provider} missing ak`,
+        provider,
+        endpointUrl: provider === "tigris" ? "" : "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "valid-bucket",
+        authToken: "only-secret"
+      })
+    );
+    assert.equal(missingAk.status, 400);
+  }
+
+  await assert.rejects(
+    () => authMod.putExternalObject({
+      id: "b2-no-ak",
+      name: "B2 No AK",
+      provider: "backblaze_b2",
+      enabled: true,
+      syncScopes: ["images"],
+      storageRole: "offload",
+      overflowThresholdRows: 1,
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "valid-bucket",
+      authToken: "secret-only",
+      createdAt: "",
+      updatedAt: ""
+    }, "images/test.png", "hello"),
+    /Access Key ID/
+  );
+
+  // s3_r2 legacy Bearer fallback remains allowed
+  const legacyS3Save = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Legacy S3 Gateway",
+      provider: "s3_r2",
+      endpointUrl: "https://s3-gateway.example.com",
+      databaseId: "valid-bucket",
+      authToken: "bearer-only",
+      syncScopes: ["images"],
+      storageRole: "offload",
+      enabled: true
+    })
+  );
+  assert.equal(legacyS3Save.status, 200);
+
+  // P1-4: /api/images/* external bucket miss sets short 404 negative cache and avoids repeated fan-out
+  let externalFetchCount = 0;
+  let sawAbortSignal = false;
+  const origFetch = globalThis.fetch;
+  const origCaches = globalThis.caches;
+  const mockCacheStore = new Map();
+  globalThis.caches = {
+    default: {
+      async match(key) {
+        const hit = mockCacheStore.get(String(key));
+        return hit ? hit.clone() : undefined;
+      },
+      async put(key, resp) {
+        mockCacheStore.set(String(key), resp.clone());
+      }
+    }
+  };
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://s3-gateway.example.com/valid-bucket/")) {
+      externalFetchCount += 1;
+      if (init.signal) sawAbortSignal = true;
+      return new Response("Not Found", { status: 404 });
+    }
+    return origFetch(input, init);
+  };
+  try {
+    const missingName = `${"b".repeat(64)}.png`;
+    const miss1 = await callWorker(env, `/api/images/${missingName}`);
+    assert.equal(miss1.status, 404);
+    assert.equal(miss1.headers.get("cache-control"), "public, max-age=30");
+    assert.equal(externalFetchCount, 1);
+    assert.equal(sawAbortSignal, true);
+
+    const miss2 = await callWorker(env, `/api/images/${missingName}`);
+    assert.equal(miss2.status, 404);
+    assert.equal(miss2.headers.get("cache-control"), "public, max-age=30");
+    assert.equal(externalFetchCount, 1, "Second miss must hit negative cache without fanning out to external bucket");
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.caches = origCaches;
+  }
+});
+
+test("Batch 1 [P1-1]: Cold-start D1 COUNT(*) timeout cooldown, clock drift tolerance, and object-storage overflow ban", async () => {
+  const env = makeEnv();
+
+  // Object storage overflow rejected at API layer
+  const badRole = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "B2 Overflow",
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "valid-bucket",
+      accessKeyId: "ak-1",
+      authToken: "sk-1",
+      syncScopes: ["images"],
+      storageRole: "overflow"
+    })
+  );
+  assert.equal(badRole.status, 400);
+
+  // Legacy persisted object-storage overflow target must NOT call D1 COUNT(*) for images
+  let countQueries = 0;
+  const wrappedDb = {
+    ...env.DB,
+    prepare(sql) {
+      if (/SELECT COUNT\(\*\)\s+AS n FROM comments/i.test(sql)) {
+        countQueries += 1;
+        return {
+          bind() { return this; },
+          async first() { throw new Error("D1 timeout simulated"); },
+          async all() { throw new Error("D1 timeout simulated"); },
+          async run() { throw new Error("D1 timeout simulated"); }
+        };
+      }
+      return env.DB.prepare(sql);
+    }
+  };
+
+  await dbMod.dbContext.run(wrappedDb, async () => {
+    await authMod.saveExternalTargetsRaw(env.BUCKET, [
+      {
+        id: "legacy-img-overflow",
+        name: "Legacy Img Overflow",
+        provider: "backblaze_b2",
+        enabled: true,
+        syncScopes: ["images"],
+        storageRole: "overflow",
+        overflowThresholdRows: 100,
+        endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: "valid-bucket",
+        accessKeyId: "ak-1",
+        authToken: "sk-1",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      },
+      {
+        id: "turso-overflow",
+        name: "Turso Overflow",
+        provider: "turso",
+        enabled: true,
+        syncScopes: ["comments"],
+        storageRole: "overflow",
+        overflowThresholdRows: 1000,
+        endpointUrl: "https://overflow-db.turso.io",
+        authToken: "tok",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      }
+    ]);
+
+    const imgTarget = await authMod.resolveActiveOffloadTarget(env.BUCKET, "images");
+    assert.equal(imgTarget, null);
+    assert.equal(countQueries, 0, "images overflow target must never query comments COUNT(*)");
+
+    // Cold-start clock drift (+30s future) in R2 stats snapshot is tolerated
+    await env.BUCKET.put(
+      "meta/stats_cache.json",
+      JSON.stringify({ data: { total_comments: 2500, comments_counted_at: Date.now() + 30_000 } })
+    );
+    const driftHit = await authMod.resolveActiveOffloadTarget(env.BUCKET, "comments");
+    assert.equal(driftHit?.id, "turso-overflow");
+    assert.equal(countQueries, 0, "R2 stats snapshot within -60s drift must be reused without hitting D1");
+
+    // Cold-start D1 COUNT(*) timeout: fail-safe returns overflow target AND activates 60s cooldown
+    await env.BUCKET.delete("meta/stats_cache.json");
+    authMod.invalidateMainCommentCountCache();
+
+    const firstTimeoutTarget = await authMod.resolveActiveOffloadTarget(env.BUCKET, "comments");
+    assert.equal(firstTimeoutTarget?.id, "turso-overflow", "Cold-start timeout must fail-safe to overflow protection");
+    assert.equal(countQueries, 1);
+
+    const secondDuringCooldown = await authMod.resolveActiveOffloadTarget(env.BUCKET, "comments");
+    assert.equal(secondDuringCooldown?.id, "turso-overflow");
+    assert.equal(countQueries, 1, "Subsequent call inside 60s cooldown must short-circuit without slamming D1");
+  });
+});
+
+test("Batch 1 [P1-2 & P1-3]: Cross-account D1 merged DDL, no-such-table self-heal, whitespace endpoint normalization, and mirror URL validation", async () => {
+  const env = makeEnv();
+  const d1Requests = [];
+  let failNextInsertWithNoSuchTable = true;
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://api.cloudflare.com/client/v4/accounts/aaaaaaaaaaaaaaaa/d1/database/bbbbbbbbbbbbbbbb/query")) {
+      const body = JSON.parse(String(init.body));
+      d1Requests.push({ url, sql: body.sql, hasParams: "params" in body });
+      if (/INSERT OR REPLACE INTO content_blob_versions/i.test(body.sql) && failNextInsertWithNoSuchTable) {
+        failNextInsertWithNoSuchTable = false;
+        return new Response(JSON.stringify({ success: false, errors: [{ message: "no such table: content_blob_versions" }] }), {
+          status: 400,
+          headers: { "content-type": "application/json" }
+        });
+      }
+      return new Response(JSON.stringify({ success: true, result: [{ results: [], meta: { changes: 1 } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    const d1Target = {
+      id: "cf-d1-ext",
+      name: "CF D1 Ext",
+      provider: "cloudflare_d1",
+      enabled: true,
+      syncScopes: ["contents", "comments"],
+      storageRole: "offload",
+      overflowThresholdRows: 1000,
+      endpointUrl: "   ", // whitespace-only endpoint must normalize to https://api.cloudflare.com
+      databaseId: "aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb",
+      authToken: "cf-api-token",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    // Initial schema setup must merge all DDL into 1 HTTP request for cloudflare_d1
+    await authMod.ensureRemoteCommentSchema(d1Target);
+    assert.equal(d1Requests.length, 1, "cloudflare_d1 schema setup must batch all DDL into 1 request");
+    assert.match(d1Requests[0].sql, /CREATE TABLE IF NOT EXISTS comments/);
+    assert.match(d1Requests[0].sql, /CREATE TABLE IF NOT EXISTS content_blob_versions/);
+    assert.equal(d1Requests[0].hasParams, false);
+
+    // putOffloadedContentHtml recovers automatically from no such table by re-running DDL and retrying once
+    await authMod.putOffloadedContentHtml(d1Target, "answer:777", "hash-1", "<p>healed</p>");
+    assert.equal(d1Requests.length, 4, "1 initial DDL + 1 failed insert + 1 recovery DDL + 1 retried insert");
+    assert.match(d1Requests[2].sql, /CREATE TABLE IF NOT EXISTS content_blob_versions/);
+    assert.match(d1Requests[3].sql, /INSERT OR REPLACE INTO content_blob_versions/);
+
+    // probeExternalTarget also normalizes whitespace-only cloudflare_d1 endpointUrl
+    const probeRes = await authMod.probeExternalTarget({
+      provider: "cloudflare_d1",
+      endpointUrl: "   ",
+      databaseId: "aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb",
+      authToken: "cf-api-token"
+    });
+    assert.equal(probeRes.ok, true);
+
+    // P1-3: mirror.ts invokes validateUrl on constructed S3 URL before putExternalObject
+    await dbMod.dbContext.run(env.DB, async () => {
+      await authMod.saveExternalTargetsRaw(env.BUCKET, [
+        {
+          id: "mirror-s3",
+          name: "Mirror B2",
+          provider: "backblaze_b2",
+          enabled: true,
+          syncScopes: ["contents"],
+          storageRole: "mirror",
+          overflowThresholdRows: 1000,
+          endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+          databaseId: "mirror-bucket",
+          accessKeyId: "ak",
+          authToken: "sk",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }
+      ]);
+      const validatedUrls = [];
+      let s3MirrorFetchCalled = false;
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = async (u, opts) => {
+        if (String(u).includes("mirror-bucket")) s3MirrorFetchCalled = true;
+        return prevFetch(u, opts);
+      };
+      try {
+        await authMod.forwardToExternalTargets(
+          { env, req: { url: "https://zhihu-backup.pages.dev/ingest/content" } },
+          "contents",
+          "/ingest/content",
+          { ok: true },
+          "answer:1",
+          (_c, url) => {
+            validatedUrls.push(url);
+            return "blocked by policy";
+          }
+        );
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+      assert.equal(validatedUrls.length, 1);
+      assert.equal(validatedUrls[0], "https://s3.us-west-004.backblazeb2.com/mirror-bucket/contents/answer%3A1.json");
+      assert.equal(s3MirrorFetchCalled, false, "Blocked S3 mirror URL must not execute fetch");
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Batch 1 [P1-5]: Slow image mirror isolation and strict versioned readOffloadedContentHtml", async () => {
+  const env = makeEnv();
+
+  // Part A: strict readOffloadedContentHtml refuses legacy unversioned fallback unless explicitly enabled
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url === "https://s3.us-west-004.backblazeb2.com/ver-bucket/html/answer%3A99/hash-v2") {
+      return new Response("Not Found", { status: 404 });
+    }
+    if (url === "https://s3.us-west-004.backblazeb2.com/ver-bucket/html/answer%3A99") {
+      return new Response("<p>legacy unversioned</p>", { status: 200 });
+    }
+    if (url.startsWith("https://ver-db.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      const results = reqBody.requests.map(r => {
+        if (r.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = r.stmt.sql;
+        if (/OR content_hash IS NULL/i.test(sql)) {
+          return {
+            type: "ok",
+            response: {
+              type: "execute",
+              result: {
+                cols: [{ name: "content_html" }],
+                rows: [[{ type: "text", value: "<p>legacy empty hash</p>" }]]
+              }
+            }
+          };
+        }
+        return { type: "ok", response: { type: "execute", result: { cols: [{ name: "content_html" }], rows: [] } } };
+      });
+      return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    const s3Target = {
+      id: "s3-ver",
+      name: "S3 Ver",
+      provider: "backblaze_b2",
+      enabled: true,
+      syncScopes: ["contents"],
+      storageRole: "offload",
+      overflowThresholdRows: 1,
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "ver-bucket",
+      accessKeyId: "ak",
+      authToken: "sk",
+      createdAt: "",
+      updatedAt: ""
+    };
+    const tursoTarget = {
+      id: "turso-ver",
+      name: "Turso Ver",
+      provider: "turso",
+      enabled: true,
+      syncScopes: ["contents"],
+      storageRole: "offload",
+      overflowThresholdRows: 1,
+      endpointUrl: "https://ver-db.turso.io",
+      authToken: "tok",
+      createdAt: "",
+      updatedAt: ""
+    };
+
+    assert.equal(await authMod.readOffloadedContentHtml(s3Target, "answer:99", "hash-v2"), null);
+    assert.equal(
+      await authMod.readOffloadedContentHtml(s3Target, "answer:99", "hash-v2", undefined, { allowLegacyFallback: true }),
+      "<p>legacy unversioned</p>"
+    );
+    assert.equal(await authMod.readOffloadedContentHtml(tursoTarget, "answer:99", "hash-v2"), null);
+    assert.equal(
+      await authMod.readOffloadedContentHtml(tursoTarget, "answer:99", "hash-v2", undefined, { allowLegacyFallback: true }),
+      "<p>legacy empty hash</p>"
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Part B: slow mirror B2 times out independently (~5s) while main R2 succeeds and task finishes done
+  const saveMirror = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Slow Mirror B2",
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "slow-mirror-bucket",
+      accessKeyId: "ak-m",
+      authToken: "sk-m",
+      syncScopes: ["images"],
+      storageRole: "mirror",
+      enabled: true
+    })
+  );
+  assert.equal(saveMirror.status, 200);
+
+  let mirrorAborted = false;
+  const origFetch2 = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://picx.zhimg.com/")) {
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
+      return new Response(pngBytes, {
+        status: 200,
+        headers: { "content-type": "image/png", "content-length": String(pngBytes.byteLength) }
+      });
+    }
+    if (url.startsWith("https://s3.us-west-004.backblazeb2.com/slow-mirror-bucket/")) {
+      return await new Promise((_resolve, reject) => {
+        init.signal?.addEventListener("abort", () => {
+          mirrorAborted = true;
+          const err = new Error("mirror aborted");
+          err.name = "AbortError";
+          reject(err);
+        }, { once: true });
+      });
+    }
+    return origFetch2(input, init);
+  };
+
+  try {
+    const callAndWait = async (pathname, init = {}) => {
+      const pending = [];
+      const req = new Request(`https://zhihu-backup.pages.dev${pathname}`, init);
+      const res = await workerEntry.default.fetch(req, env, {
+        waitUntil(p) {
+          pending.push(Promise.resolve(p));
+        }
+      });
+      await Promise.allSettled(pending);
+      return res;
+    };
+    const startMs = Date.now();
+    const ingestRes = await callAndWait(
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99001",
+        sourceUrl: "https://www.zhihu.com/question/99001/answer/99001",
+        title: "慢镜像隔离测试",
+        contentHtml: `<p>图</p><img src="https://picx.zhimg.com/v2-slowmirror.png" />`
+      })
+    );
+    assert.equal(ingestRes.status, 200);
+    const batchRes = await callAndWait("/ingest/image-batch", authJson("test-secret", { limit: 1 }));
+    assert.equal(batchRes.status, 200);
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(mirrorAborted, true, "Slow mirror must be aborted by independent short timeout");
+    assert.ok(elapsedMs < 10_000, `Expected slow mirror to abort in ~5s, took ${elapsedMs}ms`);
+    const taskRow = env.DB.sqlite.prepare(`SELECT object_key, status FROM image_tasks WHERE content_pk = 'answer:99001'`).get();
+    assert.equal(taskRow?.status, "done");
+    assert.ok(await env.BUCKET.head(taskRow.object_key), "Main R2 must have stored the image despite slow mirror");
+  } finally {
+    globalThis.fetch = origFetch2;
+  }
+});
+
+test("Batch 1 [P2-1 & P2-2]: Cache generation anti-stale, R2 corrupt JSON CAS recovery, omit-preserve accessKeyId/region, and atomic saveSyncConfig", async () => {
+  const env = makeEnv();
+
+  // P2-1(a): concurrent slow read must not overwrite newer saved cache, and cache hit includes d1ReadErr/r2ReadErr: null
+  await dbMod.dbContext.run(env.DB, async () => {
+    const oldTarget = {
+      id: "t-old",
+      name: "Old Target",
+      provider: "turso",
+      enabled: true,
+      syncScopes: ["contents"],
+      storageRole: "offload",
+      overflowThresholdRows: 1000,
+      endpointUrl: "https://old.turso.io",
+      authToken: "tok",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z"
+    };
+    const newTarget = {
+      ...oldTarget,
+      id: "t-new",
+      name: "New Target",
+      endpointUrl: "https://new.turso.io",
+      updatedAt: "2026-01-02T00:00:00.000Z"
+    };
+    await authMod.saveExternalTargetsRaw(env.BUCKET, [oldTarget]);
+    authMod.invalidateExternalTargetsCache();
+
+    let releaseSlowRead;
+    const slowReadGate = new Promise(resolve => { releaseSlowRead = resolve; });
+    const origGet = env.BUCKET.get.bind(env.BUCKET);
+    let interceptedOnce = false;
+    env.BUCKET.get = async key => {
+      if (!interceptedOnce && key === "meta/external_storage_targets.json") {
+        interceptedOnce = true;
+        const snapshot = await origGet(key);
+        await slowReadGate;
+        return snapshot;
+      }
+      return origGet(key);
+    };
+
+    const staleReadPromise = authMod.readExternalTargetsWithVersion(env.BUCKET);
+    await new Promise(r => setTimeout(r, 10));
+    await authMod.saveExternalTargetsRaw(env.BUCKET, [newTarget]);
+    releaseSlowRead();
+    await staleReadPromise;
+
+    const afterHit = await authMod.readExternalTargetsWithVersion(env.BUCKET);
+    assert.equal(afterHit.targets.length, 1);
+    assert.equal(afterHit.targets[0].id, "t-new", "Stale concurrent read must not overwrite newer cache");
+    assert.equal(afterHit.d1ReadErr, null);
+    assert.equal(afterHit.r2ReadErr, null);
+    env.BUCKET.get = origGet;
+  });
+
+  // P2-1(b): Corrupted R2 JSON preserves etag and allows CAS recovery instead of deadlocking
+  await env.BUCKET.put("meta/external_storage_targets.json", "{not-valid-json");
+  authMod.invalidateExternalTargetsCache();
+  const healSave = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Healed B2",
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "healed-bucket",
+      accessKeyId: "ak-keep",
+      region: "us-west-004",
+      authToken: "sk-keep",
+      syncScopes: ["images"],
+      storageRole: "offload"
+    })
+  );
+  assert.equal(healSave.status, 200, "Corrupted R2 JSON must not deadlock CAS save");
+  const healed = (await healSave.json()).target;
+  const r2AfterHeal = JSON.parse(await (await env.BUCKET.get("meta/external_storage_targets.json")).text());
+  assert.ok(Array.isArray(r2AfterHeal) && r2AfterHeal.some(t => t.id === healed.id));
+
+  // P2-2(a): Omitting accessKeyId/region on same-origin update preserves existing values; explicit "" clears region
+  const omitUpdate = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      id: healed.id,
+      name: "Healed B2 Renamed",
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "healed-bucket",
+      syncScopes: ["images"],
+      storageRole: "offload"
+    })
+  );
+  assert.equal(omitUpdate.status, 200);
+  const afterOmit = (await omitUpdate.json()).target;
+  assert.equal(afterOmit.accessKeyId, "ak-keep", "Omitted accessKeyId must be preserved on same-origin update");
+  assert.equal(afterOmit.region, "us-west-004", "Omitted region must be preserved on same-origin update");
+  assert.equal(afterOmit.hasToken, true);
+
+  const clearRegionUpdate = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      id: healed.id,
+      name: "Healed B2 Clear Region",
+      provider: "backblaze_b2",
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: "healed-bucket",
+      region: "",
+      syncScopes: ["images"],
+      storageRole: "offload"
+    })
+  );
+  assert.equal(clearRegionUpdate.status, 200);
+  const afterClearRegion = (await clearRegionUpdate.json()).target;
+  assert.equal(afterClearRegion.accessKeyId, "ak-keep");
+  assert.equal(afterClearRegion.region, undefined, "Explicit empty string must clear region");
+
+  // P2-2(b): Concurrent saveSyncConfig calls serialize cleanly without lost updates, and D1 batch is atomic
+  await dbMod.dbContext.run(env.DB, async () => {
+    await Promise.all([
+      authMod.saveSyncConfig(env.BUCKET, { commentsUpvotes: "full" }),
+      authMod.saveSyncConfig(env.BUCKET, { imageQuality: "compressed" })
+    ]);
+    const merged = await authMod.getSyncConfig(env.BUCKET);
+    assert.equal(merged.commentsUpvotes, "full");
+    assert.equal(merged.imageQuality, "compressed");
+  });
+
+  const failingBatchDb = {
+    ...env.DB,
+    async batch() {
+      throw new Error("D1 batch atomic fail");
+    }
+  };
+  await dbMod.dbContext.run(failingBatchDb, async () => {
+    await assert.rejects(
+      () => authMod.saveSyncConfig(env.BUCKET, {
+        fallbackAiBaseUrl: "https://atomic-fail.example.com/v1",
+        fallbackAiApiKey: "sk-atomic-fail"
+      }),
+      /保存替补 AI 密钥失败/
+    );
+  });
+  const keyRowAfterFail = env.DB.sqlite.prepare(`SELECT value FROM app_settings WHERE key = 'fallback_ai_api_key'`).get();
+  assert.equal(keyRowAfterFail, undefined, "Failed atomic batch must not leave partial fallback_ai_api_key");
+  const cfgAfterFail = await dbMod.dbContext.run(env.DB, () => authMod.getSyncConfig(env.BUCKET));
+  assert.notEqual(cfgAfterFail.fallbackAiBaseUrl, "https://atomic-fail.example.com/v1");
+});
+
+test("CodeRabbit review fixes: AI sensitivity/budget/2-model chain, ingest 412/upvote mirror, stats watermark, sync-config legacy model, S3 stream lifecycle, following/questions/recommend/upvotes", async () => {
+  // 1. [P0 #25 + P1 #23/#24] sensitivityGuide strict vs relaxed + 2-model bounded retry + daily neuron budget
+  const seenPrompts = [];
+  const seenModels = [];
+  const aiEnv = makeEnv({
+    AI: {
+      async run(model, payload) {
+        seenModels.push(model);
+        seenPrompts.push(String(payload?.messages?.[1]?.content || ""));
+        if (seenModels.length === 1) {
+          throw new Error("primary model transient 503");
+        }
+        return {
+          response: JSON.stringify([{ id: 1, worth: true, risk: 65, reason: "备选模型通过" }])
+        };
+      }
+    }
+  });
+  // Strict prompt must require high risk / high value, NOT "宁可多保留"
+  const strictRes = await callWorker(
+    aiEnv,
+    "/api/recommend/evaluate-following",
+    authJson("test-secret", {
+      sensitivity: "strict",
+      items: [{ sourceId: "cr-strict-1", sourceType: "answer", title: "严格策略测试", excerpt: "摘要", riskScore: 30 }]
+    })
+  );
+  assert.equal(strictRes.status, 200);
+  const strictBody = await strictRes.json();
+  assert.equal(seenModels.length, 2, "Must retry bounded 2-model chain on first model failure");
+  assert.equal(strictBody.model, seenModels[1]);
+  assert.match(seenPrompts[0], /严格（strict）——仅对明确高危易和谐/);
+
+  // Relaxed prompt must contain "宁可多保留"
+  const relaxedRes = await callWorker(
+    aiEnv,
+    "/api/recommend/evaluate-following",
+    authJson("test-secret", {
+      sensitivity: "relaxed",
+      items: [{ sourceId: "cr-relaxed-1", sourceType: "answer", title: "宽松策略测试", excerpt: "摘要", riskScore: 20 }]
+    })
+  );
+  assert.equal(relaxedRes.status, 200);
+  assert.match(seenPrompts[seenPrompts.length - 1], /宽松（relaxed）——宁可多保留/);
+
+  // Primary returning empty [] must fall through to second model, and all-failing models must cap at 2 attempts
+  const emptyFallbackModels = [];
+  const emptyPrimaryEnv = makeEnv({
+    AI: {
+      async run(model) {
+        emptyFallbackModels.push(model);
+        if (emptyFallbackModels.length === 1) return { response: "[]" };
+        return { response: JSON.stringify([{ id: 1, worth: false, risk: 10, reason: "次模型命中" }]) };
+      }
+    }
+  });
+  const emptyPrimaryRes = await callWorker(
+    emptyPrimaryEnv,
+    "/api/recommend/evaluate-following",
+    authJson("test-secret", {
+      sensitivity: "standard",
+      items: [{ sourceId: "cr-empty-1", sourceType: "answer", title: "空数组回退", riskScore: 10 }]
+    })
+  );
+  assert.equal(emptyPrimaryRes.status, 200);
+  assert.equal(emptyFallbackModels.length, 2, "Empty [] response from primary must try second model");
+
+  const alwaysFailModels = [];
+  const alwaysFailEnv = makeEnv({
+    AI: {
+      async run(model) {
+        alwaysFailModels.push(model);
+        throw new Error("all models down");
+      }
+    }
+  });
+  const alwaysFailRes = await callWorker(
+    alwaysFailEnv,
+    "/api/recommend/evaluate-following",
+    authJson("test-secret", {
+      sensitivity: "standard",
+      items: [{ sourceId: "cr-cap-1", sourceType: "answer", title: "重试上限", riskScore: 50 }]
+    })
+  );
+  assert.equal(alwaysFailRes.status, 200);
+  const alwaysFailBody = await alwaysFailRes.json();
+  assert.equal(alwaysFailModels.length, 2, "Model retry chain must be strictly capped at 2 attempts");
+  assert.equal(alwaysFailBody.model, "rule-fallback");
+
+  // Daily neuron budget exhaustion skips env.AI and degrades cleanly to rule-fallback
+  let exhaustedAiCalls = 0;
+  const budgetEnv = makeEnv({
+    AI: {
+      async run() {
+        exhaustedAiCalls += 1;
+        return { response: "should not be called" };
+      }
+    }
+  });
+  budgetEnv.DB.sqlite.prepare(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ('ai_daily_neuron_budget', '100', '2026-12-29T00:00:00Z')`
+  ).run();
+  const budgetRes = await callWorker(
+    budgetEnv,
+    "/api/recommend/evaluate-following",
+    authJson("test-secret", {
+      sensitivity: "standard",
+      items: [{ sourceId: "cr-budget-1", sourceType: "answer", title: "预算不足测试", riskScore: 50 }]
+    })
+  );
+  assert.equal(budgetRes.status, 200);
+  const budgetBody = await budgetRes.json();
+  assert.equal(exhaustedAiCalls, 0, "Exhausted daily neuron budget must skip env.AI");
+  assert.equal(budgetBody.model, "rule-fallback");
+
+  // Transient D1 error on 5-minute budget refresh must preserve last-known-good custom budget (100), not clobber with 6000
+  const origDateNow = Date.now;
+  const origBudgetPrepare = budgetEnv.DB.prepare;
+  try {
+    const okFirst = await dbMod.dbContext.run(budgetEnv.DB, () => aiBudgetMod.reserveAiBudget(budgetEnv, 60));
+    assert.equal(okFirst, true);
+    const futureNow = origDateNow() + 6 * 60_000;
+    Date.now = () => futureNow;
+    budgetEnv.DB.prepare = (sql) => {
+      if (String(sql).includes("app_settings")) {
+        return {
+          bind() {
+            return {
+              async first() { throw new Error("transient D1 timeout"); },
+              async all() { throw new Error("transient D1 timeout"); }
+            };
+          }
+        };
+      }
+      return origBudgetPrepare.call(budgetEnv.DB, sql);
+    };
+    const okSecond = await dbMod.dbContext.run(budgetEnv.DB, () => aiBudgetMod.reserveAiBudget(budgetEnv, 60));
+    assert.equal(okSecond, false, "Transient D1 error must preserve custom budget cap (100) rather than fallback to 6000");
+  } finally {
+    Date.now = origDateNow;
+    budgetEnv.DB.prepare = origBudgetPrepare;
+  }
+
+  // 2. [P1 #15 + P2 #14] FollowedUsersConflictError returns 412 (not 409) & duplicate upvote still triggers mirror
+  const ingestEnv = makeEnv();
+  const conflictBucket = {
+    ...ingestEnv.BUCKET,
+    async put(key, body, opts) {
+      if (key === "meta/followed_users.json") return null;
+      return ingestEnv.BUCKET.put(key, body, opts);
+    }
+  };
+  const conflictEnv = { ...ingestEnv, BUCKET: conflictBucket };
+  const fuConflict = await callWorker(
+    conflictEnv,
+    "/ingest/followed-users",
+    authJson("test-secret", { users: [{ urlToken: "u1", name: "测试答主" }], incremental: true })
+  );
+  assert.equal(fuConflict.status, 412, "CAS conflict on /ingest/followed-users must return 412, not 409");
+  const fuConflictBody = await fuConflict.json();
+  assert.equal(fuConflictBody.conflict, true);
+  assert.equal(fuConflictBody.code, "FOLLOWED_USERS_CONFLICT");
+
+  await callWorker(
+    ingestEnv,
+    "/ingest/followed-users",
+    authJson("test-secret", { users: [{ urlToken: "u1", name: "测试答主" }], incremental: true })
+  );
+  const progConflict = await callWorker(
+    conflictEnv,
+    "/ingest/followed-user-progress",
+    authJson("test-secret", { urlToken: "u1", resumeOffset: 20, historyDone: false })
+  );
+  assert.equal(progConflict.status, 412, "CAS conflict on /ingest/followed-user-progress must return 412");
+
+  // Duplicate upvote still triggers external mirror forward
+  const mirrorHits = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://mirror-upvote.example.com")) {
+      mirrorHits.push({ url, body: init?.body ? String(init.body) : "" });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return origFetch(input, init);
+  };
+  try {
+    await callWorker(
+      ingestEnv,
+      "/api/auth/external-targets",
+      authJson("test-secret", {
+        name: "Upvote Mirror",
+        provider: "webhook",
+        endpointUrl: "https://mirror-upvote.example.com",
+        authToken: "m-secret",
+        syncScopes: ["upvotes"],
+        storageRole: "mirror",
+        enabled: true
+      })
+    );
+    await callWorker(
+      ingestEnv,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "77001",
+        title: "赞同镜像测试",
+        sourceUrl: "https://www.zhihu.com/question/77000/answer/77001",
+        contentHtml: "<p>hello</p>"
+      })
+    );
+    const up1 = await callWorker(
+      ingestEnv,
+      "/ingest/upvote",
+      authJson("test-secret", { contentPk: "answer:77001", upvoteTime: "2026-12-01T00:00:00Z" })
+    );
+    assert.equal(up1.status, 200);
+    await flushWaitUntil();
+    const up2 = await callWorker(
+      ingestEnv,
+      "/ingest/upvote",
+      authJson("test-secret", { contentPk: "answer:77001", upvoteTime: "2026-12-01T00:00:00Z" })
+    );
+    assert.equal(up2.status, 200);
+    const up2Body = await up2.json();
+    assert.equal(up2Body.unchanged, true);
+    await flushWaitUntil();
+    assert.equal(mirrorHits.length, 2, "Unchanged duplicate upvote must still forward to mirror target");
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+  }
+
+  // 3. [P1 #16 + #17] /api/stats?fresh=1 bypasses cache immediately, updates 0->1 immediately, and throttles 1->2 while exposing comments_max_rowid
+  const stats1 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
+  assert.equal(stats1.comments_max_rowid, 0);
+  assert.equal(stats1.total_comments, 0);
+  ingestEnv.DB.sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, author_name, content_md, comment_hash, first_seen_at, last_seen_at)
+    VALUES ('cr-c1', 'answer:77001', '路人', '新评论', 'h1', '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')
+  `).run();
+  const stats2 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
+  assert.ok(stats2.comments_max_rowid > stats1.comments_max_rowid, "comments_max_rowid must reflect new comments immediately");
+  assert.equal(stats2.total_comments, 1, "Empty-DB total_comments=0 must recount on ?fresh=1 once comments arrive");
+  ingestEnv.DB.sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, author_name, content_md, comment_hash, first_seen_at, last_seen_at)
+    VALUES ('cr-c2', 'answer:77001', '路人2', '新评论2', 'h2', '2026-12-29T00:01:00Z', '2026-12-29T00:01:00Z')
+  `).run();
+  const stats3 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
+  assert.ok(stats3.comments_max_rowid > stats2.comments_max_rowid, "comments_max_rowid must advance on subsequent comments");
+  assert.equal(stats3.total_comments, 1, "Non-zero total_comments must remain throttled for 6h");
+
+  // 4. [P2 #18] /api/upvotes?fresh=1 sets Cache-Control: no-store
+  const upFreshRes = await callWorker(ingestEnv, "/api/upvotes?page=1&sort=time&fresh=1");
+  assert.equal(upFreshRes.status, 200);
+  assert.equal(upFreshRes.headers.get("cache-control"), "no-store");
+
+  // 5. [P1 #27] sync-config legacy default fallbackAiModel respects env.FALLBACK_AI_MODEL unless explicitly saved
+  const scEnv = makeEnv({ FALLBACK_AI_MODEL: "gpt-4o-mini", FALLBACK_AI_BASE_URL: "https://api.example.com/v1" });
+  const legacyPayload = JSON.stringify({
+    commentsMyAnswers: "full",
+    fallbackAiModel: "deepseek-v4.1-flash",
+    updatedAt: "2026-12-01T00:00:00Z"
+  });
+  scEnv.DB.sqlite.prepare(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ('sync_config', ?, '2026-12-01T00:00:00Z')`
+  ).run(legacyPayload);
+  await scEnv.BUCKET.put("meta/sync_config.json", legacyPayload);
+  await dbMod.dbContext.run(scEnv.DB, async () => {
+    const legacySyncCfg = await authMod.getSyncConfig(scEnv.BUCKET);
+    assert.equal(legacySyncCfg.fallbackAiModel, "", "getSyncConfig must normalize legacy implicit default to empty string");
+    const legacyFb = await authMod.getFallbackAiConfig(scEnv);
+    assert.equal(legacyFb.model, "gpt-4o-mini", "Legacy default fallbackAiModel must fall back to env.FALLBACK_AI_MODEL");
+    // Saving an unrelated AI section field with UI-echoed empty fallbackAiModel must NOT shadow env.FALLBACK_AI_MODEL
+    await authMod.saveSyncConfig(scEnv.BUCKET, {
+      preferredAiModel: "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      fallbackAiModel: legacySyncCfg.fallbackAiModel
+    });
+    const afterUnrelatedSave = await authMod.getFallbackAiConfig(scEnv);
+    assert.equal(afterUnrelatedSave.model, "gpt-4o-mini");
+    await authMod.saveSyncConfig(scEnv.BUCKET, { fallbackAiModel: "deepseek-v4.1-flash" });
+    const explicitFb = await authMod.getFallbackAiConfig(scEnv);
+    assert.equal(explicitFb.model, "deepseek-v4.1-flash", "Explicitly saved default model must override env.FALLBACK_AI_MODEL");
+  });
+
+  // 6. [P2 #20] getExternalObject keeps abort signal wired past headers and detaches cleanup on cancel
+  const origFetchS3 = globalThis.fetch;
+  let capturedSignal = null;
+  let upstreamCancelled = false;
+  let releasePendingRead = null;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://s3.us-west-004.backblazeb2.com/stream-bucket/")) {
+      capturedSignal = init.signal ?? null;
+      let sent = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (sent === 0) {
+            sent += 1;
+            controller.enqueue(new Uint8Array([1, 2, 3]));
+            return;
+          }
+          return new Promise(resolve => {
+            releasePendingRead = resolve;
+          });
+        },
+        cancel() {
+          upstreamCancelled = true;
+          releasePendingRead?.();
+        }
+      });
+      return new Response(body, { status: 200, headers: { "content-type": "image/png", etag: '"e1"' } });
+    }
+    return origFetchS3(input, init);
+  };
+  const s3Target = {
+    id: "b2-stream",
+    name: "B2 Stream",
+    provider: "backblaze_b2",
+    endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+    databaseId: "stream-bucket",
+    accessKeyId: "ak",
+    authToken: "sk",
+    syncScopes: ["images"],
+    storageRole: "offload",
+    enabled: true
+  };
+  let readerA = null;
+  let readerB = null;
+  try {
+    // Case (a): outerSignal abort after headers propagates to fetch signal, cancels upstream, and errors consumer read
+    const outerA = new AbortController();
+    const objA = await s3ClientMod.getExternalObject(s3Target, "images/test-a.png", undefined, outerA.signal);
+    assert.ok(objA?.body);
+    assert.ok(capturedSignal && !capturedSignal.aborted);
+    readerA = objA.body.getReader();
+    const firstA = await readerA.read();
+    assert.deepEqual(Array.from(firstA.value), [1, 2, 3]);
+    const pendingRead = readerA.read();
+    outerA.abort(new DOMException("aborted after headers", "AbortError"));
+    assert.equal(capturedSignal.aborted, true, "Abort after headers must still propagate to scoped S3 signal");
+    assert.equal(upstreamCancelled, true, "Abort after headers must cancel upstream reader");
+    await assert.rejects(() => pendingRead, /AbortError|aborted/i);
+
+    // Case (b): consumer cancel cleans up timer + outerSignal listener (subsequent outer abort does not fire scoped signal)
+    capturedSignal = null;
+    upstreamCancelled = false;
+    releasePendingRead = null;
+    const outerB = new AbortController();
+    const objB = await s3ClientMod.getExternalObject(s3Target, "images/test-b.png", undefined, outerB.signal);
+    assert.ok(objB?.body);
+    const signalB = capturedSignal;
+    assert.ok(signalB && !signalB.aborted);
+    readerB = objB.body.getReader();
+    const firstB = await readerB.read();
+    assert.deepEqual(Array.from(firstB.value), [1, 2, 3]);
+    await readerB.cancel("client-abort");
+    assert.equal(upstreamCancelled, true, "Cancelling wrapped S3 body must cancel upstream reader");
+    outerB.abort();
+    assert.equal(signalB.aborted, false, "outerSignal listener must be detached once consumer cancels stream");
+  } finally {
+    await readerA?.cancel().catch(() => {});
+    await readerB?.cancel().catch(() => {});
+    globalThis.fetch = origFetchS3;
+  }
+
+  // 7. [P2 #21 + #22 + #26] Following untrimmed legacy name, Questions out-of-bounds total, Recommend author exclusion
+  const queryEnv = makeEnv({ ZHIHU_USERNAME: "owner-token" });
+  queryEnv.DB.sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, author_name, author_url_token, content_html, content_md, content_hash, voteup_count, first_seen_at, last_seen_at)
+    VALUES
+      ('answer:q1', 'answer', 'q1', '问题1', '1001', '问题1', 'https://zhihu.com/q/1001/a/q1', ' 空格答主 ', '', '', '', 'h1', 100, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+      ('answer:q2', 'answer', 'q2', '问题2', '1002', '问题2', 'https://zhihu.com/q/1002/a/q2', 'owner-token', 'other-author-token', '', '', 'h2', 200, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+      ('answer:q3', 'answer', 'q3', '问题3', '1003', '问题3', 'https://zhihu.com/q/1003/a/q3', 'owner-token', 'owner-token', '', '', 'h3', 300, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+      ('answer:q4', 'answer', 'q4', '问题4', '1004', '问题4', 'https://zhihu.com/q/1004/a/q4', '普通无token答主', NULL, '', '', 'h4', 150, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run();
+  queryEnv.DB.sqlite.prepare(`
+    INSERT INTO upvotes (content_pk, upvote_time, first_seen_at, last_seen_at)
+    VALUES
+      ('answer:q1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+      ('answer:q2', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run();
+  await callWorker(
+    queryEnv,
+    "/ingest/followed-users",
+    authJson("test-secret", { users: [{ urlToken: "space-author", name: " 空格答主 " }], incremental: true })
+  );
+  const fUserRes = await (await callWorker(queryEnv, "/api/following/users/space-author")).json();
+  assert.equal(fUserRes.total, 1, "Untrimmed legacy author_name must match in getFollowedUserContents");
+
+  const oobQuestions = await (await callWorker(queryEnv, "/api/questions?page=5")).json();
+  assert.equal(oobQuestions.data.length, 0);
+  assert.equal(oobQuestions.total, 2, "Out-of-bounds questions page must preserve real total count");
+
+  const recRes = await (await callWorker(queryEnv, "/api/recommend?channel=mix&limit=20")).json();
+  const recPks = recRes.data.map(r => r.pk);
+  assert.ok(!recPks.includes("answer:q3"), "Owner content must be excluded from recommend feed");
+  assert.ok(recPks.includes("answer:q2"), "Different author with distinct token sharing owner name must NOT be excluded");
+  assert.ok(recPks.includes("answer:q4"), "Legacy row with NULL author_url_token from another author must NOT be excluded");
+
+  // 8. [P1 #19] Cursor resume advances lastWatermark across confirmed-eliminated stale prefix
+  const curEnv = makeEnv();
+  curEnv.DB.sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+    VALUES ('answer:cur1', 'answer', 'cur1', '游标测试', 'https://zhihu.com/q/1/a/cur1', '', '', 'hc1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run();
+  // Seed 320 stale rows in main D1 (likes 1000..681) where remote active Turso has fresher copies with likes=1
+  const insMain = curEnv.DB.sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, is_top, comment_hash, first_seen_at, last_seen_at)
+    VALUES (?, 'answer:cur1', NULL, 'u', 'old', ?, 0, 'h', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `);
+  for (let i = 0; i < 320; i++) {
+    insMain.run(`rc-${String(i).padStart(4, "0")}`, 1000 - i);
+  }
+  await callWorker(
+    curEnv,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Cursor Turso",
+      provider: "turso",
+      endpointUrl: "https://cursor-test.turso.io",
+      authToken: "turso-tok",
+      syncScopes: ["comments"],
+      storageRole: "offload",
+      enabled: true
+    })
+  );
+  let probeCalls = 0;
+  const origFetchCur = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://cursor-test.turso.io/v2/pipeline")) {
+      const body = JSON.parse(String(init?.body || "{}"));
+      const reqs = body.requests || [];
+      const results = reqs.map(r => {
+        if (r.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = r.stmt?.sql || "";
+        const args = (r.stmt?.args || []).map(a => a.value);
+        // Keyset scan returns empty (remote rows sit at likes=1 after watermark)
+        if (/ORDER BY c\.is_top DESC/i.test(sql)) {
+          return {
+            type: "ok",
+            response: { type: "execute", result: { cols: [], rows: [] } }
+          };
+        }
+        // Authoritative probe for IDs: return fresher last_seen_at so every probed stale main row is eliminated!
+        if (/AND c\.id IN\s*\(/i.test(sql)) {
+          probeCalls += 1;
+          const ids = args.slice(1);
+          const cols = [
+            { name: "id" }, { name: "is_top" }, { name: "likes" },
+            { name: "last_seen_at" }, { name: "thread_synced_at" }
+          ];
+          const rows = ids.map(id => [
+            { type: "text", value: String(id) },
+            { type: "integer", value: "0" },
+            { type: "integer", value: "1" },
+            { type: "text", value: "2026-12-29T00:00:00Z" },
+            { type: "text", value: "2026-12-29T00:00:00Z" }
+          ]);
+          return {
+            type: "ok",
+            response: { type: "execute", result: { cols, rows } }
+          };
+        }
+        return { type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } };
+      });
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    return origFetchCur(input, init);
+  };
+  try {
+    const startCursor = commentsReadMod.encodeRootCommentCursor({
+      v: 1,
+      after: { isTop: 0, likes: 1001, id: "zzzz" },
+      skip: 5
+    });
+    const pageRes = await dbMod.dbContext.run(curEnv.DB, () =>
+      commentsReadMod.listRootCommentsPage(
+        curEnv.DB,
+        "answer:cur1",
+        { limit: 1, cursor: startCursor },
+        curEnv.BUCKET
+      )
+    );
+    assert.ok(probeCalls > 0);
+    assert.equal(pageRes.data.length, 0);
+    assert.equal(pageRes.hasMore, true, "Budget exhaustion after eliminated prefix must keep hasMore=true");
+    assert.ok(pageRes.nextCursor, "Must emit nextCursor advancing past confirmed-eliminated stale prefix");
+    const decodedNext = commentsReadMod.decodeRootCommentCursor(pageRes.nextCursor);
+    assert.ok(decodedNext && decodedNext.after.likes < 1000, "nextCursor watermark must advance");
+    assert.equal(decodedNext.skip, 5, "Eliminated stale rows must NOT decrement skipRemaining");
+  } finally {
+    globalThis.fetch = origFetchCur;
+  }
+});

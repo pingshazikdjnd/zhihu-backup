@@ -561,9 +561,11 @@ export async function listContents(params: { type?: string; q?: string; author?:
       ? `COALESCE(NULLIF(c.created_time, ''), NULLIF(c.updated_time, ''), '1970-01-01') DESC, CAST(c.source_id AS INTEGER) DESC`
       : `c.last_seen_at DESC`;
 
-  const totalRow = await db.prepare(`
-    SELECT count(*) as c FROM contents c ${where}
-  `).get(...values) as { c: number };
+  // 仅第 1 页需要 total 计数；瀑布流翻页（page > 1，含搜索翻页）跳过冗余 COUNT(*) 全表扫描
+  const needTotal = page === 1;
+  const totalRow = needTotal
+    ? (await db.prepare(`SELECT count(*) as c FROM contents c ${where}`).get(...values) as { c: number })
+    : null;
 
   const rows = await db.prepare(`
     SELECT c.pk, c.source_type, c.source_id, c.title, c.question_title, c.source_url,
@@ -578,7 +580,7 @@ export async function listContents(params: { type?: string; q?: string; author?:
     LIMIT ${limit} OFFSET ${offset}
   `).all(...values);
 
-  return { rows, total: totalRow.c };
+  return { rows, total: totalRow?.c };
 }
 
 export async function getContentDetail(pk: string) {
@@ -588,13 +590,15 @@ export async function getContentDetail(pk: string) {
     WHERE pk = ?
   `).get(pk) as any;
 
-  if (content) {
-    const liveCount = Number(content.comment_count ?? 0) || 0;
-    const archivedCount = Number(content.archived_comment_count ?? 0) || 0;
-    content.live_comment_count = liveCount;
-    content.archived_comment_count = Math.max(liveCount, archivedCount);
-    content.comment_count = content.archived_comment_count;
+  if (!content) {
+    return { content: null, versions: [] };
   }
+
+  const liveCount = Number(content.comment_count ?? 0) || 0;
+  const archivedCount = Number(content.archived_comment_count ?? 0) || 0;
+  content.live_comment_count = liveCount;
+  content.archived_comment_count = Math.max(liveCount, archivedCount);
+  content.comment_count = content.archived_comment_count;
 
   const versions = await db.prepare(`
     SELECT id, version_hash, snapshot_at, voteup_count, comment_count

@@ -13,10 +13,22 @@ export const ALWAYS_BLOCKED_HOSTS = new Set([
   "metadata"
 ]);
 
-/** 归一化 SSRF 检查用 host：小写、剥离 IPv6 方括号及域名尾点 */
+/** 归一化 SSRF 检查用 host：小写、剥离 IPv6 方括号及域名尾点，并经 WHATWG URL 规范化八进制/十六进制/整数 IPv4 */
 export function normalizeHostForSsrf(host: string): string {
-  return host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const raw = host.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!raw) return "";
+  if (!raw.includes(":") && !/[\s/?#@]/.test(raw)) {
+    try {
+      const canonical = new URL(`http://${raw}`).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+      if (canonical) return canonical;
+    } catch {
+      // keep raw
+    }
+  }
+  return raw;
 }
+
+const INTERNAL_HOST_SUFFIXES = [".localhost", ".internal", ".local", ".home.arpa", ".localdomain"];
 
 function parseIpv4Octets(ip: string): [number, number, number, number] | null {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
@@ -95,7 +107,8 @@ export function isAlwaysBlockedHost(host: string): boolean {
 
   if (h.includes(":")) {
     const groups = parseIpv6Groups(h);
-    if (!groups) return false;
+    // 含冒号却无法按 IPv6 解析：fail-closed，避免畸形字面量绕过校验
+    if (!groups) return true;
     const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
     // 未指定地址 :: 与 IPv6 回环 ::1
     if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
@@ -107,14 +120,24 @@ export function isAlwaysBlockedHost(host: string): boolean {
     }
     // IPv6 链路本地 fe80::/10 (0xfe80..0xfebf)
     if (g0 >= 0xfe80 && g0 <= 0xfebf) return true;
-    // IPv4-compatible (::/96) 与 IPv4-mapped (::ffff:0:0/96) 内的高危 IPv4（含 127.0.0.0/8 IPv6 回环映射）
+    // IPv4-compatible (::/96)、IPv4-mapped (::ffff:0:0/96)、SIIT IPv4-translated (::ffff:0:0:0/96) 与 NAT64 (64:ff9b::/96)
     const isV4Compat = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
     const isV4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
-    if (isV4Compat || isV4Mapped) {
+    const isV4Translated = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0;
+    const isNat64 = g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
+    if (isV4Compat || isV4Mapped || isV4Translated || isNat64) {
       const a = (g6 >> 8) & 0xff;
       const b = g6 & 0xff;
       const c = (g7 >> 8) & 0xff;
       const d = g7 & 0xff;
+      if (a === 127 || isAlwaysBlockedIpv4(a, b, c, d)) return true;
+    }
+    // 6to4 (2002::/16) 内嵌 IPv4 位于 g1, g2
+    if (g0 === 0x2002) {
+      const a = (g1 >> 8) & 0xff;
+      const b = g1 & 0xff;
+      const c = (g2 >> 8) & 0xff;
+      const d = g2 & 0xff;
       if (a === 127 || isAlwaysBlockedIpv4(a, b, c, d)) return true;
     }
     return false;
@@ -130,18 +153,21 @@ export function isAlwaysBlockedHost(host: string): boolean {
 /** 是否为私有内网 / 回环 / 链路本地 / 保留与多播地址 */
 export function isPrivateOrLoopbackHost(host: string): boolean {
   const h = normalizeHostForSsrf(host);
-  if (h === "localhost" || h.endsWith(".localhost")) return true;
+  if (!h) return true;
+  if (h === "localhost" || INTERNAL_HOST_SUFFIXES.some(suffix => h.endsWith(suffix))) return true;
   if (isAlwaysBlockedHost(h)) return true;
 
   // IPv6 字面量必须带冒号：否则 "fc-xxx.turso.io" 这类正常域名会被误判
   if (h.includes(":")) {
     const groups = parseIpv6Groups(h);
-    if (!groups) return false;
+    if (!groups) return true;
     const [g0, g1, g2, g3, g4, g5] = groups;
     // ::/96 (IPv4-compatible IPv6 / :: / ::1)
     if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
     // ::ffff:0:0/96 (全部 IPv4-mapped IPv6，含 0.0.0.0/8 映射)
     if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) return true;
+    // ::ffff:0:0:0/96 (RFC 2765 SIIT IPv4-translated)
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) return true;
     // fc00::/7 唯一本地地址 (0xfc00..0xfdff，不误拦 fc::1)
     if (g0 >= 0xfc00 && g0 <= 0xfdff) return true;
     // fe80::/10 链路本地 (0xfe80..0xfebf，不误拦 fe8::1)
@@ -155,13 +181,21 @@ export function isPrivateOrLoopbackHost(host: string): boolean {
     // 64:ff9b::/96 与 64:ff9b:1::/48 NAT64 前缀
     if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
     if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true;
+    // 2002::/16 6to4 过渡前缀 (RFC 3056)
+    if (g0 === 0x2002) return true;
+    // 2001::/32 Teredo 隧道前缀 (RFC 4380)
+    if (g0 === 0x2001 && g1 === 0) return true;
     // 2001:db8::/32 文档/示例保留网段 (RFC 3849)
     if (g0 === 0x2001 && g1 === 0x0db8) return true;
     return false;
   }
 
   const ipv4 = parseIpv4Octets(h);
-  if (!ipv4) return false;
+  if (!ipv4) {
+    // 拦截无点号的单标签内网主机名（如 redis / postgres / metadata）
+    if (!h.includes(".")) return true;
+    return false;
+  }
   const [a, b, c] = ipv4;
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 169 && b === 254) return true;

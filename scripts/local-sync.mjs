@@ -99,8 +99,8 @@ function isPidAlive(pid) {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    return err?.code === "EPERM";
   }
 }
 
@@ -219,9 +219,10 @@ async function isProxyReachable(proxyUrl) {
 }
 
 async function runMain() {
-  // 0. 启动前清理磁盘上任何历史残留的 INPUT.json（上一轮断电/强杀可能留下明文
-  //    apiSecret 与 cookieString）。只删不读，杜绝凭据进入日志或任何处理路径。
-  fs.rmSync(INPUT_JSON_PATH, { force: true });
+  // 0. 非 --dry-run 启动前清理磁盘上任何历史残留的 INPUT.json（--dry-run 只读预检不占锁，绝不干扰在途同步）
+  if (!process.argv.slice(2).includes("--dry-run")) {
+    fs.rmSync(INPUT_JSON_PATH, { force: true });
+  }
 
   let activeChild = null;
   // 当前在途子进程类型：tsc 编译 / crawler 爬虫 / proxy 代理自重启。
@@ -482,9 +483,15 @@ async function runMain() {
         body: JSON.stringify({ ownerId: syncOwnerId }),
         signal: AbortSignal.timeout(CLOUD_LOCK_RELEASE_TIMEOUT_MS)
       })
-        .catch(() => {})
-        .then(() => {
-          console.log("🔓 已释放云端同步锁");
+        .then(res => {
+          if (res.ok) {
+            console.log("🔓 已释放云端同步锁");
+          } else {
+            console.warn(`⚠️ 释放云端同步锁返回 HTTP ${res.status}（将由租约自动过期）`);
+          }
+        })
+        .catch(err => {
+          console.warn(`⚠️ 释放云端同步锁失败: ${err?.message || err}（将由租约自动过期）`);
         });
     }
     return cloudLockReleasePromise;
@@ -587,6 +594,11 @@ async function runMain() {
     console.log(`✅ 模式: runType=${runType}, isFast=${isFast}`);
     console.log(`✅ 赞同断点游标: ${safeCursorLog ? safeCursorLog : "无（日常增量/从头扫描）"}`);
     console.log(`✅ 全量备份关注答主数: ${fullModeUsers.length} 人`);
+
+    if (dryRun) {
+      console.log("✅ --dry-run 只读预检通过（Worker 连接与状态校验正常，未修改本地 INPUT.json 或 dist/）。");
+      return;
+    }
 
     // 4. 准备 Apify 本地存储目录并写入 INPUT.json
     fs.mkdirSync(KV_DEFAULT_DIR, { recursive: true });

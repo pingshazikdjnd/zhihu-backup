@@ -1,17 +1,22 @@
 import { useEffect, useState, useRef, useCallback } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../lib/api.js";
-import { formatDateZh, formatSourceType } from "../lib/format.js";
-import { appendUniqueByKey, contentsStore, isStoreFresh } from "../lib/store.js";
+import { formatDateZh, formatSourceType, isDuplicateExcerpt, stripHtmlToText } from "../lib/format.js";
+import { appendUniqueByKey, contentsStore, getStoreGeneration, isStoreFresh } from "../lib/store.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
+import { FeedCardSkeleton } from "../components/Skeleton.js";
+import VirtualList from "../components/VirtualList.js";
 
-const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, '').substring(0, 150) + '...' : '';
+const getContentItemKey = (item: any, index: number) => `${item.pk}-${index}`;
 
 export default function ContentsPage() {
-  const [activeTab, setActiveTab] = useState<"answers" | "upvotes">(contentsStore.activeTab);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlTab = searchParams.get("tab");
+  const initialTab: "answers" | "upvotes" =
+    urlTab === "upvotes" ? "upvotes" : urlTab === "answers" ? "answers" : contentsStore.activeTab;
+  const [activeTab, setActiveTab] = useState<"answers" | "upvotes">(initialTab);
   const [sortBy, setSortBy] = useState<"time" | "vote">(contentsStore.sortBy);
 
-  const [searchParams, setSearchParams] = useSearchParams();
   const urlQ = searchParams.get("q") ?? "";
   // 记录本页自己写进 URL 的关键词：只有外部（顶部搜索框/前进后退）带来的 ?q= 才回灌输入框，
   // 否则用户输入中的空格会被 trim 后的 URL 值反向吞掉
@@ -52,12 +57,13 @@ export default function ContentsPage() {
   const searchSeqRef = useRef(0);
   const searchInFlightRef = useRef<string | null>(null);
   const searchResultsRef = useRef<any[]>([]);
+  const searchTotalRef = useRef(0);
   const failedSearchPageRef = useRef(1);
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sortByRef = useRef<"time" | "vote">(sortBy);
   sortByRef.current = sortBy;
   const fetchAnswersRef = useRef<(page: number, sort?: "time" | "vote") => Promise<void>>(async () => {});
-  const fetchUpvotesRef = useRef<(page: number, sort?: "time" | "vote") => Promise<void>>(async () => {});
+  const fetchUpvotesRef = useRef<(page: number, sort?: "time" | "vote", forceFresh?: boolean) => Promise<void>>(async () => {});
   const inSearch = keyword.trim() !== "" || searchResults !== null;
 
   const clearSearchTimer = useCallback(() => {
@@ -70,12 +76,31 @@ export default function ContentsPage() {
   useEffect(() => () => {
     answersReqRef.current++;
     upvotesReqRef.current++;
+    // React.StrictMode 首轮 unmount 会作废在途请求；必须复位 inFlightRef 与 listLoading，
+    // 否则第二轮 mount 误以为请求仍在途而永久卡死在骨架屏
+    inFlightRef.current = null;
+    setListLoading(false);
   }, []);
 
   useEffect(() => () => {
     clearSearchTimer();
     searchSeqRef.current++;
   }, [clearSearchTimer]);
+
+  useEffect(() => {
+    if (urlTab === "upvotes" || urlTab === "answers") {
+      if (urlTab !== activeTabRef.current) {
+        answersReqRef.current++;
+        upvotesReqRef.current++;
+        inFlightRef.current = null;
+        setListLoading(false);
+        setError("");
+        activeTabRef.current = urlTab;
+        contentsStore.activeTab = urlTab;
+        setActiveTab(urlTab);
+      }
+    }
+  }, [urlTab]);
 
   // 顶部搜索框提交 / 浏览器前进后退导致 ?q= 变化时，同步到页内 keyword 触发搜索。
   // 本页自己回写的 URL 直接跳过，避免与输入框状态互相覆盖
@@ -128,12 +153,23 @@ export default function ContentsPage() {
                 return true;
               })
             ];
-      const total = typeof res.total === "number" ? res.total : nextResults.length;
+      if (typeof res.total === "number") {
+        searchTotalRef.current = res.total;
+      } else if (page === 1) {
+        searchTotalRef.current = nextResults.length;
+      }
+      const effectiveTotal = searchTotalRef.current > 0 ? searchTotalRef.current : nextResults.length;
       searchResultsRef.current = nextResults;
       setSearchResults(nextResults);
-      setSearchTotal(total);
+      setSearchTotal(effectiveTotal);
       setSearchPage(page);
-      setHasMoreSearch(nextResults.length < total && incoming.length > 0);
+      setHasMoreSearch(
+        typeof res.total === "number"
+          ? nextResults.length < res.total && incoming.length > 0
+          : searchTotalRef.current > 0
+            ? nextResults.length < searchTotalRef.current && incoming.length > 0
+            : incoming.length >= 50
+      );
       failedSearchPageRef.current = 1;
     } catch (e: any) {
       if (seq === searchSeqRef.current) {
@@ -141,6 +177,7 @@ export default function ContentsPage() {
         setSearchError(e?.message || "搜索请求失败");
         if (page === 1) {
           searchResultsRef.current = [];
+          searchTotalRef.current = 0;
           setSearchResults(null);
           setSearchPage(1);
           setHasMoreSearch(false);
@@ -163,6 +200,7 @@ export default function ContentsPage() {
     searchSeqRef.current++;
     searchInFlightRef.current = null;
     searchResultsRef.current = [];
+    searchTotalRef.current = 0;
     failedSearchPageRef.current = 1;
     setSearchResults(null);
     setSearchPage(1);
@@ -189,13 +227,14 @@ export default function ContentsPage() {
     return clearSearchTimer;
   }, [keyword, fetchSearch, clearSearchTimer]);
 
-  // Scroll position save and restore
+  // Scroll position save and restore（先快照目标位置再挂监听器，避免路由切顶事件把保存值归零；带外部 ?q= 搜索时不恢复旧浏览滚动）
   useEffect(() => {
+    const savedY = urlQ.trim() ? 0 : contentsStore.scrollPosition;
     let scrollTimer: ReturnType<typeof setTimeout> | null = null;
-    if (contentsStore.scrollPosition > 0) {
+    if (savedY > 0) {
       scrollTimer = setTimeout(() => {
         scrollTimer = null;
-        window.scrollTo(0, contentsStore.scrollPosition);
+        window.scrollTo(0, savedY);
       }, 0);
     }
     const handleScroll = () => {
@@ -206,6 +245,7 @@ export default function ContentsPage() {
       if (scrollTimer !== null) clearTimeout(scrollTimer);
       window.removeEventListener("scroll", handleScroll);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -226,6 +266,7 @@ export default function ContentsPage() {
 
   const fetchAnswers = async (page: number, sort = sortBy) => {
     const seq = ++answersReqRef.current;
+    const gen = getStoreGeneration();
     inFlightRef.current = requestKey("answers", page, sort);
     setListLoading(true);
     setError("");
@@ -235,15 +276,15 @@ export default function ContentsPage() {
       const envAuthor = (import.meta.env.VITE_ZHIHU_USERNAME as string | undefined) || "";
       const authorQuery = envAuthor ? `&author=${encodeURIComponent(envAuthor)}` : "&mine=1";
       const res = await api<{ data: any[]; total?: number }>(`/api/contents?page=${page}${authorQuery}&sort=${sort}`);
-      if (!isCurrentRequest(seq, answersReqRef, "answers")) return;
-      const myAnswers = res.data;
+      if (!isCurrentRequest(seq, answersReqRef, "answers") || gen !== getStoreGeneration()) return;
+      const myAnswers = Array.isArray(res?.data) ? res.data : [];
 
-      if (typeof res.total === "number") {
+      if (typeof res?.total === "number") {
         setAnswersTotal(res.total);
         contentsStore.answersTotal = res.total;
       }
 
-      if (res.data.length < 50) {
+      if (myAnswers.length < 50) {
         setHasMoreAnswers(false);
         contentsStore.hasMoreAnswers = false;
       } else {
@@ -278,16 +319,19 @@ export default function ContentsPage() {
     }
   };
 
-  const fetchUpvotes = async (page: number, sort = sortBy) => {
+  const fetchUpvotes = async (page: number, sort = sortBy, forceFresh = false) => {
     const seq = ++upvotesReqRef.current;
+    const gen = getStoreGeneration();
     inFlightRef.current = requestKey("upvotes", page, sort);
     setListLoading(true);
     setError("");
     try {
-      const res = await api<{ data: any[] }>(`/api/upvotes?page=${page}&sort=${sort}`);
-      if (!isCurrentRequest(seq, upvotesReqRef, "upvotes")) return;
+      const url = `/api/upvotes?page=${page}&sort=${sort}${forceFresh ? "&fresh=1" : ""}`;
+      const res = await api<{ data: any[] }>(url, forceFresh ? { cache: "no-cache" } : undefined);
+      if (!isCurrentRequest(seq, upvotesReqRef, "upvotes") || gen !== getStoreGeneration()) return;
+      const incoming = Array.isArray(res?.data) ? res.data : [];
 
-      if (res.data.length < 50) {
+      if (incoming.length < 50) {
         setHasMoreUpvotes(false);
         contentsStore.hasMoreUpvotes = false;
       } else {
@@ -295,7 +339,7 @@ export default function ContentsPage() {
         contentsStore.hasMoreUpvotes = true;
       }
 
-      const nextUpvotes = page === 1 ? res.data : appendUniqueByKey(contentsStore.upvotesData, res.data, x => x.pk);
+      const nextUpvotes = page === 1 ? incoming : appendUniqueByKey(contentsStore.upvotesData, incoming, x => x.pk);
       contentsStore.upvotesData = nextUpvotes;
       contentsStore.upvotesPage = page;
       if (page === 1) {
@@ -306,7 +350,7 @@ export default function ContentsPage() {
       setUpvotesData(prev => {
         if (!isCurrentRequest(seq, upvotesReqRef, "upvotes")) return prev;
         // 渲染态与缓存同样去重：否则重叠分页会渲染出重复卡片
-        return page === 1 ? res.data : appendUniqueByKey(prev, res.data, x => x.pk);
+        return page === 1 ? incoming : appendUniqueByKey(prev, incoming, x => x.pk);
       });
 
       setUpvotesPage(page);
@@ -328,18 +372,34 @@ export default function ContentsPage() {
   // 切 tab 时作废旧 tab 在途请求，并复位列表 loading，避免旧请求的 finally 永远清不到新 tab；
   // 若当前处于搜索态，点击任一 Tab（包括当前已激活的 Tab）都立即清空搜索并回到正常 Tab 列表视图
   const handleTabChange = (nextTab: "answers" | "upvotes") => {
+    const nextParams = new URLSearchParams(searchParams);
+    let urlChanged = false;
     if (inSearch) {
       clearSearchTimer();
       searchSeqRef.current++;
       searchInFlightRef.current = null;
       searchResultsRef.current = [];
+      searchTotalRef.current = 0;
       failedSearchPageRef.current = 1;
       setSearchResults(null);
       setSearchPage(1);
       setHasMoreSearch(false);
+      setSearchTotal(0);
       setSearchLoading(false);
       setSearchError("");
-      applyKeyword("");
+      setKeyword("");
+      lastWrittenQRef.current = "";
+      if (nextParams.has("q")) {
+        nextParams.delete("q");
+        urlChanged = true;
+      }
+    }
+    if (nextParams.get("tab") !== nextTab) {
+      nextParams.set("tab", nextTab);
+      urlChanged = true;
+    }
+    if (urlChanged) {
+      setSearchParams(nextParams, { replace: true });
     }
     if (nextTab === activeTab) {
       if (inSearch) {
@@ -388,6 +448,7 @@ export default function ContentsPage() {
     const kw = keyword.trim();
     if (kw) {
       searchResultsRef.current = [];
+      searchTotalRef.current = 0;
       failedSearchPageRef.current = 1;
       setSearchResults(null);
       setSearchPage(1);
@@ -415,30 +476,27 @@ export default function ContentsPage() {
       fetchAnswers(1, sortBy);
     } else {
       contentsStore.upvotesFetchedAt = 0;
-      fetchUpvotes(1, sortBy);
+      fetchUpvotes(1, sortBy, true);
     }
   };
 
-  // Initial load（只在切 tab 时触发；搜索输入变化不会误触列表请求）
+  // Initial load & TTL refresh（首次挂载及切换 tab 时均检查缓存新鲜度）
   useEffect(() => {
     if (keyword.trim()) return;
     if (inFlightRef.current) return;
-    if (activeTab === "answers" && answersData.length === 0) fetchAnswers(1);
-    if (activeTab === "upvotes" && upvotesData.length === 0) fetchUpvotes(1);
+    if (activeTab === "answers") {
+      if (answersData.length === 0 || !isStoreFresh(contentsStore.answersFetchedAt)) {
+        fetchAnswers(1, sortByRef.current);
+      }
+    } else if (activeTab === "upvotes") {
+      if (upvotesData.length === 0 || !isStoreFresh(contentsStore.upvotesFetchedAt)) {
+        fetchUpvotes(1, sortByRef.current);
+      }
+    }
   }, [activeTab]);
 
-  // 缓存 TTL 超时后挂载自动刷新第 1 页（未超时保留滚动位置与缓存）
-  useEffect(() => {
-    if (keyword.trim()) return;
-    if (activeTab === "answers" && answersData.length > 0 && !isStoreFresh(contentsStore.answersFetchedAt)) {
-      fetchAnswers(1, sortBy);
-    } else if (activeTab === "upvotes" && upvotesData.length > 0 && !isStoreFresh(contentsStore.upvotesFetchedAt)) {
-      fetchUpvotes(1, sortBy);
-    }
-  }, []);
-
   // Load more trigger
-  const lastElementRef = useCallback((node: HTMLAnchorElement | null) => {
+  const lastElementRef = useCallback((node: HTMLElement | null) => {
     // 节点卸载/切 tab 时断开观察器，避免旧哨兵继续触发请求
     if (!node) {
       observer.current?.disconnect();
@@ -493,7 +551,7 @@ export default function ContentsPage() {
   return (
     <div>
       {!inSearch && error && (
-        <div className="card" style={{ color: "#dc2626", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <span>{error}</span>
           <button
             type="button"
@@ -512,34 +570,46 @@ export default function ContentsPage() {
           <ReadAuthNotice error={error} />
         </div>
       )}
+      <div className="page-header">
+        <div className="page-header-main">
+          <h1 className="page-title">内容库</h1>
+          <p className="page-subtitle">
+            {searchResults !== null
+              ? `全文检索「${keyword.trim()}」· 命中 ${searchTotal} 条`
+              : activeTab === "answers"
+              ? `我的回答与创作归档${answersTotal !== null ? ` · 共 ${answersTotal} 篇` : ""}`
+              : "我赞同过的回答与文章"}
+          </p>
+        </div>
+        <div className="page-actions">
+          <button type="button" className="btn-ghost" onClick={handleRefresh} disabled={loadingVisible}>
+            ↻ 刷新
+          </button>
+        </div>
+      </div>
+
       <div className="tab-bar" style={{ justifyContent: "space-between" }}>
-        <div style={{ display: "flex", gap: 24, height: "100%" }}>
+        <div style={{ display: "flex", gap: 22, height: "100%" }}>
           <button className={`tab ${activeTab === "answers" ? "active" : ""}`} onClick={() => handleTabChange("answers")}>
-            我回答的内容{answersTotal !== null && <span style={{ marginLeft: 6, fontSize: 13, color: "var(--zhihu-meta)", fontWeight: 400 }}>{answersTotal}</span>}
+            我回答的内容{answersTotal !== null && <span style={{ marginLeft: 6, fontSize: 12, color: "var(--zhihu-meta)", fontWeight: 400 }}>{answersTotal}</span>}
           </button>
           <button className={`tab ${activeTab === "upvotes" ? "active" : ""}`} onClick={() => handleTabChange("upvotes")}>我赞同的内容</button>
         </div>
-        <div className="tab-right" style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          {searchResults !== null && (
-            <span style={{ fontSize: 13, color: "var(--zhihu-meta)" }}>命中 {searchTotal} 条</span>
-          )}
+        <div className="tab-right">
           <button type="button" className={`sort-chip ${sortBy === "time" ? "active" : ""}`} onClick={() => handleSortChange("time")} aria-pressed={sortBy === "time"}>最新</button>
           <button type="button" className={`sort-chip ${sortBy === "vote" ? "active" : ""}`} onClick={() => handleSortChange("vote")} aria-pressed={sortBy === "vote"}>赞数最多</button>
-          <button type="button" className="btn-ghost" onClick={handleRefresh} disabled={loadingVisible} style={{ padding: "4px 10px", fontSize: 12 }}>
-            ↻ 刷新
-          </button>
           <input
             type="search"
             className="search-input"
             value={keyword}
             onChange={e => applyKeyword(e.target.value)}
-            placeholder="全文搜索标题与正文…"
+            placeholder="搜索标题与正文…"
           />
         </div>
       </div>
 
       {searchError && (
-        <div className="card" style={{ color: "#dc2626", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <span>搜索失败：{searchError}</span>
           <button
             type="button"
@@ -558,45 +628,61 @@ export default function ContentsPage() {
       )}
 
       <div className="cards">
-        {sortedItems.map((item, index) => {
-          const isLast = index === sortedItems.length - 1;
-          return (
-            <Link 
-              className="card" 
-              key={`${item.pk}-${index}`} 
-              to={`/contents/${encodeURIComponent(item.pk)}`}
-              ref={isLast ? lastElementRef : null}
-            >
-              {item.author_name && (
-                <div className="card-author">
-                  {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
-                  <span className="author-name">{item.author_name}</span>
-                  {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
-                  {item.is_deleted === 1 && <span className="detail-tag red">已删除</span>}
-                </div>
-              )}
-              <h3>{item.title || item.question_title || item.pk}</h3>
-              {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
-              
-              <div className="card-footer">
-                <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                  ▲ 赞同 <span className="stat-num">{fmtNum(item.voteup_count)}</span>
-                </span>
-                <span className="stat">💬 <span className="stat-num">{fmtNum(item.comment_count)}</span> 条评论</span>
-                <span className="stat">⭐ <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>
-                {Number(item.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
-                <span className="stat" style={{ color: "var(--zhihu-meta)" }}>
-                  {formatSourceType(item.source_type)}
-                </span>
-                <span className="footer-right">
-                  {item.upvote_time ? "赞同于 " : (item.updated_time ? "编辑于 " : "")}
-                  {item.upvote_time ? parseDateStr(item.upvote_time) : parseDateStr(item.updated_time || item.last_seen_at)}
-                </span>
-              </div>
-            </Link>
-          );
-        })}
-        {loadingVisible && <p className="loading-state">加载中...</p>}
+        {loadingVisible && sortedItems.length === 0 ? (
+          <FeedCardSkeleton count={5} />
+        ) : (
+          <VirtualList
+            items={sortedItems}
+            getKey={getContentItemKey}
+            estimateHeight={168}
+            className="cards"
+            endSentinelRef={sortedItems.length > 0 ? lastElementRef : undefined}
+            renderItem={item => {
+              const titleText = item.title || item.question_title || item.pk;
+              const excerptText = item.excerpt && !isDuplicateExcerpt(titleText, item.excerpt)
+                ? stripHtmlToText(item.excerpt, 150)
+                : "";
+              const showAuthor = activeTab === "upvotes" || inSearch;
+              return (
+                <Link
+                  className="card"
+                  to={`/contents/${encodeURIComponent(item.pk)}`}
+                >
+                  {showAuthor && item.author_name && (
+                    <div className="card-author">
+                      {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />}
+                      <span className="author-name">{item.author_name}</span>
+                      {item.author_headline && <span className="author-headline">{item.author_headline}</span>}
+                      {item.is_deleted === 1 && <span className="quiet-pill is-red">已删除</span>}
+                    </div>
+                  )}
+                  <h3>
+                    {titleText}
+                    {!showAuthor && item.is_deleted === 1 && (
+                      <span className="quiet-pill is-red" style={{ marginLeft: 8, verticalAlign: "middle" }}>已删除</span>
+                    )}
+                  </h3>
+                  {excerptText && <p className="card-excerpt">{excerptText}</p>}
+                  
+                  <div className="card-footer" style={{ gap: 16 }}>
+                    <span className="card-vote-pill">▲ {fmtNum(item.voteup_count)}</span>
+                    <span className="stat">评论 <span className="stat-num">{fmtNum(item.comment_count)}</span></span>
+                    <span className="stat">收藏 <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>
+                    {Number(item.visit_count) > 0 && <span className="stat">浏览 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
+                    {item.source_type && (
+                      <span className="quiet-pill">{formatSourceType(item.source_type)}</span>
+                    )}
+                    <span className="footer-right">
+                      {item.upvote_time ? "赞同于 " : (item.updated_time ? "编辑于 " : "")}
+                      {item.upvote_time ? parseDateStr(item.upvote_time) : parseDateStr(item.updated_time || item.last_seen_at)}
+                    </span>
+                  </div>
+                </Link>
+              );
+            }}
+          />
+        )}
+        {loadingVisible && sortedItems.length > 0 && <p className="loading-state">加载中...</p>}
         {!loadingVisible && searchResults !== null && hasMoreSearch && (
           <div style={{ textAlign: "center", padding: "12px 0" }}>
             <button

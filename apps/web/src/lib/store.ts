@@ -98,6 +98,13 @@ function clearRecord(record: Record<string, any>): void {
   }
 }
 
+export const dashboardStore = {
+  stats: null as any,
+  changes: [] as any[],
+  recent: [] as any[],
+  fetchedAt: 0
+};
+
 export const contentsStore = {
   answersData: [] as any[],
   upvotesData: [] as any[],
@@ -114,7 +121,7 @@ export const contentsStore = {
   upvotesFetchedAt: 0
 };
 
-export const collectionsStore: Record<string, { data: any; scrollPosition: number; visibleCount: number; sortBy?: "time" | "vote" }> = createBoundedCache();
+export const collectionsStore: Record<string, { data: any; scrollPosition: number; visibleCount: number; sortBy?: "time" | "vote"; fetchedAt?: number }> = createBoundedCache();
 
 export const allCollectionsStore = {
   activeTab: "collections" as "collections" | "items",
@@ -149,6 +156,7 @@ export const followingStore = {
   summary: null as any,
   userQ: "",
   userModeFilter: "" as "" | "full" | "backed",
+  usersLoadedKey: "",
   feed: [] as any[],
   feedPage: 1,
   feedTotal: 0,
@@ -160,7 +168,7 @@ export const followingStore = {
   usersFetchedAt: 0,
   feedFetchedAt: 0,
   riskFeedFetchedAt: 0,
-  userDetailCache: createBoundedCache<{ data: any; page: number; total: number; hasMore: boolean; scrollPosition: number }>()
+  userDetailCache: createBoundedCache<{ data: any; page: number; total: number; hasMore: boolean; scrollPosition: number; fetchedAt?: number }>()
 };
 
 let _recommendAiCache = createBoundedCache<any>();
@@ -208,6 +216,11 @@ export function clearAllStores(): void {
   // 代次自增：让所有在途请求的写回失效
   storeGeneration += 1;
 
+  dashboardStore.stats = null;
+  dashboardStore.changes = [];
+  dashboardStore.recent = [];
+  dashboardStore.fetchedAt = 0;
+
   contentsStore.answersData = [];
   contentsStore.upvotesData = [];
   contentsStore.answersPage = 1;
@@ -246,6 +259,7 @@ export function clearAllStores(): void {
   followingStore.summary = null;
   followingStore.userQ = "";
   followingStore.userModeFilter = "";
+  followingStore.usersLoadedKey = "";
   followingStore.feed = [];
   followingStore.feedPage = 1;
   followingStore.feedTotal = 0;

@@ -2,6 +2,9 @@ import type { Bindings } from "../types.js";
 import { getFollowedUsersMap } from "./following.js";
 import { getSyncConfig } from "../routes/auth.js";
 import { isValidZhihuCursorUrl, normalizeFallbackZc0Cookie } from "../utils/zhihu.js";
+import { readRemoteResponseBody, withTimeoutAbort } from "./external-storage/http-utils.js";
+
+const APIFY_TRIGGER_TIMEOUT_MS = 15_000;
 
 /**
  * 取知乎 cookie：优先用扫码登录存进 D1 的那份，回落到环境变量。
@@ -26,6 +29,23 @@ export type TriggerResult = { ok: boolean; runId?: string; error?: string };
  * 触发一次 Apify Actor run。
  * 所有前置校验集中在这里，避免"缺配置 → Actor 全 401 → 却记成功"的静默失败。
  */
+function redactApifySensitiveText(
+  raw: string,
+  secrets: Array<string | undefined | null>
+): string {
+  let out = raw || "";
+  for (const secret of secrets) {
+    const trimmed = typeof secret === "string" ? secret.trim() : "";
+    if (trimmed && trimmed.length >= 4) {
+      out = out.split(trimmed).join("[REDACTED]");
+    }
+  }
+  return out
+    .replace(/(z_c0=)[^;\s"'&]+/gi, "$1[REDACTED]")
+    .replace(/(Bearer\s+)[^\s"']+/gi, "$1[REDACTED]")
+    .replace(/("(?:apiSecret|cookieString|authorization)"\s*:\s*")[^"]*(")/gi, "$1[REDACTED]$2");
+}
+
 export async function triggerApifyRun(
   env: Bindings,
   runType: string,
@@ -112,33 +132,40 @@ export async function triggerApifyRun(
     ...(opts.syncOwnerId ? { syncOwnerId: opts.syncOwnerId } : {})
   };
 
-  let res: Response;
+  const actorId = env.APIFY_ACTOR_ID;
+  const sensitiveValues = [env.APIFY_TOKEN, env.API_SECRET, cookieStr];
   try {
     // timeout=12h：默认 1 小时在首次全量（数千回答/赞同的老账号）不够用。
     // 实测赞同段 ~1.65s/条且每次 run 从头翻页（重复段必须先过一遍），
     // 4h 只能推进 ~8700 条、进度会被重复成本卡死；12h 一次翻到底
     // token 放 Authorization 头：URL query 会随 Apify 的错误回显被写进 sync_runs.message
-    res = await fetch(
-      `https://api.apify.com/v2/acts/${env.APIFY_ACTOR_ID}/runs?timeout=43200`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          authorization: `Bearer ${env.APIFY_TOKEN}`
-        },
-        body: JSON.stringify(payload)
+    return await withTimeoutAbort(APIFY_TRIGGER_TIMEOUT_MS, async signal => {
+      const res = await fetch(
+        `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/runs?timeout=43200`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            authorization: `Bearer ${env.APIFY_TOKEN}`
+          },
+          body: JSON.stringify(payload),
+          redirect: "manual",
+          signal
+        }
+      );
+
+      if (!res.ok) {
+        const text = await readRemoteResponseBody(res, signal, () => res.text()).catch(() => "");
+        const safeText = redactApifySensitiveText(text, sensitiveValues).slice(0, 200);
+        console.error("Failed to trigger Apify", res.status, safeText);
+        return { ok: false, error: `Failed to trigger Apify: ${res.status} ${safeText}`.trim() };
       }
-    );
+
+      const json = await readRemoteResponseBody(res, signal, () => res.json()) as any;
+      return { ok: true, runId: json.data?.id };
+    });
   } catch (e: any) {
-    return { ok: false, error: `network error: ${e?.message || String(e)}` };
+    const safeMsg = redactApifySensitiveText(e?.message || String(e), sensitiveValues).slice(0, 200);
+    return { ok: false, error: `network error: ${safeMsg}` };
   }
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    console.error("Failed to trigger Apify", res.status, text);
-    return { ok: false, error: `Failed to trigger Apify: ${res.status} ${text.slice(0, 200)}` };
-  }
-
-  const json = await res.json() as any;
-  return { ok: true, runId: json.data?.id };
 }

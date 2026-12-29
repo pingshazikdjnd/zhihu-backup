@@ -35,7 +35,9 @@ export async function listUpvotes(params?: { page?: number; sort?: string }) {
   const page = Number.isFinite(parsedPage) ? Math.min(Math.max(Math.trunc(parsedPage), 1), 100000) : 1;
   const limit = 50;
   const offset = (page - 1) * limit;
-  const orderBy = params?.sort === "vote" ? `c.voteup_count DESC, u.upvote_time DESC` : `u.upvote_time DESC`;
+  const orderBy = params?.sort === "vote"
+    ? `c.voteup_count DESC, u.upvote_time DESC, u.id DESC`
+    : `u.upvote_time DESC, u.id DESC`;
 
   return await db.prepare(`
     SELECT c.pk, c.source_type, c.source_id, c.title, c.question_title, c.source_url, c.author_name, c.author_url_token, c.author_avatar, c.author_headline, c.excerpt,

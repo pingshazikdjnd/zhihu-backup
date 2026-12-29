@@ -187,10 +187,18 @@ function cleanHtml(html) {
 function htmlToPlain(html) {
   return String(html || "")
     .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
+    .replace(/<[a-z!/][^>]*$/i, "")
+    .replace(/&(?:nbsp|lt|gt|quot|#39|amp);/gi, m => {
+      switch (m.toLowerCase()) {
+        case "&nbsp;": return " ";
+        case "&lt;": return "<";
+        case "&gt;": return ">";
+        case "&quot;": return "\"";
+        case "&#39;": return "'";
+        case "&amp;": return "&";
+        default: return m;
+      }
+    })
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -398,7 +406,7 @@ function buildContentPayloadFromDetail(sourceType, sourceId, item) {
 }
 
 async function resolveWorkerSecret(secretCandidates) {
-  const health = await fetch(`${LOCAL_WORKER_URL}/api/stats`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
+  const health = await fetch(`${LOCAL_WORKER_URL}/api/health`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
   if (!health || !health.ok) {
     throw new Error(`本地 Worker 未就绪 (${LOCAL_WORKER_URL})，请先启动单实例 wrangler dev --local --port 18787`);
   }

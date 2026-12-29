@@ -7,6 +7,7 @@ import {
 } from "../services/recommend.js";
 import type { FollowingEvalItem, FollowingSensitivity } from "../services/recommend.js";
 import { authorizeWrite, isLocalDevRequest, isOriginAllowed } from "./auth.js";
+import { timingSafeEqualStr } from "../utils/hash.js";
 import type { Bindings } from "../types.js";
 
 export const recommendRoutes = new Hono<{ Bindings: Bindings }>();
@@ -127,19 +128,9 @@ recommendRoutes.post("/evaluate-following", async c => {
     return c.json({ error: "server misconfigured: API_SECRET missing" }, 503);
   }
   const auth = c.req.header("authorization");
-  if (!auth || auth !== `Bearer ${c.env.API_SECRET}`) {
+  if (!auth || !(await timingSafeEqualStr(auth, `Bearer ${c.env.API_SECRET}`))) {
     return c.json({ error: "Unauthorized" }, 401);
   }
-
-  const now = Date.now();
-  if (now - evalWindowStart > 60_000) {
-    evalWindowStart = now;
-    evalWindowCount = 0;
-  }
-  if (evalWindowCount >= 12) {
-    return c.json({ error: "AI 复核请求过于频繁，请稍后再试" }, 429);
-  }
-  evalWindowCount++;
 
   const body: unknown = await c.req.json().catch(() => null);
   const bodyRec = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
@@ -192,6 +183,23 @@ recommendRoutes.post("/evaluate-following", async c => {
   }
   enforceEvalCharBudget(items, MAX_EVAL_CHARS);
 
-  const res = await evaluateFollowingWithAI(c.env, items, sensitivity, { allowLocalLoopback: isLocalDevRequest(c) });
+  const consumeEvalRateLimit = () => {
+    const now = Date.now();
+    if (now - evalWindowStart > 60_000) {
+      evalWindowStart = now;
+      evalWindowCount = 0;
+    }
+    if (evalWindowCount >= 12) return false;
+    evalWindowCount++;
+    return true;
+  };
+
+  const res = await evaluateFollowingWithAI(c.env, items, sensitivity, {
+    allowLocalLoopback: isLocalDevRequest(c),
+    consumeRateLimit: consumeEvalRateLimit
+  });
+  if ("rateLimited" in res && res.rateLimited) {
+    return c.json({ error: res.error }, 429);
+  }
   return c.json({ ok: true, ...res });
 });

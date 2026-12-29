@@ -35,7 +35,7 @@ export default {
     // 由 Worker 侧 requireSecret 做严格校验（fail-closed）；无凭据直接返回 404。
     if (url.pathname.startsWith("/ingest/")) {
       const auth = request.headers.get("authorization") || "";
-      if (!/^Bearer\s+\S+/i.test(auth) || !env.API) {
+      if (!/^Bearer \S+/.test(auth) || !env.API) {
         return new Response("Not Found", {
           status: 404,
           headers: {

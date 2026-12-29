@@ -40,7 +40,9 @@ async function readOffloadedHtml(
     return null;
   }
   for (const target of targets) {
-    const html = await readOffloadedContentHtml(target, pk, hash || undefined, policy).catch(() => null);
+    const html = await readOffloadedContentHtml(target, pk, hash || undefined, policy, {
+      allowLegacyFallback: true
+    }).catch(() => null);
     if (html) return html;
   }
   return null;
@@ -68,7 +70,10 @@ contentRoutes.get("/", async c => {
   const sort = c.req.query("sort");
   const page = parseInt(c.req.query("page") || "1", 10);
   const { rows, total } = await listContents({ type, q, author, sort, page });
-  return c.json({ data: rows, total });
+  if (c.env.READ_AUTH_REQUIRED !== "true") {
+    c.header("Cache-Control", "private, max-age=15, stale-while-revalidate=120");
+  }
+  return c.json(total === undefined ? { data: rows } : { data: rows, total });
 });
 
 contentRoutes.get("/:pk", async c => {
@@ -90,7 +95,7 @@ contentRoutes.get("/:pk", async c => {
             immutable: true,
             cacheOrigin,
             validateForCache: text => text.length > 0
-          })
+          }).catch(() => null)
         : null;
       // ingest 只写非空 HTML：0 字节损坏对象返回 "" 时不得置 htmlFound，
       // 否则会阻断向外部扩容库 / 旧 key html/{pk} / md/ 的回退
@@ -117,7 +122,7 @@ contentRoutes.get("/:pk", async c => {
         ttlSeconds: 3600,
         cacheOrigin,
         validateForCache: text => text.length > 0
-      });
+      }).catch(() => null);
       // 同上：0 字节旧 key 对象不得阻断 md/ 回退
       if (legacyHtml) {
         detail.content.content_html = legacyHtml;
@@ -131,12 +136,12 @@ contentRoutes.get("/:pk", async c => {
       // 与 html/ 同一套判定：按文本非空判断，0 字节损坏对象不得阻断向旧 key md/{pk} 的回退
       let mdText = "";
       if (hash) {
-        const hashedMd = await c.env.BUCKET.get(`md/${pk}/${hash}`);
-        if (hashedMd) mdText = await hashedMd.text();
+        const hashedMd = await c.env.BUCKET.get(`md/${pk}/${hash}`).catch(() => null);
+        if (hashedMd) mdText = await hashedMd.text().catch(() => "");
       }
       if (!mdText) {
-        const legacyMd = await c.env.BUCKET.get(`md/${pk}`);
-        if (legacyMd) mdText = await legacyMd.text();
+        const legacyMd = await c.env.BUCKET.get(`md/${pk}`).catch(() => null);
+        if (legacyMd) mdText = await legacyMd.text().catch(() => "");
       }
       if (mdText) detail.content.content_md = mdText;
     }
@@ -171,7 +176,7 @@ contentRoutes.get("/:pk/root-comments", async c => {
     const body: Record<string, unknown> = {
       data,
       hasMore,
-      limit: Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 100) : 20,
+      limit: Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 50) : 20,
       offset: Number.isFinite(offset) ? Math.min(Math.max(Math.trunc(offset), 0), MAX_ROOT_COMMENT_OFFSET) : 0
     };
     // 正常未降级、无续扫需求时不污染旧字段
@@ -232,8 +237,12 @@ contentRoutes.get("/:pk/comments/:rootId/children", async c => {
       }
       // 楼中楼的更新由 /ingest/comments-by-root 写 R2 后立即 purge 边缘缓存；
       // 这里 30s 的短缓存只吸收「展开/收起」抖动与并发重复点击。
-      // 必须等读取成功后再设置缓存头：瞬时故障绝不能被缓存进边缘。
-      c.header("Cache-Control", "public, max-age=30, stale-while-revalidate=300");
+      // 私有读模式下绝不允许共享缓存存储带鉴权响应。
+      if (c.env.READ_AUTH_REQUIRED === "true") {
+        c.header("Cache-Control", "no-store");
+      } else {
+        c.header("Cache-Control", "private, max-age=30, stale-while-revalidate=300");
+      }
       return c.json({ data: result.data });
     } catch {
       // R2/外部库读取失败且 D1 无历史行：返回可重试的 503，

@@ -16,21 +16,95 @@ export function safeTruncate(s: string, limit: number): string {
   return out;
 }
 
+function stripTagBlock(input: string, tagName: "script" | "style"): string {
+  const lower = input.replace(/[A-Z]/g, ch => ch.toLowerCase());
+  const openToken = `<${tagName}`;
+  const closeToken = `</${tagName}`;
+  const openLen = openToken.length;
+  const closeLen = closeToken.length;
+  let out = "";
+  let pos = 0;
+
+  while (pos < input.length) {
+    const start = lower.indexOf(openToken, pos);
+    if (start === -1) {
+      out += input.slice(pos);
+      break;
+    }
+    const nextCh = lower[start + openLen];
+    const isBoundary =
+      nextCh === undefined ||
+      nextCh === ">" ||
+      nextCh === "/" ||
+      nextCh === " " ||
+      nextCh === "\t" ||
+      nextCh === "\n" ||
+      nextCh === "\r" ||
+      nextCh === "\f";
+    if (!isBoundary) {
+      out += input.slice(pos, start + openLen);
+      pos = start + openLen;
+      continue;
+    }
+
+    out += input.slice(pos, start);
+    const openEnd = lower.indexOf(">", start + openLen);
+    if (openEnd === -1) {
+      // 未闭合的起始标签，截断到文末
+      pos = input.length;
+      break;
+    }
+
+    let searchFrom = openEnd + 1;
+    let closedAt = -1;
+    while (searchFrom < lower.length) {
+      const closeStart = lower.indexOf(closeToken, searchFrom);
+      if (closeStart === -1) break;
+      let cursor = closeStart + closeLen;
+      while (
+        cursor < lower.length &&
+        (lower[cursor] === " " || lower[cursor] === "\t" || lower[cursor] === "\n" || lower[cursor] === "\r" || lower[cursor] === "\f")
+      ) {
+        cursor++;
+      }
+      if (lower[cursor] === ">") {
+        closedAt = cursor + 1;
+        break;
+      }
+      searchFrom = closeStart + closeLen;
+    }
+
+    out += " ";
+    if (closedAt === -1) {
+      // 未闭合的 <script>/<style> 块，丢弃到文末避免脚本正文泄漏
+      pos = input.length;
+      break;
+    }
+    pos = closedAt;
+  }
+
+  return out;
+}
+
 export function htmlToPlainText(input: string, limit = 4000): string {
   if (!input || typeof input !== "string") return "";
 
-  let text = input
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+  let text = stripTagBlock(stripTagBlock(input, "script"), "style")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(p|div|li|h[1-6]|blockquote)>/gi, "\n")
     .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(/<[a-z!/][^>]*$/i, "")
+    .replace(/&(?:nbsp|lt|gt|quot|#39|amp);/gi, m => {
+      switch (m.toLowerCase()) {
+        case "&nbsp;": return " ";
+        case "&lt;": return "<";
+        case "&gt;": return ">";
+        case "&quot;": return '"';
+        case "&#39;": return "'";
+        case "&amp;": return "&";
+        default: return m;
+      }
+    })
     .replace(/[ \t]+/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();

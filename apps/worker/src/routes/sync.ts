@@ -200,7 +200,8 @@ export async function renewSyncLockThrottled(
   }
   const ok = await renewSyncLock(ownerId, leaseMs);
   if (ok) {
-    cache.set(ownerId, Date.now() + SYNC_OWNER_RENEW_THROTTLE_MS);
+    const throttleMs = Math.min(SYNC_OWNER_RENEW_THROTTLE_MS, Math.max(0, Math.floor(leaseMs / 2)));
+    cache.set(ownerId, Date.now() + throttleMs);
   } else {
     cache.delete(ownerId);
   }
@@ -309,18 +310,17 @@ export async function runAndRecord(
     }
   } catch (e: any) {
     console.error("failed to insert/link sync_runs:", e);
-    const errMsg = `failed to record sync_runs: ${e?.message || String(e)}`;
     if (runId !== undefined && runId !== null) {
       try {
         await db.prepare(`
           UPDATE sync_runs SET status = 'error', message = ?, finished_at = ? WHERE id = ? AND status = 'running'
-        `).run(errMsg.slice(0, 500), new Date().toISOString(), runId);
+        `).run("failed to record sync_runs", new Date().toISOString(), runId);
       } catch (updateErr) {
         console.warn("failed to mark aborted sync_runs row as error:", updateErr);
       }
     }
     await releaseSyncLock(lock.ownerId);
-    return { ok: false, error: errMsg, reason: "error" };
+    return { ok: false, error: "同步记录写入失败，请稍后再试", reason: "error" };
   }
 
   // 触发请求本身可能抛网络异常；不兜住的话 sync_runs 会永远停在 running
@@ -340,8 +340,8 @@ export async function runAndRecord(
         `).run(`apify run ${res.runId ?? ""}`.trim(), runId);
       } else {
         await db.prepare(`
-          UPDATE sync_runs SET status = 'error', message = ?, finished_at = ? WHERE id = ?
-        `).run(res.error ?? "unknown error", new Date().toISOString(), runId);
+          UPDATE sync_runs SET status = 'error', message = ?, finished_at = ? WHERE id = ? AND status = 'running'
+        `).run(String(res.error ?? "unknown error").slice(0, 500), new Date().toISOString(), runId);
       }
     }
   } catch (e) {

@@ -12,34 +12,33 @@ import { questionRoutes } from "./routes/questions.js";
 import { followingRoutes } from "./routes/following.js";
 import { recommendRoutes } from "./routes/recommend.js";
 import { dbContext } from "./db.js";
-import { getActiveWriteToken, isLocalDevRequest, localDevContext } from "./routes/auth.js";
+import { getActiveWriteToken, isLocalDevRequest, isOriginAllowed, localDevContext } from "./routes/auth.js";
+import { timingSafeEqualStr } from "./utils/hash.js";
 import { runAndRecord } from "./routes/sync.js";
 import { IMAGE_KEY_PREFIX, IMAGE_OBJECT_NAME_RE, SAFE_INLINE_IMAGE_TYPES, contentTypeForImageName, isZhihuImageUrl } from "./services/images.js";
 import { findImageFallbackUrl, processImageBatch, IMAGE_TASK_BATCH_DEFAULT_LIMIT } from "./services/image-tasks.js";
+import { getExternalObject, listReadableImageOffloadTargets } from "./services/external-storage/index.js";
+import { resolveEdgeCacheOrigin } from "./utils/r2-cache.js";
 import type { Bindings } from "./types.js";
+
+const EXTERNAL_IMAGE_READ_TIMEOUT_MS = 4_500;
+const IMAGE_MISS_CACHE_SECONDS = 30;
+
+function getDefaultEdgeCache(): any {
+  try {
+    const cache = (globalThis as any).caches?.default;
+    if (cache && typeof cache.match === "function" && typeof cache.put === "function") return cache;
+  } catch { /* ignore */ }
+  return null;
+}
 
 const app = new Hono<{ Bindings: Bindings }>();
 
-// CORS：只放行配置的前端域名与本地开发地址。
-// 之前是 cors() 全开，任意网页都能跨域读库、触发同步任务。
+// CORS：与写接口复用同一套 Origin 校验（严格 URL 解析 + 单级 *.pages.dev + 本地开发限制）。
 app.use("*", cors({
   origin: (origin, c) => {
     if (!origin) return undefined;
-    const allowed = ((c.env as Bindings)?.ALLOWED_ORIGIN || "")
-      .split(",")
-      .map(s => s.trim())
-      .filter(Boolean);
-    if (allowed.includes(origin)) return origin;
-    // 允许配置的 *.pages.dev 主域名对应的 Cloudflare Pages 预览子域名（如 https://172f1bdd.zhihu-backup.pages.dev）
-    for (const item of allowed) {
-      if (item.startsWith("https://") && item.endsWith(".pages.dev")) {
-        const host = item.slice("https://".length);
-        if (origin.startsWith("https://") && origin.endsWith(`.${host}`)) return origin;
-      }
-    }
-    // 本地开发
-    if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return origin;
-    return undefined;
+    return isOriginAllowed(c, true, origin) ? origin : undefined;
   },
   allowMethods: ["GET", "POST", "OPTIONS"],
   allowHeaders: ["content-type", "authorization"],
@@ -82,10 +81,10 @@ app.use("/api/*", async (c, next) => {
 
   const auth = c.req.header("authorization") || "";
   if (auth.startsWith("Bearer ")) {
-    if (c.env.API_SECRET && auth === `Bearer ${c.env.API_SECRET}`) return next();
+    if (c.env.API_SECRET && (await timingSafeEqualStr(auth, `Bearer ${c.env.API_SECRET}`))) return next();
     try {
       const writeToken = await getActiveWriteToken(c);
-      if (writeToken && auth === `Bearer ${writeToken}`) return next();
+      if (writeToken && (await timingSafeEqualStr(auth, `Bearer ${writeToken}`))) return next();
     } catch {
       return c.json({ error: "Auth storage unavailable" }, 503);
     }
@@ -106,24 +105,107 @@ app.get("/api/images/*", async c => {
   // 严格校验对象名：只认 images/ 下的 sha256 文件，杜绝 ../ 之类穿越去读正文/评论对象
   if (!IMAGE_OBJECT_NAME_RE.test(name)) return c.json({ error: "not found" }, 404);
 
-  const object = await bucket.get(`${IMAGE_KEY_PREFIX}${name}`);
+  const objectKey = `${IMAGE_KEY_PREFIX}${name}`;
+  const object = await bucket.get(objectKey);
   if (!object) {
+    const edgeCache = getDefaultEdgeCache();
+    const negCacheOrigin = resolveEdgeCacheOrigin(c.req.url, c.env.ALLOWED_ORIGIN) || "https://r2-edge-cache.internal";
+    const negCacheUrl = `${negCacheOrigin}/__neg_img_404/${encodeURIComponent(objectKey)}`;
+    if (edgeCache) {
+      try {
+        const negHit = await edgeCache.match(negCacheUrl);
+        if (negHit) {
+          return c.json({ error: "not found" }, 404, {
+            "cache-control": `public, max-age=${IMAGE_MISS_CACHE_SECONDS}`
+          });
+        }
+      } catch { /* ignore */ }
+    }
+
+    // 透明回读外部对象存储（Backblaze B2 / 外部 R2 / Tigris / S3）：
+    // 主 R2 冻结存历史旧图，新增图片落外部桶，浏览器无感统一经 /api/images/* 读取并享 1 年 immutable 缓存。
+    const allowLocalLoopback = isLocalDevRequest(c);
+    const extTargets = await listReadableImageOffloadTargets(bucket, { allowLocalLoopback }).catch(() => []);
+    for (const target of extTargets) {
+      // 4.5s 仅用于首包/响应头故障切换；拿到响应头后立即解除计时器，
+      // 避免弱网大原图正文下载被提前切断，由 s3-client 的 15s 流级超时与流结束清理钩子接管。
+      const extController = new AbortController();
+      const extTimer = setTimeout(() => extController.abort(), EXTERNAL_IMAGE_READ_TIMEOUT_MS);
+      let extObj: Awaited<ReturnType<typeof getExternalObject>> = null;
+      try {
+        extObj = await getExternalObject(
+          target,
+          objectKey,
+          { allowLocalLoopback },
+          extController.signal
+        );
+      } catch {
+        extObj = null;
+      } finally {
+        clearTimeout(extTimer);
+      }
+      if (extObj?.body) {
+        const headers = new Headers();
+        const rawMetaType = (extObj.contentType || "").split(";")[0].trim().toLowerCase();
+        const resolvedType = SAFE_INLINE_IMAGE_TYPES.has(rawMetaType)
+          ? rawMetaType
+          : contentTypeForImageName(name);
+        headers.set("content-type", resolvedType);
+        if (extObj.etag) headers.set("etag", extObj.etag);
+        headers.set("cache-control", "public, max-age=31536000, immutable");
+        headers.set("x-content-type-options", "nosniff");
+        headers.set("content-security-policy", "default-src 'none'; sandbox");
+        if (name.toLowerCase().endsWith(".svg") || !SAFE_INLINE_IMAGE_TYPES.has(resolvedType)) {
+          headers.set("content-disposition", "attachment");
+        }
+        return new Response(extObj.body, { headers });
+      }
+    }
+
     // 异步下载还没跑完（或已彻底失败）：回退到任务表里的原始知乎外链，
     // 与 P1 之前「下载失败保留外链」的可见行为一致，避免备份里出现死图。
     // 只允许重定向到知乎图床域名，防止任务表被写脏后变成开放重定向。
-    const fallback = await findImageFallbackUrl(`${IMAGE_KEY_PREFIX}${name}`).catch(() => null);
+    const fallback = await findImageFallbackUrl(objectKey).catch(() => null);
     if (fallback && isZhihuImageUrl(fallback)) {
-      return new Response(null, {
-        status: 302,
-        headers: {
-          location: fallback,
-          // 短缓存：下载完成后下一次请求就能拿到本地对象，不会被旧 302 长期钉住
-          "cache-control": "public, max-age=60",
-          "x-content-type-options": "nosniff"
-        }
-      });
+      let safeLocation = "";
+      try {
+        safeLocation = new URL(fallback).toString();
+      } catch {
+        safeLocation = "";
+      }
+      if (safeLocation) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: safeLocation,
+            // 短缓存：下载完成后下一次请求就能拿到本地对象，不会被旧 302 长期钉住
+            "cache-control": "public, max-age=60",
+            "x-content-type-options": "nosniff"
+          }
+        });
+      }
     }
-    return c.json({ error: "not found" }, 404);
+    const missHeaders = { "cache-control": `public, max-age=${IMAGE_MISS_CACHE_SECONDS}` };
+    if (edgeCache) {
+      const putPromise = Promise.resolve(
+        edgeCache.put(
+          negCacheUrl,
+          new Response(JSON.stringify({ error: "not found" }), {
+            status: 404,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": `public, max-age=${IMAGE_MISS_CACHE_SECONDS}`
+            }
+          })
+        )
+      ).catch(() => {});
+      try {
+        c.executionCtx?.waitUntil(putPromise);
+      } catch {
+        await putPromise;
+      }
+    }
+    return c.json({ error: "not found" }, 404, missHeaders);
   }
 
   const headers = new Headers();

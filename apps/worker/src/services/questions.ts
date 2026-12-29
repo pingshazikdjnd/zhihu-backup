@@ -41,7 +41,7 @@ export async function listQuestions(params?: { page?: number; q?: string }) {
       AND (u.content_pk IS NOT NULL OR fav.content_pk IS NOT NULL)
       ${qClause}
     GROUP BY c.question_id
-    ORDER BY answer_count DESC, latest_time DESC
+    ORDER BY answer_count DESC, latest_time DESC, c.question_id DESC
     LIMIT ${limit} OFFSET ${offset}
   `).all<any>(...bindArgs);
 
@@ -70,6 +70,8 @@ export async function listQuestions(params?: { page?: number; q?: string }) {
 }
 
 export async function getQuestionAnswers(questionId: string) {
+  // 单问题仅命中少量回答：用相关子查询直接走 idx_collection_items_content_removed 覆盖索引，
+  // 避免 FAV_JOIN_SQL 每次全表物化 collection_items + TEMP B-TREE
   const answers = await db.prepare(`
     SELECT c.pk, c.source_id, c.title, c.question_title, c.source_url,
            c.author_name, c.author_url_token, c.author_avatar, c.author_headline,
@@ -77,15 +79,21 @@ export async function getQuestionAnswers(questionId: string) {
            c.is_deleted, c.is_collapsed,
            c.updated_time, c.last_seen_at,
            u.upvote_time,
-           fav.fav_added_at,
-           CASE WHEN fav.content_pk IS NOT NULL THEN 1 ELSE 0 END AS in_favorites
+           (SELECT MAX(ci.first_seen_at) FROM collection_items ci WHERE ci.content_pk = c.pk AND ci.is_removed = 0) AS fav_added_at,
+           CASE WHEN EXISTS (SELECT 1 FROM collection_items ci WHERE ci.content_pk = c.pk AND ci.is_removed = 0) THEN 1 ELSE 0 END AS in_favorites
     FROM contents c
     LEFT JOIN upvotes u ON u.content_pk = c.pk
-    ${FAV_JOIN_SQL}
     WHERE c.question_id = ?
       AND c.source_type = 'answer'
-      AND (u.content_pk IS NOT NULL OR fav.content_pk IS NOT NULL)
-    ORDER BY COALESCE(u.upvote_time, fav.fav_added_at, c.last_seen_at) DESC
+      AND (
+        u.content_pk IS NOT NULL
+        OR EXISTS (SELECT 1 FROM collection_items ci WHERE ci.content_pk = c.pk AND ci.is_removed = 0)
+      )
+    ORDER BY COALESCE(
+      u.upvote_time,
+      (SELECT MAX(ci.first_seen_at) FROM collection_items ci WHERE ci.content_pk = c.pk AND ci.is_removed = 0),
+      c.last_seen_at
+    ) DESC, c.pk DESC
   `).all(questionId);
 
   if (answers.length === 0) {

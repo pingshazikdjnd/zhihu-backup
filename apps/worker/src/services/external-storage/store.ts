@@ -1,0 +1,685 @@
+import { db } from "../../db.js";
+import { withKeyLock } from "../lock.js";
+import {
+  DEFAULT_STORAGE_ROLE,
+  EXTERNAL_TARGETS_KEY,
+  ExternalTargetsConflictError,
+  R2_EXTERNAL_TARGETS_KEY,
+  VALID_PROVIDERS,
+  VALID_SYNC_SCOPES,
+  isObjectStorageProvider,
+  normalizeOverflowThreshold,
+  normalizeStorageRole,
+  type ExternalStorageTarget,
+  type ExternalSyncScope,
+  type ExternalTargetUrlPolicy
+} from "./types.js";
+import { validateExternalTargetEndpoint } from "./remote-sql.js";
+
+const EXTERNAL_TARGETS_CACHE_TTL_MS = 60_000;
+const EXTERNAL_TARGETS_LOCK_KEY = "external_storage_targets";
+const EXTERNAL_TARGETS_MAX_CAS_RETRIES = 2;
+const MAIN_COMMENT_COUNT_TTL_MS = 5 * 60_000;
+const MAIN_COMMENT_COUNT_R2_REUSE_MS = 6 * 60 * 60_000;
+const MAIN_COMMENT_COUNT_ERROR_COOLDOWN_MS = 60_000;
+const R2_STATS_CACHE_KEY = "meta/stats_cache.json";
+
+let cachedExternalTargets: {
+  at: number;
+  list: ExternalStorageTarget[];
+  d1UpdatedAt: string | null;
+  r2Etag: string | null | undefined;
+  r2UpdatedMs: number;
+  configVersion: string;
+} | null = null;
+let lastExternalTargetsWriteMs = 0;
+let targetsCacheGeneration = 0;
+let cachedMainCommentCount: { at: number; count: number; configVersion: string } | null = null;
+let mainCommentCountErrorCooldownUntil = 0;
+
+export function invalidateExternalTargetsCache(): void {
+  cachedExternalTargets = null;
+  targetsCacheGeneration += 1;
+}
+
+export function invalidateMainCommentCountCache(): void {
+  cachedMainCommentCount = null;
+  mainCommentCountErrorCooldownUntil = 0;
+}
+
+function cloneTargets(list: ExternalStorageTarget[]): ExternalStorageTarget[] {
+  return list.map(t => ({ ...t, syncScopes: [...t.syncScopes] }));
+}
+
+function parseIsoMs(value: unknown): number {
+  if (typeof value !== "string" || !value.trim()) return 0;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function resolveTargetsUpdatedMs(list: any[], explicitUpdatedAt?: unknown): number {
+  let maxMs = explicitUpdatedAt instanceof Date
+    ? (Number.isFinite(explicitUpdatedAt.getTime()) ? explicitUpdatedAt.getTime() : 0)
+    : parseIsoMs(explicitUpdatedAt);
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    maxMs = Math.max(
+      maxMs,
+      parseIsoMs(item.updatedAt),
+      parseIsoMs(item.lastTestAt),
+      parseIsoMs(item.createdAt)
+    );
+  }
+  return maxMs;
+}
+
+function readR2ObjectEtag(obj: any): string | undefined {
+  if (!obj) return undefined;
+  if (typeof obj.etag === "string" && obj.etag) return obj.etag;
+  if (typeof obj.httpEtag === "string") {
+    const stripped = obj.httpEtag.trim().replace(/^"+|"+$/g, "");
+    if (stripped) return stripped;
+  }
+  return undefined;
+}
+
+function computeExternalTargetsVersion(
+  targets: ExternalStorageTarget[],
+  d1UpdatedAt: string | null,
+  r2Etag: string | null | undefined
+): string {
+  const fingerprint = targets
+    .map(
+      t =>
+        `${t.id}:${t.enabled ? 1 : 0}:${t.storageRole}:${t.overflowThresholdRows}:${t.syncScopes.join(",")}:${t.updatedAt}`
+    )
+    .join("|");
+  return `${d1UpdatedAt ?? ""}|${r2Etag ?? ""}|${fingerprint}`;
+}
+
+export async function readExternalTargetsWithVersion(
+  bucket?: any
+): Promise<{
+  targets: ExternalStorageTarget[];
+  d1UpdatedAt: string | null;
+  r2Etag: string | null | undefined;
+  r2UpdatedMs: number;
+  d1ReadErr?: unknown;
+  r2ReadErr?: unknown;
+  configVersion: string;
+}> {
+  if (cachedExternalTargets && Date.now() - cachedExternalTargets.at < EXTERNAL_TARGETS_CACHE_TTL_MS) {
+    return {
+      targets: cloneTargets(cachedExternalTargets.list),
+      d1UpdatedAt: cachedExternalTargets.d1UpdatedAt,
+      r2Etag: cachedExternalTargets.r2Etag,
+      r2UpdatedMs: cachedExternalTargets.r2UpdatedMs,
+      d1ReadErr: null,
+      r2ReadErr: null,
+      configVersion: cachedExternalTargets.configVersion
+    };
+  }
+  const readGen = targetsCacheGeneration;
+
+  let d1Targets: any[] | null = null;
+  let d1UpdatedMs = 0;
+  let d1UpdatedAt: string | null = null;
+  let d1ReadErr: unknown = null;
+  try {
+    const row = await db.prepare(
+      `SELECT value, updated_at FROM app_settings WHERE key = ?`
+    ).get<{ value: string; updated_at?: string | null }>(EXTERNAL_TARGETS_KEY);
+    if (row) {
+      d1UpdatedAt = typeof row.updated_at === "string" ? row.updated_at : null;
+    }
+    if (row?.value) {
+      const parsed = JSON.parse(row.value);
+      if (Array.isArray(parsed)) {
+        d1Targets = parsed;
+        d1UpdatedMs = resolveTargetsUpdatedMs(parsed, row.updated_at);
+      }
+    }
+  } catch (err) {
+    d1ReadErr = err;
+  }
+
+  let r2Targets: any[] | null = null;
+  let r2UpdatedMs = 0;
+  let r2Etag: string | null | undefined;
+  let r2ReadErr: unknown = null;
+  let r2Corrupt = false;
+  if (bucket) {
+    try {
+      const obj = await bucket.get(R2_EXTERNAL_TARGETS_KEY);
+      if (obj) {
+        r2Etag = readR2ObjectEtag(obj);
+        const rawText = await obj.text();
+        try {
+          const parsed = JSON.parse(rawText);
+          if (Array.isArray(parsed)) {
+            r2Targets = parsed;
+            r2UpdatedMs = resolveTargetsUpdatedMs(
+              parsed,
+              obj.customMetadata?.updatedAt ?? obj.uploaded
+            );
+          } else {
+            r2Corrupt = true;
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof SyntaxError) {
+            // R2 对象体 JSON 损坏：保留已读 etag 且不标记为 IO 故障，允许 CAS 覆写自愈
+            r2Corrupt = true;
+            console.warn("[external-targets] R2 targets JSON corrupted; preserving etag for CAS recovery:", parseErr.message);
+          } else {
+            throw parseErr;
+          }
+        }
+      } else {
+        r2Etag = null;
+      }
+    } catch (err) {
+      r2Etag = undefined;
+      r2ReadErr = err;
+    }
+  }
+
+  let targets: any[] = [];
+  if (d1Targets && r2Targets) {
+    targets = r2UpdatedMs > d1UpdatedMs ? r2Targets : d1Targets;
+  } else {
+    targets = d1Targets ?? r2Targets ?? [];
+  }
+  if (!Array.isArray(targets)) targets = [];
+
+  const cleaned: ExternalStorageTarget[] = [];
+  for (const raw of targets) {
+    if (!raw || typeof raw !== "object" || !raw.id || !raw.name) continue;
+    if (!VALID_PROVIDERS.has(raw.provider)) continue;
+    const scopes: ExternalSyncScope[] = Array.isArray(raw.syncScopes)
+      ? raw.syncScopes.filter((s: any): s is ExternalSyncScope => VALID_SYNC_SCOPES.has(s))
+      : ["contents", "comments"];
+    cleaned.push({
+      id: String(raw.id),
+      name: String(raw.name).trim().slice(0, 60),
+      provider: raw.provider,
+      enabled: Boolean(raw.enabled),
+      syncScopes: scopes.length ? scopes : ["contents", "comments"],
+      storageRole: normalizeStorageRole(raw.storageRole),
+      overflowThresholdRows: normalizeOverflowThreshold(raw.overflowThresholdRows),
+      endpointUrl: String(raw.endpointUrl || "").trim(),
+      databaseId: raw.databaseId ? String(raw.databaseId).trim() : undefined,
+      accessKeyId: raw.accessKeyId ? String(raw.accessKeyId).trim() : undefined,
+      region: raw.region ? String(raw.region).trim() : undefined,
+      authToken: raw.authToken ? String(raw.authToken).trim() : undefined,
+      createdAt: raw.createdAt || new Date().toISOString(),
+      updatedAt: raw.updatedAt || new Date().toISOString(),
+      lastTestAt: raw.lastTestAt ?? null,
+      lastTestOk: raw.lastTestOk ?? null,
+      lastTestMsg: raw.lastTestMsg ?? null
+    });
+    if (cleaned.length >= 10) break;
+  }
+
+  const allReadsFailed = Boolean(d1ReadErr) && (!bucket || Boolean(r2ReadErr));
+  const anyReadFailed = Boolean(d1ReadErr) || Boolean(r2ReadErr);
+  const configVersion = computeExternalTargetsVersion(cleaned, d1UpdatedAt, r2Etag);
+  if (!anyReadFailed && !r2Corrupt && readGen === targetsCacheGeneration) {
+    cachedExternalTargets = {
+      at: Date.now(),
+      list: cloneTargets(cleaned),
+      d1UpdatedAt,
+      r2Etag,
+      r2UpdatedMs,
+      configVersion
+    };
+  }
+  return {
+    targets: allReadsFailed ? [] : cleaned,
+    d1UpdatedAt,
+    r2Etag,
+    r2UpdatedMs,
+    d1ReadErr,
+    r2ReadErr,
+    configVersion
+  };
+}
+
+export async function getExternalTargetsRaw(bucket?: any): Promise<ExternalStorageTarget[]> {
+  const { targets } = await readExternalTargetsWithVersion(bucket);
+  return targets;
+}
+
+export async function saveExternalTargetsRaw(
+  bucket: any,
+  targets: ExternalStorageTarget[],
+  opts?: { expectedUpdatedAt?: string | null; expectedR2Etag?: string | null; expectedR2UpdatedMs?: number }
+): Promise<void> {
+  const saved = targets.slice(0, 10);
+  const payload = JSON.stringify(saved);
+  const expectedMs = parseIsoMs(opts?.expectedUpdatedAt);
+  const rawExpectedR2Ms = Number(opts?.expectedR2UpdatedMs ?? cachedExternalTargets?.r2UpdatedMs ?? 0);
+  const expectedR2Ms = Number.isFinite(rawExpectedR2Ms) && rawExpectedR2Ms > 0 ? Math.trunc(rawExpectedR2Ms) : 0;
+  const writeMs = Math.max(
+    Date.now(),
+    lastExternalTargetsWriteMs + 1,
+    resolveTargetsUpdatedMs(saved),
+    expectedMs + 1,
+    expectedR2Ms + 1
+  );
+  lastExternalTargetsWriteMs = writeMs;
+  const now = new Date(writeMs).toISOString();
+  const hasExpected = Boolean(opts && "expectedUpdatedAt" in opts);
+  const hasExpectedR2Etag = Boolean(bucket && hasExpected && opts?.expectedR2Etag !== undefined);
+
+  if (hasExpectedR2Etag && typeof bucket.head === "function") {
+    let headObj: any;
+    let headChecked = false;
+    try {
+      headObj = await bucket.head(R2_EXTERNAL_TARGETS_KEY);
+      headChecked = true;
+    } catch { /* ignore */ }
+    if (headChecked) {
+      const currentR2Etag = headObj ? readR2ObjectEtag(headObj) : null;
+      const etagMismatch = opts!.expectedR2Etag === null
+        ? headObj !== null
+        : (currentR2Etag !== undefined && currentR2Etag !== opts!.expectedR2Etag);
+      if (etagMismatch) {
+        invalidateExternalTargetsCache();
+        throw new ExternalTargetsConflictError();
+      }
+    }
+  }
+
+  let d1Err: unknown = null;
+  let d1Conflict = false;
+  try {
+    let d1Res: any;
+    if (hasExpected) {
+      if (opts!.expectedUpdatedAt === null) {
+        d1Res = await db.prepare(`
+          INSERT OR IGNORE INTO app_settings (key, value, updated_at)
+          VALUES (?, ?, ?)
+        `).run(EXTERNAL_TARGETS_KEY, payload, now);
+      } else {
+        d1Res = await db.prepare(`
+          UPDATE app_settings
+          SET value = ?, updated_at = ?
+          WHERE key = ? AND updated_at = ?
+        `).run(payload, now, EXTERNAL_TARGETS_KEY, opts!.expectedUpdatedAt);
+      }
+    } else {
+      d1Res = await db.prepare(`
+        INSERT INTO app_settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        WHERE excluded.updated_at >= app_settings.updated_at
+      `).run(EXTERNAL_TARGETS_KEY, payload, now);
+    }
+    const d1Changes = d1Res?.meta?.changes ?? d1Res?.changes;
+    if (d1Changes === 0) d1Conflict = true;
+  } catch (err) {
+    d1Err = err;
+  }
+
+  if (d1Err === null && d1Conflict) {
+    invalidateExternalTargetsCache();
+    throw new ExternalTargetsConflictError();
+  }
+
+  let r2Ok = false;
+  let r2Err: unknown = null;
+  let r2Conflict = false;
+  let nextR2Etag: string | undefined;
+  if (bucket) {
+    if (d1Err !== null && hasExpected && opts?.expectedR2Etag === undefined) {
+      invalidateExternalTargetsCache();
+      throw d1Err instanceof Error ? d1Err : new Error("保存外部存储目标失败");
+    }
+    const putOptions: any = {
+      httpMetadata: { contentType: "application/json; charset=utf-8" },
+      customMetadata: { updatedAt: now }
+    };
+    if (hasExpectedR2Etag) {
+      putOptions.onlyIf = opts!.expectedR2Etag === null
+        ? { etagDoesNotMatch: "*" }
+        : { etagMatches: opts!.expectedR2Etag };
+    }
+    for (let r2Attempt = 0; r2Attempt < 2; r2Attempt++) {
+      try {
+        const putRes = await bucket.put(R2_EXTERNAL_TARGETS_KEY, payload, putOptions);
+        if (putRes === null) {
+          r2Conflict = true;
+          break;
+        }
+        r2Ok = true;
+        r2Err = null;
+        nextR2Etag = typeof putRes?.etag === "string" && putRes.etag ? putRes.etag : undefined;
+        break;
+      } catch (err) {
+        r2Err = err;
+      }
+    }
+  }
+
+  if (r2Conflict && d1Err === null && bucket) {
+    let reconciled = false;
+    let confirmedR2NotNewer = false;
+    let reconcileConflict = false;
+    let reconcileErr: unknown = null;
+    try {
+      const latestObj = await bucket.get(R2_EXTERNAL_TARGETS_KEY);
+      if (!latestObj) {
+        confirmedR2NotNewer = true;
+        const retryPut = await bucket.put(R2_EXTERNAL_TARGETS_KEY, payload, {
+          httpMetadata: { contentType: "application/json; charset=utf-8" },
+          customMetadata: { updatedAt: now },
+          onlyIf: { etagDoesNotMatch: "*" }
+        });
+        if (retryPut !== null) {
+          r2Ok = true;
+          reconciled = true;
+          nextR2Etag = typeof retryPut?.etag === "string" && retryPut.etag ? retryPut.etag : undefined;
+        } else {
+          reconcileConflict = true;
+        }
+      } else {
+        const latestEtag = readR2ObjectEtag(latestObj);
+        let latestTargets: any[] = [];
+        try {
+          const parsed = JSON.parse(await latestObj.text());
+          if (Array.isArray(parsed)) latestTargets = parsed;
+        } catch { /* ignore */ }
+        const latestR2Ms = resolveTargetsUpdatedMs(
+          latestTargets,
+          latestObj.customMetadata?.updatedAt ?? latestObj.uploaded
+        );
+        if (latestR2Ms <= writeMs && latestEtag) {
+          confirmedR2NotNewer = true;
+          const retryPut = await bucket.put(R2_EXTERNAL_TARGETS_KEY, payload, {
+            httpMetadata: { contentType: "application/json; charset=utf-8" },
+            customMetadata: { updatedAt: now },
+            onlyIf: { etagMatches: latestEtag }
+          });
+          if (retryPut !== null) {
+            r2Ok = true;
+            reconciled = true;
+            nextR2Etag = typeof retryPut?.etag === "string" && retryPut.etag ? retryPut.etag : undefined;
+          } else {
+            reconcileConflict = true;
+          }
+        } else {
+          reconcileConflict = true;
+        }
+      }
+    } catch (err) {
+      reconcileErr = err;
+    }
+    if (!reconciled) {
+      invalidateMainCommentCountCache();
+      invalidateExternalTargetsCache();
+      if (reconcileConflict || !confirmedR2NotNewer) {
+        throw new ExternalTargetsConflictError();
+      }
+      console.warn(
+        "[external-targets] R2 reconcile write failed after D1 commit (D1 is newer):",
+        reconcileErr
+      );
+      return;
+    }
+    r2Conflict = false;
+  }
+
+  if (r2Conflict) {
+    invalidateExternalTargetsCache();
+    throw new ExternalTargetsConflictError();
+  }
+  if (d1Err && (!bucket || !r2Ok)) {
+    invalidateExternalTargetsCache();
+    throw d1Err instanceof Error ? d1Err : (r2Err instanceof Error ? r2Err : new Error("保存外部存储目标失败"));
+  }
+
+  invalidateMainCommentCountCache();
+  if (bucket && !r2Ok && r2Err !== null) {
+    console.warn("[external-targets] R2 mirror write failed after D1 write:", r2Err);
+    invalidateExternalTargetsCache();
+    return;
+  }
+  const savedD1UpdatedAt = d1Err ? (opts?.expectedUpdatedAt ?? null) : now;
+  targetsCacheGeneration += 1;
+  cachedExternalTargets = {
+    at: Date.now(),
+    list: cloneTargets(saved),
+    d1UpdatedAt: savedD1UpdatedAt,
+    r2Etag: nextR2Etag,
+    r2UpdatedMs: r2Ok ? writeMs : expectedR2Ms,
+    configVersion: computeExternalTargetsVersion(saved, savedD1UpdatedAt, nextR2Etag)
+  };
+}
+
+export async function runWithExternalTargetsCas<T>(
+  bucket: any,
+  fn: (
+    currentTargets: ExternalStorageTarget[],
+    expectedUpdatedAt: string | null,
+    expectedR2Etag: string | null | undefined,
+    expectedR2UpdatedMs: number
+  ) => Promise<T>
+): Promise<T> {
+  return await withKeyLock(EXTERNAL_TARGETS_LOCK_KEY, async () => {
+    let sawR2Etag = false;
+    for (let attempt = 0; attempt <= EXTERNAL_TARGETS_MAX_CAS_RETRIES; attempt++) {
+      invalidateExternalTargetsCache();
+      const { targets, d1UpdatedAt, r2Etag, r2UpdatedMs, d1ReadErr, r2ReadErr } =
+        await readExternalTargetsWithVersion(bucket);
+      if (r2Etag !== undefined) sawR2Etag = true;
+
+      const unconfirmedR2 = Boolean(
+        bucket && (r2ReadErr !== null || (attempt > 0 && sawR2Etag && r2Etag === undefined))
+      );
+      if (unconfirmedR2) {
+        invalidateExternalTargetsCache();
+        if (d1ReadErr !== null) {
+          throw d1ReadErr instanceof Error ? d1ReadErr : new Error("保存外部存储目标失败");
+        }
+        if (attempt < EXTERNAL_TARGETS_MAX_CAS_RETRIES) continue;
+        throw r2ReadErr instanceof Error
+          ? r2ReadErr
+          : new Error("无法确认 R2 外部存储目标版本，已中止保存以避免覆盖并发变更");
+      }
+
+      try {
+        return await fn(targets, d1UpdatedAt, r2Etag, r2UpdatedMs);
+      } catch (err) {
+        if (err instanceof ExternalTargetsConflictError && attempt < EXTERNAL_TARGETS_MAX_CAS_RETRIES) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new ExternalTargetsConflictError();
+  });
+}
+
+async function readCommentCountFromR2StatsSnapshot(bucket: any): Promise<number | null> {
+  if (!bucket) return null;
+  try {
+    const obj = await bucket.get(R2_STATS_CACHE_KEY);
+    if (!obj) return null;
+    const parsed = JSON.parse(await obj.text()) as {
+      data?: { total_comments?: unknown; comments_counted_at?: unknown };
+    };
+    const total = Number(parsed?.data?.total_comments);
+    const countedAt = Number(parsed?.data?.comments_counted_at);
+    const ageMs = Date.now() - countedAt;
+    if (
+      Number.isFinite(total) &&
+      total >= 0 &&
+      Number.isFinite(countedAt) &&
+      ageMs >= -60_000 &&
+      ageMs < MAIN_COMMENT_COUNT_R2_REUSE_MS
+    ) {
+      return total;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+async function getMainCommentRowCount(bucket: any, configVersion = ""): Promise<number> {
+  const now = Date.now();
+  if (
+    cachedMainCommentCount &&
+    cachedMainCommentCount.configVersion === configVersion &&
+    now - cachedMainCommentCount.at < MAIN_COMMENT_COUNT_TTL_MS
+  ) {
+    return cachedMainCommentCount.count;
+  }
+  if (now < mainCommentCountErrorCooldownUntil) {
+    return cachedMainCommentCount?.count ?? Number.MAX_SAFE_INTEGER;
+  }
+
+  // 冷启动优先复用 meta/stats_cache.json 6 小时内的评论计数，避免并发触发 280 万行全表 COUNT(*)
+  const snapshotCount = await readCommentCountFromR2StatsSnapshot(bucket);
+  if (snapshotCount !== null) {
+    cachedMainCommentCount = { at: now, count: snapshotCount, configVersion };
+    mainCommentCountErrorCooldownUntil = 0;
+    return snapshotCount;
+  }
+
+  try {
+    const row = await db.prepare(`SELECT COUNT(*) AS n FROM comments`).get<{ n: number }>();
+    const count = Number(row?.n ?? 0) || 0;
+    cachedMainCommentCount = { at: Date.now(), count, configVersion };
+    mainCommentCountErrorCooldownUntil = 0;
+    return count;
+  } catch {
+    mainCommentCountErrorCooldownUntil = Date.now() + MAIN_COMMENT_COUNT_ERROR_COOLDOWN_MS;
+    // 瞬时超时时保留上次已知行数；冷启动无缓存时 fail-safe 返回 MAX_SAFE_INTEGER 维持溢出保护，避免持续雪崩打垮主 D1
+    return cachedMainCommentCount?.count ?? Number.MAX_SAFE_INTEGER;
+  }
+}
+
+export function supportsSyncOffload(target: ExternalStorageTarget, scope: ExternalSyncScope): boolean {
+  const sqlite = target.provider === "turso" || target.provider === "cloudflare_d1";
+  const objStore = isObjectStorageProvider(target.provider);
+  if (scope === "images") return objStore;
+  if (scope === "contents") return sqlite || objStore;
+  return scope === "comments" ? sqlite : false;
+}
+
+export async function resolveActiveOffloadTarget(
+  bucket: any,
+  scope: ExternalSyncScope,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget | null> {
+  const { targets, configVersion } = await readExternalTargetsWithVersion(bucket).catch(() => ({
+    targets: [] as ExternalStorageTarget[],
+    configVersion: ""
+  }));
+  for (const target of targets) {
+    if (!target.enabled) continue;
+    if (!Array.isArray(target.syncScopes) || !target.syncScopes.includes(scope)) continue;
+    if (!supportsSyncOffload(target, scope)) continue;
+    const endpointErr = validateExternalTargetEndpoint(target, policy);
+    if (endpointErr) {
+      console.warn(`[external-offload] skip unsafe target ${target.name || target.id}: ${endpointErr}`);
+      continue;
+    }
+    const role = target.storageRole || DEFAULT_STORAGE_ROLE;
+    if (role === "offload") return target;
+    if (role === "mirror") continue;
+    // 图片或对象存储不按主 D1 评论行数驱动 overflow，避免图片路径误打 comments COUNT(*)
+    if (scope === "images" || isObjectStorageProvider(target.provider)) continue;
+    const threshold = normalizeOverflowThreshold(target.overflowThresholdRows);
+    if ((await getMainCommentRowCount(bucket, configVersion)) >= threshold) return target;
+  }
+  return null;
+}
+
+function filterReadableCommentOffloadTargets(
+  targets: ExternalStorageTarget[],
+  policy?: ExternalTargetUrlPolicy
+): ExternalStorageTarget[] {
+  return targets.filter(t =>
+    t.enabled &&
+    Array.isArray(t.syncScopes) &&
+    t.syncScopes.includes("comments") &&
+    (t.provider === "turso" || t.provider === "cloudflare_d1") &&
+    (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror" &&
+    !validateExternalTargetEndpoint(t, policy)
+  );
+}
+
+export async function listReadableCommentOffloadTargetsWithStatus(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<{ targets: ExternalStorageTarget[]; failed: boolean; partialFailure: boolean }> {
+  try {
+    const result = await readExternalTargetsWithVersion(bucket);
+    const allReadsFailed = Boolean(result.d1ReadErr) && (!bucket || Boolean(result.r2ReadErr));
+    const anyReadFailed = Boolean(result.d1ReadErr) || Boolean(result.r2ReadErr);
+    if (allReadsFailed) {
+      return { targets: [], failed: true, partialFailure: true };
+    }
+    return {
+      targets: filterReadableCommentOffloadTargets(result.targets, policy),
+      failed: false,
+      partialFailure: anyReadFailed
+    };
+  } catch {
+    return { targets: [], failed: true, partialFailure: true };
+  }
+}
+
+export async function listReadableCommentOffloadTargets(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget[]> {
+  const { targets } = await listReadableCommentOffloadTargetsWithStatus(bucket, policy);
+  return targets;
+}
+
+export async function listReadableContentOffloadTargets(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget[]> {
+  const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
+  return targets.filter(t =>
+    t.enabled &&
+    Array.isArray(t.syncScopes) &&
+    t.syncScopes.includes("contents") &&
+    (t.provider === "turso" || t.provider === "cloudflare_d1" || isObjectStorageProvider(t.provider)) &&
+    (t.storageRole || DEFAULT_STORAGE_ROLE) !== "mirror" &&
+    !validateExternalTargetEndpoint(t, policy)
+  );
+}
+
+/** 列出所有可读的外部对象存储图片目标（供 /api/images/* 在主 R2 未命中时透明回读） */
+export async function listReadableImageOffloadTargets(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget[]> {
+  const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
+  return targets.filter(t =>
+    t.enabled &&
+    Array.isArray(t.syncScopes) &&
+    t.syncScopes.includes("images") &&
+    isObjectStorageProvider(t.provider) &&
+    !validateExternalTargetEndpoint(t, policy)
+  );
+}
+
+/** 列出启用了图片镜像双写的外部对象存储目标 */
+export async function listImageMirrorTargets(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget[]> {
+  const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
+  return targets.filter(t =>
+    t.enabled &&
+    Array.isArray(t.syncScopes) &&
+    t.syncScopes.includes("images") &&
+    isObjectStorageProvider(t.provider) &&
+    (t.storageRole || DEFAULT_STORAGE_ROLE) === "mirror" &&
+    !validateExternalTargetEndpoint(t, policy)
+  );
+}

@@ -6,6 +6,7 @@ import {
   resetImageQualityCache,
   type PreparedImageTask
 } from "./images.js";
+import { listImageMirrorTargets, resolveActiveOffloadTarget } from "./external-storage/index.js";
 
 export { resetImageQualityCache };
 
@@ -223,8 +224,12 @@ export async function processImageBatch(
   const summary: ImageBatchResult = { claimed: rows.length, done: 0, failed: 0, retry: 0 };
   if (!rows.length) return summary;
 
-  // 质量设置在每个 isolate 内缓存 60 秒，整批只读一次
+  // 质量设置与外部图片存储目标整批只解析一次，避免每张图重复查询配置或触发溢出计数
   const quality = await getImageQualitySetting(bucket);
+  const [offloadTarget, mirrorTargets] = await Promise.all([
+    resolveActiveOffloadTarget(bucket, "images").catch(() => null),
+    listImageMirrorTargets(bucket).catch(() => [])
+  ]);
 
   // 与下载并发保持一致地分批：每组 ≤ IMAGE_FETCH_CONCURRENCY 条完成下载后立刻持久化，
   // 避免后续分组卡死中断时把前面已上传 R2 的任务留在 processing 等 10 分钟陈旧窗口重领
@@ -235,7 +240,10 @@ export async function processImageBatch(
       const controller = new AbortController();
       const timeoutTimer = setTimeout(() => controller.abort(), 25_000);
       try {
-        const localPath = await localizeImage(row.image_url, bucket, quality, controller.signal);
+        const localPath = await localizeImage(row.image_url, bucket, quality, controller.signal, {
+          offloadTarget,
+          mirrorTargets
+        });
         const now = new Date().toISOString();
         if (localPath) {
           chunkOps.push({ stmt: markTaskDone(row.id, now, row.updated_at), kind: "done" });

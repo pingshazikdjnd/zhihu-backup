@@ -119,16 +119,31 @@ function resolveCredentials(d1) {
 
   const cookieRow = d1.prepare("SELECT value FROM app_settings WHERE key='zhihu_cookie'").get();
   const userRow = d1.prepare("SELECT value FROM app_settings WHERE key='zhihu_username'").get();
+  let wranglerUser = "";
+  try {
+    const toml = fs.readFileSync(path.join(WORKER_DIR, "wrangler.toml"), "utf8");
+    const m = toml.match(/^\s*ZHIHU_USERNAME\s*=\s*"([^"]+)"/m);
+    if (m) wranglerUser = m[1].trim();
+  } catch { /* ignore */ }
   const cookie = String(
-    rootEnv.get("ZHIHU_COOKIE_STRING") || rootEnvLocal.get("ZHIHU_COOKIE_STRING") || cookieRow?.value || ""
+    process.env.ZHIHU_COOKIE_STRING ||
+      rootEnv.get("ZHIHU_COOKIE_STRING") ||
+      rootEnvLocal.get("ZHIHU_COOKIE_STRING") ||
+      cookieRow?.value ||
+      ""
   ).trim();
   const username = String(
-    rootEnv.get("ZHIHU_USERNAME") ||
+    process.env.ZHIHU_USERNAME ||
+      rootEnv.get("ZHIHU_USERNAME") ||
       rootEnvLocal.get("ZHIHU_USERNAME") ||
       workerDevVars.get("ZHIHU_USERNAME") ||
+      wranglerUser ||
       userRow?.value ||
-      "yang-xu-heng-94"
+      ""
   ).trim();
+  if (!username) {
+    throw new Error("未找到 ZHIHU_USERNAME：请在环境变量、.env / .dev.vars 或 apps/worker/wrangler.toml 中配置");
+  }
 
   const secrets = [];
   for (const cand of [

@@ -95,19 +95,6 @@ function LegacyCommentTreeView({ comments }: { comments: LegacyCommentItem[] }) 
     setVisibleCount(50);
   }, [comments]);
 
-  useEffect(() => {
-    const handleScroll = () => {
-      if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 800) {
-        setVisibleCount(v => {
-          if (v >= comments.length) return v;
-          return Math.min(v + 20, comments.length);
-        });
-      }
-    };
-    window.addEventListener("scroll", handleScroll);
-    return () => window.removeEventListener("scroll", handleScroll);
-  }, [comments.length]);
-
   const flattenedComments = useMemo(() => {
     const map = new Map<string | null, LegacyCommentItem[]>();
     for (const c of comments) {
@@ -140,6 +127,20 @@ function LegacyCommentTreeView({ comments }: { comments: LegacyCommentItem[] }) 
     return result;
   }, [comments]);
 
+  useEffect(() => {
+    const totalLen = flattenedComments.length;
+    const handleScroll = () => {
+      if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 800) {
+        setVisibleCount(v => {
+          if (v >= totalLen) return v;
+          return Math.min(v + 20, totalLen);
+        });
+      }
+    };
+    window.addEventListener("scroll", handleScroll, { passive: true });
+    return () => window.removeEventListener("scroll", handleScroll);
+  }, [flattenedComments.length]);
+
   return (
     <div>
       {flattenedComments.slice(0, visibleCount).map(({ item, depth }) => (
@@ -150,7 +151,7 @@ function LegacyCommentTreeView({ comments }: { comments: LegacyCommentItem[] }) 
           style={depth > 0 ? { marginLeft: Math.min(depth, 4) * 18, paddingLeft: 12, borderLeft: "2px solid var(--zhihu-border-light)" } : undefined}
         >
           {item.author_avatar ? (
-            <img className="comment-avatar" src={item.author_avatar} alt="" referrerPolicy="no-referrer" />
+            <img className="comment-avatar" src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />
           ) : (
             <div className="comment-avatar-placeholder">?</div>
           )}
@@ -172,15 +173,15 @@ function LegacyCommentTreeView({ comments }: { comments: LegacyCommentItem[] }) 
               dangerouslySetInnerHTML={{ __html: sanitizeHtml(item.content_md) }}
             />
             <div className="comment-actions">
-              <span className="likes">👍 {item.likes || 0}</span>
+              <span className="likes">赞 {item.likes || 0}</span>
             </div>
           </div>
         </div>
       ))}
-      {visibleCount < comments.length && (
+      {visibleCount < flattenedComments.length && (
         <p className="loading-state">下拉加载更多评论…</p>
       )}
-      {comments.length === 0 && (
+      {flattenedComments.length === 0 && (
         <p className="empty-state">暂无评论</p>
       )}
     </div>
@@ -274,7 +275,7 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
   return (
     <div id={`comment-${comment.id}`} className={`comment ${comment.is_deleted ? "is-deleted" : ""}`}>
       {comment.author_avatar ? (
-        <img className="comment-avatar" src={comment.author_avatar} alt="" referrerPolicy="no-referrer" />
+        <img className="comment-avatar" src={comment.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />
       ) : (
         <div className="comment-avatar-placeholder">?</div>
       )}
@@ -300,22 +301,24 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
               src={comment.img_url}
               alt=""
               referrerPolicy="no-referrer"
+              loading="lazy"
+              decoding="async"
               style={{ maxWidth: "240px", maxHeight: "240px", borderRadius: "4px" }}
             />
           </div>
         )}
 
         <div className="comment-actions" style={{ alignItems: "center" }}>
-          <span className="likes">👍 {comment.likes || 0}</span>
+          <span className="likes">赞 {comment.likes || 0}</span>
           {childCount > 0 && (!comment.preview_replies || comment.preview_replies.length === 0 || expanded) && (
             <button
               type="button"
               onClick={toggleExpand}
-              className="text-blue-500 hover:text-blue-600 cursor-pointer text-sm"
               style={{
                 background: "none",
                 border: "none",
                 padding: 0,
+                fontSize: 13,
                 color: "var(--zhihu-blue)",
                 cursor: "pointer",
                 display: "inline-flex",
@@ -326,7 +329,6 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
               {loading ? (
                 <>
                   <svg
-                    className="animate-spin"
                     style={{
                       width: 14,
                       height: 14,
@@ -336,7 +338,6 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
                     viewBox="0 0 24 24"
                     fill="none"
                   >
-                    <style>{`@keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }`}</style>
                     <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" strokeOpacity="0.25" />
                     <path fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
                   </svg>
@@ -354,7 +355,6 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
         {/* 未展开时的知乎 App 风格楼中楼预览框 */}
         {!expanded && childCount > 0 && comment.preview_replies && comment.preview_replies.length > 0 && (
           <div
-            className="bg-gray-50 rounded-lg"
             style={{
               marginTop: 8,
               padding: "8px 12px",
@@ -382,11 +382,11 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
               <button
                 type="button"
                 onClick={toggleExpand}
-                className="text-blue-500 hover:text-blue-600 cursor-pointer text-sm"
                 style={{
                   background: "none",
                   border: "none",
                   padding: 0,
+                  fontSize: 13,
                   color: "var(--zhihu-blue)",
                   cursor: "pointer",
                   display: "inline-flex",
@@ -397,7 +397,6 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
                 {loading ? (
                   <>
                     <svg
-                      className="animate-spin"
                       style={{
                         width: 14,
                         height: 14,
@@ -425,7 +424,6 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
         {/* 展开的子评论列表 */}
         {expanded && (
           <div
-            className="bg-gray-50 rounded-lg"
             style={{
               marginTop: 10,
               padding: "10px 14px",
@@ -478,7 +476,7 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
                   display: "flex",
                   gap: 10,
                   padding: "8px 0",
-                  borderBottom: "1px solid rgba(0, 0, 0, 0.05)"
+                  borderBottom: "1px solid var(--zhihu-border)"
                 }}
               >
                 {child.authorAvatar ? (
@@ -487,6 +485,8 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
                     src={child.authorAvatar}
                     alt=""
                     referrerPolicy="no-referrer"
+                    loading="lazy"
+                    decoding="async"
                     style={{ width: 24, height: 24 }}
                   />
                 ) : (
@@ -523,13 +523,15 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
                           src={childImg}
                           alt=""
                           referrerPolicy="no-referrer"
+                          loading="lazy"
+                          decoding="async"
                           style={{ maxWidth: "200px", maxHeight: "200px", borderRadius: "4px" }}
                         />
                       </div>
                     ) : null;
                   })()}
                   <div className="comment-actions" style={{ fontSize: 12 }}>
-                    <span className="likes">👍 {child.likes || 0}</span>
+                    <span className="likes">赞 {child.likes || 0}</span>
                   </div>
                 </div>
               </div>
@@ -611,9 +613,16 @@ function RootCommentList({
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState("");
   const loadMoreSeqRef = useRef(0);
+  const loadMoreInFlightRef = useRef(false);
+
+  useEffect(() => () => {
+    loadMoreSeqRef.current++;
+    loadMoreInFlightRef.current = false;
+  }, []);
 
   useEffect(() => {
     loadMoreSeqRef.current++;
+    loadMoreInFlightRef.current = false;
     setPager(createRootCommentPagerState(initialComments, initialHasMore, initialNextCursor, initialDegraded));
     setLoadError("");
     setLoadingMore(false);
@@ -628,9 +637,10 @@ function RootCommentList({
   resolvedPkRef.current = resolvedPk;
 
   const handleLoadMore = async () => {
-    if (loadingMore || !resolvedPk) return;
+    if (loadMoreInFlightRef.current || !resolvedPk) return;
     const reqPk = resolvedPk;
     const reqSeq = ++loadMoreSeqRef.current;
+    loadMoreInFlightRef.current = true;
     setLoadingMore(true);
     setLoadError("");
     try {
@@ -642,6 +652,9 @@ function RootCommentList({
       if (reqPk !== resolvedPkRef.current || reqSeq !== loadMoreSeqRef.current) return;
       setLoadError(e?.message || "加载更多评论失败");
     } finally {
+      if (reqSeq === loadMoreSeqRef.current) {
+        loadMoreInFlightRef.current = false;
+      }
       if (reqPk === resolvedPkRef.current && reqSeq === loadMoreSeqRef.current) {
         setLoadingMore(false);
       }
@@ -668,7 +681,7 @@ function RootCommentList({
             style={{
               cursor: loadingMore ? "not-allowed" : "pointer",
               padding: "8px 20px",
-              borderRadius: "4px",
+              borderRadius: "6px",
               border: "1px solid var(--zhihu-border)",
               background: "var(--zhihu-card)",
               color: "var(--zhihu-blue)",

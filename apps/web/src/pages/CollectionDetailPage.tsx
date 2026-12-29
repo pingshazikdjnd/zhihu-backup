@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { api } from "../lib/api.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
-import { formatDateTimeZh, formatSourceType } from "../lib/format.js";
+import { DetailSkeleton } from "../components/Skeleton.js";
+import VirtualList from "../components/VirtualList.js";
+import { formatDateTimeZh, formatSourceType, isDuplicateExcerpt, stripHtmlToText } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
-import { collectionsStore } from "../lib/store.js";
+import { collectionsStore, getStoreGeneration, isStoreFresh } from "../lib/store.js";
 
-const stripHtml = (html: string) => html ? html.replace(/<[^>]+>/g, '').substring(0, 150) + '...' : '';
+const getCollectionDetailItemKey = (item: CollectionItem) => String(item.id);
 
 const fmtTime = (iso: string) => formatDateTimeZh(iso) || iso;
 
@@ -62,6 +64,7 @@ function CollectionDetail({ id }: { id: string }) {
   const [loadError, setLoadError] = useState("");
   const [loadMoreError, setLoadMoreError] = useState("");
   const [loadingMore, setLoadingMore] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [pendingSort, setPendingSort] = useState<"time" | "vote" | null>(null);
   const [sortError, setSortError] = useState<{ sort: "time" | "vote"; message: string } | null>(null);
   const [retryKey, setRetryKey] = useState(0);
@@ -71,6 +74,8 @@ function CollectionDetail({ id }: { id: string }) {
   const aliveRef = useRef(true);
   const reqSeqRef = useRef(0);
   const loadingMoreRef = useRef(false);
+  const refreshingRef = useRef(false);
+  const detailVersionRef = useRef(0);
   const restoredScrollRef = useRef(false);
   const pendingSortRef = useRef<"time" | "vote" | null>(null);
   pendingSortRef.current = pendingSort;
@@ -87,6 +92,8 @@ function CollectionDetail({ id }: { id: string }) {
       aliveRef.current = false;
       reqSeqRef.current++;
       loadingMoreRef.current = false;
+      refreshingRef.current = false;
+      setRefreshing(false);
     };
   }, []);
 
@@ -98,9 +105,12 @@ function CollectionDetail({ id }: { id: string }) {
 
   // 详情接口按 is_removed ASC, [voteup_count DESC,] last_seen_at DESC, id DESC 返回；
   // 已加载子集维持同等稳定排序，已移除条目始终沉底
-  const rawItems: CollectionItem[] = Array.isArray(detail?.items) ? detail.items : [];
+  const rawItems: CollectionItem[] = useMemo(
+    () => (Array.isArray(detail?.items) ? detail.items : []),
+    [detail?.items]
+  );
 
-  const sortedItems = [...rawItems].sort((a: CollectionItem, b: CollectionItem) => {
+  const sortedItems = useMemo(() => [...rawItems].sort((a: CollectionItem, b: CollectionItem) => {
     const removedDiff = (a.is_removed ? 1 : 0) - (b.is_removed ? 1 : 0);
     if (removedDiff !== 0) return removedDiff;
     if (sortBy === "vote") {
@@ -110,7 +120,7 @@ function CollectionDetail({ id }: { id: string }) {
     const timeDiff = timeValue(b) - timeValue(a);
     if (timeDiff !== 0) return timeDiff;
     return (Number(b.id) || 0) - (Number(a.id) || 0);
-  });
+  }), [rawItems, sortBy]);
 
   const hasMorePages = Boolean(detail?.hasMore);
   const activeCount = typeof detail?.activeCount === "number"
@@ -122,11 +132,13 @@ function CollectionDetail({ id }: { id: string }) {
 
   const loadMore = useCallback(() => {
     const current = detailRef.current;
-    if (!id || !current || !current.hasMore || loadingMoreRef.current || pendingSortRef.current) return;
+    if (!id || !current || !current.hasMore || loadingMoreRef.current || pendingSortRef.current || refreshingRef.current) return;
     const nextPage = (Number(current.page) || 1) + 1;
     const pageLimit = Number(current.limit) || PAGE_LIMIT;
     const activeSort = sortByRef.current;
     const seq = reqSeqRef.current;
+    const baseVersion = detailVersionRef.current;
+    const gen = getStoreGeneration();
 
     loadingMoreRef.current = true;
     setLoadingMore(true);
@@ -135,7 +147,7 @@ function CollectionDetail({ id }: { id: string }) {
     api<CollectionDetailResponse>(
       `/api/collections/${encodeURIComponent(id)}?page=${nextPage}&limit=${pageLimit}&sort=${activeSort}`
     ).then(data => {
-      if (!aliveRef.current || reqSeqRef.current !== seq) return;
+      if (!aliveRef.current || reqSeqRef.current !== seq || detailVersionRef.current !== baseVersion || gen !== getStoreGeneration()) return;
       const latest = detailRef.current || current;
       const prevItems: CollectionItem[] = Array.isArray(latest?.items) ? latest.items : [];
       const seen = new Set(prevItems.map(item => item.id));
@@ -157,18 +169,18 @@ function CollectionDetail({ id }: { id: string }) {
         limit: data?.limit ?? pageLimit,
         hasMore: Boolean(data?.hasMore)
       };
+      const nextVisible = Math.min(Math.max(visibleCountRef.current, prevItems.length) + 20, mergedItems.length);
+      const existingStore = collectionsStore[id];
+      collectionsStore[id] = {
+        data: nextDetail,
+        scrollPosition: existingStore?.scrollPosition ?? window.scrollY,
+        visibleCount: nextVisible,
+        sortBy: activeSort,
+        fetchedAt: existingStore?.fetchedAt ?? Date.now()
+      };
+      visibleCountRef.current = nextVisible;
       setDetail(nextDetail);
-      setVisibleCount(v => {
-        const next = Math.min(Math.max(v, prevItems.length) + 20, mergedItems.length);
-        const existingStore = collectionsStore[id];
-        collectionsStore[id] = {
-          data: nextDetail,
-          scrollPosition: existingStore?.scrollPosition ?? window.scrollY,
-          visibleCount: next,
-          sortBy: activeSort
-        };
-        return next;
-      });
+      setVisibleCount(nextVisible);
     }).catch((e: any) => {
       if (!aliveRef.current || reqSeqRef.current !== seq) return;
       setLoadMoreError(e?.message || "加载更多条目失败");
@@ -186,6 +198,8 @@ function CollectionDetail({ id }: { id: string }) {
         reqSeqRef.current++;
         loadingMoreRef.current = false;
         setLoadingMore(false);
+        refreshingRef.current = false;
+        setRefreshing(false);
         pendingSortRef.current = null;
         setPendingSort(null);
         setSortError(null);
@@ -201,7 +215,7 @@ function CollectionDetail({ id }: { id: string }) {
       Number(current?.page || 1) > 1
     );
 
-    if (!hasUnloadedPages) {
+    if (!hasUnloadedPages && !refreshingRef.current) {
       setSortBy(nextSort);
       sortByRef.current = nextSort;
       setVisibleCount(50);
@@ -222,19 +236,24 @@ function CollectionDetail({ id }: { id: string }) {
     // 存在未加载页时，请求成功前绝不提前修改 sortBy / sortByRef / visibleCount 或缓存，
     // 防止失败或离开页面后残留错配排序状态，且避免 loadMore 按新排序拉取第 2 页丢弃首页
     const seq = ++reqSeqRef.current;
+    const gen = getStoreGeneration();
     loadingMoreRef.current = false;
     setLoadingMore(false);
+    refreshingRef.current = false;
+    setRefreshing(false);
     pendingSortRef.current = nextSort;
     setPendingSort(nextSort);
     setSortError(null);
     api<CollectionDetailResponse>(
       `/api/collections/${encodeURIComponent(id)}?page=1&limit=${PAGE_LIMIT}&sort=${nextSort}`
     ).then(data => {
-      if (!aliveRef.current || reqSeqRef.current !== seq) return;
+      if (!aliveRef.current || reqSeqRef.current !== seq || gen !== getStoreGeneration()) return;
       if (!data?.collection) {
         setSortError({ sort: nextSort, message: "切换排序加载失败：收藏夹不可用" });
         return;
       }
+      detailVersionRef.current++;
+      refreshingRef.current = false;
       setDetail(data);
       setSortBy(nextSort);
       sortByRef.current = nextSort;
@@ -244,7 +263,7 @@ function CollectionDetail({ id }: { id: string }) {
       setSortError(null);
       pendingSortRef.current = null;
       setPendingSort(null);
-      collectionsStore[id] = { data, scrollPosition: 0, visibleCount: 50, sortBy: nextSort };
+      collectionsStore[id] = { data, scrollPosition: 0, visibleCount: 50, sortBy: nextSort, fetchedAt: Date.now() };
     }).catch((e: any) => {
       if (!aliveRef.current || reqSeqRef.current !== seq) return;
       setSortError({ sort: nextSort, message: e?.message || "切换排序加载失败" });
@@ -260,7 +279,9 @@ function CollectionDetail({ id }: { id: string }) {
     if (!id) return;
     const entry = collectionsStore[id];
     setVisibleCount(entry?.visibleCount ?? 50);
-    if (entry?.data) {
+    if (entry?.data && isStoreFresh(entry.fetchedAt ?? 0)) {
+      refreshingRef.current = false;
+      setRefreshing(false);
       setDetail(entry.data);
       setLoadError("");
       setLoadMoreError("");
@@ -273,8 +294,11 @@ function CollectionDetail({ id }: { id: string }) {
     }
     let alive = true;
     const seq = ++reqSeqRef.current;
+    const gen = getStoreGeneration();
     const activeSort = sortByRef.current;
-    setDetail(null);
+    refreshingRef.current = true;
+    setRefreshing(true);
+    if (!entry?.data) setDetail(null);
     setLoadError("");
     setLoadMoreError("");
     setSortError(null);
@@ -285,49 +309,55 @@ function CollectionDetail({ id }: { id: string }) {
     api<CollectionDetailResponse>(
       `/api/collections/${encodeURIComponent(id)}?page=1&limit=${PAGE_LIMIT}&sort=${activeSort}`
     ).then(data => {
-      if (!alive) return;
-      if (reqSeqRef.current !== seq) return;
+      if (!alive || reqSeqRef.current !== seq || gen !== getStoreGeneration()) return;
       // Worker 对未知 id 返回 { collection: null, ...}：与网络错误区分开
       if (!data?.collection) {
         setLoadError("收藏夹不存在或已被删除");
         return;
       }
+      detailVersionRef.current++;
+      visibleCountRef.current = 50;
       setDetail(data);
       setLoadError("");
       setVisibleCount(50);
       // 只写闭包里的这个 id，旧请求回包不能写进当前 URL 对应的收藏夹
-      collectionsStore[id] = { data, scrollPosition: 0, visibleCount: 50 };
-      collectionsStore[id].sortBy = activeSort;
+      collectionsStore[id] = { data, scrollPosition: 0, visibleCount: 50, sortBy: activeSort, fetchedAt: Date.now() };
     }).catch((e: any) => {
       if (!alive) return;
       if (reqSeqRef.current !== seq) return;
       setLoadError(e?.message || "收藏夹加载失败");
+    }).finally(() => {
+      if (reqSeqRef.current === seq) {
+        refreshingRef.current = false;
+        if (alive) setRefreshing(false);
+      }
     });
-    return () => { alive = false; reqSeqRef.current++; };
+    return () => { alive = false; reqSeqRef.current++; refreshingRef.current = false; setRefreshing(false); };
   }, [id, retryKey]);
 
   useEffect(() => {
+    const savedY = cached.scrollPosition;
     let scrollTimer: ReturnType<typeof setTimeout> | null = null;
-    if (!restoredScrollRef.current && cached.scrollPosition > 0 && detail) {
+    if (!restoredScrollRef.current && savedY > 0 && detail) {
       scrollTimer = setTimeout(() => {
         scrollTimer = null;
         // 标记必须放在回调内：StrictMode 首轮 cleanup 会取消这个定时器，
         // 若在外层置 true，第二轮 setup 就再也不会恢复缓存的滚动位置。
         restoredScrollRef.current = true;
-        window.scrollTo(0, cached.scrollPosition);
+        window.scrollTo(0, savedY);
       }, 0);
     }
     const handleScroll = () => {
       if (collectionsStore[id]) {
         collectionsStore[id].scrollPosition = window.scrollY;
       }
-      if (window.innerHeight + document.documentElement.scrollTop >= document.documentElement.offsetHeight - 800) {
+      if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 800) {
         const loadedCount = detailRef.current?.items?.length || 0;
         const next = Math.min(visibleCountRef.current + 20, loadedCount);
         visibleCountRef.current = next;
         setVisibleCount(next);
         if (collectionsStore[id]) collectionsStore[id].visibleCount = next;
-        if (next >= loadedCount && detailRef.current?.hasMore && !loadingMoreRef.current && !loadMoreError) {
+        if (next >= loadedCount && detailRef.current?.hasMore && !loadingMoreRef.current && !refreshingRef.current && !loadMoreError) {
           loadMore();
         }
       }
@@ -346,15 +376,16 @@ function CollectionDetail({ id }: { id: string }) {
           <p style={{ marginBottom: 12 }}>{loadError}</p>
           <ReadAuthNotice error={loadError} />
           <button
+            type="button"
+            className="btn-primary"
             onClick={() => { setLoadError(""); setRetryKey(k => k + 1); }}
-            style={{ padding: "8px 20px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}
           >
             重试
           </button>
         </div>
       );
     }
-    return <div className="loading-state">加载中...</div>;
+    return <DetailSkeleton />;
   }
 
   return (
@@ -362,6 +393,20 @@ function CollectionDetail({ id }: { id: string }) {
       <button type="button" className="back-fab" onClick={handleBack}>
         ← <span>返回</span>
       </button>
+
+      {loadError && (
+        <div className="card" style={{ color: "var(--zhihu-red)", fontSize: 14, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 10 }}>
+          <span>{loadError}</span>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => { setLoadError(""); setRetryKey(k => k + 1); }}
+          >
+            重试
+          </button>
+          <ReadAuthNotice error={loadError} />
+        </div>
+      )}
 
       <div className="card" style={{ marginBottom: 10 }}>
         <h1 className="question-title" style={{ marginBottom: 4 }}>{detail.collection.title}</h1>
@@ -394,8 +439,9 @@ function CollectionDetail({ id }: { id: string }) {
             <ReadAuthNotice error={sortError.message} />
             <button
               type="button"
+              className="btn-primary"
               onClick={() => handleSortChange(sortError.sort)}
-              style={{ padding: "3px 10px", border: "none", borderRadius: 4, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer", fontSize: 12 }}
+              style={{ fontSize: 12, padding: "4px 12px" }}
             >
               重试切换排序
             </button>
@@ -403,34 +449,50 @@ function CollectionDetail({ id }: { id: string }) {
         )}
       </div>
 
-      <div className="cards">
-        {sortedItems.slice(0, visibleCount).map((item: CollectionItem) => (
-          <Link className="card" key={item.id} to={`/contents/${encodeURIComponent(item.content_pk)}`}>
-            {item.author_name && (
+      <VirtualList
+        items={sortedItems.slice(0, visibleCount)}
+        getKey={getCollectionDetailItemKey}
+        estimateHeight={162}
+        className="cards"
+        renderItem={(item: CollectionItem) => {
+          const titleText = item.title || item.content_pk || "（内容编号缺失）";
+          const excerptText = item.excerpt && !isDuplicateExcerpt(titleText, item.excerpt)
+            ? stripHtmlToText(item.excerpt, 150)
+            : "";
+          const statusTag = item.is_removed ? (
+            <span className="detail-tag red">已移除</span>
+          ) : (
+            <span className="detail-tag" style={{ background: "var(--zhihu-green-bg)", color: "var(--zhihu-green)" }}>仍在收藏夹</span>
+          );
+          const cardBody = (
+            <>
               <div className="card-author">
-                {item.author_avatar && <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" />}
-                <span className="author-name">{item.author_name}</span>
-                {item.is_removed ? (
-                  <span className="detail-tag red">已移除</span>
-                ) : (
-                  <span className="detail-tag" style={{ background: "rgba(46,125,50,0.08)", color: "#2e7d32" }}>仍在收藏夹</span>
+                {item.author_name && item.author_avatar && (
+                  <img src={item.author_avatar} alt="" referrerPolicy="no-referrer" loading="lazy" decoding="async" />
                 )}
+                {item.author_name && <span className="author-name">{item.author_name}</span>}
+                {statusTag}
               </div>
-            )}
-            <h3>{item.title || item.content_pk}</h3>
-            {item.excerpt && <p className="card-excerpt">{stripHtml(item.excerpt)}</p>}
-            <div className="card-footer">
-              <span className="stat" style={{ color: "var(--zhihu-blue)", background: "var(--zhihu-blue-bg)", borderRadius: 4, padding: "2px 10px", fontWeight: 500 }}>
-                ▲ 赞同 <span className="stat-num">{fmtNum(item.voteup_count)}</span>
-              </span>
-              <span className="stat">💬 <span className="stat-num">{fmtNum(item.comment_count)}</span> 条评论</span>
-              {Number(item.favorite_count) > 0 && <span className="stat">⭐ <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>}
-              {Number(item.visit_count) > 0 && <span className="stat">👁 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
-              <span className="stat">{formatSourceType(item.source_type)}</span>
-            </div>
-          </Link>
-        ))}
-      </div>
+              <h3>{titleText}</h3>
+              {excerptText && <p className="card-excerpt">{excerptText}</p>}
+              <div className="card-footer" style={{ gap: 16 }}>
+                <span className="card-vote-pill">▲ {fmtNum(item.voteup_count)}</span>
+                <span className="stat">评论 <span className="stat-num">{fmtNum(item.comment_count)}</span></span>
+                {Number(item.favorite_count) > 0 && <span className="stat">收藏 <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>}
+                {Number(item.visit_count) > 0 && <span className="stat">浏览 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
+                {item.source_type && <span className="quiet-pill">{formatSourceType(item.source_type)}</span>}
+              </div>
+            </>
+          );
+          return item.content_pk ? (
+            <Link className="card" to={`/contents/${encodeURIComponent(item.content_pk)}`}>
+              {cardBody}
+            </Link>
+          ) : (
+            <div className="card">{cardBody}</div>
+          );
+        }}
+      />
       {visibleCount < rawItems.length && (
         <div className="loading-state">向下滑动加载更多...</div>
       )}
@@ -438,6 +500,8 @@ function CollectionDetail({ id }: { id: string }) {
         <div className="loading-state">
           {loadingMore ? (
             "正在加载更多条目..."
+          ) : refreshing ? (
+            "正在刷新列表..."
           ) : pendingSort ? (
             "正在切换排序..."
           ) : loadMoreError ? (
@@ -446,8 +510,8 @@ function CollectionDetail({ id }: { id: string }) {
               <ReadAuthNotice error={loadMoreError} />
               <button
                 type="button"
+                className="btn-primary"
                 onClick={loadMore}
-                style={{ padding: "6px 16px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}
               >
                 重试加载更多
               </button>
@@ -455,8 +519,8 @@ function CollectionDetail({ id }: { id: string }) {
           ) : (
             <button
               type="button"
+              className="btn-primary"
               onClick={loadMore}
-              style={{ padding: "6px 16px", border: "none", borderRadius: 6, background: "var(--zhihu-blue)", color: "#fff", cursor: "pointer" }}
             >
               加载更多（已加载 {rawItems.length} / {detail.total ?? rawItems.length}）
             </button>
@@ -470,7 +534,7 @@ function CollectionDetail({ id }: { id: string }) {
           <ul className="version-list">
             {detail.snapshots.map((s: any) => (
               <li key={s.id}>
-                {fmtTime(s.snapshot_at)} · 共 {s.item_count} 项 · <span style={{ color: "#2e7d32" }}>+{s.added_count}</span> / <span style={{ color: "var(--zhihu-red)" }}>-{s.removed_count}</span>
+                {fmtTime(s.snapshot_at)} · 共 {s.item_count} 项 · <span style={{ color: "var(--zhihu-green)" }}>+{s.added_count}</span> / <span style={{ color: "var(--zhihu-red)" }}>-{s.removed_count}</span>
               </li>
             ))}
           </ul>

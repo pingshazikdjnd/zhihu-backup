@@ -696,7 +696,7 @@ async function localRequest(pathname, init = {}, secret = "", timeoutMs = 20_000
 
 async function localHealthy() {
   try {
-    const { res } = await fetchJson(`${LOCAL_WORKER_URL}/api/stats`, {}, 5_000);
+    const { res } = await fetchJson(`${LOCAL_WORKER_URL}/api/health`, {}, 5_000);
     return res.ok;
   } catch {
     return false;
@@ -711,7 +711,7 @@ async function resolveLocalSecret() {
   }
   if (!(await localHealthy())) {
     throw new Error(
-      `本地 Worker 未就绪（${LOCAL_WORKER_URL}/api/stats 无响应）。` +
+      `本地 Worker 未就绪（${LOCAL_WORKER_URL}/api/health 无响应）。` +
         `请先按现有流程启动本地 Worker 再重跑（本脚本不会自行拉起服务）`
     );
   }
