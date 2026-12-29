@@ -366,7 +366,8 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       : (input.collapseReason !== undefined
           ? ((input.collapseReason || "").trim() || null)
           : (existing.collapse_reason || null));
-  if ((existing.collapse_reason || null) !== safeCollapseReason) {
+  const collapseReasonChanged = (existing.collapse_reason || null) !== safeCollapseReason;
+  if (collapseReasonChanged) {
     profileChanges.push("折叠原因更新");
   }
   const safeCommentStatus = input.commentStatus !== undefined ? input.commentStatus : (existing.comment_status || null);
@@ -379,14 +380,16 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       : commentStatusChanged
       ? null
       : (existing.comment_status_text || null);
-  if ((existing.comment_status || null) !== safeCommentStatus) {
+  const commentStatusTextChanged = (existing.comment_status_text || null) !== safeCommentStatusText;
+  const statusMetadataChanged = collapseReasonChanged || commentStatusChanged || commentStatusTextChanged;
+  if (commentStatusChanged) {
     // 只有切入或切出「闭评(closed)」才发变更事件；限评(restricted)/open 静默落库，避免赞同流首次回填刷屏事件
     if (safeCommentStatus === "closed" || existing.comment_status === "closed") {
       bodyChanges.push(`评论区状态(${existing.comment_status || "open"} -> ${safeCommentStatus || "open"})`);
     } else {
       profileChanges.push("评论权限更新");
     }
-  } else if ((existing.comment_status_text || null) !== safeCommentStatusText) {
+  } else if (commentStatusTextChanged) {
     profileChanges.push("评论状态提示更新");
   }
   const nextLabeled = input.isLabeled !== undefined ? (input.isLabeled ? 1 : 0) : existing.is_labeled;
@@ -525,7 +528,15 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       pk
     );
 
-    return { pk, changed: false, created: false, metadataUpdated: true, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
+    return {
+      pk,
+      changed: false,
+      created: false,
+      metadataUpdated: true,
+      statusMetadataChanged,
+      prevCommentCount: await resolvePrevCommentCount(),
+      hash: contentHash
+    };
   } else if (counterChanges.length > 0) {
     // 只更新计数字段：单条 UPDATE（4 个数字 + last_seen_at），不写版本、不发事件、
     // changed 保持 false，让爬虫的早停判定生效。
@@ -563,11 +574,19 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       pk
     );
 
-    return { pk, changed: false, created: false, metadataUpdated: true, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
+    return {
+      pk,
+      changed: false,
+      created: false,
+      metadataUpdated: true,
+      statusMetadataChanged,
+      prevCommentCount: await resolvePrevCommentCount(),
+      hash: contentHash
+    };
   }
 
   // 什么都没变：不执行任何 UPDATE（无谓的 last_seen_at 写入同样是每日额度黑洞）
-  return { pk, changed: false, created: false, metadataUpdated: false, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
+  return { pk, changed: false, created: false, metadataUpdated: false, statusMetadataChanged: false, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
 }
 
 export async function listContents(params: { type?: string; q?: string; author?: string; sort?: string; page?: number }) {

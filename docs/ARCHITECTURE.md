@@ -10,7 +10,7 @@
 
 | 表名 | 引入迁移 | 用途与关键字段 | 核心索引 |
 |---|---|---|---|
-| `contents` | `0000` / `0006` / `0010` | 内容元数据与检索索引。`pk`（`answer:123` / `article:456` / `pin:789`）、`content_html`（置空，原文在 R2）、`content_md`（4000 字纯文本检索）、`content_hash`（SHA-256）、`comment_count`（现网评论数）、`archived_comment_count`（单调归档评论水位，`0006` 新增）、`collapse_reason` / `comment_status` / `comment_status_text`（知乎显式状态标签，`0010` 新增） | `idx_contents_type_updated`、`idx_contents_last_seen`、`idx_contents_type_last_seen`、`idx_contents_author_token`、`idx_contents_author_name`、`idx_contents_deleted_type`、`idx_contents_voteup`（`0009`） |
+| `contents` | `0000` / `0006` / `0010` | 内容元数据与检索索引。`pk`（`answer:123` / `article:456` / `pin:789`）、`content_html`（置空，原文在 R2）、`content_md`（4000 字纯文本检索）、`content_hash`（SHA-256）、`comment_count`（现网评论数）、`archived_comment_count`（单调归档评论水位，`0006` 新增）、`collapse_reason` / `comment_status` / `comment_status_text`（知乎显式状态标签，`0010` 新增） | `idx_contents_type_updated`、`idx_contents_last_seen`、`idx_contents_type_last_seen`、`idx_contents_author_token`、`idx_contents_author_name`、`idx_contents_deleted_type`、`idx_contents_voteup_last_seen`（`0009`） |
 | `content_versions` | `0000` | 正文或标题/状态变化时的版本元数据快照（`content_html`/`content_md` 留空，正文在 R2） | `idx_content_versions_pk_time` |
 | `comments` | `0000` / `0004` / `0010` | 双层评论主表：新链路只写入根评论（`parent_comment_id IS NULL`），`child_count` 记录楼中楼数（`0004` 新增），`is_collapsed` / `is_reviewing` 记录知乎显式评论状态（`0010` 新增）；保留历史扁平子评论行读取兜底 | `idx_comments_root_rank`（`0007`）、`idx_comments_parent_nonnull`（`0010` 部分索引；`0010` 已清理 5 个冗余旧索引） |
 | `comment_versions` | `0000` | 历史遗留表（当前写入链路已全面停写，仅作历史兼容保留） | `idx_comment_versions_comment` |

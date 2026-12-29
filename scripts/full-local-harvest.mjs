@@ -1153,6 +1153,7 @@ async function runStageWithCooldown(stage, ctx, progress) {
       ctx.followedProgress = latestState.followedProgress || undefined;
       ctx.fullModeUsers = Array.isArray(latestState.fullModeUsers) ? latestState.fullModeUsers : [];
       if (latestState.cookieString) ctx.cookieString = latestState.cookieString;
+      if (latestState.syncConfig) ctx.syncConfig = latestState.syncConfig;
     }
     if (isUpvotes) {
       const cursor = latestState?.upvotesCursor || null;
@@ -1613,7 +1614,12 @@ async function main() {
 
   // 3. 黄金策略仅在 --init-fresh 或显式 --push-policy 时写入，日常断点续跑尊重用户在网页设置页保存的策略
   if (opts.initFresh || opts.pushPolicy) {
-    await pushPolicyToWorker(localSecret.value);
+    const pushed = await pushPolicyToWorker(localSecret.value);
+    if (!pushed) {
+      throw new Error(
+        "显式推送黄金策略到 local Worker 失败：为避免继续按旧策略采集，已中止启动；请检查本地 Worker 与凭据后重试。"
+      );
+    }
   }
 
   // 4. 拉 cookie / username：优先本地 D1（init-fresh 已写入），否则回退线上只读

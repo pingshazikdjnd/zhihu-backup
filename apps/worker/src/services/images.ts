@@ -675,7 +675,9 @@ async function localizeOneDetailed(
   // 回退原图，保证「压缩失败」永远不会变成「图片没备份」。
   const variantUrl = applySizeVariant(sourceUrl, quality);
   const candidates = variantUrl === sourceUrl ? [sourceUrl] : [variantUrl, sourceUrl];
-  let lastError = "";
+  let allPermanentMissing = true;
+  let lastPermanentError = "";
+  let lastTransientError = "";
   for (const candidate of candidates) {
     // 请求已取消就别再发起下一次尝试（变体失败后的原图回退也一并跳过）
     if (signal?.aborted) return { localPath: null, lastError: "aborted" };
@@ -695,11 +697,23 @@ async function localizeOneDetailed(
     if (stored && "ext" in stored) {
       return { localPath: `${IMAGE_API_PREFIX}${hash}.${stored.ext}` };
     }
-    // 每次候选失败都覆写 lastError，避免变体 404 残留导致回退原图遇瞬时超时被误判为永久 404 死图
-    lastError = stored && "error" in stored ? stored.error : "download failed";
+    // 汇总所有候选的失败类别：只有全部候选均返回 404/410 时才判定永久死图；
+    // 任一候选遇瞬时网络/5xx/非图片错误均保留冷却后重试，避免变体与原图互相污染判定。
+    const candidateErr = stored && "error" in stored ? stored.error : "download failed";
+    if (/\b(?:404|410)\b/.test(candidateErr)) {
+      lastPermanentError = candidateErr;
+    } else {
+      allPermanentMissing = false;
+      lastTransientError = candidateErr;
+    }
     if (candidate !== sourceUrl) warnImage(`variant ${candidate} unavailable, fallback to original`);
   }
-  return { localPath: null, lastError: lastError || "download failed" };
+  return {
+    localPath: null,
+    lastError: allPermanentMissing
+      ? (lastPermanentError || "download failed")
+      : (lastTransientError || "download failed")
+  };
 }
 
 async function localizeOne(

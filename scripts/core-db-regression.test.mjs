@@ -3319,6 +3319,104 @@ test("PR #24 audit fixes: weak-payload short-body R2 backfill, permanent 404 ima
       "Original transient failure must overwrite variant HTTP 404 so valid original is not treated as permanent 404"
     );
 
+    // Symmetric #5: Variant transient failure + original 404 must ALSO stay retryable (not permanent 404),
+    // while BOTH candidates returning 404 must surface "HTTP 404"
+    globalThis.fetch = async url => {
+      const u = String(url);
+      if (u.includes("_720w.")) throw new Error("variant transient timeout");
+      return new Response("Not Found", { status: 404 });
+    };
+    const variantTransient = await dbMod.dbContext.run(env.DB, () =>
+      imagesMod.localizeImageDetailed(
+        "https://picx.zhimg.com/v2-varianttimeout-orig404-abcdef123456_r.jpg",
+        env.BUCKET,
+        "720w"
+      )
+    );
+    assert.equal(variantTransient.localPath, null);
+    assert.equal(
+      variantTransient.lastError,
+      "download failed",
+      "Original 404 must not mask variant transient failure into a permanent 404"
+    );
+
+    globalThis.fetch = async () => new Response("Not Found", { status: 404 });
+    const all404 = await dbMod.dbContext.run(env.DB, () =>
+      imagesMod.localizeImageDetailed(
+        "https://picx.zhimg.com/v2-both404-abcdef123456_r.jpg",
+        env.BUCKET,
+        "720w"
+      )
+    );
+    assert.equal(all404.localPath, null);
+    assert.equal(all404.lastError, "HTTP 404", "All candidates returning 404 must surface permanent HTTP 404");
+
+    // #3: Status metadata change (open -> restricted) with unchanged body must trigger mirror forward,
+    // while pure counter update (voteupCount only) must still skip mirror forward
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith("https://audit-mirror.example.com")) {
+        mirrorCalls.push({ url: urlStr, body: init?.body ? String(init.body) : "" });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new Uint8Array([137, 80, 78, 71]), {
+        status: 200,
+        headers: { "content-type": "image/png" }
+      });
+    };
+    const mirrorsBeforeStatus = mirrorCalls.length;
+    const statusRestrictRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99301",
+        sourceUrl: "https://www.zhihu.com/question/99301/answer/99301",
+        title: "弱载荷短正文",
+        contentHtml: "<p>短正文</p>",
+        contentMd: "短正文",
+        excerpt: "短正文",
+        commentStatus: "restricted",
+        commentStatusText: "作者已设置评论筛选"
+      })
+    );
+    assert.equal(statusRestrictRes.status, 200);
+    const statusRestrictJson = await statusRestrictRes.json();
+    assert.equal(statusRestrictJson.changed, false);
+    assert.equal(statusRestrictJson.statusMetadataChanged, true);
+    await flushWaitUntil();
+    assert.equal(
+      mirrorCalls.length,
+      mirrorsBeforeStatus + 1,
+      "Status metadata change (open -> restricted) with full body must forward to mirror"
+    );
+
+    const counterOnlyRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99301",
+        sourceUrl: "https://www.zhihu.com/question/99301/answer/99301",
+        title: "弱载荷短正文",
+        contentHtml: "<p>短正文</p>",
+        contentMd: "短正文",
+        excerpt: "短正文",
+        voteupCount: 120,
+        commentStatus: "restricted",
+        commentStatusText: "作者已设置评论筛选"
+      })
+    );
+    assert.equal(counterOnlyRes.status, 200);
+    const counterOnlyJson = await counterOnlyRes.json();
+    assert.equal(counterOnlyJson.statusMetadataChanged, false);
+    await flushWaitUntil();
+    assert.equal(
+      mirrorCalls.length,
+      mirrorsBeforeStatus + 1,
+      "Pure counter update with unchanged body & status must skip mirror forward"
+    );
+
     // Pure-image content (empty content_md) repeated resync must NOT re-trigger mirror forward when R2 already has body
     globalThis.fetch = async (url, init) => {
       const urlStr = String(url);

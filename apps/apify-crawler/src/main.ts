@@ -836,6 +836,14 @@ function resolveIncrementalCommentDelta(
   return undefined;
 }
 
+type KnownRootInfo = {
+  childCount: number;
+  complete: boolean;
+  needsRetry: boolean;
+  contentMd: string | null;
+  isCollapsed: boolean;
+  isReviewing: boolean;
+};
 type StoredCommentState = {
   roots: number;
   storedComments: number;
@@ -843,14 +851,17 @@ type StoredCommentState = {
   allRootsThreadSynced?: boolean;
   /** 服务端本页为降级结果（外部库配置/远端读取失败）：残缺页绝不能当作健康态做收敛判断 */
   degraded?: boolean;
-  /** 本页已知存活根评论的 id -> { childCount, complete, needsRetry }，供增量拉取仅跳过已完整且未增长的旧根 */
-  knownRootChildCounts: Map<string, { childCount: number; complete: boolean; needsRetry: boolean }>;
+  /** 本页已知存活根评论的 id -> 状态快照，供增量拉取仅跳过完全未变且已收敛的旧根 */
+  knownRootChildCounts: Map<string, KnownRootInfo>;
 };
 type StoredRootCommentRow = {
   id?: unknown;
+  content_md?: unknown;
   is_complete?: unknown;
   child_count?: unknown;
   is_deleted?: unknown;
+  is_collapsed?: unknown;
+  is_reviewing?: unknown;
   needs_thread_retry?: unknown;
   thread_synced_at?: unknown;
 };
@@ -900,7 +911,7 @@ async function fetchStoredCommentState(contentPk: string): Promise<StoredComment
     let syncedRoots = 0;
     let incompleteRoots = 0;
     let storedComments = 0;
-    const knownRootChildCounts = new Map<string, { childCount: number; complete: boolean; needsRetry: boolean }>();
+    const knownRootChildCounts = new Map<string, KnownRootInfo>();
     for (const row of rows) {
       // 防删归档保留的已删除根评论（is_deleted=1）已不在现网，不计入现网有效数与待补抓状态
       if (Number(row.is_deleted ?? 0) === 1) continue;
@@ -920,7 +931,10 @@ async function fetchStoredCommentState(contentPk: string): Promise<StoredComment
         knownRootChildCounts.set(rowId, {
           childCount: rowChildCount,
           complete: rowComplete,
-          needsRetry: needsThreadRetry
+          needsRetry: needsThreadRetry,
+          contentMd: typeof row.content_md === "string" ? row.content_md : null,
+          isCollapsed: Number(row.is_collapsed ?? 0) === 1,
+          isReviewing: Number(row.is_reviewing ?? 0) === 1
         });
       }
       if (needsThreadRetry || (rowChildCount > 0 && isCompleteVal === 0)) {
@@ -1715,9 +1729,8 @@ export async function syncHotCommentsForContent(
       : 0;
   const isIncrementalOnly = incrementalDelta > 0;
   const knownRootChildCounts = isIncrementalOnly
-    ? ((await fetchStoredCommentState(contentPk))?.knownRootChildCounts ??
-        new Map<string, { childCount: number; complete: boolean; needsRetry: boolean }>())
-    : new Map<string, { childCount: number; complete: boolean; needsRetry: boolean }>();
+    ? ((await fetchStoredCommentState(contentPk))?.knownRootChildCounts ?? new Map<string, KnownRootInfo>())
+    : new Map<string, KnownRootInfo>();
 
   const isArticle = sourceType === "article";
   const buildUrl = (offset: number, orderByOverride?: "ts" | "score") => {
@@ -1755,6 +1768,7 @@ export async function syncHotCommentsForContent(
     let consecutiveKnownRoots = 0;
     let detectedCommentStatus: "open" | "closed" | undefined;
     let detectedCommentStatusText: string | undefined;
+    let statusSubmitted = false;
     const seenRootIds = new Set<string>();
     const allRootIds: string[] = [];
     let rootsBuffer: RootCommentGroup[] = [];
@@ -1766,12 +1780,13 @@ export async function syncHotCommentsForContent(
       const batch = rootsBuffer;
       rootsBuffer = [];
       const canReconcile = isLast && mode === "full" && !isIncrementalOnly && !cIncomplete && !fellBackToScore;
+      const includeStatus = isLast && Boolean(detectedCommentStatus);
       const res = await postCommentsByRoot(
         contentPk,
         batch,
         {
           ...(canReconcile ? { partial: false, allRootIds } : { partial: true }),
-          ...(isLast && detectedCommentStatus
+          ...(includeStatus
             ? { commentStatus: detectedCommentStatus, commentStatusText: detectedCommentStatusText }
             : {})
         }
@@ -1779,6 +1794,8 @@ export async function syncHotCommentsForContent(
       if (res.aborted) {
         cIncomplete = true;
         cFailed = true;
+      } else if (includeStatus) {
+        statusSubmitted = true;
       }
     };
 
@@ -1826,11 +1843,23 @@ export async function syncHotCommentsForContent(
           detectedCommentStatusText = (reasonMatch?.[1] || "评论区已关闭").trim().slice(0, 120);
           console.log(`ℹ️ 评论区已关闭，跳过 (${sourceType}:${sourceId})`);
           if (pagesFetched === 0) {
-            await postCommentsByRoot(contentPk, [], {
-              partial: true,
-              commentStatus: "closed",
-              commentStatusText: detectedCommentStatusText
-            }).catch(() => {});
+            try {
+              const statusRes = await postCommentsByRoot(contentPk, [], {
+                partial: true,
+                commentStatus: "closed",
+                commentStatusText: detectedCommentStatusText
+              });
+              if (statusRes.aborted) {
+                cIncomplete = true;
+                cFailed = true;
+              } else {
+                statusSubmitted = true;
+              }
+            } catch (statusErr: any) {
+              cIncomplete = true;
+              cFailed = true;
+              console.warn(`⚠️ ${sourceType} ${sourceId} 闭评状态回写失败: ${sanitizeErrorForLog(statusErr)}`);
+            }
           }
           break;
         }
@@ -1918,8 +1947,22 @@ export async function syncHotCommentsForContent(
         const childCount = Number(c.child_comment_count) || 0;
         const knownRootInfo = knownRootChildCounts.get(rootId);
         const isKnownRoot = knownRootInfo !== undefined;
+        let rootFieldsChanged = false;
+        if (isKnownRoot) {
+          const incomingContent = normalizeCommentImage(c.content, c).content;
+          if (knownRootInfo.contentMd !== null && incomingContent !== knownRootInfo.contentMd) {
+            rootFieldsChanged = true;
+          } else if (typeof c.collapsed === "boolean" && c.collapsed !== knownRootInfo.isCollapsed) {
+            rootFieldsChanged = true;
+          } else if (typeof c.reviewing === "boolean" && c.reviewing !== knownRootInfo.isReviewing) {
+            rootFieldsChanged = true;
+          } else if (c.is_delete === true) {
+            rootFieldsChanged = true;
+          }
+        }
         const isSettledUnchangedKnownRoot =
           isKnownRoot &&
+          !rootFieldsChanged &&
           childCount <= knownRootInfo.childCount &&
           (childCount === 0 ? !knownRootInfo.needsRetry : knownRootInfo.complete);
         if (isIncrementalOnly && currentOrderBy === "ts") {
@@ -2083,11 +2126,30 @@ export async function syncHotCommentsForContent(
       // 最后一批：只有 full 且非增量且完整翻到 is_end 且未回退 score 才做删除对账
       await flushRoots(true);
     } else if (mode === "full" && !isIncrementalOnly && !cIncomplete && !fellBackToScore && allRootIds.length > 0) {
-      // 根评论恰好是 20 的整数倍：最后一批已作为中间批发出，这里补一次空 roots 的全量对账
-      const res = await postCommentsByRoot(contentPk, [], { partial: false, allRootIds });
+      // 根评论恰好是 20 的整数倍：最后一批已作为中间批发出，这里补一次空 roots 的全量对账（附带检测到的评论状态）
+      const res = await postCommentsByRoot(contentPk, [], {
+        partial: false,
+        allRootIds,
+        ...(detectedCommentStatus ? { commentStatus: detectedCommentStatus, commentStatusText: detectedCommentStatusText } : {})
+      });
       if (res.aborted) {
         cIncomplete = true;
         cFailed = true;
+      } else if (detectedCommentStatus) {
+        statusSubmitted = true;
+      }
+    } else if (detectedCommentStatus && !statusSubmitted && !cFailed && !stats.circuitBroken && !stats.riskExhausted) {
+      // 尾批缓冲为空（例如增量跳过全部已知根或中途中断）：单独提交状态专用载荷
+      const res = await postCommentsByRoot(contentPk, [], {
+        partial: true,
+        commentStatus: detectedCommentStatus,
+        commentStatusText: detectedCommentStatusText
+      });
+      if (res.aborted) {
+        cIncomplete = true;
+        cFailed = true;
+      } else {
+        statusSubmitted = true;
       }
     }
   } catch (e: any) {
