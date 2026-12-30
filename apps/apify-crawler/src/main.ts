@@ -786,15 +786,26 @@ const commentSyncIncomplete = new Set<string>();
 const commentSyncConverged = new Set<string>();
 type CommentSyncLevel = "none" | "hot" | "full";
 const COMMENT_LEVEL_RANK: Record<CommentSyncLevel, number> = { none: 0, hot: 1, full: 2 };
-// 跨阶段（我的回答/文章/收藏夹/赞同/关注）正文去重：同一篇内容一轮最多提交一次正文，同时保留 prevCommentCount。
-const runSeenContentPks = new Map<string, number | null>();
+// 跨阶段（我的回答/文章/收藏夹/赞同/关注）正文去重：同一篇内容一轮最多提交一次正文，同时保留 prevCommentCount 与新增/变更标记。
+type RunSeenContentInfo = { prevCommentCount: number | null; created: boolean; changed: boolean };
+const runSeenContentPks = new Map<string, RunSeenContentInfo>();
 // 本轮已成功完成（或确认闭评）的最高评论策略：正文已同步不代表后续阶段更高的评论策略已满足。
 const runSyncedCommentLevel = new Map<string, CommentSyncLevel>();
 
-function markContentSyncedThisRun(pk: string, prevCommentCount?: number | null): void {
+function markContentSyncedThisRun(
+  pk: string,
+  prevCommentCount?: number | null,
+  created = false,
+  changed = false
+): void {
   if (pk && !stats.circuitBroken) {
-    if (!runSeenContentPks.has(pk) || prevCommentCount !== undefined) {
-      runSeenContentPks.set(pk, prevCommentCount ?? null);
+    const prev = runSeenContentPks.get(pk);
+    if (!prev || prevCommentCount !== undefined || created || changed) {
+      runSeenContentPks.set(pk, {
+        prevCommentCount: prevCommentCount !== undefined ? prevCommentCount : (prev?.prevCommentCount ?? null),
+        created: Boolean(prev?.created || created),
+        changed: Boolean(prev?.changed || changed)
+      });
     }
   }
 }
@@ -1040,6 +1051,7 @@ async function fetchAnswerTrueStats(
   context: any,
   answerId: string
 ): Promise<{ voteupCount: number; visitCount: number; commentCount?: number } | null> {
+  if (stats.riskExhausted || stats.circuitBroken) return null;
   // 温和节流：逐篇详情请求是额外流量，固定 250ms 连打容易被判定为脚本
   await jitterSleep(250, 550);
   try {
@@ -1361,6 +1373,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
       console.warn(`⚠️ answers 分页返回 ${pageLen} 条（limit 未生效），已按 paging.next 翻页`);
     }
     for (const item of json.data) {
+      if (stats.circuitBroken || stats.riskExhausted) break;
       if (!item?.id || item.type !== "answer") continue;
       const idStr = String(item.id);
       // 分页重叠去重：同一回答可能在相邻页重复出现，重复项不得计入
@@ -1417,7 +1430,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
 
       try {
         const dbRes = await sendContent(contentInput);
-        markContentSyncedThisRun(`answer:${idStr}`, dbRes.prevCommentCount);
+        markContentSyncedThisRun(`answer:${idStr}`, dbRes.prevCommentCount, Boolean(dbRes.created), Boolean(dbRes.changed));
         submitted++;
         if (dbRes.created) createdCount++;
         else if (!dbRes.changed) noChangeCount++;
@@ -1608,7 +1621,7 @@ async function runArticleScraperBody(browser: Awaited<ReturnType<typeof setupBro
 
       try {
         const res = await sendContent(contentInput);
-        markContentSyncedThisRun(`article:${articleIdStr}`, res?.prevCommentCount);
+        markContentSyncedThisRun(`article:${articleIdStr}`, res?.prevCommentCount, Boolean(res?.created), Boolean(res?.changed));
         submitted++;
         let syncedComments = false;
         // 自有文章与回答链路一致：评论数新增走增量，减少或全量同步走完整对账
@@ -1784,7 +1797,7 @@ export async function syncHotCommentsForContent(
     let currentOrderBy: "ts" | "score" = mode === "full" ? "ts" : "score";
     let nextUrl = buildUrl(cOffset, currentOrderBy);
     // 增量新增模式：知乎 comment_v5 服务端强制每页 10 条根评论，按 order_by=ts（最新优先）仅翻够覆盖新增条数+重合页
-    const maxPages =
+    let maxPages =
       mode === "full"
         ? (isIncrementalOnly
             ? Math.min(MAX_COMMENT_PAGES, Math.max(2, Math.ceil(incrementalDelta / 10) + 2))
@@ -1848,6 +1861,8 @@ export async function syncHotCommentsForContent(
           fellBackToScore = true;
           cIncomplete = true;
           currentOrderBy = "score";
+          // score 排序下新 0 赞评论位于尾部，放宽页数上限确保能翻到 is_end 不漏新评
+          maxPages = MAX_COMMENT_PAGES;
           nextUrl = buildUrl(0, "score");
           cJson = (
             await zhihuJson(context, nextUrl, {
@@ -2492,13 +2507,14 @@ async function runCollectionScraperBody(browser: Awaited<ReturnType<typeof setup
                 updatedTime: toIsoOrNull(item.updated ?? item.updated_time)
               };
               const itemPk = `${sourceType}:${item.id}`;
-              const alreadySyncedContent = runSeenContentPks.has(itemPk);
+              const seenContentInfo = runSeenContentPks.get(itemPk);
+              const alreadySyncedContent = seenContentInfo !== undefined;
               try {
                 const dbRes = alreadySyncedContent
-                  ? { created: false, changed: false, prevCommentCount: runSeenContentPks.get(itemPk) ?? null }
+                  ? { created: seenContentInfo.created, changed: seenContentInfo.changed, prevCommentCount: seenContentInfo.prevCommentCount }
                   : await sendContent(contentInput);
                 if (!alreadySyncedContent) {
-                  markContentSyncedThisRun(itemPk, dbRes.prevCommentCount);
+                  markContentSyncedThisRun(itemPk, dbRes.prevCommentCount, Boolean(dbRes.created), Boolean(dbRes.changed));
                 }
                 contentSaved = true;
                 const needHotComments =
@@ -2865,12 +2881,13 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
       };
 
       try {
+        const seenUpvoteInfo = runSeenContentPks.get(upvoteContentPk);
         const pk = alreadySyncedInRun
-          ? { pk: upvoteContentPk, prevCommentCount: runSeenContentPks.get(upvoteContentPk) ?? null }
+          ? { pk: upvoteContentPk, prevCommentCount: seenUpvoteInfo?.prevCommentCount ?? null, created: seenUpvoteInfo?.created ?? false, changed: seenUpvoteInfo?.changed ?? false }
           : await sendContent(contentInput);
         if (pk) {
            if (!alreadySyncedInRun) {
-             markContentSyncedThisRun(upvoteContentPk, pk.prevCommentCount);
+             markContentSyncedThisRun(upvoteContentPk, pk.prevCommentCount, Boolean(pk.created), Boolean(pk.changed));
            }
            if (
              cfg.commentsUpvotes !== "none" &&
@@ -3615,18 +3632,19 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
             }
 
             const followAnswerPk = `answer:${item.id}`;
-            const alreadySyncedFollowAnswer = runSeenContentPks.has(followAnswerPk);
+            const seenFollowAnswer = runSeenContentPks.get(followAnswerPk);
+            const alreadySyncedFollowAnswer = seenFollowAnswer !== undefined;
             try {
               // 入库前补真实赞同数/真实浏览量：列表里的 like_count 只是「❤️ 喜欢数」
               let finalExplicitCommentCount = answerExplicitCommentCount;
               let dbRes: any;
               if (alreadySyncedFollowAnswer) {
-                dbRes = { created: false, changed: false, prevCommentCount: runSeenContentPks.get(followAnswerPk) ?? null };
+                dbRes = { created: seenFollowAnswer.created, changed: seenFollowAnswer.changed, prevCommentCount: seenFollowAnswer.prevCommentCount };
               } else {
                 const trueCommentCount = await fillTrueAnswerStats(contentInput, String(item.id));
                 finalExplicitCommentCount = trueCommentCount ?? answerExplicitCommentCount;
                 dbRes = await sendContent(contentInput);
-                markContentSyncedThisRun(followAnswerPk, dbRes.prevCommentCount);
+                markContentSyncedThisRun(followAnswerPk, dbRes.prevCommentCount, Boolean(dbRes.created), Boolean(dbRes.changed));
               }
               let syncedComments = false;
               if (
@@ -3716,22 +3734,23 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
       if (answerAiCandidates.length > 0 && !stats.circuitBroken && !stats.riskExhausted) {
         const aiKept = await evaluateFollowingCandidatesWithAI(u.name, answerAiCandidates);
         for (const cand of aiKept) {
-          if (stats.circuitBroken) break;
+          if (stats.circuitBroken || stats.riskExhausted) break;
           const aiAnswerPk = `answer:${cand.sourceId}`;
-          const alreadySyncedAiAnswer = runSeenContentPks.has(aiAnswerPk);
+          const seenAiAnswer = runSeenContentPks.get(aiAnswerPk);
+          const alreadySyncedAiAnswer = seenAiAnswer !== undefined;
           try {
             // AI 复核通过、真正要入库的回答：补真实赞同数与真实浏览量后再提交
             let finalExplicitCommentCount = cand.explicitCommentCount;
             let dbRes: any;
             if (alreadySyncedAiAnswer) {
-              dbRes = { prevCommentCount: runSeenContentPks.get(aiAnswerPk) ?? null };
+              dbRes = { created: seenAiAnswer.created, changed: seenAiAnswer.changed, prevCommentCount: seenAiAnswer.prevCommentCount };
             } else {
               const trueCommentCount = cand.sourceType === "answer"
                 ? await fillTrueAnswerStats(cand.contentInput, cand.sourceId)
                 : undefined;
               finalExplicitCommentCount = trueCommentCount ?? cand.explicitCommentCount;
               dbRes = await sendContent(cand.contentInput);
-              markContentSyncedThisRun(aiAnswerPk, dbRes?.prevCommentCount);
+              markContentSyncedThisRun(aiAnswerPk, dbRes?.prevCommentCount, Boolean(dbRes?.created), Boolean(dbRes?.changed));
             }
             if (
               cfg.commentsFollowing !== "none" &&
@@ -3901,12 +3920,13 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
 
           try {
             const followArtPk = `article:${articleIdStr}`;
-            const alreadySyncedFollowArt = runSeenContentPks.has(followArtPk);
+            const seenFollowArt = runSeenContentPks.get(followArtPk);
+            const alreadySyncedFollowArt = seenFollowArt !== undefined;
             const dbRes = alreadySyncedFollowArt
-              ? { created: false, changed: false, prevCommentCount: runSeenContentPks.get(followArtPk) ?? null }
+              ? { created: seenFollowArt.created, changed: seenFollowArt.changed, prevCommentCount: seenFollowArt.prevCommentCount }
               : await sendContent(contentInput);
             if (!alreadySyncedFollowArt) {
-              markContentSyncedThisRun(followArtPk, dbRes.prevCommentCount);
+              markContentSyncedThisRun(followArtPk, dbRes.prevCommentCount, Boolean(dbRes.created), Boolean(dbRes.changed));
             }
             // 关注答主文章：与回答分支一致，新增走增量，减少或全量走完整对账
             let syncedArtComments = false;
@@ -3972,15 +3992,16 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
       if (articleAiCandidates.length > 0 && !stats.circuitBroken && !stats.riskExhausted) {
         const aiKept = await evaluateFollowingCandidatesWithAI(u.name, articleAiCandidates);
         for (const cand of aiKept) {
-          if (stats.circuitBroken) break;
+          if (stats.circuitBroken || stats.riskExhausted) break;
           const aiArtPk = `article:${cand.sourceId}`;
-          const alreadySyncedAiArt = runSeenContentPks.has(aiArtPk);
+          const seenAiArt = runSeenContentPks.get(aiArtPk);
+          const alreadySyncedAiArt = seenAiArt !== undefined;
           try {
             const dbRes = alreadySyncedAiArt
-              ? { prevCommentCount: runSeenContentPks.get(aiArtPk) ?? null }
+              ? { created: seenAiArt.created, changed: seenAiArt.changed, prevCommentCount: seenAiArt.prevCommentCount }
               : await sendContent(cand.contentInput);
             if (!alreadySyncedAiArt) {
-              markContentSyncedThisRun(aiArtPk, dbRes?.prevCommentCount);
+              markContentSyncedThisRun(aiArtPk, dbRes?.prevCommentCount, Boolean(dbRes?.created), Boolean(dbRes?.changed));
             }
             if (
               cfg.commentsFollowing !== "none" &&

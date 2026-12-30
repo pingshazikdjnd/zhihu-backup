@@ -108,6 +108,7 @@ const dbMod = await import(await moduleUrlFor(path.join(workerSrc, "db.ts"), wor
 const aiBudgetMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "ai-budget.ts"), workerOverrides));
 const commentsReadMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments", "read.ts"), workerOverrides));
 const commentsSharedMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments", "shared.ts"), workerOverrides));
+const imagesModTop = await import(await moduleUrlFor(path.join(workerSrc, "services", "images.ts"), workerOverrides));
 const s3ClientMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "s3-client.ts"), workerOverrides));
 
 function createMockD1() {
@@ -227,6 +228,7 @@ function makeEnv(extra = {}) {
   authMod.resetRemoteSchemaCache();
   authMod.resetMirrorSchemaCache();
   aiBudgetMod.resetAiBudgetCache();
+  imagesModTop.resetImageQualityCache();
   const DB = createMockD1();
   const BUCKET = createMockR2();
   return {
@@ -3295,11 +3297,7 @@ test("PR #24 audit fixes: weak-payload short-body R2 backfill, permanent 404 ima
     assert.equal(deadAfter.status, "failed", "Permanent 404 image task must stay failed even past 72h cooldown");
 
     // Variant 404 + original URL transient network failure must NOT leak variant "HTTP 404" into last_error
-    env.DB.sqlite
-      .prepare(`INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('sync_config', ?, ?)`)
-      .run(JSON.stringify({ imageQuality: "compressed" }), "2026-12-29T00:00:00.000Z");
-    const imagesMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "images.ts"), workerOverrides));
-    imagesMod.resetImageQualityCache();
+    imagesModTop.resetImageQualityCache();
     try {
       const fetched1 = [];
       globalThis.fetch = async url => {
@@ -3309,7 +3307,7 @@ test("PR #24 audit fixes: weak-payload short-body R2 backfill, permanent 404 ima
         throw new Error("socket timeout");
       };
       const localized = await dbMod.dbContext.run(env.DB, () =>
-        imagesMod.localizeImageDetailed(
+        imagesModTop.localizeImageDetailed(
           "https://picx.zhimg.com/v2-variant404-origtimeout-abcdef123456_r.jpg",
           env.BUCKET,
           "compressed"
@@ -3335,7 +3333,7 @@ test("PR #24 audit fixes: weak-payload short-body R2 backfill, permanent 404 ima
         return new Response("Not Found", { status: 404 });
       };
       const variantTransient = await dbMod.dbContext.run(env.DB, () =>
-        imagesMod.localizeImageDetailed(
+        imagesModTop.localizeImageDetailed(
           "https://picx.zhimg.com/v2-varianttimeout-orig404-abcdef123456_r.jpg",
           env.BUCKET,
           "compressed"
@@ -3356,7 +3354,7 @@ test("PR #24 audit fixes: weak-payload short-body R2 backfill, permanent 404 ima
         return new Response("Not Found", { status: 404 });
       };
       const all404 = await dbMod.dbContext.run(env.DB, () =>
-        imagesMod.localizeImageDetailed(
+        imagesModTop.localizeImageDetailed(
           "https://picx.zhimg.com/v2-both404-abcdef123456_r.jpg",
           env.BUCKET,
           "compressed"
@@ -3367,7 +3365,7 @@ test("PR #24 audit fixes: weak-payload short-body R2 backfill, permanent 404 ima
       assert.ok(fetched3[0].includes("_720w.") && fetched3[1].includes("_r.jpg"));
       assert.equal(all404.lastError, "HTTP 404", "All candidates returning 404 must surface permanent HTTP 404");
     } finally {
-      imagesMod.resetImageQualityCache();
+      imagesModTop.resetImageQualityCache();
     }
 
     // #3: Status metadata change (open -> restricted) with unchanged body must trigger mirror forward,
@@ -3953,6 +3951,58 @@ test("PR24 final audit: explicit isDeleted tombstones preserve archived root & c
   assert.equal(g3Thread.child_count, 5, "Archived thread child_count must stay monotonic");
   assert.equal(g3Thread.is_complete, 0, "Growth above prior live child_count without children must downgrade is_complete 1->0");
 
+  // Round-5 P2-1: Frozen closed thread (is_complete=2) that later reopens and grows childCount during hot/partial sync must unfreeze to is_complete=0
+  const fr1 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "frozen-r1",
+          author: "乙",
+          content: "闭评后重开根",
+          likes: 5,
+          childCount: 3,
+          isChildrenComplete: false,
+          isChildrenClosed: true,
+          children: []
+        }
+      ]
+    })
+  );
+  assert.equal(fr1.status, 200);
+  assert.equal(
+    env.DB.sqlite.prepare(`SELECT is_complete FROM comment_threads WHERE root_id = 'frozen-r1'`).get().is_complete,
+    2
+  );
+  const fr2 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "frozen-r1",
+          author: "乙",
+          content: "闭评后重开根",
+          likes: 5,
+          childCount: 4,
+          isChildrenComplete: false,
+          children: [{ id: "frozen-c1", parentId: "frozen-r1", author: "丙", content: "热评内联1", likes: 1 }]
+        }
+      ]
+    })
+  );
+  assert.equal(fr2.status, 200);
+  assert.equal(
+    env.DB.sqlite.prepare(`SELECT is_complete FROM comment_threads WHERE root_id = 'frozen-r1'`).get().is_complete,
+    0,
+    "Reopened frozen root whose childCount grew during partial sync must unfreeze to is_complete=0"
+  );
+
   // Part B: Offloaded Turso root & child tombstone preservation
   const offEnv = makeEnv();
   const remoteDb = new Database(":memory:");
@@ -4126,6 +4176,22 @@ test("PR24 final audit: explicit isDeleted tombstones preserve archived root & c
       (liveProbeJson.data || []).some(r => r.id === "off-tomb-r1"),
       false,
       "Soft-deleted tombstone must not leak via live_only=1"
+    );
+
+    // Round-5 P2-2: Even if an inactive DB (main D1 here) still has a stale is_deleted=0 row while active offload DB has a newer tombstone,
+    // live_only=1 must suppress the stale inactive live copy via active-source tombstone check
+    offEnv.DB.sqlite
+      .prepare(`UPDATE comments SET is_deleted = 0, deleted_at = NULL, last_seen_at = '2026-01-01T00:00:00.000Z' WHERE id = 'off-tomb-r1'`)
+      .run();
+    const liveProbeSuppressed = await callWorker(offEnv, "/api/contents/answer:99402/root-comments?limit=50&live_only=1", {
+      headers: { authorization: "Bearer test-secret" }
+    });
+    assert.equal(liveProbeSuppressed.status, 200);
+    const liveProbeSuppressedJson = await liveProbeSuppressed.json();
+    assert.equal(
+      (liveProbeSuppressedJson.data || []).some(r => r.id === "off-tomb-r1"),
+      false,
+      "Active-source tombstone must suppress stale inactive live row on live_only=1"
     );
   } finally {
     await flushWaitUntil();

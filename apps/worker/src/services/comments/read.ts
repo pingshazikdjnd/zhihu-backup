@@ -630,6 +630,52 @@ export async function listRootCommentsPage(
     nextCursor = encodeRootCommentCursor({ v: 1, after: lastWatermark, skip: skipRemaining });
   }
 
+  // 多源 live_only=1 场景下，若活跃库已软删该根（is_deleted=1）而旧非活跃库仍留存陈旧活根，
+  // 活跃库的 live_only 查询会漏掉该根导致旧活根复活；对非活跃来源条目向活跃库补做一次批量墓碑核验过滤。
+  if (liveOnly && pageEntries.length > 0) {
+    const activeSource = sources.find(s => s.isActiveSource && !s.failed);
+    const nonActiveEntries = activeSource ? pageEntries.filter(e => !e.isActiveSource) : [];
+    if (activeSource && nonActiveEntries.length > 0) {
+      const suppressedIds = new Set<string>();
+      const nonActiveById = new Map(nonActiveEntries.map(e => [e.row.id, e]));
+      const nonActiveIds = Array.from(nonActiveById.keys());
+      try {
+        const chunkSize = D1_MAX_SQL_PARAMS - 1;
+        for (let i = 0; i < nonActiveIds.length; i += chunkSize) {
+          const chunk = nonActiveIds.slice(i, i + chunkSize);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const sql = `
+            SELECT id, deleted_at, last_seen_at
+            FROM comments
+            WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 1
+              AND id IN (${placeholders})
+          `;
+          const rawRows = activeSource.isMain
+            ? (await database.prepare(sql).bind(contentPk, ...chunk).all<Record<string, any>>()).results ?? []
+            : (await executeRemoteSql(activeSource.target as ExternalStorageTarget, sql, [contentPk, ...chunk])).rows ?? [];
+          for (const raw of rawRows) {
+            const id = raw?.id == null ? "" : String(raw.id);
+            const entry = nonActiveById.get(id);
+            if (!entry) continue;
+            const tombTs = maxTimestampMs(raw?.deleted_at ?? null, raw?.last_seen_at ?? null);
+            const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
+            if (tombTs !== null && (entryTs === null || tombTs >= entryTs)) {
+              suppressedIds.add(id);
+            }
+          }
+        }
+      } catch {
+        anyRemoteFailed = true;
+        nextCursor = undefined;
+      }
+      if (suppressedIds.size > 0) {
+        for (let i = pageEntries.length - 1; i >= 0; i--) {
+          if (suppressedIds.has(pageEntries[i].row.id)) pageEntries.splice(i, 1);
+        }
+      }
+    }
+  }
+
   // 护栏截断且已推进水位、产出了可续扫游标时仍报 hasMore=true；
   // 只有「没推进任何进度且页为空」才不报，避免调用方按 offset + data.length 原地踏步。
   const scanGuardCanContinue = scanGuardHit && (pageEntries.length > 0 || Boolean(nextCursor));
@@ -681,17 +727,18 @@ type RootProbeRow = {
   is_top: number;
   likes: number;
   last_seen_at: string | null;
+  is_deleted: number;
+  deleted_at: string | null;
   thread_synced_at: string | null;
 };
 
-function buildAuthoritativeCopyProbeSql(liveOnly: boolean, idCount: number): string {
-  const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
+function buildAuthoritativeCopyProbeSql(idCount: number): string {
   const placeholders = new Array(idCount).fill("?").join(", ");
   return `
-    SELECT c.id, c.is_top, c.likes, c.last_seen_at, t.synced_at AS thread_synced_at
+    SELECT c.id, c.is_top, c.likes, c.last_seen_at, c.is_deleted, c.deleted_at, t.synced_at AS thread_synced_at
     FROM comments c
     LEFT JOIN comment_threads t ON t.root_id = c.id
-    WHERE c.content_pk = ? AND c.parent_comment_id IS NULL${liveFilter}
+    WHERE c.content_pk = ? AND c.parent_comment_id IS NULL
       AND c.id IN (${placeholders})
   `;
 }
@@ -702,6 +749,8 @@ function normalizeProbeRow(raw: Record<string, any>): RootProbeRow {
     is_top: Number(raw?.is_top ?? 0) || 0,
     likes: Number(raw?.likes ?? 0) || 0,
     last_seen_at: raw?.last_seen_at == null ? null : String(raw.last_seen_at),
+    is_deleted: Number(raw?.is_deleted ?? 0) === 1 ? 1 : 0,
+    deleted_at: raw?.deleted_at == null ? null : String(raw.deleted_at),
     thread_synced_at: raw?.thread_synced_at == null ? null : String(raw.thread_synced_at)
   };
 }
@@ -743,7 +792,7 @@ async function verifyCursorCandidates(
     return [];
   }
   const ids = batch.map(e => e.row.id);
-  const sql = buildAuthoritativeCopyProbeSql(liveOnly, ids.length);
+  const sql = buildAuthoritativeCopyProbeSql(ids.length);
 
   const foundById = new Map<string, Array<{ row: RootProbeRow; source: RootMergeSource }>>();
   const failedSources: RootMergeSource[] = [];
@@ -771,6 +820,18 @@ async function verifyCursorCandidates(
     const others = (foundById.get(id) ?? []).filter(f => f.source.index !== entry.sourceIndex);
     let defeated = false;
     for (const other of others) {
+      if (liveOnly && other.row.is_deleted === 1) {
+        const tombTs = maxTimestampMs(other.row.deleted_at, other.row.last_seen_at);
+        const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
+        if (
+          tombTs !== null &&
+          (entryTs === null || tombTs > entryTs || (tombTs === entryTs && other.source.isActiveSource && !entry.isActiveSource))
+        ) {
+          defeated = true;
+          break;
+        }
+        continue;
+      }
       const otherEntry: RootMergeEntry = {
         row: {
           id: other.row.id,

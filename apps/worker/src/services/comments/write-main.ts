@@ -654,11 +654,14 @@ async function replaceCommentsByRootInner(
 
     // 快路径：输入与上次完全一致，且上次 R2 已成功落盘 → 0 GET / 0 PUT / 0 条 comment_threads 写入。
     const prevLiveChildCount = Number(existingMap.get(root.id)?.child_count ?? existingThread?.child_count ?? 0);
+    const childCountGrew =
+      Boolean(existingThread) &&
+      (childCount > existingThread!.child_count || childCount > prevLiveChildCount);
     const grewWithoutChildren =
       !hasChildren &&
       !isChildrenClosed &&
-      existingThread?.is_complete === 1 &&
-      (childCount > existingThread.child_count || childCount > prevLiveChildCount);
+      (existingThread?.is_complete === 1 || existingThread?.is_complete === 2) &&
+      childCountGrew;
     if (
       !grewWithoutChildren &&
       existingThread &&
@@ -772,7 +775,7 @@ async function replaceCommentsByRootInner(
     }));
     const targetIsComplete = complete
       ? 1
-      : (isChildrenClosed || existingThread?.is_complete === 2)
+      : (isChildrenClosed || (existingThread?.is_complete === 2 && !childCountGrew))
         ? 2
         : 0;
 
@@ -781,9 +784,9 @@ async function replaceCommentsByRootInner(
     let storedIncomingHash = incomingHash;
     let putFailed = false;
     if (readFailed) {
-      // 旧对象读取失败：跳过 PUT，保护 R2 里既有的完整楼中楼；若重开抓全则解除冻结状态 2。
+      // 旧对象读取失败：跳过 PUT，保护 R2 里既有的完整楼中楼；若重开抓全或涨评则解除冻结状态 2。
       console.warn(`[comments] skip R2 put for ${key}: previous object unreadable`);
-      isComplete = complete ? 0 : (existingThread?.is_complete === 2 ? 2 : 0);
+      isComplete = complete ? 0 : (existingThread?.is_complete === 2 && !childCountGrew ? 2 : 0);
       storedThreadHash = existingThread?.thread_hash ?? "";
       storedIncomingHash = "";
     } else if (

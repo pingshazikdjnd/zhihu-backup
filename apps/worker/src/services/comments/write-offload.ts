@@ -1092,11 +1092,14 @@ export async function replaceCommentsByRootOffloaded(
 
     // 完全重复的同步：0 次外部库写入（与主库快路径一致的判定条件）
     const prevLiveChildCount = Number(existingMap.get(root.id)?.child_count ?? existingThread?.child_count ?? 0);
+    const childCountGrew =
+      Boolean(existingThread) &&
+      (childCount > existingThread!.child_count || childCount > prevLiveChildCount);
     const grewWithoutChildren =
       !hasChildren &&
       !isChildrenClosed &&
-      existingThread?.is_complete === 1 &&
-      (childCount > existingThread.child_count || childCount > prevLiveChildCount);
+      (existingThread?.is_complete === 1 || existingThread?.is_complete === 2) &&
+      childCountGrew;
     if (
       !grewWithoutChildren &&
       existingThread &&
@@ -1225,7 +1228,7 @@ export async function replaceCommentsByRootOffloaded(
     }));
     const targetIsComplete = complete
       ? 1
-      : (isChildrenClosed || existingThread?.is_complete === 2)
+      : (isChildrenClosed || (existingThread?.is_complete === 2 && !childCountGrew))
         ? 2
         : 0;
 
@@ -1234,7 +1237,7 @@ export async function replaceCommentsByRootOffloaded(
     let storedIncomingHash = incomingHash;
     if (readFailed) {
       console.warn(`[comments] 跳过外部库楼中楼写入 (${root.id}): 旧 JSON 不可读`);
-      isComplete = complete ? 0 : (existingThread?.is_complete === 2 ? 2 : 0);
+      isComplete = complete ? 0 : (existingThread?.is_complete === 2 && !childCountGrew ? 2 : 0);
       storedThreadHash = existingThread?.thread_hash ?? "";
       storedIncomingHash = "";
     } else if (

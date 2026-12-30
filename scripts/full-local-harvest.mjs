@@ -1170,7 +1170,17 @@ async function runStageWithCooldown(stage, ctx, progress) {
       return { ok: false, code: 1 };
     }
     if (isUpvotes) {
-      const cursor = latestState?.upvotesCursor || null;
+      if (!latestState) {
+        entry.status = "failed";
+        entry.finishedAt = new Date().toISOString();
+        progress.currentStage = null;
+        writeProgress(progress);
+        log(
+          `⛔ 阶段 ${stage.id} 无法从本地 Worker 读取最新 upvotes_cursor，为避免清空历史断点并从头重扫，已中止本阶段；请确认本地 Worker 正常后重试。`
+        );
+        return { ok: false, code: 1 };
+      }
+      const cursor = latestState.upvotesCursor || null;
       ctx.upvotesCursor = cursor || undefined;
       log(
         `🔁 ${stage.id} 第 ${round}/${MAX_COOLDOWN_ROUNDS} 轮 | 起始游标: ` +

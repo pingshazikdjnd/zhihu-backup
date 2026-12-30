@@ -470,6 +470,7 @@ button { font-family: inherit; }
   border-radius: var(--radius-tag);
   font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
   background: var(--zhihu-surface-subtle);
   color: var(--zhihu-text-2);
   border: 1px solid var(--zhihu-border-light);
@@ -491,6 +492,7 @@ button { font-family: inherit; }
   color: var(--zhihu-blue);
   font-size: 13px;
   font-weight: 600;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 .card-footer-actions {
@@ -610,15 +612,16 @@ button { font-family: inherit; }
 /* 卡片底部操作栏（知乎 Feed 风格） */
 .card-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 20px;
+  gap: 8px 20px;
   margin-top: 12px;
   font-size: 14px;
   color: var(--zhihu-meta);
 }
 .card-footer .stat { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .card-footer .stat-num { font-variant-numeric: tabular-nums; }
-.card-footer .footer-right { margin-left: auto; font-size: 13px; }
+.card-footer .footer-right { margin-left: auto; font-size: 13px; white-space: nowrap; }
 
 /* ===== Tab 切换（知乎风格：文字 + 下划线，统一 8px 圆角与 32px 控件高度） ===== */
 .tab-bar {
