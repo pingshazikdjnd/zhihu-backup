@@ -4,6 +4,8 @@ import { normalizeAvatarUrlForCompare, normalizeForHash, sha256 } from "../../ut
 import { getR2TextWithEdgeCache } from "../../utils/r2-cache.js";
 import {
   executeRemoteSql,
+  executeRemoteSqlBatch,
+  listReadableCommentOffloadTargetsWithStatus,
   type ExternalStorageTarget
 } from "../external-storage/index.js";
 import type { IngestChildCommentInput } from "shared";
@@ -56,7 +58,7 @@ export type ChildCommentRecord = Record<string, unknown> & { id: string; isDelet
  *   否则既有完整楼中楼会被半份数据冲掉（P0）
  */
 export type StoredChildThread =
-  | { status: "ok"; children: ChildCommentRecord[]; complete: boolean }
+  | { status: "ok"; children: ChildCommentRecord[]; complete: boolean; updatedAt?: string | null }
   | { status: "missing" }
   | { status: "error" };
 
@@ -679,4 +681,259 @@ export function mapRemoteChildRow(row: Record<string, any>): ChildCommentRecord 
     is_author: Number(row.is_author ?? 0) || 0,
     is_deleted: Number(row.is_deleted ?? 0) || 0
   });
+}
+
+export type RemoteLiveRootRow = {
+  id: string;
+  content_pk: string;
+  author_name: string | null;
+  author_avatar: string | null;
+  be_replied: string | null;
+  content_md: string | null;
+  img_url: string | null;
+  time_text: string | null;
+  location: string | null;
+  likes: number;
+  is_author: number;
+  is_top: number;
+  is_featured: number;
+  is_collapsed: number;
+  is_reviewing: number;
+  comment_hash: string;
+  child_count: number;
+  first_seen_at: string;
+  last_seen_at: string;
+};
+
+/**
+ * 切换目标写入过渡根（无线程或未完整）时，批量从其他可读外部评论库捞回既有楼中楼历史，
+ * 防止新目标在缺失旧快照的情况下直接归档或发布 complete=1 遮蔽旧回复。
+ */
+export async function fetchOtherExternalChildHistory(opts: {
+  bucket: R2Bucket | undefined;
+  contentPk: string;
+  rootIds: string[];
+  excludeTargetId?: string;
+  failedTargetIds?: Set<string>;
+}): Promise<{
+  failed: boolean;
+  childrenByRoot: Map<string, ChildCommentRecord[]>;
+  rootIdsWithData: Set<string>;
+}> {
+  const childrenByRoot = new Map<string, ChildCommentRecord[]>();
+  const rootIdsWithData = new Set<string>();
+  const uniqueIds = Array.from(new Set(opts.rootIds.filter(Boolean)));
+  if (!opts.bucket || uniqueIds.length === 0) {
+    return { failed: false, childrenByRoot, rootIdsWithData };
+  }
+
+  const discovery = await listReadableCommentOffloadTargetsWithStatus(opts.bucket).catch(() => ({
+    targets: [] as ExternalStorageTarget[],
+    failed: true,
+    partialFailure: true
+  }));
+  let failed = Boolean(discovery.failed || discovery.partialFailure);
+  const candidates = discovery.targets.filter(t => t.id !== opts.excludeTargetId);
+  const healthyTargets: ExternalStorageTarget[] = [];
+  for (const t of candidates) {
+    if (opts.failedTargetIds?.has(t.id)) {
+      failed = true;
+      continue;
+    }
+    healthyTargets.push(t);
+  }
+  if (healthyTargets.length === 0) {
+    return { failed, childrenByRoot, rootIdsWithData };
+  }
+
+  const perTargetResults = await Promise.all(
+    healthyTargets.map(async target => {
+      const targetChildren = new Map<string, ChildCommentRecord[]>();
+      const targetFoundIds = new Set<string>();
+      try {
+        const completeBlobRoots = new Set<string>();
+        for (let i = 0; i < uniqueIds.length; i += D1_MAX_SQL_PARAMS) {
+          const chunk = uniqueIds.slice(i, i + D1_MAX_SQL_PARAMS);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const res = await executeRemoteSqlBatch(target, [{
+            sql: `SELECT root_id, payload_json, complete FROM child_comment_blobs WHERE root_id IN (${placeholders})`,
+            params: chunk
+          }]);
+          for (const row of res[0]?.rows ?? []) {
+            const rid = row?.root_id == null ? "" : String(row.root_id);
+            const raw = row?.payload_json;
+            if (!rid || typeof raw !== "string" || !raw) continue;
+            const parsed = JSON.parse(raw) as { children?: unknown; complete?: unknown } | null;
+            if (!parsed || !Array.isArray(parsed.children)) {
+              throw new Error(`invalid child_comment_blobs payload for ${rid}`);
+            }
+            const parsedComplete = parsed.complete === true || Number(row?.complete ?? 0) === 1;
+            const list = parsed.children
+              .filter((c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string")
+              .map(c => ({ ...c, img_url: (c as any).img_url || (c as any).img || "" }));
+            targetFoundIds.add(rid);
+            if (list.length > 0) targetChildren.set(rid, list);
+            if (parsedComplete) completeBlobRoots.add(rid);
+          }
+        }
+
+        const flatQueryIds = uniqueIds.filter(id => !completeBlobRoots.has(id));
+        if (flatQueryIds.length > 0) {
+          const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
+          const flatByRoot = new Map<string, ChildCommentRecord[]>();
+          for (let i = 0; i < flatQueryIds.length; i += maxIdsPerChunk) {
+            const chunk = flatQueryIds.slice(i, i + maxIdsPerChunk);
+            const placeholders = chunk.map(() => "?").join(", ");
+            const res = await executeRemoteSqlBatch(target, [{
+              sql: `SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
+                           img_url, time_text, location, likes, is_author, is_deleted
+                    FROM comments
+                    WHERE content_pk = ? AND parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
+                    ORDER BY first_seen_at ASC`,
+              params: [opts.contentPk, ...chunk]
+            }]);
+            for (const row of res[0]?.rows ?? []) {
+              const parentId = row?.parent_comment_id == null ? "" : String(row.parent_comment_id);
+              if (!parentId) continue;
+              targetFoundIds.add(parentId);
+              const list = flatByRoot.get(parentId);
+              const child = mapRemoteChildRow(row);
+              if (list) list.push(child);
+              else flatByRoot.set(parentId, [child]);
+            }
+          }
+          for (const [rid, flatList] of flatByRoot) {
+            const existingBlobList = targetChildren.get(rid) ?? [];
+            targetChildren.set(rid, mergeStoredChildrenLists(flatList, existingBlobList));
+          }
+        }
+        return { failed: false, targetChildren, targetFoundIds };
+      } catch (err) {
+        console.warn(`[comments] failed to read cross-shard child history (${target.name || target.id}):`, err);
+        return { failed: true, targetChildren, targetFoundIds };
+      }
+    })
+  );
+
+  // 按 targets 逆序合并（较旧归档先入，较新活跃库后入覆写同 ID），保证更新的历史副本胜出
+  for (let i = perTargetResults.length - 1; i >= 0; i--) {
+    const res = perTargetResults[i];
+    if (res.failed) failed = true;
+    for (const rid of res.targetFoundIds) rootIdsWithData.add(rid);
+    for (const [rid, list] of res.targetChildren) {
+      const prev = childrenByRoot.get(rid) ?? [];
+      childrenByRoot.set(rid, mergeStoredChildrenLists(prev, list));
+    }
+  }
+
+  return { failed, childrenByRoot, rootIdsWithData };
+}
+
+/**
+ * 全量同步（!input.partial）时并发查询其他可读外部库中尚未软删的旧活根，
+ * 供当前写入库（保持只读归档库不变）为其补写软删墓碑，彻底阻止跨库旧活根复活。
+ */
+export async function fetchOtherExternalLiveRoots(opts: {
+  bucket: R2Bucket | undefined;
+  contentPk: string;
+  excludeTargetId?: string;
+  failedTargetIds?: Set<string>;
+}): Promise<{ failed: boolean; roots: RemoteLiveRootRow[] }> {
+  if (!opts.bucket) return { failed: false, roots: [] };
+  const discovery = await listReadableCommentOffloadTargetsWithStatus(opts.bucket).catch(() => ({
+    targets: [] as ExternalStorageTarget[],
+    failed: true,
+    partialFailure: true
+  }));
+  let failed = Boolean(discovery.failed || discovery.partialFailure);
+  if (failed) {
+    console.warn(`[comments] partial/failed target discovery while scanning stale live roots for pk=${opts.contentPk}`);
+  }
+  const candidates = discovery.targets.filter(t => t.id !== opts.excludeTargetId);
+  const healthyTargets: ExternalStorageTarget[] = [];
+  for (const t of candidates) {
+    if (opts.failedTargetIds?.has(t.id)) {
+      failed = true;
+      console.warn(`[comments] skip stale live-root scan on failed target ${t.name || t.id} for pk=${opts.contentPk}`);
+      continue;
+    }
+    healthyTargets.push(t);
+  }
+  if (healthyTargets.length === 0) return { failed, roots: [] };
+
+  const fullSql = `
+    SELECT id, content_pk, author_name, author_avatar, be_replied, content_md,
+           img_url, time_text, location, likes, is_author, is_top, is_featured,
+           is_collapsed, is_reviewing, comment_hash, child_count, first_seen_at, last_seen_at
+    FROM comments
+    WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 0
+  `;
+  const legacySql = `
+    SELECT id, content_pk, author_name, author_avatar, be_replied, content_md,
+           img_url, time_text, location, likes, is_author, is_top, is_featured,
+           comment_hash, child_count, first_seen_at, last_seen_at
+    FROM comments
+    WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 0
+  `;
+
+  const settled = await Promise.allSettled(
+    healthyTargets.map(async target => {
+      try {
+        return await executeRemoteSql(target, fullSql, [opts.contentPk]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        if (/no such column/i.test(msg)) {
+          return await executeRemoteSql(target, legacySql, [opts.contentPk]);
+        }
+        throw err;
+      }
+    })
+  );
+
+  const byId = new Map<string, RemoteLiveRootRow>();
+  for (let i = 0; i < settled.length; i++) {
+    const outcome = settled[i];
+    if (outcome.status !== "fulfilled") {
+      failed = true;
+      console.warn(
+        `[comments] failed to scan stale live roots on ${healthyTargets[i].name || healthyTargets[i].id} for pk=${opts.contentPk}:`,
+        outcome.reason
+      );
+      continue;
+    }
+    for (const raw of outcome.value.rows ?? []) {
+      const id = raw?.id == null ? "" : String(raw.id);
+      if (!id) continue;
+      const row: RemoteLiveRootRow = {
+        id,
+        content_pk: raw.content_pk == null ? opts.contentPk : String(raw.content_pk),
+        author_name: raw.author_name == null ? null : String(raw.author_name),
+        author_avatar: raw.author_avatar == null ? null : String(raw.author_avatar),
+        be_replied: raw.be_replied == null ? null : String(raw.be_replied),
+        content_md: raw.content_md == null ? null : String(raw.content_md),
+        img_url: raw.img_url == null ? null : String(raw.img_url),
+        time_text: raw.time_text == null ? null : String(raw.time_text),
+        location: raw.location == null ? null : String(raw.location),
+        likes: Number(raw.likes ?? 0) || 0,
+        is_author: Number(raw.is_author ?? 0) || 0,
+        is_top: Number(raw.is_top ?? 0) || 0,
+        is_featured: Number(raw.is_featured ?? 0) || 0,
+        is_collapsed: Number(raw.is_collapsed ?? 0) || 0,
+        is_reviewing: Number(raw.is_reviewing ?? 0) || 0,
+        comment_hash: raw.comment_hash == null ? "" : String(raw.comment_hash),
+        child_count: Number(raw.child_count ?? 0) || 0,
+        first_seen_at: raw.first_seen_at == null ? new Date().toISOString() : String(raw.first_seen_at),
+        last_seen_at: raw.last_seen_at == null ? new Date().toISOString() : String(raw.last_seen_at)
+      };
+      const prev = byId.get(id);
+      if (!prev) {
+        byId.set(id, row);
+      } else {
+        const prevTs = parseTimestampMs(prev.last_seen_at) ?? 0;
+        const curTs = parseTimestampMs(row.last_seen_at) ?? 0;
+        if (curTs >= prevTs) byId.set(id, row);
+      }
+    }
+  }
+  return { failed, roots: Array.from(byId.values()) };
 }

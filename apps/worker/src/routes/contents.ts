@@ -26,6 +26,9 @@ export const contentRoutes = new Hono<{ Bindings: Bindings }>();
  * 主 R2 未命中时，从外部扩容库透明回读正文 HTML。
  * 正文被 offload 到 Turso / 跨账号 D1 的 content_blobs 或外部 S3 时，详情页依然无感可读。
  */
+const EXTERNAL_HTML_READ_BUDGET_MS = 18_000;
+const EXTERNAL_HTML_MIN_TIMEOUT_MS = 1_000;
+
 async function readOffloadedHtml(
   pk: string,
   hash: string | null | undefined,
@@ -39,19 +42,40 @@ async function readOffloadedHtml(
   } catch {
     return null;
   }
+  const deadline = Date.now() + EXTERNAL_HTML_READ_BUDGET_MS;
+  const failedTargetIds = new Set<string>();
   // 有明确 hash 时先跨全部外部库（活跃库优先于归档库）跑一轮精确 hash 匹配，
-  // 防止旧归档库里的无 hash 遗留对象遮蔽新库里的最新版本。
+  // 防止旧归档库里的无 hash 遗留对象遮蔽新库里的最新版本；共享截止预算并记录故障目标供兼容轮跳过。
   if (hash) {
     for (const target of targets) {
-      const html = await readOffloadedContentHtml(target, pk, hash, policy, { exactHashOnly: true }).catch(() => null);
-      if (html) return html;
+      const remaining = deadline - Date.now();
+      if (remaining < EXTERNAL_HTML_MIN_TIMEOUT_MS) return null;
+      try {
+        const html = await readOffloadedContentHtml(target, pk, hash, policy, {
+          exactHashOnly: true,
+          timeoutMs: remaining,
+          throwOnTransportError: true
+        });
+        if (html) return html;
+      } catch {
+        failedTargetIds.add(target.id);
+      }
     }
   }
   for (const target of targets) {
-    const html = await readOffloadedContentHtml(target, pk, hash || undefined, policy, {
-      allowLegacyFallback: true
-    }).catch(() => null);
-    if (html) return html;
+    if (failedTargetIds.has(target.id)) continue;
+    const remaining = deadline - Date.now();
+    if (remaining < EXTERNAL_HTML_MIN_TIMEOUT_MS) break;
+    try {
+      const html = await readOffloadedContentHtml(target, pk, hash || undefined, policy, {
+        allowLegacyFallback: true,
+        timeoutMs: remaining,
+        throwOnTransportError: true
+      });
+      if (html) return html;
+    } catch {
+      failedTargetIds.add(target.id);
+    }
   }
   return null;
 }

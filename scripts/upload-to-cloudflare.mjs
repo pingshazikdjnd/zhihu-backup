@@ -52,9 +52,12 @@ import {
   CORE_D1_TABLES,
   exportCommentShards,
   planCommentShards,
+  resolveBundleR2WipeScope,
   resolveS3DoneLogPath,
+  runPool,
   uploadCommentsToTurso,
-  uploadManifestToS3
+  uploadManifestToS3,
+  validateAndBindShardProgress
 } from "./lib/federated-upload.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -190,6 +193,8 @@ const opts = {
   skipDoneImageTasks: null,
   executeShard: null,
   targetDb: "",
+  resetShardProgress: false,
+  resetTursoProgress: false,
   uploadTurso: false,
   tursoIncludeChildBlobs: false,
   tursoBatchRows: 200,
@@ -207,6 +212,8 @@ for (const arg of argv) {
   else if (arg === "--force-wipe") opts.forceWipe = true;
   else if (arg === "--allow-missing-blobs") opts.allowMissingBlobs = true;
   else if (arg === "--skip-done-image-tasks") opts.skipDoneImageTasks = true;
+  else if (arg === "--reset-shard-progress") opts.resetShardProgress = true;
+  else if (arg === "--reset-turso-progress") opts.resetTursoProgress = true;
   else if (arg === "--upload-turso") opts.uploadTurso = true;
   else if (arg === "--turso-include-child-blobs") opts.tursoIncludeChildBlobs = true;
   else if (arg === "--upload-s3") opts.uploadS3 = true;
@@ -279,9 +286,11 @@ if (opts.help) {
 
 分片与联邦直传命令：
   --execute-shard=N --target-db=<name>   将 d1-shards/shard-NN 断点续传导入第 N 个 CF D1 库
+    --reset-shard-progress               清除该目标库的旧分片断点后从头导入
   --upload-turso                         将本地评论 + comment_threads 批量直传 Turso（需 TURSO_URL / TURSO_AUTH_TOKEN）
     --turso-include-child-blobs          同时把 R2 childcomments/*.json 写入 Turso child_comment_blobs 表
     --turso-batch-rows=200               每批 Hrana pipeline 行数
+    --reset-turso-progress               忽略本地源快照指纹变化并清空 Turso 断点后重传
   --upload-s3                            将指定前缀 R2 对象直传 B2/外部 R2/Tigris（需 S3_ENDPOINT/S3_BUCKET/S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY）
     --s3-prefixes=images                 上传到外部 S3 的前缀列表（逗号分隔，默认 images）
 
@@ -811,6 +820,7 @@ if (opts.exportOnly) {
   fs.rmSync(SHARD_ROOT_DIR, { recursive: true, force: true });
   fs.rmSync(PROGRESS_PATH, { force: true });
   fs.rmSync(R2_DONE_LOG, { force: true });
+  fs.rmSync(TURSO_PROGRESS_PATH, { force: true });
   // 上一轮的清单 / 清空 SQL / 元信息同样必须先删：导出中途失败时不得残留旧产物
   fs.rmSync(MANIFEST_PATH, { force: true });
   fs.rmSync(WIPE_SQL_PATH, { force: true });
@@ -1440,27 +1450,6 @@ async function listRemoteObjects(prefix = "") {
   return objects;
 }
 
-async function runPool(items, concurrency, handler) {
-  let next = 0;
-  let aborted = null;
-  const workers = Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, async () => {
-    while (true) {
-      if (aborted) return;
-      const i = next;
-      next += 1;
-      if (i >= items.length) return;
-      try {
-        await handler(items[i], i);
-      } catch (err) {
-        aborted = aborted || err;
-        return;
-      }
-    }
-  });
-  await Promise.all(workers);
-  if (aborted) throw aborted;
-}
-
 function loadProgress() {
   try {
     const raw = fs.readFileSync(PROGRESS_PATH, "utf8");
@@ -1514,6 +1503,48 @@ process.on("SIGINT", () => {
   process.exit(130);
 });
 
+async function resolveTargetD1Identity(targetDbName) {
+  if (HAS_API) {
+    for (let page = 1; page <= 10; page += 1) {
+      const json = await cfApi(
+        "GET",
+        `/accounts/${ACCOUNT_ID}/d1/database?name=${encodeURIComponent(targetDbName)}&per_page=100&page=${page}`
+      );
+      const list = Array.isArray(json?.result) ? json.result : [];
+      const match = list.find(d => d && d.name === targetDbName);
+      if (match?.uuid) {
+        return { accountId: ACCOUNT_ID, databaseUuid: String(match.uuid) };
+      }
+      const totalPages = Number(json?.result_info?.total_pages || 1);
+      if (page >= totalPages || list.length === 0) break;
+    }
+    throw new Error(
+      `在当前 Cloudflare 账号 (${ACCOUNT_ID}) 下找不到名为 ${targetDbName} 的 D1 数据库，请先确认创建无误。`
+    );
+  }
+  try {
+    const r = await runWrangler(["d1", "list", "--json"], { timeoutMs: 30_000 });
+    if (r.code !== 0) {
+      console.warn(`[WARN] wrangler d1 list --json 失败（退出码 ${r.code}），跳过 UUID 绑定校验`);
+      return { accountId: null, databaseUuid: null };
+    }
+    const raw = String(r.stdout || "").trim();
+    const jsonStart = raw.indexOf("[");
+    const parsed = JSON.parse(jsonStart >= 0 ? raw.slice(jsonStart) : raw);
+    const list = Array.isArray(parsed) ? parsed : [];
+    const match = list.find(d => d && d.name === targetDbName);
+    const uuid = match?.uuid || match?.id || null;
+    if (!uuid) {
+      console.warn(`[WARN] wrangler d1 list --json 未精确匹配到 ${targetDbName}，跳过 UUID 绑定校验`);
+      return { accountId: null, databaseUuid: null };
+    }
+    return { accountId: null, databaseUuid: String(uuid) };
+  } catch (err) {
+    console.warn(`[WARN] 解析目标 D1 UUID 失败，跳过 UUID 绑定校验：${shortErr(err)}`);
+    return { accountId: null, databaseUuid: null };
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 模式三 A：导入单个纯 Cloudflare D1 评论分片（--execute-shard=N --target-db=...）
 // ---------------------------------------------------------------------------
@@ -1529,17 +1560,27 @@ if (opts.executeShard !== null) {
   const shardChunks = sortChunkFileNamesNumeric(
     fs.readdirSync(shardDir).filter(f => /^chunk-\d+\.sql$/.test(f))
   );
-  // 按目标数据库名隔离进度文件，切换 --target-db 到新库时绝不误复用旧库完成记录
+  // 按目标数据库名 + 解析到的真实 (accountId, databaseUuid) 绑定并校验进度文件
+  const targetIdentity = await resolveTargetD1Identity(opts.targetDb);
   const safeDbSlug = opts.targetDb.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 64) || "default";
   const shardProgressPath = path.join(shardDir, `progress.${safeDbSlug}.json`);
-  const shardProgress = fs.existsSync(shardProgressPath)
+  if (opts.resetShardProgress && fs.existsSync(shardProgressPath)) {
+    fs.rmSync(shardProgressPath, { force: true });
+  }
+  const rawShardProgress = fs.existsSync(shardProgressPath)
     ? JSON.parse(fs.readFileSync(shardProgressPath, "utf8"))
-    : { targetDb: opts.targetDb, schemaDone: false, chunks: {} };
-  if (shardProgress.targetDb && shardProgress.targetDb !== opts.targetDb) {
-    console.error(`[FATAL] 进度文件目标库冲突：记录为 ${shardProgress.targetDb}，当前为 ${opts.targetDb}。`);
+    : null;
+  let shardProgress;
+  try {
+    shardProgress = validateAndBindShardProgress(rawShardProgress, {
+      targetDb: opts.targetDb,
+      accountId: targetIdentity.accountId,
+      databaseUuid: targetIdentity.databaseUuid
+    });
+  } catch (err) {
+    console.error(`[FATAL] ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   }
-  shardProgress.targetDb = opts.targetDb;
 
   console.log("");
   console.log("=".repeat(74));
@@ -1617,10 +1658,12 @@ if (opts.uploadTurso) {
       d1,
       r2,
       r2BlobDir: R2_BLOB_DIR,
+      d1Path: d1File.file,
       tursoUrl,
       authToken: tursoToken,
       includeChildBlobs: opts.tursoIncludeChildBlobs,
       allowMissingBlobs: opts.allowMissingBlobs,
+      resetProgress: opts.resetTursoProgress,
       batchRows: opts.tursoBatchRows,
       progressPath: TURSO_PROGRESS_PATH,
       atomicWrite,
@@ -1803,18 +1846,20 @@ if (!fs.existsSync(WIPE_SQL_PATH)) {
   process.exit(1);
 }
 
-let bundleMeta = null;
-try {
-  if (fs.existsSync(BUNDLE_META_PATH)) {
-    bundleMeta = JSON.parse(fs.readFileSync(BUNDLE_META_PATH, "utf8"));
-  }
-} catch {
-  bundleMeta = null;
+const bundleMetaExists = fs.existsSync(BUNDLE_META_PATH);
+const bundleMetaScope = resolveBundleR2WipeScope(
+  bundleMetaExists ? fs.readFileSync(BUNDLE_META_PATH, "utf8") : "",
+  bundleMetaExists
+);
+const bundleProfile = bundleMetaScope.profile;
+const bundleR2Prefixes = bundleMetaScope.prefixes;
+
+function exitIfInterrupted(stageLabel) {
+  if (!interrupted) return;
+  saveProgress(true);
+  console.warn(`\n[WARN] ${stageLabel}阶段收到中断信号，已安全保存断点进度（${PROGRESS_PATH}），重跑同一命令即可续传。`);
+  process.exit(130);
 }
-const bundleProfile = bundleMeta?.profile || "full";
-const bundleR2Prefixes = Array.isArray(bundleMeta?.r2Prefixes) && bundleMeta.r2Prefixes.length > 0
-  ? bundleMeta.r2Prefixes
-  : null;
 
 const manifest = fs
   .readFileSync(MANIFEST_PATH, "utf8")
@@ -1887,6 +1932,12 @@ if (shouldWipe) {
           "        请配置 API 凭据，或追加 --skip-r2-wipe（旧对象会残留，仅同名 key 被覆盖）。"
       );
     }
+    if (!bundleMetaScope.valid && !opts.wipeUnlistedR2Prefixes) {
+      throw new Error(
+        `bundle-meta.json ${bundleMetaScope.reason === "missing" ? "缺失" : bundleMetaScope.reason === "corrupt" ? "损坏无法解析" : "r2Prefixes 字段无效"}，` +
+          `为防止静默降级为整桶清空（误删未列入前缀如 images/），已安全中止。请重跑 --export-only，或确认全桶清空时显式追加 --wipe-unlisted-r2-prefixes。`
+      );
+    }
     console.log("  A2. 枚举并删除线上 R2 旧对象 ...");
     // 安全保护：当 bundle 仅导出了部分 R2 前缀（--r2-prefixes=...）时，默认只清空这些前缀下的旧对象，
     // 防止在未加 --wipe-unlisted-r2-prefixes 时误删线上其他前缀（例如尚未迁移或保留在主 R2 的 images/）。
@@ -1909,19 +1960,25 @@ if (shouldWipe) {
     );
     let deleted = 0;
     let deleteFailed = 0;
-    await runPool(remote, CONCURRENCY, async (obj) => {
-      try {
-        await cfApi(
-          "DELETE",
-          `/accounts/${ACCOUNT_ID}/r2/buckets/${BUCKET_NAME}/objects/${encodeObjectKey(obj.key)}`
-        );
-        deleted += 1;
-      } catch (err) {
-        deleteFailed += 1;
-        throw err;
-      }
-      if (deleted % 500 === 0) console.log(`     已删除 ${fmtInt(deleted)} / ${fmtInt(remote.length)}`);
-    });
+    await runPool(
+      remote,
+      CONCURRENCY,
+      async (obj) => {
+        try {
+          await cfApi(
+            "DELETE",
+            `/accounts/${ACCOUNT_ID}/r2/buckets/${BUCKET_NAME}/objects/${encodeObjectKey(obj.key)}`
+          );
+          deleted += 1;
+        } catch (err) {
+          deleteFailed += 1;
+          throw err;
+        }
+        if (deleted % 500 === 0) console.log(`     已删除 ${fmtInt(deleted)} / ${fmtInt(remote.length)}`);
+      },
+      { shouldStop: () => interrupted }
+    );
+    exitIfInterrupted("步骤 A2 R2 清空");
     console.log(`     R2 删除完成：${fmtInt(deleted)} 个，失败 ${fmtInt(deleteFailed)} 个`);
     progress.wipe.r2Done = true;
     progress.wipe.at = new Date().toISOString();
@@ -1951,6 +2008,7 @@ if (shouldWipe) {
   progress.wipe.d1Done = true;
   progress.wipe.at = new Date().toISOString();
   saveProgress(true);
+  exitIfInterrupted("步骤 A3 D1 清空");
   console.log("  步骤 A 完成。");
 } else {
   console.log("[步骤 A] 检测到已有导入进度，跳过清空（如需强制重来请加 --force-wipe）。");
@@ -1994,6 +2052,7 @@ for (let i = 0; i < chunkFiles.length; i += 1) {
   console.log(`OK（${((Date.now() - started) / 1000).toFixed(1)} 秒）`);
 }
 console.log(`  D1 完成：新导入 ${fmtInt(importedChunks)} 片，跳过 ${fmtInt(skippedChunks)} 片。`);
+exitIfInterrupted("步骤 B D1 导入");
 
 // ---- 步骤 C：R2 对象断点续传 ----
 console.log("");
@@ -2077,9 +2136,12 @@ async function uploadOne(rec) {
 }
 
 if (todo.length) {
-  await runPool(todo, HAS_API ? CONCURRENCY : WRANGLER_CONCURRENCY, uploadOne);
+  await runPool(todo, HAS_API ? CONCURRENCY : WRANGLER_CONCURRENCY, uploadOne, {
+    shouldStop: () => interrupted
+  });
 }
 saveProgress(true);
+exitIfInterrupted("步骤 C R2 上传");
 const skippedNow = doneForManifest + Math.max(0, todo.length - uploadedCount);
 console.log(
   `  R2 完成：新上传 ${fmtInt(uploadedCount)} 个 / ${fmtBytes(uploadedBytes)}，本轮跳过 ${fmtInt(skippedNow)} 个（含历史已完成）。`
@@ -2105,5 +2167,5 @@ console.log("");
   } catch {
     /* ignore */
   }
-  process.exit(1);
+  process.exit(interrupted ? 130 : 1);
 }

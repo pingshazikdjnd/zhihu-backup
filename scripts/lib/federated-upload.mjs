@@ -678,7 +678,7 @@ export async function uploadManifestToS3({
         console.log(`  ${fmtInt(uploaded)} / ${fmtInt(todo.length)}（${pct}%）  ${fmtBytes(bytes)}  ${fmtBytes(speed)}/s`);
         lastLog = Date.now();
       }
-    });
+    }, { shouldStop: isInterrupted });
   } finally {
     try {
       fs.closeSync(doneFd);
@@ -768,14 +768,152 @@ function estimateStatementBytes(stmt) {
   return total;
 }
 
+/** 并发工作池：支持 shouldStop 钩子在中断后立即停止领取新任务 */
+export async function runPool(items, concurrency, handler, { shouldStop } = {}) {
+  let next = 0;
+  let aborted = null;
+  const workers = Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, async () => {
+    while (true) {
+      if (aborted || (shouldStop && shouldStop())) return;
+      const i = next;
+      next += 1;
+      if (i >= items.length) return;
+      try {
+        await handler(items[i], i);
+      } catch (err) {
+        aborted = aborted || err;
+        return;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (aborted) throw aborted;
+}
+
+/** 校验 bundle-meta.json 决定 A2 清空 R2 的安全范围（缺失/损坏/无效 r2Prefixes 时 fail-closed） */
+export function resolveBundleR2WipeScope(metaRawText, metaExists) {
+  if (!metaExists) {
+    return { valid: false, reason: "missing", profile: "full", prefixes: null };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(String(metaRawText || ""));
+  } catch {
+    return { valid: false, reason: "corrupt", profile: "full", prefixes: null };
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return { valid: false, reason: "corrupt", profile: "full", prefixes: null };
+  }
+  const profile = typeof parsed.profile === "string" && parsed.profile ? parsed.profile : "full";
+  if (parsed.r2Prefixes === null) {
+    return { valid: true, reason: "ok", profile, prefixes: null };
+  }
+  if (
+    Array.isArray(parsed.r2Prefixes) &&
+    parsed.r2Prefixes.length > 0 &&
+    parsed.r2Prefixes.every(p => typeof p === "string" && p.trim().length > 0 && !p.includes("/"))
+  ) {
+    return { valid: true, reason: "ok", profile, prefixes: parsed.r2Prefixes.map(p => p.trim()) };
+  }
+  return { valid: false, reason: "invalid_r2_prefixes", profile, prefixes: null };
+}
+
+/** 校验并绑定纯 CF D1 分片进度文件的数据库身份（targetDb / accountId / databaseUuid） */
+export function validateAndBindShardProgress(progress, { targetDb, accountId = null, databaseUuid = null } = {}) {
+  if (!progress || typeof progress !== "object") {
+    return { targetDb, accountId: accountId || null, databaseUuid: databaseUuid || null, schemaDone: false, chunks: {} };
+  }
+  if (progress.targetDb && progress.targetDb !== targetDb) {
+    throw new Error(
+      `分片进度文件目标库冲突：记录为 ${progress.targetDb}，当前为 ${targetDb}。` +
+        `请改用正确的 --target-db，或追加 --reset-shard-progress 重置进度。`
+    );
+  }
+  if (accountId && progress.accountId && progress.accountId !== accountId) {
+    throw new Error(
+      `分片进度文件账号不匹配：记录为 ${progress.accountId}，当前账号为 ${accountId}。` +
+        `请核对目标账号，或追加 --reset-shard-progress 重置进度。`
+    );
+  }
+  if (databaseUuid && progress.databaseUuid && progress.databaseUuid !== databaseUuid) {
+    throw new Error(
+      `分片进度文件目标 D1 UUID 不匹配（同名库已被重建或切换）：记录为 ${progress.databaseUuid}，当前为 ${databaseUuid}。` +
+        `若确认要导入该新库，请追加 --reset-shard-progress 重置进度。`
+    );
+  }
+  return {
+    ...progress,
+    targetDb,
+    ...(accountId || progress.accountId ? { accountId: accountId || progress.accountId } : {}),
+    ...(databaseUuid || progress.databaseUuid ? { databaseUuid: databaseUuid || progress.databaseUuid } : {}),
+    chunks: progress.chunks && typeof progress.chunks === "object" ? progress.chunks : {}
+  };
+}
+
+/** 计算 Turso 直传用的轻量本地源快照指纹（绑定 rowid/时间水位与可选 R2 childcomments 计数/体积） */
+export function computeTursoSourceFingerprint({ d1, r2 = null, d1Path = "", includeChildBlobs = false }) {
+  const safeOne = sql => {
+    try {
+      return d1.prepare(sql).get() || null;
+    } catch {
+      return null;
+    }
+  };
+  const cStats = safeOne(
+    `SELECT COUNT(*) AS c, COALESCE(MAX(rowid), 0) AS maxRowid, COALESCE(MAX(last_seen_at), '') AS maxSeen, COALESCE(MAX(deleted_at), '') AS maxDeleted FROM comments`
+  );
+  const tStats = safeOne(
+    `SELECT COUNT(*) AS c, COALESCE(MAX(rowid), 0) AS maxRowid, COALESCE(MAX(synced_at), '') AS maxSynced FROM comment_threads`
+  );
+  let blobStats = null;
+  if (includeChildBlobs && r2) {
+    try {
+      blobStats = r2
+        .prepare(`SELECT COUNT(*) AS c, COALESCE(SUM(size), 0) AS totalBytes FROM _mf_objects WHERE key LIKE 'childcomments/%.json'`)
+        .get() || null;
+    } catch {
+      blobStats = null;
+    }
+  }
+  const payload = {
+    v: 1,
+    d1Path: d1Path ? path.resolve(d1Path) : "",
+    includeChildBlobs: Boolean(includeChildBlobs),
+    comments: cStats
+      ? {
+          c: Number(cStats.c || 0),
+          maxRowid: Number(cStats.maxRowid || 0),
+          maxSeen: String(cStats.maxSeen || ""),
+          maxDeleted: String(cStats.maxDeleted || "")
+        }
+      : null,
+    threads: tStats
+      ? {
+          c: Number(tStats.c || 0),
+          maxRowid: Number(tStats.maxRowid || 0),
+          maxSynced: String(tStats.maxSynced || "")
+        }
+      : null,
+    blobs: blobStats
+      ? {
+          c: Number(blobStats.c || 0),
+          totalBytes: Number(blobStats.totalBytes || 0)
+        }
+      : null
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 24);
+}
+
 export async function uploadCommentsToTurso({
   d1,
   r2,
   r2BlobDir,
+  d1Path = "",
   tursoUrl,
   authToken,
   includeChildBlobs = false,
   allowMissingBlobs = false,
+  resetProgress = false,
   batchRows = 200,
   progressPath,
   atomicWrite,
@@ -789,6 +927,10 @@ export async function uploadCommentsToTurso({
     throw new Error("直传 Turso 需要配置环境变量 TURSO_URL 和 TURSO_AUTH_TOKEN");
   }
   const targetKey = normalizeTursoTargetKey(tursoUrl);
+  const sourceFingerprint = computeTursoSourceFingerprint({ d1, r2, d1Path, includeChildBlobs });
+  if (resetProgress && fs.existsSync(progressPath)) {
+    fs.rmSync(progressPath, { force: true });
+  }
   let progress;
   if (fs.existsSync(progressPath)) {
     progress = JSON.parse(fs.readFileSync(progressPath, "utf8"));
@@ -798,9 +940,31 @@ export async function uploadCommentsToTurso({
           `若确认要同步到新库，请先删除 ${progressPath} 后重试。`
       );
     }
+    const hasExistingWork =
+      Boolean(progress.schemaDone) ||
+      Number(progress.commentsLastRowid || 0) > 0 ||
+      Number(progress.threadsLastRowid || 0) > 0 ||
+      Boolean(progress.childBlobsLastKey);
+    if (
+      (progress.sourceFingerprint && progress.sourceFingerprint !== sourceFingerprint) ||
+      (!progress.sourceFingerprint && hasExistingWork)
+    ) {
+      throw new Error(
+        `Turso 断点与当前源本地快照指纹不一致（记录 ${progress.sourceFingerprint || "无指纹"}，当前 ${sourceFingerprint}）。` +
+          `本地数据库可能已发生新增/删除/重抓，继续按旧断点续传会漏传数据；请追加 --reset-turso-progress 或删除 ${progressPath} 后全量重传。`
+      );
+    }
     progress.targetKey = targetKey;
+    progress.sourceFingerprint = sourceFingerprint;
   } else {
-    progress = { targetKey, commentsLastRowid: 0, threadsLastRowid: 0, childBlobsLastKey: "", schemaDone: false };
+    progress = {
+      targetKey,
+      sourceFingerprint,
+      commentsLastRowid: 0,
+      threadsLastRowid: 0,
+      childBlobsLastKey: "",
+      schemaDone: false
+    };
   }
 
   console.log("");

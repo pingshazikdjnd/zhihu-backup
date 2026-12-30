@@ -615,7 +615,7 @@ export async function resolveActiveOffloadTarget(
 
 /**
  * 可读目标排序：活跃写入库（offload/overflow）优先于已满只读归档（archive），
- * 同级内按最新添加倒序优先，避免旧归档分片的陈旧快照遮蔽新分片的更新。
+ * 活跃库保持添加正序与写入顺延顺序一致；归档库按最新添加倒序优先，避免旧归档分片遮蔽新分片。
  */
 function sortReadableTargets(targets: ExternalStorageTarget[]): ExternalStorageTarget[] {
   const rank = (role: string | undefined): number => {
@@ -625,7 +625,10 @@ function sortReadableTargets(targets: ExternalStorageTarget[]): ExternalStorageT
   };
   return targets
     .map((target, index) => ({ target, index, r: rank(target.storageRole) }))
-    .sort((a, b) => (a.r !== b.r ? a.r - b.r : b.index - a.index))
+    .sort((a, b) => {
+      if (a.r !== b.r) return a.r - b.r;
+      return a.r === 0 ? a.index - b.index : b.index - a.index;
+    })
     .map(item => item.target);
 }
 

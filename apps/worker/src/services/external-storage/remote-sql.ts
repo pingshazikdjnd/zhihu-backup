@@ -436,7 +436,7 @@ export function resetRemoteSchemaCache(): void {
 /** 统一处理 content_blob_versions -> content_blobs -> 跨 isolate 重探的三段式查询 */
 async function queryVersionedWithLegacyFallback<T>(
   target: ExternalStorageTarget,
-  policy: ExternalTargetUrlPolicy | undefined,
+  sqlOpts: RemoteSqlOptions & { throwOnTransportError?: boolean },
   versionedQuery: { sql: string; params: unknown[] },
   legacyQuery: { sql: string; params: unknown[] },
   extract: (rows: Record<string, any>[]) => T | null
@@ -447,29 +447,44 @@ async function queryVersionedWithLegacyFallback<T>(
   if (!skippedVersioned) {
     const schemaGen = remoteSchemaCacheGeneration;
     try {
-      const res = await executeRemoteSql(target, versionedQuery.sql, versionedQuery.params, policy);
+      const res = await executeRemoteSql(target, versionedQuery.sql, versionedQuery.params, sqlOpts);
       const val = extract(res.rows);
       if (val !== null) return val;
     } catch (err) {
-      if (isNoSuchTableError(err)) markVersionedContentTableMissing(schemaKey, schemaGen);
+      if (isNoSuchTableError(err)) {
+        markVersionedContentTableMissing(schemaKey, schemaGen);
+      } else {
+        // 非缺表错误（超时 / 网络 / 5xx）直接中止：禁止对同一故障目标再发第二条 SQL
+        if (sqlOpts.throwOnTransportError) throw err;
+        return null;
+      }
     }
   }
 
   try {
-    const res = await executeRemoteSql(target, legacyQuery.sql, legacyQuery.params, policy);
+    const res = await executeRemoteSql(target, legacyQuery.sql, legacyQuery.params, sqlOpts);
     const val = extract(res.rows);
     if (val !== null) return val;
-  } catch { /* fallback to re-probe if versioned was skipped */ }
+  } catch (err) {
+    if (!isNoSuchTableError(err)) {
+      if (sqlOpts.throwOnTransportError) throw err;
+      return null;
+    }
+  }
 
   if (skippedVersioned) {
     const reProbeGen = remoteSchemaCacheGeneration;
     try {
-      const res = await executeRemoteSql(target, versionedQuery.sql, versionedQuery.params, policy);
+      const res = await executeRemoteSql(target, versionedQuery.sql, versionedQuery.params, sqlOpts);
       missingVersionedContentTableTargets.delete(schemaKey);
       remoteSchemaCacheGeneration += 1;
       return extract(res.rows);
     } catch (err) {
-      if (isNoSuchTableError(err)) markVersionedContentTableMissing(schemaKey, reProbeGen);
+      if (isNoSuchTableError(err)) {
+        markVersionedContentTableMissing(schemaKey, reProbeGen);
+      } else if (sqlOpts.throwOnTransportError) {
+        throw err;
+      }
     }
   }
 
@@ -489,7 +504,7 @@ export async function hasOffloadedContentHtml(
 
   const hit = await queryVersionedWithLegacyFallback<boolean>(
     target,
-    policy,
+    policy ?? {},
     { sql: `SELECT 1 AS hit FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`, params: [pk, hash] },
     { sql: `SELECT 1 AS hit FROM content_blobs WHERE pk = ? AND content_hash = ? LIMIT 1`, params: [pk, hash] },
     rows => (rows.length > 0 ? true : null)
@@ -532,7 +547,7 @@ export async function readOffloadedContentHtml(
   pk: string,
   hash?: string,
   policy?: ExternalTargetUrlPolicy,
-  opts?: { allowLegacyFallback?: boolean; exactHashOnly?: boolean }
+  opts?: { allowLegacyFallback?: boolean; exactHashOnly?: boolean; timeoutMs?: number; throwOnTransportError?: boolean }
 ): Promise<string | null> {
   if (validateExternalTargetEndpoint(target, policy)) return null;
   const allowLegacyFallback = opts?.exactHashOnly ? false : Boolean(opts?.allowLegacyFallback);
@@ -541,12 +556,20 @@ export async function readOffloadedContentHtml(
       ? (allowLegacyFallback ? [`html/${pk}/${hash}`, `html/${pk}`] : [`html/${pk}/${hash}`])
       : [`html/${pk}/latest`, `html/${pk}`];
     for (const key of candidates) {
-      const text = await getExternalObjectText(target, key, policy);
+      const text = await getExternalObjectText(target, key, policy, undefined, {
+        timeoutMs: opts?.timeoutMs,
+        throwOnTransportError: opts?.throwOnTransportError
+      });
       if (text) return text;
     }
     return null;
   }
 
+  const sqlOpts: RemoteSqlOptions & { throwOnTransportError?: boolean } = {
+    ...(policy ?? {}),
+    ...(typeof opts?.timeoutMs === "number" && opts.timeoutMs > 0 ? { timeoutMs: opts.timeoutMs } : {}),
+    ...(opts?.throwOnTransportError ? { throwOnTransportError: true } : {})
+  };
   const extractHtml = (rows: Record<string, any>[]) => {
     const html = rows[0]?.content_html;
     return typeof html === "string" && html ? html : null;
@@ -558,7 +581,7 @@ export async function readOffloadedContentHtml(
       : `SELECT content_html FROM content_blobs WHERE pk = ? AND content_hash = ? LIMIT 1`;
     return queryVersionedWithLegacyFallback(
       target,
-      policy,
+      sqlOpts,
       { sql: `SELECT content_html FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`, params: [pk, hash] },
       { sql: legacySql, params: [pk, hash] },
       extractHtml
@@ -566,7 +589,7 @@ export async function readOffloadedContentHtml(
   }
   return queryVersionedWithLegacyFallback(
     target,
-    policy,
+    sqlOpts,
     { sql: `SELECT content_html FROM content_blob_versions WHERE pk = ? ORDER BY updated_at DESC LIMIT 1`, params: [pk] },
     { sql: `SELECT content_html FROM content_blobs WHERE pk = ? LIMIT 1`, params: [pk] },
     extractHtml

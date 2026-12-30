@@ -18,11 +18,14 @@ import {
   childCommentsKey,
   chunkIdsForUpdate,
   computeRootCommentHash,
+  fetchOtherExternalChildHistory,
+  fetchOtherExternalLiveRoots,
   isMeaningfulCommentUpdate,
   clampInt,
   mapStoredChildRow,
   mergeStoredChildrenLists,
   normalizeChildren,
+  parseTimestampMs,
   planInactiveIncompleteRefreshes,
   probeInactiveIncompleteTimestamps,
   readStoredChildThread,
@@ -181,6 +184,38 @@ async function replaceCommentsByRootInner(
   // 以及全量对账时已经软删、不在本次 incoming 里的根（可能在非活跃库留下更晚的失败记录）。
   const confirmedFastPathRoots = new Map<string, string | null>();
   const alreadyDeletedRoots: ExistingRootRow[] = [];
+
+  const transitionCandidateIds: string[] = [];
+  for (const { root, children } of prepared) {
+    const existingThread = existingThreads.get(root.id);
+    const hasChildren = children.length > 0;
+    const isZeroReplyComplete =
+      !input.partial && !hasChildren && Math.max(root.childCount, children.length) === 0 && root.isChildrenComplete;
+    if ((!existingThread || existingThread.is_complete !== 1) && (hasChildren || isZeroReplyComplete)) {
+      transitionCandidateIds.push(root.id);
+    }
+  }
+  const [otherExternalHistory, otherLiveRootsRes] = await Promise.all([
+    transitionCandidateIds.length > 0
+      ? fetchOtherExternalChildHistory({
+          bucket: env.BUCKET,
+          contentPk: input.contentPk,
+          rootIds: transitionCandidateIds,
+          failedTargetIds
+        })
+      : Promise.resolve({
+          failed: false,
+          childrenByRoot: new Map<string, ChildCommentRecord[]>(),
+          rootIdsWithData: new Set<string>()
+        }),
+    !input.partial
+      ? fetchOtherExternalLiveRoots({
+          bucket: env.BUCKET,
+          contentPk: input.contentPk,
+          failedTargetIds
+        })
+      : Promise.resolve({ failed: false, roots: [] })
+  ]);
 
   let added = 0;
   let updated = 0;
@@ -434,6 +469,75 @@ async function replaceCommentsByRootInner(
         deleted++;
       }
     }
+
+    // 为其他可读外库（含只读 archive 库）仍存有、但本轮全量未返回的旧活根在主 D1 补写软删墓碑，
+    // 保留原字段，防止 live_only=1 或多源归并复活旧库活根。
+    for (const stale of otherLiveRootsRes.roots) {
+      if (incomingRootIds.has(stale.id)) continue;
+      const mainExisting = existingMap.get(stale.id);
+      if (mainExisting) {
+        if (mainExisting.is_deleted === 1) {
+          const mainTs = parseTimestampMs(mainExisting.last_seen_at) ?? 0;
+          const staleTs = parseTimestampMs(stale.last_seen_at) ?? 0;
+          if (mainTs < staleTs) {
+            rootStmts.push(database.prepare(`
+              UPDATE comments SET last_seen_at = ?, deleted_at = COALESCE(deleted_at, ?) WHERE id = ?
+            `).bind(now, now, stale.id));
+          }
+        }
+        continue;
+      }
+      rootStmts.push(database.prepare(`
+        INSERT INTO comments (
+          id, content_pk, parent_comment_id, author_name, author_avatar, be_replied,
+          content_md, img_url, time_text, location, likes, is_author, is_top, is_featured,
+          is_collapsed, is_reviewing,
+          comment_hash, child_count, first_seen_at, last_seen_at, is_deleted, deleted_at
+        ) VALUES (?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          content_pk = excluded.content_pk,
+          parent_comment_id = NULL,
+          author_name = COALESCE(NULLIF(comments.author_name, ''), excluded.author_name),
+          author_avatar = COALESCE(NULLIF(comments.author_avatar, ''), excluded.author_avatar),
+          content_md = COALESCE(NULLIF(comments.content_md, ''), excluded.content_md),
+          img_url = COALESCE(NULLIF(comments.img_url, ''), excluded.img_url),
+          time_text = COALESCE(NULLIF(comments.time_text, ''), excluded.time_text),
+          location = COALESCE(NULLIF(comments.location, ''), excluded.location),
+          child_count = MAX(COALESCE(comments.child_count, 0), excluded.child_count),
+          last_seen_at = excluded.last_seen_at,
+          is_deleted = 1,
+          deleted_at = COALESCE(comments.deleted_at, excluded.deleted_at)
+      `).bind(
+        stale.id,
+        stale.content_pk || input.contentPk,
+        stale.author_name ?? "",
+        stale.author_avatar ?? "",
+        stale.content_md ?? "",
+        stale.img_url ?? "",
+        stale.time_text ?? "",
+        stale.location ?? "",
+        stale.likes,
+        stale.is_author,
+        stale.is_top,
+        stale.is_featured,
+        stale.is_collapsed,
+        stale.is_reviewing,
+        stale.comment_hash,
+        stale.child_count,
+        stale.first_seen_at || now,
+        now,
+        now
+      ));
+      rootStmts.push(buildRootChangeStatement(
+        database,
+        "comment.deleted",
+        stale.id,
+        input.contentPk,
+        stale.id,
+        now
+      ));
+      deleted++;
+    }
   }
 
   // 防删归档：原站评论被整体删光时，上面已把全部根评论标成 is_deleted=1 留档；
@@ -451,6 +555,12 @@ async function replaceCommentsByRootInner(
       if (!archivedChildMap.has(rootId)) {
         archivedChildMap.set(rootId, Number(th.child_count ?? 0));
       }
+    }
+    for (const stale of otherLiveRootsRes.roots) {
+      archivedChildMap.set(
+        stale.id,
+        Math.max(archivedChildMap.get(stale.id) ?? 0, Number(stale.child_count ?? 0))
+      );
     }
     let archivedTotal = archivedChildMap.size;
     for (const cCount of archivedChildMap.values()) archivedTotal += cCount;
@@ -539,8 +649,14 @@ async function replaceCommentsByRootInner(
         continue;
       }
 
-      // 全新 0 回复根（无线程索引、无旧计数、无旧 D1 子评论）→ 0 写跳过
-      if (!existingThread && existingChildCount === 0 && legacyList.length === 0 && !legacyChildrenReadFailed) {
+      const otherExternalList = otherExternalHistory.childrenByRoot.get(root.id) ?? [];
+      const hadOtherExternalData =
+        otherExternalHistory.failed ||
+        otherExternalHistory.rootIdsWithData.has(root.id) ||
+        otherExternalList.length > 0;
+
+      // 全新 0 回复根（无线程索引、无旧计数、无旧 D1 子评论、无其他外库历史）→ 0 写跳过
+      if (!existingThread && existingChildCount === 0 && legacyList.length === 0 && !legacyChildrenReadFailed && !hadOtherExternalData) {
         continue;
       }
 
@@ -549,16 +665,17 @@ async function replaceCommentsByRootInner(
       let nextThreadHash = "";
       let previewJson = "[]";
       const stored = await readStoredChildThread(env.BUCKET, root.id, { bypassCache: true });
-      if (stored.status === "error" || legacyChildrenReadFailed) {
+      if (stored.status === "error" || legacyChildrenReadFailed || otherExternalHistory.failed) {
         // 读取失败时状态未知：绝不盲写覆盖可能仍可读的旧对象，下面保留重试状态。
         console.warn(`[comments] skip archive empty put for ${key}: previous object unreadable`);
       } else {
-        const prevChildren =
+        const localPrev =
           stored.status === "ok"
             ? (!stored.complete
                 ? mergeStoredChildrenLists(legacyList, stored.children)
                 : stored.children)
             : legacyList;
+        const prevChildren = mergeStoredChildrenLists(otherExternalList, localPrev);
         archivedChildren = archiveMergeChildren(prevChildren, [], true);
         if (archivedChildren.length === 0 && !existingThread && existingChildCount === 0) {
           continue;
@@ -608,17 +725,20 @@ async function replaceCommentsByRootInner(
           Boolean(existingThread) ||
           existingChildCount > 0 ||
           legacyList.length > 0 ||
-          legacyChildrenReadFailed;
+          legacyChildrenReadFailed ||
+          hadOtherExternalData;
         if (!hasArchiveHistory) continue;
         const fallbackThreadHash = existingThread?.thread_hash ?? "";
         const retryChildCount = Math.max(
           existingThread?.child_count ?? 0,
           existingChildCount,
-          legacyList.length
+          legacyList.length,
+          otherExternalList.length
         );
+        const mergedRetryList = mergeStoredChildrenLists(otherExternalList, legacyList);
         const retryPreviewJson = existingThread
           ? (existingThread.preview_json ?? "[]")
-          : (legacyList.length > 0 ? JSON.stringify(buildPreviewReplies(legacyList)) : "[]");
+          : (mergedRetryList.length > 0 ? JSON.stringify(buildPreviewReplies(mergedRetryList)) : "[]");
         if (
           existingThread &&
           existingThread.is_complete === 0 &&
@@ -747,30 +867,35 @@ async function replaceCommentsByRootInner(
 
     const key = childCommentsKey(root.id);
     const legacyList = legacyChildrenByRoot.get(root.id) ?? [];
-    let childrenToStore = archiveMergeChildren(legacyList, children, root.isChildrenComplete);
-    let readFailed = legacyChildrenReadFailed;
+    const isTransitionRoot = !existingThread || existingThread.is_complete !== 1;
+    const otherExternalList = isTransitionRoot ? (otherExternalHistory.childrenByRoot.get(root.id) ?? []) : [];
+    const baseSeed = mergeStoredChildrenLists(otherExternalList, legacyList);
+    let childrenToStore = archiveMergeChildren(baseSeed, children, root.isChildrenComplete);
+    let readFailed = legacyChildrenReadFailed || (isTransitionRoot && otherExternalHistory.failed);
     const needExistingMerge =
       !root.isChildrenComplete ||
       Boolean(existingThread) ||
       Number(existingMap.get(root.id)?.child_count ?? 0) > 0 ||
       legacyList.length > 0 ||
-      legacyChildrenReadFailed;
+      legacyChildrenReadFailed ||
+      otherExternalList.length > 0;
     if (needExistingMerge) {
       // 防删归档合并：无论是否抓全，只要可能存在旧对象都要先读回并集归档；
       // 读失败（error）时状态未知，绝不能把本次数据直接覆盖回去。
       const stored = await readStoredChildThread(env.BUCKET, root.id, { bypassCache: true });
       if (stored.status === "error") {
         readFailed = true;
-      } else if (legacyChildrenReadFailed) {
+      } else if (readFailed) {
         readFailed = true;
       } else if (stored.status === "ok") {
-        const baseChildren =
+        const localBase =
           !stored.complete
             ? mergeStoredChildrenLists(legacyList, stored.children)
             : stored.children;
+        const baseChildren = mergeStoredChildrenLists(otherExternalList, localBase);
         childrenToStore = archiveMergeChildren(baseChildren, children, root.isChildrenComplete);
       } else {
-        childrenToStore = archiveMergeChildren(legacyList, children, root.isChildrenComplete);
+        childrenToStore = archiveMergeChildren(baseSeed, children, root.isChildrenComplete);
       }
     }
     const complete = root.isChildrenComplete;

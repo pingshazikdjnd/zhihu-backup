@@ -4482,3 +4482,491 @@ test("Federated uploader helper: comment shard planning, export integrity, and S
     /目标库不匹配/
   );
 });
+
+test("PR #25 fixes: shared-budget HTML read (#2), forceRewriteBody delete fallback (#3), and readable sort + latest child blob (#9)", async () => {
+  authMod.invalidateExternalTargetsCache();
+  authMod.resetRemoteSchemaCache();
+  const env = makeEnv();
+
+  // Register two active Turso targets (broken #1 + healthy #2) plus two archive targets to verify sort order & failover
+  const saveTarget = body =>
+    callWorker(env, "/api/auth/external-targets", authJson("test-secret", body));
+
+  assert.equal((await saveTarget({
+    name: "Active-1-Broken",
+    provider: "turso",
+    endpointUrl: "https://active1.turso.io",
+    authToken: "tok-a1",
+    storageRole: "offload",
+    syncScopes: ["contents", "comments"]
+  })).status, 200);
+
+  assert.equal((await saveTarget({
+    name: "Active-2-Healthy",
+    provider: "turso",
+    endpointUrl: "https://active2.turso.io",
+    authToken: "tok-a2",
+    storageRole: "offload",
+    syncScopes: ["contents", "comments"]
+  })).status, 200);
+
+  assert.equal((await saveTarget({
+    name: "Archive-Old",
+    provider: "turso",
+    endpointUrl: "https://arch-old.turso.io",
+    authToken: "tok-o",
+    storageRole: "archive",
+    syncScopes: ["contents", "comments"]
+  })).status, 200);
+
+  assert.equal((await saveTarget({
+    name: "Archive-New",
+    provider: "turso",
+    endpointUrl: "https://arch-new.turso.io",
+    authToken: "tok-n",
+    storageRole: "archive",
+    syncScopes: ["contents", "comments"]
+  })).status, 200);
+
+  // #9: active targets stay in forward add order [Active-1, Active-2]; archives reverse [Archive-New, Archive-Old]
+  const sortedNames = (await authMod.listReadableCommentOffloadTargets(env.BUCKET)).map(t => t.name);
+  assert.deepEqual(sortedNames, ["Active-1-Broken", "Active-2-Healthy", "Archive-New", "Archive-Old"]);
+
+  await env.DB.prepare(
+    `INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_hash, first_seen_at, last_seen_at)
+     VALUES ('answer:78001', 'answer', '78001', '预算与回落测试', 'https://www.zhihu.com/question/1/answer/78001', '', 'h-exact', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
+  ).run();
+
+  let active1Calls = 0;
+  let active2LegacyCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://active1.turso.io/v2/pipeline")) {
+      active1Calls += 1;
+      const reqBody = JSON.parse(String(init.body));
+      const sql = reqBody.requests?.[0]?.stmt?.sql || "";
+      if (/FROM child_comment_blobs/i.test(sql)) {
+        return new Response(JSON.stringify({
+          results: [{
+            type: "ok",
+            response: {
+              type: "execute",
+              result: {
+                cols: [{ name: "payload_json" }, { name: "complete" }, { name: "updated_at" }],
+                rows: [[
+                  { type: "text", value: JSON.stringify({ children: [{ id: "c-old", content: "older", likes: 0 }], complete: true, updatedAt: "2026-01-01T00:00:00Z" }) },
+                  { type: "integer", value: "1" },
+                  { type: "text", value: "2026-01-01T00:00:00Z" }
+                ]]
+              }
+            }
+          }, { type: "close" }]
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      // Simulate transport 500 on Active-1 content_blob_versions
+      return new Response("upstream timeout", { status: 500 });
+    }
+    if (url.startsWith("https://active2.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      const results = reqBody.requests.map(r => {
+        if (r.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = r.stmt.sql;
+        if (/FROM child_comment_blobs/i.test(sql)) {
+          return {
+            type: "ok",
+            response: {
+              type: "execute",
+              result: {
+                cols: [{ name: "payload_json" }, { name: "complete" }, { name: "updated_at" }],
+                rows: [[
+                  { type: "text", value: JSON.stringify({ children: [{ id: "c-new-1", content: "newer1", likes: 0 }, { id: "c-new-2", content: "newer2", likes: 0 }], complete: true, updatedAt: "2026-02-01T00:00:00Z" }) },
+                  { type: "integer", value: "1" },
+                  { type: "text", value: "2026-02-01T00:00:00Z" }
+                ]]
+              }
+            }
+          };
+        }
+        if (/FROM content_blobs/i.test(sql)) {
+          active2LegacyCalls += 1;
+          return {
+            type: "ok",
+            response: {
+              type: "execute",
+              result: { cols: [{ name: "content_html" }], rows: [[{ type: "text", value: "<p>Legacy from Active-2</p>" }]] }
+            }
+          };
+        }
+        return { type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } };
+      });
+      return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (/https:\/\/(arch-old|arch-new)\.turso\.io/.test(url)) {
+      const reqBody = JSON.parse(String(init.body));
+      const results = reqBody.requests.map(r =>
+        r.type === "close"
+          ? { type: "ok", response: { type: "close" } }
+          : { type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } }
+      );
+      return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    // #2: Active-1 errors on versioned SQL -> must NOT query legacy content_blobs on Active-1 AND must be skipped in pass 2
+    const detailRes = await callWorker(env, "/api/contents/answer%3A78001");
+    assert.equal(detailRes.status, 200);
+    const detailJson = await detailRes.json();
+    assert.equal(detailJson.content.content_html, "<p>Legacy from Active-2</p>");
+    assert.equal(active1Calls, 1, "Broken target must fail fast without 2nd SQL or pass-2 retry");
+    assert.equal(active2LegacyCalls, 1);
+
+    // #9: Active-2 holds newer updated_at child_comment_blobs -> must win over Active-1's older snapshot
+    const childRes = await callWorker(env, "/api/contents/answer%3A78001/comments/r-latest/children");
+    assert.equal(childRes.status, 200);
+    const childJson = await childRes.json();
+    assert.deepEqual(childJson.data.map(c => c.id), ["c-new-1", "c-new-2"]);
+
+    // #3: forceRewriteBody when bucket.delete throws must reset htmlOffloadedTo and overwrite main R2
+    const origDelete = env.BUCKET.delete.bind(env.BUCKET);
+    env.BUCKET.delete = async () => {
+      throw new Error("R2 delete transient error");
+    };
+    try {
+      const rewriteRes = await callWorker(
+        env,
+        "/ingest/content",
+        authJson("test-secret", {
+          sourceType: "answer",
+          sourceId: "78002",
+          title: "强制重写自愈测试",
+          sourceUrl: "https://www.zhihu.com/question/1/answer/78002",
+          contentHtml: "<p>Healed Body</p>",
+          forceRewriteBody: true
+        })
+      );
+      assert.equal(rewriteRes.status, 200);
+      const rewriteBody = await rewriteRes.json();
+      assert.equal(rewriteBody.offloadedTo, undefined, "Failed delete must fall back to rewriting main R2");
+      const row = await env.DB.prepare(`SELECT content_hash FROM contents WHERE pk = 'answer:78002'`).first();
+      const obj = await env.BUCKET.get(`html/answer:78002/${row.content_hash}`);
+      assert.equal(await obj.text(), "<p>Healed Body</p>");
+    } finally {
+      env.BUCKET.delete = origDelete;
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("PR #25 fixes: cross-shard child merge (#7), stale live-root tombstone (#8), multi-active live_only (#4), and convergence (#5/#6)", async () => {
+  authMod.invalidateExternalTargetsCache();
+  authMod.resetRemoteSchemaCache();
+  const env = makeEnv();
+
+  const saveTarget = body =>
+    callWorker(env, "/api/auth/external-targets", authJson("test-secret", body));
+
+  assert.equal((await saveTarget({
+    name: "Shard-A-Archive",
+    provider: "turso",
+    endpointUrl: "https://shard-a.turso.io",
+    authToken: "tok-a",
+    storageRole: "archive",
+    syncScopes: ["comments"]
+  })).status, 200);
+
+  assert.equal((await saveTarget({
+    name: "Shard-B-Active",
+    provider: "turso",
+    endpointUrl: "https://shard-b.turso.io",
+    authToken: "tok-b",
+    storageRole: "offload",
+    syncScopes: ["comments"]
+  })).status, 200);
+
+  const dbA = new Database(":memory:");
+  const dbB = new Database(":memory:");
+  const schemaStatements = [
+    `CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, parent_comment_id TEXT, author_name TEXT, author_avatar TEXT, be_replied TEXT, content_md TEXT, img_url TEXT, time_text TEXT, location TEXT, likes INTEGER NOT NULL DEFAULT 0, is_author INTEGER NOT NULL DEFAULT 0, is_top INTEGER NOT NULL DEFAULT 0, is_featured INTEGER NOT NULL DEFAULT 0, comment_hash TEXT NOT NULL, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, is_deleted INTEGER NOT NULL DEFAULT 0, is_collapsed INTEGER NOT NULL DEFAULT 0, is_reviewing INTEGER NOT NULL DEFAULT 0, deleted_at TEXT, child_count INTEGER NOT NULL DEFAULT 0)`,
+    `CREATE TABLE IF NOT EXISTS comment_threads (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, r2_key TEXT NOT NULL, child_count INTEGER NOT NULL DEFAULT 0, is_complete INTEGER NOT NULL DEFAULT 0, thread_hash TEXT NOT NULL DEFAULT '', incoming_hash TEXT NOT NULL DEFAULT '', preview_json TEXT NOT NULL DEFAULT '[]', synced_at TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS child_comment_blobs (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, payload_json TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS content_blobs (pk TEXT PRIMARY KEY, content_hash TEXT NOT NULL, content_html TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS content_blob_versions (pk TEXT NOT NULL, content_hash TEXT NOT NULL, content_html TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (pk, content_hash))`
+  ];
+  for (const s of schemaStatements) {
+    dbA.exec(s);
+    dbB.exec(s);
+  }
+
+  // Seed parent content in main D1
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "78010",
+      title: "跨库归档与收敛测试",
+      sourceUrl: "https://www.zhihu.com/question/1/answer/78010",
+      contentHtml: "<p>Body</p>"
+    })
+  );
+
+  // Seed Shard-A (archive): stale live root r-stale, incomplete root r-inc, and historical child reply c-hist on r-keep
+  dbA.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+     VALUES ('r-stale', 'answer:78010', NULL, 'OldUser', 'Old archive live text', 5, 'h-stale', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 0)`
+  ).run();
+  dbA.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+     VALUES ('r-keep', 'answer:78010', NULL, 'KeepUser', 'Keep text', 10, 'h-keep', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 2)`
+  ).run();
+  dbA.prepare(
+    `INSERT INTO child_comment_blobs (root_id, content_pk, payload_json, complete, updated_at)
+     VALUES ('r-keep', 'answer:78010', ?, 1, '2026-01-01T00:00:00Z')`
+  ).run(JSON.stringify({
+    children: [
+      { id: "c-hist", parentId: "r-keep", author: "OldChild", content: "Historical child", likes: 0 },
+      { id: "c-live", parentId: "r-keep", author: "LiveChild", content: "Still live", likes: 1 }
+    ],
+    complete: true,
+    updatedAt: "2026-01-01T00:00:00Z"
+  }));
+
+  const runTursoSqlOnDb = (sqliteDb, requests) => requests.map(r => {
+    if (r.type === "close") return { type: "ok", response: { type: "close" } };
+    const sql = r.stmt.sql;
+    const args = (r.stmt.args || []).map(a => {
+      if (a.type === "null") return null;
+      if (a.type === "integer" || a.type === "float") return Number(a.value);
+      return a.value;
+    });
+    const stmt = sqliteDb.prepare(sql);
+    if (stmt.reader) {
+      const cols = stmt.columns().map(c => ({ name: c.name }));
+      const rawRows = stmt.raw().all(...args);
+      const rows = rawRows.map(row => row.map(v => {
+        if (v === null || v === undefined) return { type: "null" };
+        if (typeof v === "number") return { type: Number.isInteger(v) ? "integer" : "float", value: String(v) };
+        return { type: "text", value: String(v) };
+      }));
+      return { type: "ok", response: { type: "execute", result: { cols, rows } } };
+    }
+    const info = stmt.run(...args);
+    return { type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes } } };
+  });
+
+  let shardAFailOnce = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://shard-a.turso.io/v2/pipeline")) {
+      if (shardAFailOnce) return new Response("shard-a down", { status: 500 });
+      const reqBody = JSON.parse(String(init.body));
+      // Enforce archive stays read-only: reject writes if ever attempted
+      for (const r of reqBody.requests || []) {
+        if (r.type === "execute" && /^\s*(INSERT|UPDATE|DELETE)\b/i.test(r.stmt.sql)) {
+          throw new Error(`Archive Shard-A must never receive DML: ${r.stmt.sql}`);
+        }
+      }
+      return new Response(JSON.stringify({ results: runTursoSqlOnDb(dbA, reqBody.requests) }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    if (url.startsWith("https://shard-b.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ results: runTursoSqlOnDb(dbB, reqBody.requests) }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    // Full sync to Shard-B with only r-keep (and only child c-live):
+    // #7 must archive c-hist as isDeleted=true into Shard-B;
+    // #8 must write soft-delete tombstone for r-stale into Shard-B (preserving Shard-A untouched)
+    const syncRes = await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:78010",
+        partial: false,
+        allRootIds: ["r-keep"],
+        roots: [{
+          id: "r-keep",
+          author: "KeepUser",
+          content: "Keep text",
+          likes: 10,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [{ id: "c-live", parentId: "r-keep", author: "LiveChild", content: "Still live", likes: 1 }]
+        }]
+      })
+    );
+    assert.equal(syncRes.status, 200);
+
+    // #7 verification: c-hist preserved with isDeleted=true inside Shard-B
+    const blobB = JSON.parse(dbB.prepare(`SELECT payload_json FROM child_comment_blobs WHERE root_id = 'r-keep'`).get().payload_json);
+    assert.equal(blobB.children.find(c => c.id === "c-hist")?.isDeleted, true);
+    assert.equal(blobB.children.find(c => c.id === "c-live")?.isDeleted, undefined);
+
+    // #8 verification: Shard-A r-stale still is_deleted=0; Shard-B has tombstone with original content_md
+    assert.equal(dbA.prepare(`SELECT is_deleted FROM comments WHERE id = 'r-stale'`).get().is_deleted, 0);
+    const staleTombB = dbB.prepare(`SELECT is_deleted, content_md FROM comments WHERE id = 'r-stale'`).get();
+    assert.equal(staleTombB?.is_deleted, 1);
+    assert.equal(staleTombB?.content_md, "Old archive live text");
+
+    // Both live_only=1 (suppressed) and default list (shown deleted) reflect tombstone
+    const liveList = await (await callWorker(env, "/api/contents/answer%3A78010/root-comments?live_only=1")).json();
+    assert.equal((liveList.data || []).some(r => r.id === "r-stale"), false);
+    const fullList = await (await callWorker(env, "/api/contents/answer%3A78010/root-comments")).json();
+    const staleOut = (fullList.data || []).find(r => r.id === "r-stale");
+    assert.equal(staleOut?.is_deleted, 1);
+    assert.equal(staleOut?.content_md, "Old archive live text");
+
+    // #4/#5/#6: Promote Shard-A to active offload too (2 active sources)
+    const targetsRes = await (await callWorker(env, "/api/auth/external-targets")).json();
+    const shardA = targetsRes.targets.find(t => t.name === "Shard-A-Archive");
+    await saveTarget({
+      id: shardA.id,
+      name: shardA.name,
+      provider: shardA.provider,
+      endpointUrl: shardA.endpointUrl,
+      authToken: "tok-a",
+      storageRole: "offload",
+      syncScopes: ["comments"]
+    });
+    // Remove r-stale from Shard-B only when testing multi-active, or add r-m in A (live) & B (deleted newer)
+    dbA.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+       VALUES ('r-inc', 'answer:78010', NULL, 'U', 'inc', 1, 'h-inc', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 1)`
+    ).run();
+    dbA.prepare(
+      `INSERT INTO comment_threads (root_id, content_pk, r2_key, child_count, is_complete, synced_at)
+       VALUES ('r-inc', 'answer:78010', 'childcomments/r-inc.json', 1, 0, '2026-01-01T00:00:00Z')`
+    ).run();
+    dbB.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+       VALUES ('r-inc', 'answer:78010', NULL, 'U', 'inc', 1, 'h-inc', '2026-01-01T00:00:00Z', '2026-02-01T00:00:00Z', 0, 1)`
+    ).run();
+    dbB.prepare(
+      `INSERT INTO comment_threads (root_id, content_pk, r2_key, child_count, is_complete, synced_at)
+       VALUES ('r-inc', 'answer:78010', 'childcomments/r-inc.json', 1, 1, '2026-02-01T00:00:00Z')`
+    ).run();
+
+    // #4 + #5: multi-active live_only=1 suppresses active Shard-A live row r-stale using active Shard-B tombstone,
+    // AND multi-active B1+B3 resolves older incomplete root r-inc in A using newer complete copy in B
+    const convRes = await (await callWorker(env, "/api/contents/answer%3A78010/root-comments?live_only=1")).json();
+    assert.equal(
+      (convRes.data || []).some(r => r.id === "r-stale"),
+      false,
+      "Multi-active live_only=1 must suppress active Shard-A live root using active Shard-B tombstone"
+    );
+    assert.equal(convRes.has_incomplete_roots, false, "Backup active shard B convergence must resolve older incomplete root in A");
+
+    // #6: when one active shard errors and the other is empty/settled, probe must return unknown (never has_incomplete_roots=false)
+    shardAFailOnce = true;
+    const partialActiveRes = await (await callWorker(env, "/api/contents/answer%3A78010/root-comments?live_only=1")).json();
+    assert.equal(partialActiveRes.has_incomplete_roots, undefined, "Failed active shard must return unknown instead of false");
+  } finally {
+    globalThis.fetch = origFetch;
+    dbA.close();
+    dbB.close();
+  }
+});
+
+test("PR #25 fixes: federated Turso snapshot fingerprint (#11), runPool shouldStop (#12), shard identity (#13), and bundle wipe guard (#14)", async () => {
+  const fedMod = await import(pathToFileURL(path.join(repoRoot, "scripts", "lib", "federated-upload.mjs")).href);
+
+  // #11: Turso snapshot fingerprint changes when DB mutates; mismatch rejects without --reset-turso-progress
+  const d1Db = new Database(":memory:");
+  d1Db.exec(`
+    CREATE TABLE comments (id TEXT PRIMARY KEY, content_pk TEXT, parent_comment_id TEXT, last_seen_at TEXT, deleted_at TEXT);
+    CREATE TABLE comment_threads (root_id TEXT PRIMARY KEY, content_pk TEXT, synced_at TEXT);
+    INSERT INTO comments VALUES ('c1', 'a:1', NULL, '2026-01-01T00:00:00Z', NULL);
+  `);
+  const fp1 = fedMod.computeTursoSourceFingerprint({ d1: d1Db, d1Path: "/tmp/test-d1.sqlite", includeChildBlobs: false });
+  const fp1Same = fedMod.computeTursoSourceFingerprint({ d1: d1Db, d1Path: "/tmp/test-d1.sqlite", includeChildBlobs: false });
+  assert.equal(fp1, fp1Same);
+
+  const tursoProgressPath = path.join(tempDir, "turso-fp-progress.json");
+  writeFileSync(tursoProgressPath, JSON.stringify({
+    targetKey: "https://fp-db.turso.io",
+    sourceFingerprint: fp1,
+    schemaDone: true,
+    commentsLastRowid: 1,
+    threadsLastRowid: 0,
+    childBlobsLastKey: ""
+  }), "utf8");
+
+  d1Db.prepare(`INSERT INTO comments VALUES ('c2', 'a:1', NULL, '2026-01-02T00:00:00Z', NULL)`).run();
+  const fp2 = fedMod.computeTursoSourceFingerprint({ d1: d1Db, d1Path: "/tmp/test-d1.sqlite", includeChildBlobs: false });
+  assert.notEqual(fp2, fp1);
+
+  await assert.rejects(
+    () => fedMod.uploadCommentsToTurso({
+      d1: d1Db,
+      r2: null,
+      r2BlobDir: tempDir,
+      d1Path: "/tmp/test-d1.sqlite",
+      tursoUrl: "https://fp-db.turso.io",
+      authToken: "tok",
+      progressPath: tursoProgressPath,
+      atomicWrite: (f, c) => writeFileSync(f, c, "utf8"),
+      withRetry: fn => fn(),
+      fmtInt: n => String(n),
+      tableInfo: (conn, t) => conn.prepare(`PRAGMA table_info("${t}")`).all(),
+      quoteIdent: n => `"${String(n).replace(/"/g, '""')}"`,
+      isInterrupted: () => false
+    }),
+    /--reset-turso-progress/
+  );
+  d1Db.close();
+
+  // #12: runPool stops claiming new tasks immediately when shouldStop() flips true
+  let stopFlag = false;
+  const processed = [];
+  await fedMod.runPool([1, 2, 3, 4], 1, async item => {
+    processed.push(item);
+    stopFlag = true;
+  }, { shouldStop: () => stopFlag });
+  assert.deepEqual(processed, [1]);
+
+  // #13: validateAndBindShardProgress checks & binds (targetDb, accountId, databaseUuid)
+  const bound = fedMod.validateAndBindShardProgress(null, {
+    targetDb: "shard-db",
+    accountId: "acc-1",
+    databaseUuid: "uuid-1"
+  });
+  assert.equal(bound.databaseUuid, "uuid-1");
+  assert.throws(
+    () => fedMod.validateAndBindShardProgress(bound, { targetDb: "shard-db", accountId: "acc-1", databaseUuid: "uuid-2" }),
+    /--reset-shard-progress/
+  );
+  assert.throws(
+    () => fedMod.validateAndBindShardProgress(bound, { targetDb: "shard-db", accountId: "acc-2", databaseUuid: "uuid-1" }),
+    /--reset-shard-progress/
+  );
+
+  // #14: resolveBundleR2WipeScope fails closed on missing / corrupt / invalid r2Prefixes
+  assert.deepEqual(fedMod.resolveBundleR2WipeScope("", false).valid, false);
+  assert.deepEqual(fedMod.resolveBundleR2WipeScope("{bad json", true), { valid: false, reason: "corrupt", profile: "full", prefixes: null });
+  assert.deepEqual(fedMod.resolveBundleR2WipeScope(JSON.stringify({ profile: "federated" }), true), { valid: false, reason: "invalid_r2_prefixes", profile: "federated", prefixes: null });
+  assert.deepEqual(fedMod.resolveBundleR2WipeScope(JSON.stringify({ profile: "federated", r2Prefixes: ["html", "childcomments"] }), true), {
+    valid: true,
+    reason: "ok",
+    profile: "federated",
+    prefixes: ["html", "childcomments"]
+  });
+  assert.deepEqual(fedMod.resolveBundleR2WipeScope(JSON.stringify({ profile: "full", r2Prefixes: null }), true), {
+    valid: true,
+    reason: "ok",
+    profile: "full",
+    prefixes: null
+  });
+});

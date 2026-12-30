@@ -59,6 +59,11 @@ export default function ExternalStorageCard({
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showTargetForm, setShowTargetForm] = useState(false);
   const [editingTargetId, setEditingTargetId] = useState<string | null>(null);
+  const editingTargetIdRef = useRef<string | null>(null);
+  const setEditingTarget = (id: string | null) => {
+    editingTargetIdRef.current = id;
+    setEditingTargetId(id);
+  };
   const [targetName, setTargetName] = useState("");
   const [targetProvider, setTargetProvider] = useState<ExternalProviderType>("turso");
   const [targetEndpoint, setTargetEndpoint] = useState("");
@@ -88,7 +93,7 @@ export default function ExternalStorageCard({
   const resetTargetForm = () => {
     clearResetTimer();
     setShowTargetForm(false);
-    setEditingTargetId(null);
+    setEditingTarget(null);
     setTargetName("");
     setTargetProvider("turso");
     setTargetEndpoint("");
@@ -110,7 +115,7 @@ export default function ExternalStorageCard({
 
   const openEditTargetForm = (t: ClientExternalStorageTarget) => {
     clearResetTimer();
-    setEditingTargetId(t.id);
+    setEditingTarget(t.id);
     setTargetName(t.name);
     setTargetProvider(t.provider);
     setTargetEndpoint(t.endpointUrl);
@@ -314,7 +319,7 @@ export default function ExternalStorageCard({
       });
       persistTokenIfUnchanged(reqToken);
       onTargetsMutated(res.targets || []);
-      if (editingTargetId === t.id) setTargetEnabled(nextEnabled);
+      if (editingTargetIdRef.current === t.id) setTargetEnabled(nextEnabled);
       onReloadStatus();
     } catch (e: any) {
       alert("切换失败: " + extractErrText(e, "未知错误"));
@@ -360,7 +365,7 @@ export default function ExternalStorageCard({
       });
       persistTokenIfUnchanged(reqToken);
       onTargetsMutated(res.targets || []);
-      if (editingTargetId === t.id) {
+      if (editingTargetIdRef.current === t.id) {
         setTargetStorageRole(nextRole);
         setTargetEnabled(nextEnabled);
       }
@@ -390,7 +395,7 @@ export default function ExternalStorageCard({
       });
       persistTokenIfUnchanged(reqToken);
       onTargetsMutated(res.targets || []);
-      if (editingTargetId === t.id) resetTargetForm();
+      if (editingTargetIdRef.current === t.id) resetTargetForm();
       onReloadStatus();
     } catch (e: any) {
       alert("删除失败: " + extractErrText(e, "未知错误"));

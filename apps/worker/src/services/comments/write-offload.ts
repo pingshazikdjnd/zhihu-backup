@@ -20,10 +20,13 @@ import {
   chunkIdsForUpdate,
   clampInt,
   computeRootCommentHash,
+  fetchOtherExternalChildHistory,
+  fetchOtherExternalLiveRoots,
   mapRemoteChildRow,
   mapStoredChildRow,
   mergeStoredChildrenLists,
   normalizeChildren,
+  parseTimestampMs,
   planInactiveIncompleteRefreshes,
   probeInactiveIncompleteTimestamps,
   readStoredChildThread,
@@ -443,6 +446,60 @@ export async function replaceCommentsByRootOffloaded(
     }
   }
 
+  // !input.partial 全量同步时并发扫描其他可读外库（含只读 archive 库）仍存留的旧活根，
+  // 对不在 incomingRootIds 中的旧活根在当前写入库补写软删墓碑（保留原字段），保持 archive 只读。
+  const otherLiveRootsRes = !input.partial
+    ? await fetchOtherExternalLiveRoots({
+        bucket: env.BUCKET,
+        contentPk: input.contentPk,
+        excludeTargetId: target.id,
+        failedTargetIds
+      })
+    : { failed: false, roots: [] };
+
+  if (!input.partial) {
+    for (const stale of otherLiveRootsRes.roots) {
+      if (incomingRootIds.has(stale.id)) continue;
+      const exists = existingMap.get(stale.id);
+      if (exists) {
+        if (exists.is_deleted === 1) {
+          const curTs = parseTimestampMs(exists.last_seen_at) ?? 0;
+          const staleTs = parseTimestampMs(stale.last_seen_at) ?? 0;
+          if (curTs < staleTs) {
+            rootStatements.push({
+              sql: `UPDATE comments SET last_seen_at = ?, deleted_at = COALESCE(deleted_at, ?) WHERE id = ?`,
+              params: [now, now, stale.id]
+            });
+          }
+        }
+        continue;
+      }
+      newRootParamRows.push([
+        stale.id,
+        stale.content_pk || input.contentPk,
+        stale.author_name ?? "",
+        stale.author_avatar ?? "",
+        stale.content_md ?? "",
+        stale.img_url ?? "",
+        stale.time_text ?? "",
+        stale.location ?? "",
+        stale.likes,
+        stale.is_author,
+        stale.is_top,
+        stale.is_featured,
+        stale.is_collapsed,
+        stale.is_reviewing,
+        stale.comment_hash,
+        stale.child_count,
+        stale.first_seen_at || now,
+        now,
+        1,
+        now
+      ]);
+      deleted++;
+    }
+  }
+
   if (newRootParamRows.length > 0) {
     const buildInsertCommentsSql = (placeholders: string) => `
       INSERT INTO comments (
@@ -555,66 +612,83 @@ export async function replaceCommentsByRootOffloaded(
     }
   }
 
-  if (transitionCandidateIds.length > 0) {
-    try {
-      const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
-      for (let i = 0; i < transitionCandidateIds.length; i += maxIdsPerChunk) {
-        const chunk = transitionCandidateIds.slice(i, i + maxIdsPerChunk);
-        const placeholders = chunk.map(() => "?").join(", ");
-        const [mainThreadsRes, mainRootsRes, mainChildrenRes] = await Promise.all([
-          env.DB.prepare(
-            `SELECT root_id, child_count FROM comment_threads WHERE content_pk = ? AND root_id IN (${placeholders})`
-          )
-            .bind(input.contentPk, ...chunk)
-            .all<{ root_id: string; child_count: number }>(),
-          env.DB.prepare(`
-            SELECT id AS root_id, child_count FROM comments
-            WHERE content_pk = ? AND parent_comment_id IS NULL AND child_count > 0 AND id IN (${placeholders})
-          `).bind(input.contentPk, ...chunk).all<{ root_id: string; child_count: number }>(),
-          env.DB.prepare(`
-            SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
-                   img_url, time_text, location, likes, is_author, is_deleted
-            FROM comments
-            WHERE content_pk = ? AND parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
-            ORDER BY first_seen_at ASC
-          `).bind(input.contentPk, ...chunk).all<ChildSelectRow>()
-        ]);
-        for (const r of mainThreadsRes.results ?? []) {
-          if (!r.root_id) continue;
-          mainLegacyRootIds.add(r.root_id);
-          const count = Number(r.child_count ?? 0) || 0;
-          if (count > 0) {
-            mainLegacyThreadChildCountByRoot.set(
-              r.root_id,
-              Math.max(mainLegacyThreadChildCountByRoot.get(r.root_id) ?? 0, count)
-            );
+  const [mainLegacyResult, otherExternalHistory] = await Promise.all([
+    (async () => {
+      if (transitionCandidateIds.length === 0) return;
+      try {
+        const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
+        for (let i = 0; i < transitionCandidateIds.length; i += maxIdsPerChunk) {
+          const chunk = transitionCandidateIds.slice(i, i + maxIdsPerChunk);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const [mainThreadsRes, mainRootsRes, mainChildrenRes] = await Promise.all([
+            env.DB.prepare(
+              `SELECT root_id, child_count FROM comment_threads WHERE content_pk = ? AND root_id IN (${placeholders})`
+            )
+              .bind(input.contentPk, ...chunk)
+              .all<{ root_id: string; child_count: number }>(),
+            env.DB.prepare(`
+              SELECT id AS root_id, child_count FROM comments
+              WHERE content_pk = ? AND parent_comment_id IS NULL AND child_count > 0 AND id IN (${placeholders})
+            `).bind(input.contentPk, ...chunk).all<{ root_id: string; child_count: number }>(),
+            env.DB.prepare(`
+              SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
+                     img_url, time_text, location, likes, is_author, is_deleted
+              FROM comments
+              WHERE content_pk = ? AND parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
+              ORDER BY first_seen_at ASC
+            `).bind(input.contentPk, ...chunk).all<ChildSelectRow>()
+          ]);
+          for (const r of mainThreadsRes.results ?? []) {
+            if (!r.root_id) continue;
+            mainLegacyRootIds.add(r.root_id);
+            const count = Number(r.child_count ?? 0) || 0;
+            if (count > 0) {
+              mainLegacyThreadChildCountByRoot.set(
+                r.root_id,
+                Math.max(mainLegacyThreadChildCountByRoot.get(r.root_id) ?? 0, count)
+              );
+            }
+          }
+          for (const r of mainRootsRes.results ?? []) {
+            if (!r.root_id) continue;
+            mainLegacyRootIds.add(r.root_id);
+            const count = Number(r.child_count ?? 0) || 0;
+            if (count > 0) {
+              mainLegacyThreadChildCountByRoot.set(
+                r.root_id,
+                Math.max(mainLegacyThreadChildCountByRoot.get(r.root_id) ?? 0, count)
+              );
+            }
+          }
+          for (const row of mainChildrenRes.results ?? []) {
+            const parentId = row.parent_comment_id;
+            if (!parentId) continue;
+            mainLegacyRootIds.add(parentId);
+            const child = mapStoredChildRow(row);
+            const list = mainLegacyChildrenByRoot.get(parentId);
+            if (list) list.push(child);
+            else mainLegacyChildrenByRoot.set(parentId, [child]);
           }
         }
-        for (const r of mainRootsRes.results ?? []) {
-          if (!r.root_id) continue;
-          mainLegacyRootIds.add(r.root_id);
-          const count = Number(r.child_count ?? 0) || 0;
-          if (count > 0) {
-            mainLegacyThreadChildCountByRoot.set(
-              r.root_id,
-              Math.max(mainLegacyThreadChildCountByRoot.get(r.root_id) ?? 0, count)
-            );
-          }
-        }
-        for (const row of mainChildrenRes.results ?? []) {
-          const parentId = row.parent_comment_id;
-          if (!parentId) continue;
-          mainLegacyRootIds.add(parentId);
-          const child = mapStoredChildRow(row);
-          const list = mainLegacyChildrenByRoot.get(parentId);
-          if (list) list.push(child);
-          else mainLegacyChildrenByRoot.set(parentId, [child]);
-        }
+      } catch {
+        mainLegacyQueryFailed = true;
       }
-    } catch {
-      mainLegacyQueryFailed = true;
-    }
-  }
+    })(),
+    transitionCandidateIds.length > 0
+      ? fetchOtherExternalChildHistory({
+          bucket: env.BUCKET,
+          contentPk: input.contentPk,
+          rootIds: transitionCandidateIds,
+          excludeTargetId: target.id,
+          failedTargetIds
+        })
+      : Promise.resolve({
+          failed: false,
+          childrenByRoot: new Map<string, ChildCommentRecord[]>(),
+          rootIdsWithData: new Set<string>()
+        })
+  ]);
+  void mainLegacyResult;
   if (zeroReplyCompleteCandidateIds.length > 0) {
     try {
       const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
@@ -882,12 +956,17 @@ export async function replaceCommentsByRootOffloaded(
         remoteLegacyQueryFailed ||
         remoteLegacyRootIds.has(root.id) ||
         remoteLegacyChildrenByRoot.has(root.id);
-      if (!hadRemoteThreadData && existingRootChildCount === 0 && !hadMainLegacyData && !hadRemoteLegacyData) {
+      const otherExternalList = otherExternalHistory.childrenByRoot.get(root.id) ?? [];
+      const hadOtherExternalData =
+        otherExternalHistory.failed ||
+        otherExternalHistory.rootIdsWithData.has(root.id) ||
+        otherExternalList.length > 0;
+      if (!hadRemoteThreadData && existingRootChildCount === 0 && !hadMainLegacyData && !hadRemoteLegacyData && !hadOtherExternalData) {
         continue;
       }
 
       const raw = storedBlobByRoot.get(root.id);
-      if (mainLegacyQueryFailed || remoteLegacyQueryFailed || raw === null || remoteLegacyReadFailed) {
+      if (mainLegacyQueryFailed || remoteLegacyQueryFailed || otherExternalHistory.failed || raw === null || remoteLegacyReadFailed) {
         pushZeroReplyArchiveRetryRow(root.id, existingThread);
         continue;
       }
@@ -937,6 +1016,10 @@ export async function replaceCommentsByRootOffloaded(
             ? (!mainStored.complete ? mergeStoredChildrenLists(mainLegacyList, mainStored.children) : mainStored.children)
             : mainLegacyList;
         prevChildren = mergeStoredChildrenLists(mainHistoryChildren, prevChildren);
+      }
+
+      if ((!existingThread || existingThread.is_complete !== 1 || !parsedBlobComplete) && otherExternalList.length > 0) {
+        prevChildren = mergeStoredChildrenLists(otherExternalList, prevChildren);
       }
 
       const archivedChildren = archiveMergeChildren(prevChildren, [], true);
@@ -1056,7 +1139,9 @@ export async function replaceCommentsByRootOffloaded(
     const remoteLegacyList = remoteLegacyChildrenByRoot.get(root.id) ?? [];
     const mainLegacyList = mainLegacyChildrenByRoot.get(root.id) ?? [];
     const isTransitionRoot = !existingThread || existingThread.is_complete !== 1;
-    let readFailed: boolean = remoteLegacyReadFailed || (isTransitionRoot && mainLegacyQueryFailed);
+    const otherExternalList = isTransitionRoot ? (otherExternalHistory.childrenByRoot.get(root.id) ?? []) : [];
+    let readFailed: boolean =
+      remoteLegacyReadFailed || (isTransitionRoot && (mainLegacyQueryFailed || otherExternalHistory.failed));
 
     let mainHistoryChildren: ChildCommentRecord[] = [];
     if (isTransitionRoot && !mainLegacyQueryFailed && mainLegacyRootIds.has(root.id)) {
@@ -1103,7 +1188,10 @@ export async function replaceCommentsByRootOffloaded(
       }
     }
 
-    const combinedBaseChildren = mergeStoredChildrenLists(mainHistoryChildren, remoteHistoryChildren);
+    const combinedBaseChildren = mergeStoredChildrenLists(
+      otherExternalList,
+      mergeStoredChildrenLists(mainHistoryChildren, remoteHistoryChildren)
+    );
     const childrenToStore = archiveMergeChildren(combinedBaseChildren, children, root.isChildrenComplete);
 
     const complete = root.isChildrenComplete;
@@ -1372,6 +1460,12 @@ export async function replaceCommentsByRootOffloaded(
       if (!archivedChildMap.has(rootId)) {
         archivedChildMap.set(rootId, Number(th.child_count ?? 0));
       }
+    }
+    for (const stale of otherLiveRootsRes.roots) {
+      archivedChildMap.set(
+        stale.id,
+        Math.max(archivedChildMap.get(stale.id) ?? 0, Number(stale.child_count ?? 0))
+      );
     }
     let archivedTotal = archivedChildMap.size;
     for (const cCount of archivedChildMap.values()) archivedTotal += cCount;

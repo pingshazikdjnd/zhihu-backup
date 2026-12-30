@@ -238,6 +238,7 @@ node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote --c
 #### 阶段 2B：纯 Cloudflare 多 D1 分库上云（零第三方账号）
 
 > 前置条件：先在 Cloudflare 控制台新建目标分片 D1（如 `zhihu-comments-1`、`zhihu-comments-2`），并配置好 `CF_ACCOUNT_ID` / `CF_API_TOKEN`（或已执行 `pnpm --dir apps/worker exec wrangler login`）。
+> 若仅使用 `wrangler login` 登录而未配置 `CF_ACCOUNT_ID` / `CF_API_TOKEN`，步骤 2 无法通过 REST 枚举清空线上 R2 旧对象，必须追加 `--skip-r2-wipe`（旧 R2 对象会保留，仅同名 key 被新内容覆盖）。
 
 ```powershell
 # 1) 导出主 D1 核心表 + 按 content_pk 聚合的评论分片目录（d1-shards/shard-01..NN）
@@ -245,6 +246,8 @@ node scripts/upload-to-cloudflare.mjs --export-only --profile=cf-sharded --max-s
 
 # 2) 上传主 D1 核心表 + 主 R2（楼中楼 JSON 保留在主 R2 透明回读，省去额外 D1 分片）
 node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote
+# 若仅通过 wrangler login 登录（未配置 CF_ACCOUNT_ID / CF_API_TOKEN），改用：
+# node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote --skip-r2-wipe
 
 # 3) 按序导入在 CF 控制台建好的评论分片 D1（撞每日 10 万行写限额次日重跑自动续传）
 node scripts/upload-to-cloudflare.mjs --execute-shard=1 --target-db=zhihu-comments-1

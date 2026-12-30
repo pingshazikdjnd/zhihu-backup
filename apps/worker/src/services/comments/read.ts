@@ -631,43 +631,49 @@ export async function listRootCommentsPage(
     nextCursor = encodeRootCommentCursor({ v: 1, after: lastWatermark, skip: skipRemaining });
   }
 
-  // 多源 live_only=1 场景下，若活跃库已软删该根（is_deleted=1）而旧非活跃库仍留存陈旧活根，
-  // 活跃库的 live_only 查询会漏掉该根导致旧活根复活；对非活跃来源条目向活跃库补做一次批量墓碑核验过滤。
+  // 多源 live_only=1 场景下，对每个健康活跃源批量核验非该源产出的条目：
+  // 只要任一活跃库持有更新的软删墓碑（tombTs >= entryTs），即压制旧非活跃库或旧顺延库的陈旧活根；
+  // 单活跃源场景下仅触发与此前相同的 1 批核验，不产生额外开销。
   if (liveOnly && pageEntries.length > 0) {
-    const activeSource = sources.find(s => s.isActiveSource && !s.failed);
-    const nonActiveEntries = activeSource ? pageEntries.filter(e => !e.isActiveSource) : [];
-    if (activeSource && nonActiveEntries.length > 0) {
+    const activeSources = sources.filter(s => s.isActiveSource && !s.failed);
+    if (activeSources.length > 0) {
       const suppressedIds = new Set<string>();
-      const nonActiveById = new Map(nonActiveEntries.map(e => [e.row.id, e]));
-      const nonActiveIds = Array.from(nonActiveById.keys());
-      try {
-        const chunkSize = D1_MAX_SQL_PARAMS - 1;
-        for (let i = 0; i < nonActiveIds.length; i += chunkSize) {
-          const chunk = nonActiveIds.slice(i, i + chunkSize);
-          const placeholders = chunk.map(() => "?").join(", ");
-          const sql = `
-            SELECT id, deleted_at, last_seen_at
-            FROM comments
-            WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 1
-              AND id IN (${placeholders})
-          `;
-          const rawRows = activeSource.isMain
-            ? (await database.prepare(sql).bind(contentPk, ...chunk).all<Record<string, any>>()).results ?? []
-            : (await executeRemoteSql(activeSource.target as ExternalStorageTarget, sql, [contentPk, ...chunk])).rows ?? [];
-          for (const raw of rawRows) {
-            const id = raw?.id == null ? "" : String(raw.id);
-            const entry = nonActiveById.get(id);
-            if (!entry) continue;
-            const tombTs = maxTimestampMs(raw?.deleted_at ?? null, raw?.last_seen_at ?? null);
-            const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
-            if (tombTs !== null && (entryTs === null || tombTs >= entryTs)) {
-              suppressedIds.add(id);
+      for (const activeSource of activeSources) {
+        const otherEntries = pageEntries.filter(
+          e => e.sourceIndex !== activeSource.index && !suppressedIds.has(e.row.id)
+        );
+        if (otherEntries.length === 0) continue;
+        const otherById = new Map(otherEntries.map(e => [e.row.id, e]));
+        const otherIds = Array.from(otherById.keys());
+        try {
+          const chunkSize = D1_MAX_SQL_PARAMS - 1;
+          for (let i = 0; i < otherIds.length; i += chunkSize) {
+            const chunk = otherIds.slice(i, i + chunkSize);
+            const placeholders = chunk.map(() => "?").join(", ");
+            const sql = `
+              SELECT id, deleted_at, last_seen_at
+              FROM comments
+              WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 1
+                AND id IN (${placeholders})
+            `;
+            const rawRows = activeSource.isMain
+              ? (await database.prepare(sql).bind(contentPk, ...chunk).all<Record<string, any>>()).results ?? []
+              : (await executeRemoteSql(activeSource.target as ExternalStorageTarget, sql, [contentPk, ...chunk])).rows ?? [];
+            for (const raw of rawRows) {
+              const id = raw?.id == null ? "" : String(raw.id);
+              const entry = otherById.get(id);
+              if (!entry) continue;
+              const tombTs = maxTimestampMs(raw?.deleted_at ?? null, raw?.last_seen_at ?? null);
+              const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
+              if (tombTs !== null && (entryTs === null || tombTs >= entryTs)) {
+                suppressedIds.add(id);
+              }
             }
           }
+        } catch {
+          anyRemoteFailed = true;
+          nextCursor = undefined;
         }
-      } catch {
-        anyRemoteFailed = true;
-        nextCursor = undefined;
       }
       if (suppressedIds.size > 0) {
         for (let i = pageEntries.length - 1; i >= 0; i--) {
@@ -1240,24 +1246,39 @@ export async function probeIncompleteLiveRoot(
   }
 
   // 分支 B：当前实际写入库为一个或多个活跃外部库（含顺延备库）。
-  // B1) 任一活跃库存在未完成活根，或全部活跃库均不可达：立即触发重试。
-  const activeProbes = await Promise.allSettled(
-    activeOffloadTargets.map(target => executeRemoteSql(target, hasAnySql, [contentPk]))
-  );
+  // B1) 单活跃库保留 hasAnySql 零载荷快路径；多活跃库改查 rootRowsSql 收集时间戳，
+  // 统一进入 B3 使用全部健康活跃库的收敛证据过滤，避免旧活跃库遗留未完成根在切库后反复重抓。
+  const unresolved = new Map<string, number | null>();
   let activeSucceeded = 0;
-  for (let i = 0; i < activeProbes.length; i++) {
-    const outcome = activeProbes[i];
-    if (outcome.status === "fulfilled") {
-      activeSucceeded += 1;
-      if (outcome.value.rows.length > 0) return "incomplete";
-    } else {
-      warnProbeFailure(activeOffloadTargets[i], outcome.reason);
+  let activeProbeFailed = false;
+  if (activeOffloadTargets.length === 1) {
+    const target = activeOffloadTargets[0];
+    try {
+      const result = await executeRemoteSql(target, hasAnySql, [contentPk]);
+      activeSucceeded = 1;
+      if (result.rows.length > 0) return "incomplete";
+    } catch (err) {
+      activeProbeFailed = true;
+      warnProbeFailure(target, err);
+    }
+  } else {
+    const activeProbes = await Promise.allSettled(
+      activeOffloadTargets.map(target => executeRemoteSql(target, rootRowsSql, [contentPk]))
+    );
+    for (let i = 0; i < activeProbes.length; i++) {
+      const outcome = activeProbes[i];
+      if (outcome.status === "fulfilled") {
+        activeSucceeded += 1;
+        mergeIncompleteRows(outcome.value.rows as IncompleteRootRow[], unresolved);
+      } else {
+        activeProbeFailed = true;
+        warnProbeFailure(activeOffloadTargets[i], outcome.reason);
+      }
     }
   }
   if (activeSucceeded === 0) return "incomplete";
 
   // B2) 收集所有非归档、非活跃库（主 D1 + 其余非 archive 外部库）的未完成活根。
-  const unresolved = new Map<string, number | null>();
   let mainProbeFailed = false;
   let inactiveRemoteFailed = false;
   try {
@@ -1282,7 +1303,9 @@ export async function probeIncompleteLiveRoot(
       warnProbeFailure(inactiveTargets[index], outcome.reason);
     }
   });
-  if (unresolved.size === 0) return (mainProbeFailed || inactiveRemoteFailed) ? "unknown" : "complete";
+  if (unresolved.size === 0) {
+    return (activeProbeFailed || mainProbeFailed || inactiveRemoteFailed) ? "unknown" : "complete";
+  }
 
   // B3) 用全部活跃写入库（含顺延备库）的收敛证据剔除；全部失败时保守触发重试。
   const { sql, params } = buildSettledQuery(Array.from(unresolved.keys()));
@@ -1295,14 +1318,15 @@ export async function probeIncompleteLiveRoot(
       settledSucceeded += 1;
       applySettledRows(outcome.value.rows as SettledRootRow[], unresolved);
     } else {
+      activeProbeFailed = true;
       console.warn(
         `[comments] hasIncompleteLiveRoot convergence probe failed (${activeOffloadTargets[index].name || activeOffloadTargets[index].id}):`,
         outcome.reason
       );
     }
   });
-  if (settledSucceeded === 0) return "incomplete";
-  return unresolved.size > 0 ? "incomplete" : (mainProbeFailed || inactiveRemoteFailed) ? "unknown" : "complete";
+  if (settledSucceeded === 0 || unresolved.size > 0) return "incomplete";
+  return (activeProbeFailed || mainProbeFailed || inactiveRemoteFailed) ? "unknown" : "complete";
 }
 
 /**
@@ -1361,23 +1385,65 @@ export async function getChildCommentsDetailed(
     }));
     if (offloadRes.failed || offloadRes.partialFailure) r2ReadFailed = true;
     const offloadTargets = offloadRes.targets;
-    for (const target of offloadTargets) {
-      const blob = await readRemoteChildBlob(target, rootId);
-      // 外部库 complete=true 是权威快照：即使 children 为空也直接返回 []，绝不回退主 R2 / D1 复活未归档旧行。
-      // 但「命中快照」不等于「读取全程健康」：配置源失败（offloadRes.failed / partialFailure）
-      // 或前置外部库读取失败都已置 r2ReadFailed，此时返回的旧 blob 可能只是迁移前副本，
-      // 必须与本函数其余出口一样透传 degraded，由路由下发 no-store 禁止写进边缘缓存。
-      if (blob.status === "ok" && (blob.complete || blob.children.length > 0)) {
-        return { data: blob.children, degraded: r2ReadFailed };
+    const activeTargets = offloadTargets.filter(t => t.storageRole !== "archive");
+    const archiveTargets = offloadTargets.filter(t => t.storageRole === "archive");
+
+    const pickLatestBlob = (blobs: StoredChildThread[]): StoredChildThread | null => {
+      let best: { blob: Extract<StoredChildThread, { status: "ok" }>; ts: number; idx: number } | null = null;
+      blobs.forEach((blob, idx) => {
+        if (blob.status !== "ok" || (!blob.complete && blob.children.length === 0)) return;
+        const ts = parseTimestampMs(blob.updatedAt) ?? -1;
+        if (!best) {
+          best = { blob, ts, idx };
+          return;
+        }
+        if (ts !== best.ts) {
+          if (ts > best.ts) best = { blob, ts, idx };
+          return;
+        }
+        if (blob.complete !== best.blob.complete && blob.complete) {
+          best = { blob, ts, idx };
+        }
+      });
+      return best ? (best as { blob: Extract<StoredChildThread, { status: "ok" }> }).blob : null;
+    };
+
+    const probeTargetGroup = async (group: ExternalStorageTarget[]): Promise<ChildCommentRecord[] | null> => {
+      if (group.length === 0) return null;
+      if (group.length === 1) {
+        const target = group[0];
+        const blob = await readRemoteChildBlob(target, rootId);
+        if (blob.status === "ok" && (blob.complete || blob.children.length > 0)) {
+          return blob.children;
+        }
+        if (blob.status === "error") r2ReadFailed = true;
+        const rowRes = await readRemoteChildRows(target, rootId);
+        if (rowRes.status === "error") r2ReadFailed = true;
+        if (rowRes.children.length > 0) return rowRes.children;
+        return null;
       }
-      if (blob.status === "error") r2ReadFailed = true;
-      // blob 缺失、读取失败或是不完整空快照时，回查外部库扁平子评论行兼容历史写入
-      const rowRes = await readRemoteChildRows(target, rootId);
-      // 外部库扁平行读取失败同样必须计入失败标记，否则「读失败 + 空结果」会被当成确认没有
-      if (rowRes.status === "error") r2ReadFailed = true;
-      // 故障后回退到的外部库旧扁平表同样不是权威快照，必须传出 degraded 禁缓存
-      if (rowRes.children.length > 0) return { data: rowRes.children, degraded: r2ReadFailed };
-    }
+
+      // 多个可读外库共存时并发读 blob 并按 updated_at 选择最新权威副本（同时间戳优先 complete=true 及靠前顺序），
+      // 避免备库旧副本遮蔽主库新副本或反之。
+      const blobs = await Promise.all(group.map(t => readRemoteChildBlob(t, rootId)));
+      for (const blob of blobs) {
+        if (blob.status === "error") r2ReadFailed = true;
+      }
+      const winner = pickLatestBlob(blobs);
+      if (winner && winner.status === "ok") return winner.children;
+
+      for (const target of group) {
+        const rowRes = await readRemoteChildRows(target, rootId);
+        if (rowRes.status === "error") r2ReadFailed = true;
+        if (rowRes.children.length > 0) return rowRes.children;
+      }
+      return null;
+    };
+
+    const activeWinner = await probeTargetGroup(activeTargets);
+    if (activeWinner) return { data: activeWinner, degraded: r2ReadFailed };
+    const archiveWinner = await probeTargetGroup(archiveTargets);
+    if (archiveWinner) return { data: archiveWinner, degraded: r2ReadFailed };
 
     let threadHash = "";
     if (database) {
@@ -1452,22 +1518,27 @@ async function readRemoteChildBlob(
   try {
     const result = await executeRemoteSql(
       target,
-      `SELECT payload_json, complete FROM child_comment_blobs WHERE root_id = ?`,
+      `SELECT payload_json, complete, updated_at FROM child_comment_blobs WHERE root_id = ?`,
       [rootId]
     );
     if (!result.rows.length) return { status: "missing" };
     const raw = result.rows[0]?.payload_json;
     if (typeof raw !== "string" || !raw) return { status: "missing" };
-    const parsed = JSON.parse(raw) as { children?: unknown; complete?: unknown } | null;
+    const parsed = JSON.parse(raw) as { children?: unknown; complete?: unknown; updatedAt?: unknown } | null;
     if (!parsed || !Array.isArray(parsed.children)) return { status: "error" };
     const complete = parsed.complete === true || Number(result.rows[0]?.complete ?? 0) === 1;
+    const rowUpdated = result.rows[0]?.updated_at == null ? null : String(result.rows[0].updated_at);
+    const jsonUpdated = typeof parsed.updatedAt === "string" ? parsed.updatedAt : null;
+    const rowMs = parseTimestampMs(rowUpdated) ?? -1;
+    const jsonMs = parseTimestampMs(jsonUpdated) ?? -1;
+    const updatedAt = jsonMs > rowMs ? jsonUpdated : (rowUpdated ?? jsonUpdated);
     const children = parsed.children
       .filter((c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string")
       .map(child => ({
         ...child,
         img_url: (child as any).img_url || (child as any).img || ""
       }));
-    return { status: "ok", complete, children };
+    return { status: "ok", complete, children, updatedAt };
   } catch (err) {
     console.warn(`[comments] 外部扩容库读取楼中楼失败 (${target.name}):`, err);
     return { status: "error" };
