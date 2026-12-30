@@ -448,23 +448,40 @@ async function readBodyWithLimit(body: ReadableStream, maxBytes: number): Promis
  * isolate 的 JS 堆；缺长度时才退回带 MAX_IMAGE_BYTES 上限的读入堆兜底。
  * 所有放弃路径都显式 cancel body；返回落盘用的扩展名。
  */
+const IMAGE_HEAD_PRECHECK_BUDGET_MS = 4_500;
+
 async function headAnyExternalTarget(
   targets: ExternalStorageTarget[],
   objectKey: string,
   signal?: AbortSignal,
-  checkedTargetIds?: Set<string>
+  checkedTargetIds?: Set<string>,
+  budgetMs: number = IMAGE_HEAD_PRECHECK_BUDGET_MS
 ): Promise<boolean> {
   if (!targets.length || signal?.aborted) return false;
-  for (let i = 0; i < targets.length; i += IMAGE_HEAD_CONCURRENCY) {
-    if (signal?.aborted) return false;
-    const batch = targets.slice(i, i + IMAGE_HEAD_CONCURRENCY);
-    for (const t of batch) checkedTargetIds?.add(t.id);
-    const hits = await Promise.all(
-      batch.map(target => headExternalObject(target, objectKey, undefined, signal).catch(() => false))
-    );
-    if (hits.some(Boolean)) return true;
+  const effectiveBudgetMs = Number.isFinite(budgetMs) && budgetMs > 0 ? budgetMs : IMAGE_HEAD_PRECHECK_BUDGET_MS;
+  const deadline = Date.now() + effectiveBudgetMs;
+  const precheckController = new AbortController();
+  const precheckTimer = setTimeout(() => precheckController.abort(), effectiveBudgetMs);
+  const onOuterAbort = () => precheckController.abort(signal?.reason);
+  signal?.addEventListener("abort", onOuterAbort, { once: true });
+  try {
+    for (let i = 0; i < targets.length; i += IMAGE_HEAD_CONCURRENCY) {
+      const remaining = deadline - Date.now();
+      if (signal?.aborted || precheckController.signal.aborted || remaining <= 0) return false;
+      const batch = targets.slice(i, i + IMAGE_HEAD_CONCURRENCY);
+      for (const t of batch) checkedTargetIds?.add(t.id);
+      const hits = await Promise.all(
+        batch.map(target =>
+          headExternalObject(target, objectKey, undefined, precheckController.signal, remaining).catch(() => false)
+        )
+      );
+      if (hits.some(Boolean)) return true;
+    }
+    return false;
+  } finally {
+    clearTimeout(precheckTimer);
+    signal?.removeEventListener("abort", onOuterAbort);
   }
-  return false;
 }
 
 async function fetchImage(
@@ -479,7 +496,8 @@ async function fetchImage(
   offloadTargets: ExternalStorageTarget[] = [],
   mirrorTargets: ExternalStorageTarget[] = [],
   onOffloadFailure?: (targetId: string) => void,
-  precheckArchiveTargets: ExternalStorageTarget[] = []
+  precheckArchiveTargets: ExternalStorageTarget[] = [],
+  headPrecheckBudgetMs?: number
 ): Promise<{ ext: string } | { error: string } | null> {
   if (signal?.aborted) return null;
 
@@ -560,7 +578,7 @@ async function fetchImage(
             archiveChecked += 1;
           }
         }
-        existsInOffload = await headAnyExternalTarget(dedupTargets, key, signal);
+        existsInOffload = await headAnyExternalTarget(dedupTargets, key, signal, undefined, headPrecheckBudgetMs);
       }
       if (existsInMain || existsInOffload) {
         await cancelResponseBody(res);
@@ -588,6 +606,7 @@ async function fetchImage(
       // 外部对象存储有独立的 15s 超时（S3_REQUEST_TIMEOUT_MS），不再复用知乎下载的 10s controller.signal
       let uploadedToOffload = false;
       for (const target of offloadTargets) {
+        if (signal?.aborted) break;
         try {
           await putExternalObject(target, key, buffered, {
             contentType: storedContentType,
@@ -598,6 +617,7 @@ async function fetchImage(
           uploadedToOffload = true;
           break;
         } catch (err) {
+          if (signal?.aborted) break;
           recordExternalWriteFailure(target, err);
           onOffloadFailure?.(target.id);
           warnImage(`offload image to ${target.name} failed, trying next/fallback`, err);
@@ -676,7 +696,8 @@ async function localizeOneDetailed(
   offloadTargets?: ExternalStorageTarget[],
   mirrorTargets?: ExternalStorageTarget[],
   onOffloadFailure?: (targetId: string) => void,
-  readableTargets?: ExternalStorageTarget[]
+  readableTargets?: ExternalStorageTarget[],
+  headPrecheckBudgetMs?: number
 ): Promise<{ localPath: string | null; lastError?: string }> {
   // 哈希吃归一化后的身份串而不是完整 URL：图床子域/签名/尺寸抖动不能换来新 key
   const hash = await sha256(imageIdentity(sourceUrl));
@@ -701,7 +722,7 @@ async function localizeOneDetailed(
     const expectedKey = `${IMAGE_KEY_PREFIX}${hash}.${urlExt}`;
     if (await bucket.head(expectedKey)) return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
     const precheckTargets = [...resolvedOffloads, ...archiveCandidates.slice(0, PRECHECK_ARCHIVE_HEAD_LIMIT)];
-    if (await headAnyExternalTarget(precheckTargets, expectedKey, signal, checkedTargetIds)) {
+    if (await headAnyExternalTarget(precheckTargets, expectedKey, signal, checkedTargetIds, headPrecheckBudgetMs)) {
       return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
     }
 
@@ -753,7 +774,8 @@ async function localizeOneDetailed(
       resolvedOffloads,
       resolvedMirrors,
       onOffloadFailure,
-      archiveCandidates
+      archiveCandidates,
+      headPrecheckBudgetMs
     );
     if (stored && "ext" in stored) {
       return { localPath: `${IMAGE_API_PREFIX}${hash}.${stored.ext}` };
@@ -774,7 +796,7 @@ async function localizeOneDetailed(
   if (urlExt && !signal?.aborted) {
     const expectedKey = `${IMAGE_KEY_PREFIX}${hash}.${urlExt}`;
     const remainingReadable = resolvedReadable.filter(t => !checkedTargetIds.has(t.id));
-    if (await headAnyExternalTarget(remainingReadable, expectedKey, signal, checkedTargetIds)) {
+    if (await headAnyExternalTarget(remainingReadable, expectedKey, signal, checkedTargetIds, headPrecheckBudgetMs)) {
       return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
     }
   }
@@ -811,6 +833,7 @@ export async function localizeImageDetailed(
     mirrorTargets?: ExternalStorageTarget[];
     readableTargets?: ExternalStorageTarget[];
     onOffloadFailure?: (targetId: string) => void;
+    headPrecheckBudgetMs?: number;
   }
 ): Promise<{ localPath: string | null; lastError?: string }> {
   if (!isZhihuImageUrl(sourceUrl)) return { localPath: null, lastError: "unsupported url" };
@@ -832,7 +855,8 @@ export async function localizeImageDetailed(
       resolvedOffloads,
       extTargets?.mirrorTargets,
       extTargets?.onOffloadFailure,
-      extTargets?.readableTargets
+      extTargets?.readableTargets,
+      extTargets?.headPrecheckBudgetMs
     );
   } finally {
     releaseImageSlot(slotToken);

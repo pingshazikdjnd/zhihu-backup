@@ -1,7 +1,7 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -225,6 +225,7 @@ function createMockR2() {
 function makeEnv(extra = {}) {
   authMod.invalidateExternalTargetsCache();
   authMod.invalidateMainCommentCountCache();
+  authMod.resetExternalWriteCircuitBreakers();
   authMod.resetRemoteSchemaCache();
   authMod.resetMirrorSchemaCache();
   aiBudgetMod.resetAiBudgetCache();
@@ -4629,10 +4630,12 @@ test("PR #25 fixes: shared-budget HTML read (#2), forceRewriteBody delete fallba
     const childJson = await childRes.json();
     assert.deepEqual(childJson.data.map(c => c.id), ["c-new-1", "c-new-2"]);
 
-    // #3: forceRewriteBody when bucket.delete throws must reset htmlOffloadedTo and overwrite main R2
+    // #3: forceRewriteBody preserves & overwrites main R2 copy (never calls bucket.delete)
+    let deleteCalled = false;
     const origDelete = env.BUCKET.delete.bind(env.BUCKET);
-    env.BUCKET.delete = async () => {
-      throw new Error("R2 delete transient error");
+    env.BUCKET.delete = async (...args) => {
+      deleteCalled = true;
+      return origDelete(...args);
     };
     try {
       const rewriteRes = await callWorker(
@@ -4649,7 +4652,8 @@ test("PR #25 fixes: shared-budget HTML read (#2), forceRewriteBody delete fallba
       );
       assert.equal(rewriteRes.status, 200);
       const rewriteBody = await rewriteRes.json();
-      assert.equal(rewriteBody.offloadedTo, undefined, "Failed delete must fall back to rewriting main R2");
+      assert.equal(rewriteBody.offloadedTo, "Active-2-Healthy");
+      assert.equal(deleteCalled, false, "forceRewriteBody must not delete main R2 copy");
       const row = await env.DB.prepare(`SELECT content_hash FROM contents WHERE pk = 'answer:78002'`).first();
       const obj = await env.BUCKET.get(`html/answer:78002/${row.content_hash}`);
       assert.equal(await obj.text(), "<p>Healed Body</p>");
@@ -4759,15 +4763,17 @@ test("PR #25 fixes: cross-shard child merge (#7), stale live-root tombstone (#8)
   });
 
   let shardAFailOnce = false;
+  const shardADmlCalls = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (input, init = {}) => {
     const url = typeof input === "string" ? input : input.url;
     if (url.startsWith("https://shard-a.turso.io/v2/pipeline")) {
       if (shardAFailOnce) return new Response("shard-a down", { status: 500 });
       const reqBody = JSON.parse(String(init.body));
-      // Enforce archive stays read-only: reject writes if ever attempted
+      // Enforce archive stays read-only: record & reject writes if ever attempted
       for (const r of reqBody.requests || []) {
         if (r.type === "execute" && /^\s*(INSERT|UPDATE|DELETE)\b/i.test(r.stmt.sql)) {
+          shardADmlCalls.push(r.stmt.sql);
           throw new Error(`Archive Shard-A must never receive DML: ${r.stmt.sql}`);
         }
       }
@@ -4809,6 +4815,7 @@ test("PR #25 fixes: cross-shard child merge (#7), stale live-root tombstone (#8)
       })
     );
     assert.equal(syncRes.status, 200);
+    assert.equal(shardADmlCalls.length, 0, "Archive Shard-A must receive zero DML statements");
 
     // #7 verification: c-hist preserved with isDeleted=true inside Shard-B
     const blobB = JSON.parse(dbB.prepare(`SELECT payload_json FROM child_comment_blobs WHERE root_id = 'r-keep'`).get().payload_json);
@@ -5387,6 +5394,10 @@ test("Post-PR25 fixes #2, #3, #4: in-loop live_only tombstone merge, readOffload
   let zhihuDownloadCalls = 0;
   let imgArch1GetCalls = 0;
   let step2TimeoutSaw = null;
+  let deadlineTestStart = 0;
+  let step2Start = 0;
+  let step2Elapsed = 0;
+  let deadlineTotalElapsed = 0;
 
   const execTurso = (sqliteDb, requests) => requests.map(r => {
     if (r.type === "close") return { type: "ok", response: { type: "close" } };
@@ -5431,16 +5442,23 @@ test("Post-PR25 fixes #2, #3, #4: in-loop live_only tombstone merge, readOffload
       const reqBody = JSON.parse(String(init.body));
       const sql = reqBody.requests?.[0]?.stmt?.sql || "";
       if (/FROM content_blob_versions/i.test(sql)) {
-        await new Promise(r => setTimeout(r, 70));
+        await new Promise(r => setTimeout(r, 95));
         return new Response(JSON.stringify({
           results: [{ type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } }, { type: "close" }]
         }), { status: 200, headers: { "content-type": "application/json" } });
       }
+      step2Start = Date.now();
       // 2nd SQL waits for signal abort triggered by decremented remaining deadline!
       await new Promise((resolve, reject) => {
-        if (init.signal?.aborted) return reject(init.signal.reason || new Error("aborted"));
+        if (init.signal?.aborted) {
+          step2Elapsed = Date.now() - step2Start;
+          deadlineTotalElapsed = Date.now() - deadlineTestStart;
+          return reject(init.signal.reason || new Error("aborted"));
+        }
         init.signal?.addEventListener("abort", () => {
           step2TimeoutSaw = "aborted_by_remaining_deadline";
+          step2Elapsed = Date.now() - step2Start;
+          deadlineTotalElapsed = Date.now() - deadlineTestStart;
           reject(init.signal.reason || new Error("aborted"));
         }, { once: true });
       });
@@ -5491,6 +5509,7 @@ test("Post-PR25 fixes #2, #3, #4: in-loop live_only tombstone merge, readOffload
     assert.equal(mixedPage.hasMore, true, "Remaining un-tombstoned c4 must report hasMore=true");
 
     // #3: queryVersionedWithLegacyFallback shared deadline decrements across versioned -> legacy SQL
+    deadlineTestStart = Date.now();
     await assert.rejects(
       () => remoteSqlMod.readOffloadedContentHtml(
         {
@@ -5509,11 +5528,13 @@ test("Post-PR25 fixes #2, #3, #4: in-loop live_only tombstone merge, readOffload
         "answer:dl",
         "h1",
         undefined,
-        { allowLegacyFallback: true, timeoutMs: 120, throwOnTransportError: true }
+        { allowLegacyFallback: true, timeoutMs: 180, throwOnTransportError: true }
       ),
       /超时|aborted/i
     );
     assert.equal(step2TimeoutSaw, "aborted_by_remaining_deadline");
+    assert.ok(step2Elapsed < 140, `Step 2 must abort within remaining ~85ms budget, not reset 180ms (saw ${step2Elapsed}ms)`);
+    assert.ok(deadlineTotalElapsed < 235, `Total elapsed must stay near 180ms shared deadline (saw ${deadlineTotalElapsed}ms)`);
 
     // #4(a): Precheck dedup hits active bucket -> 0 Zhihu download calls
     const dedupRes = await dbMod.dbContext.run(env.DB, () =>
@@ -5860,5 +5881,680 @@ test("Round-2 upload script fixes: interruptible withRetry & runWrangler SIGINT,
   } finally {
     console.warn = origWarn;
     tenDb.close();
+  }
+});
+
+test("PR #25 CodeRabbit 14 fixes: forceRewrite main R2, scanGuard empty nextCursor, cross-shard timestamps/switchback, 2-phase flush, anchor count, circuit isolation, image drain/abort/precheck/probe, S3 ETag & dry-run commands", async () => {
+  const writeMainMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments", "write-main.ts"), workerOverrides));
+  const writeOffloadMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments", "write-offload.ts"), workerOverrides));
+  const imageTasksMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "image-tasks.ts"), workerOverrides));
+  const fedMod = await import(pathToFileURL(path.join(repoRoot, "scripts", "lib", "federated-upload.mjs")).href);
+
+  const execTurso = (sqliteDb, requests) => requests.map(r => {
+    if (r.type === "close") return { type: "ok", response: { type: "close" } };
+    const sql = r.stmt.sql;
+    const args = (r.stmt.args || []).map(a =>
+      a.type === "null" ? null : (a.type === "integer" || a.type === "float") ? Number(a.value) : a.value
+    );
+    const stmt = sqliteDb.prepare(sql);
+    if (stmt.reader) {
+      const cols = stmt.columns().map(c => ({ name: c.name }));
+      const rawRows = stmt.raw().all(...args);
+      const rows = rawRows.map(row => row.map(v => {
+        if (v === null || v === undefined) return { type: "null" };
+        if (typeof v === "number") return { type: Number.isInteger(v) ? "integer" : "float", value: String(v) };
+        return { type: "text", value: String(v) };
+      }));
+      return { type: "ok", response: { type: "execute", result: { cols, rows } } };
+    }
+    const info = stmt.run(...args);
+    return { type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes } } };
+  });
+
+  const remoteSchemaSql = `
+    CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, parent_comment_id TEXT, author_name TEXT, author_avatar TEXT, be_replied TEXT, content_md TEXT NOT NULL, img_url TEXT, time_text TEXT, location TEXT, likes INTEGER NOT NULL DEFAULT 0, is_author INTEGER NOT NULL DEFAULT 0, is_top INTEGER NOT NULL DEFAULT 0, is_featured INTEGER NOT NULL DEFAULT 0, is_collapsed INTEGER NOT NULL DEFAULT 0, is_reviewing INTEGER NOT NULL DEFAULT 0, comment_hash TEXT NOT NULL, child_count INTEGER NOT NULL DEFAULT 0, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, is_deleted INTEGER NOT NULL DEFAULT 0, deleted_at TEXT);
+    CREATE TABLE IF NOT EXISTS comment_threads (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, r2_key TEXT NOT NULL, child_count INTEGER NOT NULL DEFAULT 0, is_complete INTEGER NOT NULL DEFAULT 0, thread_hash TEXT NOT NULL DEFAULT '', incoming_hash TEXT NOT NULL DEFAULT '', preview_json TEXT NOT NULL DEFAULT '[]', synced_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS child_comment_blobs (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, payload_json TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS content_blobs (pk TEXT PRIMARY KEY, content_hash TEXT NOT NULL, content_html TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS content_blob_versions (pk TEXT NOT NULL, content_hash TEXT NOT NULL, content_html TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (pk, content_hash));
+  `;
+
+  // #7: invalidateExternalTargetsCache must NOT clear writeCircuitState, while delete clears that target
+  authMod.resetExternalWriteCircuitBreakers();
+  const dummyTarget = {
+    id: "cb-t1",
+    name: "CB-T1",
+    provider: "turso",
+    enabled: true,
+    syncScopes: ["comments"],
+    storageRole: "offload",
+    overflowThresholdRows: 100,
+    endpointUrl: "https://cb-t1.turso.io",
+    authToken: "tok",
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z"
+  };
+  authMod.recordExternalWriteFailure(dummyTarget, new Error("D1 quota exceeded"));
+  const tripped = authMod.recordExternalWriteFailure(dummyTarget, new Error("D1 quota exceeded"));
+  assert.equal(tripped, true);
+  assert.equal(authMod.isExternalWriteQuarantined(dummyTarget), true);
+  authMod.invalidateExternalTargetsCache();
+  assert.equal(authMod.isExternalWriteQuarantined(dummyTarget), true, "invalidateExternalTargetsCache must preserve quarantine state");
+
+  const cbEnv = makeEnv();
+  await cbEnv.BUCKET.put(
+    "meta/external_targets.json",
+    JSON.stringify({ updatedAt: "2026-01-01T00:00:00Z", targets: [dummyTarget] })
+  );
+  authMod.recordExternalWriteFailure(dummyTarget, new Error("D1 quota exceeded"));
+  authMod.recordExternalWriteFailure(dummyTarget, new Error("D1 quota exceeded"));
+  assert.equal(authMod.isExternalWriteQuarantined(dummyTarget), true);
+  const delRes = await callWorker(cbEnv, "/api/auth/external-targets/delete", authJson("test-secret", { id: "cb-t1" }));
+  assert.equal(delRes.status, 200);
+  assert.equal(authMod.isExternalWriteQuarantined(dummyTarget), false, "Deleting target must clear its circuit breaker");
+
+  // #2: non-cursor empty page with nextCursor reports hasMore=true
+  {
+    const envRead = makeEnv();
+    await envRead.DB.prepare(
+      `INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_hash, first_seen_at, last_seen_at)
+       VALUES ('answer:99010', 'answer', '99010', 'Guard Test', 'https://www.zhihu.com/question/1/answer/99010', '', 'h', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
+    ).run();
+    const dbArchRead = new Database(":memory:");
+    dbArchRead.exec(remoteSchemaSql);
+    const dbActRead = new Database(":memory:");
+    dbActRead.exec(remoteSchemaSql);
+    for (let i = 1; i <= 150; i++) {
+      const id = `g-${String(i).padStart(3, "0")}`;
+      dbArchRead.prepare(
+        `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+         VALUES (?, 'answer:99010', NULL, 'U', 'T', ?, 'h', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 0)`
+      ).run(id, 1000 - i);
+      dbActRead.prepare(
+        `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+         VALUES (?, 'answer:99010', NULL, 'U', 'T', ?, 'h', '2026-01-01T00:00:00Z', '2026-02-01T00:00:00Z', 1, 0)`
+      ).run(id, 1000 - i);
+    }
+    const dbActEmpty = new Database(":memory:");
+    dbActEmpty.exec(remoteSchemaSql);
+    const origFetchRead = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.startsWith("https://guard-arch.turso.io/v2/pipeline")) {
+        const body = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({ results: execTurso(dbArchRead, body.requests) }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.startsWith("https://guard-act-0.turso.io/v2/pipeline")) {
+        const body = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({ results: execTurso(dbActRead, body.requests) }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.startsWith("https://guard-act-")) {
+        const body = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({ results: execTurso(dbActEmpty, body.requests) }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return origFetchRead(input, init);
+    };
+    try {
+      await callWorker(envRead, "/api/auth/external-targets", authJson("test-secret", {
+        name: "Guard-Arch", provider: "turso", endpointUrl: "https://guard-arch.turso.io", authToken: "t1", storageRole: "archive", syncScopes: ["comments"]
+      }));
+      for (let k = 0; k < 4; k++) {
+        await callWorker(envRead, "/api/auth/external-targets", authJson("test-secret", {
+          name: `Guard-Act-${k}`, provider: "turso", endpointUrl: `https://guard-act-${k}.turso.io`, authToken: `tk${k}`, storageRole: "offload", syncScopes: ["comments"]
+        }));
+      }
+      const page1 = await dbMod.dbContext.run(envRead.DB, () =>
+        commentsReadMod.listRootCommentsPage(envRead.DB, "answer:99010", { limit: 20, offset: 0, liveOnly: true, sort: "likes" }, envRead.BUCKET)
+      );
+      assert.deepEqual(page1.data, []);
+      assert.ok(page1.nextCursor, "scanGuardHit empty page must produce nextCursor");
+      assert.equal(page1.hasMore, true, "Non-cursor empty page with nextCursor must report hasMore=true");
+    } finally {
+      globalThis.fetch = origFetchRead;
+      dbArchRead.close();
+      dbActRead.close();
+      dbActEmpty.close();
+    }
+  }
+
+  // #1 (forceRewriteBody preserves main R2) + #3 (cross-shard child merge by timestamp) + #4 (2-phase flush) + #5 (switch back with is_complete=1) + #6 (anchor keeps updated count)
+  {
+    const envMs = makeEnv();
+    const dbA = new Database(":memory:");
+    dbA.exec(remoteSchemaSql);
+    const dbB = new Database(":memory:");
+    dbB.exec(remoteSchemaSql);
+    await envMs.DB.prepare(
+      `INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_hash, first_seen_at, last_seen_at)
+       VALUES ('answer:99020', 'answer', '99020', 'Switchback & TwoPhase', 'https://www.zhihu.com/question/1/answer/99020', '', 'h0', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
+    ).run();
+
+    const executedBatchesOnA = [];
+    let failThreadsOnA = false;
+    let shardBDown = false;
+    const origFetchMs = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.startsWith("https://ms-a.turso.io/v2/pipeline")) {
+        const body = JSON.parse(String(init.body));
+        const sqls = (body.requests || []).filter(r => r.type === "execute").map(r => r.stmt.sql);
+        if (sqls.some(s => /\b(INSERT|UPDATE|DELETE)\b/i.test(s))) {
+          executedBatchesOnA.push(sqls);
+          if (failThreadsOnA && sqls.some(s => /INTO comment_threads/i.test(s))) {
+            return new Response("injected thread flush failure", { status: 500 });
+          }
+        }
+        return new Response(JSON.stringify({ results: execTurso(dbA, body.requests) }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.startsWith("https://ms-b.turso.io/v2/pipeline")) {
+        if (shardBDown) return new Response("b down", { status: 500 });
+        const body = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({ results: execTurso(dbB, body.requests) }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return origFetchMs(input, init);
+    };
+
+    try {
+      const saveTarget = body => callWorker(envMs, "/api/auth/external-targets", authJson("test-secret", body));
+      const resA = await (await saveTarget({
+        name: "MS-A", provider: "turso", endpointUrl: "https://ms-a.turso.io", authToken: "ta", storageRole: "offload", syncScopes: ["contents", "comments"]
+      })).json();
+      const targetA = resA.target;
+      const resB = await (await saveTarget({
+        name: "MS-B", provider: "turso", endpointUrl: "https://ms-b.turso.io", authToken: "tb", storageRole: "offload", syncScopes: ["comments"]
+      })).json();
+      const targetB = resB.target;
+
+      // #1: forceRewriteBody while offload active still writes main R2 html/{pk}/{hash}
+      const forceRes = await callWorker(envMs, "/ingest/content", authJson("test-secret", {
+        pk: "answer:99020",
+        sourceType: "answer",
+        sourceId: "99020",
+        title: "Switchback & TwoPhase",
+        sourceUrl: "https://www.zhihu.com/question/1/answer/99020",
+        contentHtml: "<p>Repaired canonical HTML</p>",
+        forceRewriteBody: true
+      }));
+      assert.equal(forceRes.status, 200);
+      const forceJson = await forceRes.json();
+      assert.equal(forceJson.offloadedTo, "MS-A", "forceRewriteBody should succeed on offload MS-A");
+      const savedContentRow = envMs.DB.sqlite.prepare(`SELECT content_hash FROM contents WHERE pk = 'answer:99020'`).get();
+      const mainR2Copy = await envMs.BUCKET.get(`html/answer:99020/${savedContentRow.content_hash}`);
+      assert.ok(mainR2Copy, "forceRewriteBody must retain & overwrite main R2 HTML copy even when offloaded");
+      assert.match(await mainR2Copy.text(), /Repaired canonical HTML/);
+
+      // #4: 2-phase flush puts child_comment_blobs strictly before comment_threads
+      executedBatchesOnA.length = 0;
+      const sync1 = await callWorker(envMs, "/ingest/comments-by-root", authJson("test-secret", {
+        contentPk: "answer:99020",
+        partial: false,
+        allRootIds: ["r-sb"],
+        roots: [{
+          id: "r-sb", author: "U", content: "Root", likes: 1, childCount: 1, isChildrenComplete: true,
+          children: [{ id: "c-x", parentId: "r-sb", author: "X", content: "child-X", likes: 1 }]
+        }]
+      }));
+      assert.equal(sync1.status, 200);
+      const blobBatchIdx = executedBatchesOnA.findIndex(sqls => sqls.some(s => /child_comment_blobs/i.test(s)));
+      const threadBatchIdx = executedBatchesOnA.findIndex(sqls => sqls.some(s => /comment_threads/i.test(s)));
+      assert.ok(blobBatchIdx >= 0 && threadBatchIdx > blobBatchIdx, "Blob write phase must precede comment_threads write phase");
+
+      // Fail phase 2 on A and ensure previous complete state works only when both phases succeed (test partial phase error propagation)
+      // Simulate failover to B writing [X, Y] at T2 > T1:
+      await saveTarget({ ...targetA, id: targetA.id, enabled: false, authToken: "ta" });
+      await new Promise(r => setTimeout(r, 10));
+      const syncB = await callWorker(envMs, "/ingest/comments-by-root", authJson("test-secret", {
+        contentPk: "answer:99020",
+        partial: false,
+        allRootIds: ["r-sb"],
+        roots: [{
+          id: "r-sb", author: "U", content: "Root", likes: 1, childCount: 2, isChildrenComplete: true,
+          children: [
+            { id: "c-x", parentId: "r-sb", author: "X", content: "child-X", likes: 1 },
+            { id: "c-y", parentId: "r-sb", author: "Y", content: "child-Y", likes: 2 }
+          ]
+        }]
+      }));
+      assert.equal(syncB.status, 200);
+
+      // #5: Re-enable A at higher priority & sync [X, Z] (Y deleted on Zhihu). A already had is_complete=1!
+      await saveTarget({ ...targetA, id: targetA.id, enabled: true, authToken: "ta" });
+      const syncBack = await callWorker(envMs, "/ingest/comments-by-root", authJson("test-secret", {
+        contentPk: "answer:99020",
+        partial: false,
+        allRootIds: ["r-sb"],
+        roots: [{
+          id: "r-sb", author: "U", content: "Root", likes: 1, childCount: 2, isChildrenComplete: true,
+          children: [
+            { id: "c-x", parentId: "r-sb", author: "X", content: "child-X", likes: 1 },
+            { id: "c-z", parentId: "r-sb", author: "Z", content: "child-Z", likes: 3 }
+          ]
+        }]
+      }));
+      assert.equal(syncBack.status, 200);
+      const mergedBlobA = JSON.parse(dbA.prepare(`SELECT payload_json FROM child_comment_blobs WHERE root_id = 'r-sb'`).get().payload_json);
+      assert.equal(mergedBlobA.children.find(c => c.id === "c-y")?.isDeleted, true, "Switching back to A with is_complete=1 must preserve B's c-y as isDeleted");
+      assert.ok(mergedBlobA.children.some(c => c.id === "c-z"), "New c-z must also be saved on A");
+
+      // #5 stale fast-path check: B gets newer c-w at T3, then Y/W deleted so A receives exact old incoming [X, Z]
+      await saveTarget({ ...targetA, id: targetA.id, enabled: false, authToken: "ta" });
+      await new Promise(r => setTimeout(r, 10));
+      await callWorker(envMs, "/ingest/comments-by-root", authJson("test-secret", {
+        contentPk: "answer:99020",
+        partial: false,
+        allRootIds: ["r-sb"],
+        roots: [{
+          id: "r-sb", author: "U", content: "Root", likes: 1, childCount: 3, isChildrenComplete: true,
+          children: [
+            { id: "c-x", parentId: "r-sb", author: "X", content: "child-X", likes: 1 },
+            { id: "c-z", parentId: "r-sb", author: "Z", content: "child-Z", likes: 3 },
+            { id: "c-w", parentId: "r-sb", author: "W", content: "child-W", likes: 4 }
+          ]
+        }]
+      }));
+      await saveTarget({ ...targetA, id: targetA.id, enabled: true, authToken: "ta" });
+      await callWorker(envMs, "/ingest/comments-by-root", authJson("test-secret", {
+        contentPk: "answer:99020",
+        partial: false,
+        allRootIds: ["r-sb"],
+        roots: [{
+          id: "r-sb", author: "U", content: "Root", likes: 1, childCount: 2, isChildrenComplete: true,
+          children: [
+            { id: "c-x", parentId: "r-sb", author: "X", content: "child-X", likes: 1 },
+            { id: "c-z", parentId: "r-sb", author: "Z", content: "child-Z", likes: 3 }
+          ]
+        }]
+      }));
+      const staleFastBlobA = JSON.parse(dbA.prepare(`SELECT payload_json FROM child_comment_blobs WHERE root_id = 'r-sb'`).get().payload_json);
+      assert.equal(staleFastBlobA.children.find(c => c.id === "c-w")?.isDeleted, true, "Matching old incoming_hash on A must NOT skip newer B history c-w");
+
+      // #3: fetchOtherExternalChildHistory merges union & picks newer timestamp regardless of config order
+      // Seed root 'r-ts': target B (index 1, newer timestamp 2026-03-01) has updated text vs target A (index 0, older 2026-01-01)
+      dbA.prepare(
+        `INSERT INTO child_comment_blobs (root_id, content_pk, payload_json, complete, updated_at)
+         VALUES ('r-ts', 'answer:99020', ?, 0, '2026-01-01T00:00:00Z')`
+      ).run(JSON.stringify({
+        children: [{ id: "c-dup", parentId: "r-ts", author: "U", content: "Old A", likes: 1 }],
+        complete: false,
+        updatedAt: "2026-01-01T00:00:00Z"
+      }));
+      dbA.prepare(
+        `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted)
+         VALUES ('c-flat-newer', 'answer:99020', 'r-ts', 'Flat', 'Flat newest', 2, 'hf', '2026-01-01T00:00:00Z', '2026-04-01T00:00:00Z', 0)`
+      ).run();
+      dbB.prepare(
+        `INSERT INTO child_comment_blobs (root_id, content_pk, payload_json, complete, updated_at)
+         VALUES ('r-ts', 'answer:99020', ?, 0, '2026-03-01T00:00:00Z')`
+      ).run(JSON.stringify({
+        children: [
+          { id: "c-dup", parentId: "r-ts", author: "U", content: "Newer B", likes: 9 },
+          { id: "c-flat-newer", parentId: "r-ts", author: "Flat", content: "Older B flat copy", likes: 1 }
+        ],
+        complete: false,
+        updatedAt: "2026-03-01T00:00:00Z"
+      }));
+      const histRes = await dbMod.dbContext.run(envMs.DB, () =>
+        commentsSharedMod.fetchOtherExternalChildHistory({
+          bucket: envMs.BUCKET,
+          contentPk: "answer:99020",
+          rootIds: ["r-ts"]
+        })
+      );
+      const tsList = histRes.childrenByRoot.get("r-ts") || [];
+      assert.equal(tsList.find(c => c.id === "c-dup")?.content, "Newer B", "Newer timestamp in B must win over older A even if A has higher target priority");
+      assert.equal(tsList.find(c => c.id === "c-flat-newer")?.content, "Flat newest", "Newer flat row last_seen_at must win over older blob");
+
+      // #6: anchor count update preserved when otherLiveRootsRes.failed and removedRow != null
+      dbA.prepare(
+        `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+         VALUES ('r-anchor', 'answer:99020', NULL, 'Anchor', 'Anchor body', 1, 'ha', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 5)`
+      ).run();
+      dbA.prepare(
+        `INSERT INTO comment_threads (root_id, content_pk, r2_key, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at)
+         VALUES ('r-anchor', 'answer:99020', 'childcomments/r-anchor.json', 5, 0, 'th-anchor', '', '[]', '2026-01-01T00:00:00Z')`
+      ).run();
+      shardBDown = true;
+      const anchorSync = await dbMod.dbContext.run(envMs.DB, () =>
+        writeOffloadMod.replaceCommentsByRootOffloaded(
+          {
+            contentPk: "answer:99020",
+            partial: false,
+            allRootIds: ["r-anchor"],
+            roots: [{ id: "r-anchor", author: "Anchor", content: "Anchor body", likes: 1, childCount: 10, isChildrenComplete: false, children: [] }]
+          },
+          targetA,
+          { BUCKET: envMs.BUCKET, DB: envMs.DB }
+        )
+      );
+      assert.equal(anchorSync.offloadedCounts.threadUpserts >= 1, true);
+      const anchorAfter = dbA.prepare(`SELECT child_count, is_complete, incoming_hash FROM comment_threads WHERE root_id = 'r-anchor'`).get();
+      assert.equal(anchorAfter.child_count, 10, "Removed threadCountOnlyKeepRow must still update comment_threads.child_count");
+      assert.equal(anchorAfter.is_complete, 0);
+      assert.equal(anchorAfter.incoming_hash, "");
+
+      // #5 write-main.ts switchback check: disable A & B -> main has old is_complete=1 -> enable B write [X, M] -> disable B -> write-main merges M!
+      shardBDown = false;
+      await saveTarget({ ...targetA, id: targetA.id, enabled: false, authToken: "ta" });
+      await saveTarget({ ...targetB, id: targetB.id, enabled: false, authToken: "tb" });
+      await callWorker(envMs, "/ingest/comments-by-root", authJson("test-secret", {
+        contentPk: "answer:99020",
+        partial: false,
+        allRootIds: ["r-wm"],
+        roots: [{ id: "r-wm", author: "WM", content: "WM", likes: 1, childCount: 1, isChildrenComplete: true, children: [{ id: "c-m1", parentId: "r-wm", author: "M1", content: "m1", likes: 1 }] }]
+      }));
+      await saveTarget({ ...targetB, id: targetB.id, enabled: true, authToken: "tb" });
+      await new Promise(r => setTimeout(r, 10));
+      await callWorker(envMs, "/ingest/comments-by-root", authJson("test-secret", {
+        contentPk: "answer:99020",
+        partial: false,
+        allRootIds: ["r-wm"],
+        roots: [{
+          id: "r-wm", author: "WM", content: "WM", likes: 1, childCount: 2, isChildrenComplete: true,
+          children: [
+            { id: "c-m1", parentId: "r-wm", author: "M1", content: "m1", likes: 1 },
+            { id: "c-m2", parentId: "r-wm", author: "M2", content: "m2", likes: 2 }
+          ]
+        }]
+      }));
+      // Now make B archive (readable but inactive for writes) -> fallback writes to write-main with [c-m1, c-m3]
+      await saveTarget({ ...targetB, id: targetB.id, storageRole: "archive", authToken: "tb" });
+      await callWorker(envMs, "/ingest/comments-by-root", authJson("test-secret", {
+        contentPk: "answer:99020",
+        partial: false,
+        allRootIds: ["r-wm"],
+        roots: [{
+          id: "r-wm", author: "WM", content: "WM", likes: 1, childCount: 2, isChildrenComplete: true,
+          children: [
+            { id: "c-m1", parentId: "r-wm", author: "M1", content: "m1", likes: 1 },
+            { id: "c-m3", parentId: "r-wm", author: "M3", content: "m3", likes: 3 }
+          ]
+        }]
+      }));
+      const mainBlobWm = JSON.parse(await (await envMs.BUCKET.get("childcomments/r-wm.json")).text());
+      assert.equal(mainBlobWm.children.find(c => c.id === "c-m2")?.isDeleted, true, "write-main switchback must preserve B's c-m2 as isDeleted");
+    } finally {
+      globalThis.fetch = origFetchMs;
+      dbA.close();
+      dbB.close();
+    }
+  }
+
+  // #8 (drain uses effectiveTake) + #9 (outer abort no failure count) + #10 (HEAD precheck budget) + #11 (/api/images/* early stop & no 404 neg-cache)
+  {
+    const envImg = makeEnv();
+    await envImg.DB.prepare(
+      `INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_hash, first_seen_at, last_seen_at)
+       VALUES ('answer:99030', 'answer', '99030', 'Img Fixes', 'https://www.zhihu.com/question/1/answer/99030', '', 'hi', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
+    ).run();
+    const tImg1 = (await (await callWorker(envImg, "/api/auth/external-targets", authJson("test-secret", {
+      name: "Img1", provider: "backblaze_b2", endpointUrl: "https://s3.us-west-004.backblazeb2.com", databaseId: "b1-img", accessKeyId: "a1", authToken: "s1", storageRole: "offload", syncScopes: ["images"]
+    }))).json()).target;
+    await callWorker(envImg, "/api/auth/external-targets", authJson("test-secret", {
+      name: "Img2", provider: "backblaze_b2", endpointUrl: "https://s3.us-west-004.backblazeb2.com", databaseId: "b2-img", accessKeyId: "a2", authToken: "s2", storageRole: "archive", syncScopes: ["images"]
+    }));
+    await callWorker(envImg, "/api/auth/external-targets", authJson("test-secret", {
+      name: "Img3", provider: "backblaze_b2", endpointUrl: "https://s3.us-west-004.backblazeb2.com", databaseId: "b3-img", accessKeyId: "a3", authToken: "s3", storageRole: "archive", syncScopes: ["images"]
+    }));
+    for (let i = 1; i <= 4; i++) {
+      await envImg.DB.prepare(
+        `INSERT INTO image_tasks (content_pk, image_url, object_key, status, attempts, created_at, updated_at)
+         VALUES ('answer:99030', ?, ?, 'pending', 0, ?, ?)`
+      ).bind(`https://pic1.zhimg.com/v2-drain-${i}.png`, `images/${"a".repeat(63)}${i}.png`, `2026-01-01T00:00:0${i}Z`, `2026-01-01T00:00:0${i}Z`).run();
+    }
+
+    const negCacheWrites = [];
+    const origCaches = globalThis.caches;
+    globalThis.caches = {
+      default: {
+        match: async () => undefined,
+        put: async (url, res) => { negCacheWrites.push({ url, status: res.status }); }
+      }
+    };
+
+    let b2Mode = "hang_on_b2_b3";
+    const abortedUrls = [];
+    const origFetchImg = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      const method = (init.method || "GET").toUpperCase();
+      if (url.startsWith("https://pic1.zhimg.com/")) {
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2]), { status: 200, headers: { "content-type": "image/png" } });
+      }
+      if (url.startsWith("https://s3.us-west-004.backblazeb2.com/b1-img/")) {
+        if (method === "HEAD") return new Response(null, { status: 404 });
+        if (method === "PUT") {
+          if (b2Mode === "hang_put") {
+            return await new Promise((_, reject) => {
+              init.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+            });
+          }
+          return new Response(null, { status: 200 });
+        }
+        if (method === "GET") {
+          if (b2Mode === "err_b1") return new Response("err", { status: 500 });
+          if (b2Mode === "clean_404") return new Response("not found", { status: 404 });
+          await new Promise(r => setTimeout(r, 15));
+          return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9]), { status: 200, headers: { "content-type": "image/png" } });
+        }
+      }
+      if (url.startsWith("https://s3.us-west-004.backblazeb2.com/b2-img/") || url.startsWith("https://s3.us-west-004.backblazeb2.com/b3-img/")) {
+        if (method === "HEAD") return new Response(null, { status: 404 });
+        if (b2Mode === "clean_404") return new Response("not found", { status: 404 });
+        if (init.signal?.aborted) {
+          abortedUrls.push(url);
+          throw new Error("aborted");
+        }
+        return await new Promise((_, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            abortedUrls.push(url);
+            reject(new Error("aborted"));
+          }, { once: true });
+        });
+      }
+      return origFetchImg(input, init);
+    };
+
+    try {
+      // #8: drainImageTasks with limitPerBatch=4, maxTotal=4, 3 buckets (take=2) drains all 4 tasks!
+      const drainSummary = await dbMod.dbContext.run(envImg.DB, () => imageTasksMod.drainImageTasks(envImg.BUCKET, 4, 4));
+      assert.equal(drainSummary.claimed, 4, "drainImageTasks must drain all 4 tasks across tightened take=2 batches");
+      assert.equal(drainSummary.done, 4);
+
+      // #11(a): early termination — b1 returns immediately while b2/b3 hang -> fast 200 & aborts b2/b3!
+      const earlyStart = Date.now();
+      const earlyRes = await callWorker(envImg, `/api/images/${"b".repeat(64)}.png`);
+      const earlyMs = Date.now() - earlyStart;
+      assert.equal(earlyRes.status, 200);
+      assert.ok(earlyMs < 500, `Expected immediate return without waiting slow peer, took ${earlyMs}ms`);
+      assert.equal(abortedUrls.length, 2, "Hanging peer probes must be aborted immediately");
+
+      // #11(b): b1 returns 500 -> miss must NOT cache 404 negatively (Cache-Control: no-store)
+      b2Mode = "err_b1";
+      negCacheWrites.length = 0;
+      const errMissRes = await callWorker(envImg, `/api/images/${"c".repeat(64)}.png`);
+      assert.equal(errMissRes.status, 404);
+      assert.equal(errMissRes.headers.get("cache-control"), "no-store");
+      assert.equal(negCacheWrites.length, 0, "Errored/incomplete probe must NOT write 404 negative cache");
+
+      // Clean 404 from all buckets -> writes 404 negative cache
+      b2Mode = "clean_404";
+      const cleanMissRes = await callWorker(envImg, `/api/images/${"d".repeat(64)}.png`);
+      assert.equal(cleanMissRes.status, 404);
+      assert.equal(cleanMissRes.headers.get("cache-control"), "public, max-age=30");
+      assert.equal(negCacheWrites.length, 1);
+
+      // #9: outer abort during offload PUT must NOT trip quarantine & still fall back to bucket.put
+      const tImg1Creds = { ...tImg1, accessKeyId: "a1", authToken: "s1" };
+      b2Mode = "hang_put";
+      const abortCtrl = new AbortController();
+      setTimeout(() => abortCtrl.abort(), 30);
+      await imagesModTop.localizeImageDetailed("https://pic1.zhimg.com/v2-outer-abort-test.png", envImg.BUCKET, "original", abortCtrl.signal, {
+        offloadTargets: [tImg1Creds, tImg1Creds],
+        readableTargets: []
+      });
+      assert.equal(authMod.isExternalWriteQuarantined(tImg1Creds), false, "Outer abort must not record target failure/quarantine");
+
+      // #10: HEAD precheck independent short budget (60ms) preserves outer 400ms download signal & writes main R2
+      b2Mode = "hang_all_head";
+      globalThis.fetch = async (input, init = {}) => {
+        const url = typeof input === "string" ? input : input.url;
+        const method = (init.method || "GET").toUpperCase();
+        if (url.startsWith("https://pic1.zhimg.com/")) {
+          return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 7, 8]), { status: 200, headers: { "content-type": "image/png" } });
+        }
+        if (method === "HEAD") {
+          return await new Promise((_, reject) => {
+            init.signal?.addEventListener("abort", () => reject(new Error("head aborted")), { once: true });
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      const fiveTargets = Array.from({ length: 5 }, (_, idx) => ({
+        ...tImg1Creds,
+        id: `hang-head-${idx}`,
+        name: `Hang-${idx}`,
+        databaseId: `hang-${idx}`
+      }));
+      const outerTaskCtrl = new AbortController();
+      const outerTimer = setTimeout(() => outerTaskCtrl.abort(), 400);
+      try {
+        const precheckRes = await imagesModTop.localizeImageDetailed(
+          "https://pic1.zhimg.com/v2-precheck-budget-ok.png",
+          envImg.BUCKET,
+          "original",
+          outerTaskCtrl.signal,
+          {
+            offloadTargets: [],
+            mirrorTargets: [],
+            readableTargets: fiveTargets.map(t => ({ ...t, storageRole: "archive" })),
+            headPrecheckBudgetMs: 60
+          }
+        );
+        // Wait — test offloadTargets with 5 hanging targets specifically:
+        const precheckOffloadRes = await imagesModTop.localizeImageDetailed(
+          "https://pic1.zhimg.com/v2-precheck-budget-offload.png",
+          envImg.BUCKET,
+          "original",
+          outerTaskCtrl.signal,
+          {
+            offloadTargets: fiveTargets,
+            mirrorTargets: [],
+            readableTargets: [],
+            headPrecheckBudgetMs: 60
+          }
+        );
+        assert.ok(precheckRes.localPath, "Archive precheck budget timeout must still proceed to download");
+        assert.ok(precheckOffloadRes.localPath, "5-offload HEAD timeout must stay inside precheck budget & finish download");
+        assert.equal(outerTaskCtrl.signal.aborted, false, "Outer download signal must remain un-aborted");
+      } finally {
+        clearTimeout(outerTimer);
+      }
+    } finally {
+      globalThis.fetch = origFetchImg;
+      globalThis.caches = origCaches;
+    }
+  }
+
+  // #12: S3 doneLog Map<key, latestEtag> re-uploads reverted A -> B -> A key
+  {
+    const s3Dir = path.join(tempDir, "s3-revert-etag");
+    mkdirSync(s3Dir, { recursive: true });
+    const blobFile = path.join(s3Dir, "obj.bin");
+    writeFileSync(blobFile, Buffer.from("reverted-payload-A"));
+    const doneLog = path.join(s3Dir, "s3-done.jsonl");
+    writeFileSync(doneLog, "images/k1.png\tetag-A\nimages/k1.png\tetag-B\n", "utf8");
+    const putKeys = [];
+    const origFetchS3 = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.startsWith("https://s3.us-west-004.backblazeb2.com/test-bucket/")) {
+        putKeys.push({ method: init.method, url });
+        return new Response(null, { status: 200 });
+      }
+      return origFetchS3(input, init);
+    };
+    try {
+      const run1 = await fedMod.uploadManifestToS3({
+        manifest: [{ key: "images/k1.png", etag: "etag-A", blobPath: blobFile, contentType: "image/png" }],
+        prefixes: ["images"],
+        endpoint: "https://s3.us-west-004.backblazeb2.com",
+        bucket: "test-bucket",
+        accessKeyId: "ak",
+        secretAccessKey: "sk",
+        region: "us-west-004",
+        concurrency: 1,
+        doneLogPath: doneLog,
+        runPool: fedMod.runPool,
+        withRetry: fedMod.withRetry,
+        fmtInt: n => String(n),
+        fmtBytes: n => `${n} B`
+      });
+      assert.equal(run1.uploaded, 1, "Reverted A -> B -> A key must be re-uploaded");
+      assert.equal(putKeys.length, 1);
+
+      const run2 = await fedMod.uploadManifestToS3({
+        manifest: [{ key: "images/k1.png", etag: "etag-A", blobPath: blobFile, contentType: "image/png" }],
+        prefixes: ["images"],
+        endpoint: "https://s3.us-west-004.backblazeb2.com",
+        bucket: "test-bucket",
+        accessKeyId: "ak",
+        secretAccessKey: "sk",
+        region: "us-west-004",
+        concurrency: 1,
+        doneLogPath: doneLog,
+        runPool: fedMod.runPool,
+        withRetry: fedMod.withRetry,
+        fmtInt: n => String(n),
+        fmtBytes: n => `${n} B`
+      });
+      assert.equal(run2.uploaded, 0, "Matching latest etag-A on subsequent run must be skipped");
+    } finally {
+      globalThis.fetch = origFetchS3;
+    }
+  }
+
+  // #13: buildDryRunFollowUpCommands preserves filter options for all profiles
+  {
+    const fedCmds = fedMod.buildDryRunFollowUpCommands(
+      {
+        profile: "federated",
+        r2Prefixes: ["html"],
+        includeDoneFlag: true,
+        skipDoneFlag: false,
+        maxShardMb: 360,
+        concurrency: 8,
+        chunkRows: 2000,
+        chunkMb: 5,
+        s3Prefixes: ["images", "covers"],
+        skipR2Wipe: true
+      },
+      { concurrency: true }
+    );
+    assert.ok(fedCmds.exportCmd.includes("--profile=federated"));
+    assert.ok(fedCmds.exportCmd.includes("--r2-prefixes=html"));
+    assert.ok(!fedCmds.exportCmd.includes("html,childcomments"), "Explicit --r2-prefixes must NOT be overwritten by federated default");
+    assert.ok(fedCmds.exportCmd.includes("--include-done-image-tasks"));
+    assert.ok(fedCmds.executeRemoteCmd.includes("--skip-r2-wipe"));
+    assert.ok(fedCmds.uploadS3Cmd.includes("--s3-prefixes=images,covers"));
+
+    const shardedCmds = fedMod.buildDryRunFollowUpCommands(
+      {
+        profile: "cf-sharded",
+        r2Prefixes: ["html", "md"],
+        includeDoneFlag: false,
+        skipDoneFlag: true,
+        maxShardMb: 240,
+        concurrency: 16,
+        chunkRows: 2000,
+        chunkMb: 5,
+        s3Prefixes: ["images"]
+      },
+      { maxShardMb: true }
+    );
+    assert.ok(shardedCmds.exportCmd.includes("--profile=cf-sharded"));
+    assert.ok(shardedCmds.exportCmd.includes("--max-shard-mb=240"));
+    assert.ok(shardedCmds.exportCmd.includes("--r2-prefixes=html,md"));
+    assert.ok(shardedCmds.exportCmd.includes("--skip-done-image-tasks"));
+    assert.deepEqual(shardedCmds.commands, [shardedCmds.exportCmd, shardedCmds.executeRemoteCmd, shardedCmds.executeShardCmd]);
   }
 });

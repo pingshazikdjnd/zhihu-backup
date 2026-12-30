@@ -6,7 +6,8 @@ import {
   executeRemoteSql,
   executeRemoteSqlBatch,
   listReadableCommentOffloadTargetsWithStatus,
-  type ExternalStorageTarget
+  type ExternalStorageTarget,
+  type RemoteSqlStatement
 } from "../external-storage/index.js";
 import type { IngestChildCommentInput } from "shared";
 
@@ -396,7 +397,7 @@ export async function readStoredChildThread(
           cacheOrigin: options.cacheOrigin
         });
     if (text === null) return { status: "missing" };
-    const parsed = JSON.parse(text) as { children?: unknown; complete?: unknown } | null;
+    const parsed = JSON.parse(text) as { children?: unknown; complete?: unknown; updatedAt?: unknown } | null;
     if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.children)) {
       console.warn(`[comments] invalid R2 payload for ${key}`);
       return { status: "error" };
@@ -406,7 +407,8 @@ export async function readStoredChildThread(
       children: parsed.children.filter(
         (c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string"
       ),
-      complete: parsed.complete === true
+      complete: parsed.complete === true,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null
     };
   } catch (err) {
     // 读取/解析失败不能当作「没有旧数据」：调用方必须跳过 PUT，避免覆盖既有楼中楼
@@ -705,9 +707,190 @@ export type RemoteLiveRootRow = {
   last_seen_at: string;
 };
 
+type TimestampedChildItem = {
+  record: ChildCommentRecord;
+  tsMs: number | null;
+};
+
+function acceptTimestampedChild(
+  merged: Map<string, TimestampedChildItem>,
+  candidate: TimestampedChildItem
+): void {
+  const id = candidate.record?.id;
+  if (typeof id !== "string" || !id) return;
+  const prev = merged.get(id);
+  if (!prev) {
+    merged.set(id, candidate);
+    return;
+  }
+  // 严格更新的时间戳胜出；时间戳相等或均缺失时按迭代优先级顺序（后者覆写前者）回退。
+  if (candidate.tsMs !== null && prev.tsMs !== null) {
+    if (candidate.tsMs >= prev.tsMs) merged.set(id, candidate);
+  } else if (candidate.tsMs !== null) {
+    merged.set(id, candidate);
+  } else if (prev.tsMs === null) {
+    merged.set(id, candidate);
+  }
+}
+
 /**
- * 切换目标写入过渡根（无线程或未完整）时，批量从其他可读外部评论库捞回既有楼中楼历史，
- * 防止新目标在缺失旧快照的情况下直接归档或发布 complete=1 遮蔽旧回复。
+ * 跨库楼中楼列表按快照更新时间合并：较旧源先入，较新源后入覆写同 ID；
+ * 时间戳相同或缺失时保持入参顺序（排在后面的列表胜出，如当前写入目标优先）。
+ */
+export function mergeChildSourcesByTimestamp(
+  sources: Array<{ children: ChildCommentRecord[]; tsMs: number | null }>
+): ChildCommentRecord[] {
+  const nonEmpty = sources
+    .map((s, idx) => ({ ...s, idx }))
+    .filter(s => s.children.length > 0);
+  if (nonEmpty.length === 0) return [];
+  if (nonEmpty.length === 1) return mergeStoredChildrenLists(nonEmpty[0].children);
+  nonEmpty.sort((a, b) => {
+    if (a.tsMs !== null && b.tsMs !== null && a.tsMs !== b.tsMs) {
+      return a.tsMs - b.tsMs;
+    }
+    if (a.tsMs !== null && b.tsMs === null) return 1;
+    if (a.tsMs === null && b.tsMs !== null) return -1;
+    return a.idx - b.idx;
+  });
+  return mergeStoredChildrenLists(...nonEmpty.map(s => s.children));
+}
+
+export type CrossSourceRootFreshness = {
+  maxTsMs: number | null;
+  maxChildCount: number;
+  hasRow: boolean;
+};
+
+/**
+ * 轻量探测其他源（非当前写入库 / 主 D1）中疑似命中旧快路径的根是否存在更新快照或更大计数，
+ * 仅在存在多个历史源且存在快路径候选时调用，单写入源零额外跨库请求。
+ */
+export async function fetchOtherSourceFreshness(opts: {
+  contentPk: string;
+  rootIds: string[];
+  mainDatabase?: D1Database | null;
+  remoteTargets: ExternalStorageTarget[];
+  probeTimeoutMs?: number;
+}): Promise<Map<string, CrossSourceRootFreshness>> {
+  const out = new Map<string, CrossSourceRootFreshness>();
+  const uniqueIds = Array.from(new Set(opts.rootIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return out;
+  const note = (rootId: string, tsMs: number | null, childCount = 0) => {
+    if (!rootId) return;
+    const prev = out.get(rootId);
+    if (!prev) {
+      out.set(rootId, { maxTsMs: tsMs, maxChildCount: childCount, hasRow: true });
+      return;
+    }
+    prev.hasRow = true;
+    if (childCount > prev.maxChildCount) prev.maxChildCount = childCount;
+    if (tsMs !== null && (prev.maxTsMs === null || tsMs > prev.maxTsMs)) {
+      prev.maxTsMs = tsMs;
+    }
+  };
+  const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
+  const tasks: Array<Promise<void>> = [];
+
+  if (opts.mainDatabase) {
+    tasks.push((async () => {
+      try {
+        for (let i = 0; i < uniqueIds.length; i += maxIdsPerChunk) {
+          const chunk = uniqueIds.slice(i, i + maxIdsPerChunk);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const [tRes, rRes, cRes] = await Promise.all([
+            opts.mainDatabase!.prepare(
+              `SELECT root_id, synced_at, child_count FROM comment_threads WHERE content_pk = ? AND root_id IN (${placeholders})`
+            ).bind(opts.contentPk, ...chunk).all<{ root_id: string; synced_at: string | null; child_count: number | null }>(),
+            opts.mainDatabase!.prepare(
+              `SELECT id AS root_id, last_seen_at, child_count FROM comments WHERE content_pk = ? AND parent_comment_id IS NULL AND id IN (${placeholders})`
+            ).bind(opts.contentPk, ...chunk).all<{ root_id: string; last_seen_at: string | null; child_count: number | null }>(),
+            opts.mainDatabase!.prepare(
+              `SELECT parent_comment_id AS root_id, MAX(last_seen_at) AS latest_child_seen_at, COUNT(*) AS flat_count
+               FROM comments
+               WHERE content_pk = ? AND parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
+               GROUP BY parent_comment_id`
+            ).bind(opts.contentPk, ...chunk).all<{ root_id: string; latest_child_seen_at: string | null; flat_count: number | null }>()
+          ]);
+          for (const row of tRes.results ?? []) {
+            note(String(row.root_id || ""), parseTimestampMs(row.synced_at), Number(row.child_count ?? 0) || 0);
+          }
+          for (const row of rRes.results ?? []) {
+            note(String(row.root_id || ""), parseTimestampMs(row.last_seen_at), Number(row.child_count ?? 0) || 0);
+          }
+          for (const row of cRes.results ?? []) {
+            note(String(row.root_id || ""), parseTimestampMs(row.latest_child_seen_at), Number(row.flat_count ?? 0) || 0);
+          }
+        }
+      } catch (err) {
+        console.warn(`[comments] failed to probe main D1 freshness for pk=${opts.contentPk}:`, err);
+      }
+    })());
+  }
+
+  const timeoutMs = opts.probeTimeoutMs ?? INACTIVE_REMOTE_PROBE_TIMEOUT_MS;
+  for (const target of opts.remoteTargets) {
+    tasks.push((async () => {
+      try {
+        const stmts: RemoteSqlStatement[] = [];
+        for (let i = 0; i < uniqueIds.length; i += maxIdsPerChunk) {
+          const chunk = uniqueIds.slice(i, i + maxIdsPerChunk);
+          const placeholders = chunk.map(() => "?").join(", ");
+          stmts.push(
+            {
+              sql: `SELECT root_id, synced_at, child_count FROM comment_threads WHERE content_pk = ? AND root_id IN (${placeholders})`,
+              params: [opts.contentPk, ...chunk]
+            },
+            {
+              sql: `SELECT root_id, updated_at FROM child_comment_blobs WHERE content_pk = ? AND root_id IN (${placeholders})`,
+              params: [opts.contentPk, ...chunk]
+            },
+            {
+              sql: `SELECT parent_comment_id AS root_id, MAX(last_seen_at) AS latest_child_seen_at, COUNT(*) AS flat_count
+                    FROM comments
+                    WHERE content_pk = ? AND parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
+                    GROUP BY parent_comment_id`,
+              params: [opts.contentPk, ...chunk]
+            }
+          );
+        }
+        const results = await executeRemoteSqlBatch(target, stmts, { timeoutMs });
+        for (let i = 0; i < results.length; i += 3) {
+          for (const row of results[i]?.rows ?? []) {
+            note(String(row?.root_id ?? ""), parseTimestampMs(row?.synced_at), Number(row?.child_count ?? 0) || 0);
+          }
+          for (const row of results[i + 1]?.rows ?? []) {
+            note(String(row?.root_id ?? ""), parseTimestampMs(row?.updated_at), 0);
+          }
+          for (const row of results[i + 2]?.rows ?? []) {
+            note(String(row?.root_id ?? ""), parseTimestampMs(row?.latest_child_seen_at), Number(row?.flat_count ?? 0) || 0);
+          }
+        }
+      } catch (err) {
+        console.warn(`[comments] failed to probe cross-source freshness (${target.name || target.id}):`, err);
+      }
+    })());
+  }
+
+  await Promise.all(tasks);
+  return out;
+}
+
+export function isCrossSourceCandidateStale(
+  existingThread: ExistingThreadRow,
+  freshness: CrossSourceRootFreshness | undefined
+): boolean {
+  if (!freshness || !freshness.hasRow) return false;
+  const curSyncedMs = parseTimestampMs(existingThread.synced_at);
+  if (curSyncedMs === null) return true;
+  if (freshness.maxTsMs !== null && freshness.maxTsMs > curSyncedMs) return true;
+  if (freshness.maxChildCount > (existingThread.child_count ?? 0)) return true;
+  return false;
+}
+
+/**
+ * 切换目标写入过渡根（无线程或未完整，或跨库切回存在其他历史源）时，批量从其他可读外部评论库捞回既有楼中楼历史，
+ * 防止新/旧目标在缺失其他源快照的情况下直接归档或发布 complete=1 遮蔽旧回复。
  */
 export async function fetchOtherExternalChildHistory(opts: {
   bucket: R2Bucket | undefined;
@@ -719,12 +902,14 @@ export async function fetchOtherExternalChildHistory(opts: {
   failed: boolean;
   childrenByRoot: Map<string, ChildCommentRecord[]>;
   rootIdsWithData: Set<string>;
+  latestTsByRoot: Map<string, number | null>;
 }> {
   const childrenByRoot = new Map<string, ChildCommentRecord[]>();
   const rootIdsWithData = new Set<string>();
+  const latestTsByRoot = new Map<string, number | null>();
   const uniqueIds = Array.from(new Set(opts.rootIds.filter(Boolean)));
   if (!opts.bucket || uniqueIds.length === 0) {
-    return { failed: false, childrenByRoot, rootIdsWithData };
+    return { failed: false, childrenByRoot, rootIdsWithData, latestTsByRoot };
   }
 
   const discovery = await listReadableCommentOffloadTargetsWithStatus(opts.bucket).catch(() => ({
@@ -743,12 +928,13 @@ export async function fetchOtherExternalChildHistory(opts: {
     healthyTargets.push(t);
   }
   if (healthyTargets.length === 0) {
-    return { failed, childrenByRoot, rootIdsWithData };
+    return { failed, childrenByRoot, rootIdsWithData, latestTsByRoot };
   }
 
   const perTargetResults = await Promise.all(
     healthyTargets.map(async target => {
-      const targetChildren = new Map<string, ChildCommentRecord[]>();
+      const targetBlobItems = new Map<string, TimestampedChildItem[]>();
+      const targetFlatItems = new Map<string, TimestampedChildItem[]>();
       const targetFoundIds = new Set<string>();
       try {
         const completeBlobRoots = new Set<string>();
@@ -756,23 +942,27 @@ export async function fetchOtherExternalChildHistory(opts: {
           const chunk = uniqueIds.slice(i, i + D1_MAX_SQL_PARAMS);
           const placeholders = chunk.map(() => "?").join(", ");
           const res = await executeRemoteSqlBatch(target, [{
-            sql: `SELECT root_id, payload_json, complete FROM child_comment_blobs WHERE root_id IN (${placeholders})`,
+            sql: `SELECT root_id, payload_json, complete, updated_at FROM child_comment_blobs WHERE root_id IN (${placeholders})`,
             params: chunk
           }]);
           for (const row of res[0]?.rows ?? []) {
             const rid = row?.root_id == null ? "" : String(row.root_id);
             const raw = row?.payload_json;
             if (!rid || typeof raw !== "string" || !raw) continue;
-            const parsed = JSON.parse(raw) as { children?: unknown; complete?: unknown } | null;
+            const parsed = JSON.parse(raw) as { children?: unknown; complete?: unknown; updatedAt?: unknown } | null;
             if (!parsed || !Array.isArray(parsed.children)) {
               throw new Error(`invalid child_comment_blobs payload for ${rid}`);
             }
             const parsedComplete = parsed.complete === true || Number(row?.complete ?? 0) === 1;
-            const list = parsed.children
+            const blobTs = maxTimestampMs(row?.updated_at, parsed.updatedAt);
+            const list: TimestampedChildItem[] = parsed.children
               .filter((c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string")
-              .map(c => ({ ...c, img_url: (c as any).img_url || (c as any).img || "" }));
+              .map(c => ({
+                record: { ...c, img_url: (c as any).img_url || (c as any).img || "" },
+                tsMs: blobTs
+              }));
             targetFoundIds.add(rid);
-            if (list.length > 0) targetChildren.set(rid, list);
+            if (list.length > 0) targetBlobItems.set(rid, list);
             if (parsedComplete) completeBlobRoots.add(rid);
           }
         }
@@ -780,13 +970,12 @@ export async function fetchOtherExternalChildHistory(opts: {
         const flatQueryIds = uniqueIds.filter(id => !completeBlobRoots.has(id));
         if (flatQueryIds.length > 0) {
           const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
-          const flatByRoot = new Map<string, ChildCommentRecord[]>();
           for (let i = 0; i < flatQueryIds.length; i += maxIdsPerChunk) {
             const chunk = flatQueryIds.slice(i, i + maxIdsPerChunk);
             const placeholders = chunk.map(() => "?").join(", ");
             const res = await executeRemoteSqlBatch(target, [{
               sql: `SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
-                           img_url, time_text, location, likes, is_author, is_deleted
+                           img_url, time_text, location, likes, is_author, is_deleted, last_seen_at
                     FROM comments
                     WHERE content_pk = ? AND parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
                     ORDER BY first_seen_at ASC`,
@@ -796,37 +985,60 @@ export async function fetchOtherExternalChildHistory(opts: {
               const parentId = row?.parent_comment_id == null ? "" : String(row.parent_comment_id);
               if (!parentId) continue;
               targetFoundIds.add(parentId);
-              const list = flatByRoot.get(parentId);
-              const child = mapRemoteChildRow(row);
-              if (list) list.push(child);
-              else flatByRoot.set(parentId, [child]);
+              const item: TimestampedChildItem = {
+                record: mapRemoteChildRow(row),
+                tsMs: parseTimestampMs(row?.last_seen_at)
+              };
+              const list = targetFlatItems.get(parentId);
+              if (list) list.push(item);
+              else targetFlatItems.set(parentId, [item]);
             }
           }
-          for (const [rid, flatList] of flatByRoot) {
-            const existingBlobList = targetChildren.get(rid) ?? [];
-            targetChildren.set(rid, mergeStoredChildrenLists(flatList, existingBlobList));
-          }
         }
-        return { failed: false, targetChildren, targetFoundIds };
+        return { failed: false, targetBlobItems, targetFlatItems, targetFoundIds };
       } catch (err) {
         console.warn(`[comments] failed to read cross-shard child history (${target.name || target.id}):`, err);
-        return { failed: true, targetChildren, targetFoundIds };
+        return { failed: true, targetBlobItems, targetFlatItems, targetFoundIds };
       }
     })
   );
 
-  // 按 targets 逆序合并（较旧归档先入，较新活跃库后入覆写同 ID），保证更新的历史副本胜出
+  // 同 ID 跨目标及同目标 flat/blob 均保留并集并严格按时间戳择优；
+  // 仅当时间相等或均缺时间戳时按 targets 配置顺序（较新配置在 index=0 后入覆写，blob 优先于同目标 flat）回退。
+  const mergedItemsByRoot = new Map<string, Map<string, TimestampedChildItem>>();
   for (let i = perTargetResults.length - 1; i >= 0; i--) {
     const res = perTargetResults[i];
     if (res.failed) failed = true;
     for (const rid of res.targetFoundIds) rootIdsWithData.add(rid);
-    for (const [rid, list] of res.targetChildren) {
-      const prev = childrenByRoot.get(rid) ?? [];
-      childrenByRoot.set(rid, mergeStoredChildrenLists(prev, list));
+    const rids = new Set<string>([...res.targetFlatItems.keys(), ...res.targetBlobItems.keys()]);
+    for (const rid of rids) {
+      let byId = mergedItemsByRoot.get(rid);
+      if (!byId) {
+        byId = new Map<string, TimestampedChildItem>();
+        mergedItemsByRoot.set(rid, byId);
+      }
+      for (const item of res.targetFlatItems.get(rid) ?? []) {
+        acceptTimestampedChild(byId, item);
+      }
+      for (const item of res.targetBlobItems.get(rid) ?? []) {
+        acceptTimestampedChild(byId, item);
+      }
     }
   }
+  for (const [rid, byId] of mergedItemsByRoot) {
+    const records: ChildCommentRecord[] = [];
+    let latestTs: number | null = null;
+    for (const item of byId.values()) {
+      records.push(item.record);
+      if (item.tsMs !== null && (latestTs === null || item.tsMs > latestTs)) {
+        latestTs = item.tsMs;
+      }
+    }
+    childrenByRoot.set(rid, records);
+    latestTsByRoot.set(rid, latestTs);
+  }
 
-  return { failed, childrenByRoot, rootIdsWithData };
+  return { failed, childrenByRoot, rootIdsWithData, latestTsByRoot };
 }
 
 /**

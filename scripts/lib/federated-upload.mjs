@@ -750,7 +750,7 @@ export async function uploadManifestToS3({
     return prefixSet.size === 0 || prefixSet.has(p);
   });
 
-  const doneSet = new Set();
+  const latestEtagByKey = new Map();
   let needsLeadingNewline = false;
   if (fs.existsSync(doneLogPath)) {
     const stat = fs.statSync(doneLogPath);
@@ -766,17 +766,18 @@ export async function uploadManifestToS3({
     }
     for (const line of fs.readFileSync(doneLogPath, "utf8").split("\n")) {
       const t = line.trim();
-      if (t) doneSet.add(t);
+      if (!t) continue;
+      const tabIdx = t.lastIndexOf("\t");
+      if (tabIdx <= 0) continue;
+      const key = t.slice(0, tabIdx);
+      const etag = normalizeEtagStrict(t.slice(tabIdx + 1));
+      if (key && etag) latestEtagByKey.set(key, etag);
     }
   }
-  const identityOf = rec => {
-    const etag = normalizeEtagStrict(rec.etag);
-    // 严格要求非空 etag 才参与续传去重，防止缺 etag 时因 size 相同误跳过变更内容
-    return etag ? `${rec.key}\t${etag}` : "";
-  };
   const todo = selected.filter(m => {
-    const id = identityOf(m);
-    return !id || !doneSet.has(id);
+    const etag = normalizeEtagStrict(m.etag);
+    // 严格要求非空 etag 且仅对比该 key 最近一次成功上传的 ETag，防止 A -> B -> A 回滚误跳过
+    return !etag || latestEtagByKey.get(m.key) !== etag;
   });
   console.log("");
   console.log("=".repeat(74));
@@ -844,10 +845,10 @@ export async function uploadManifestToS3({
         },
         { attempts: 4, label: `S3 PUT ${rec.key}`, shouldStop: isInterrupted }
       );
-      const identity = identityOf(rec);
-      if (identity) {
-        fs.writeSync(doneFd, `${identity}\n`);
-        doneSet.add(identity);
+      const etag = normalizeEtagStrict(rec.etag);
+      if (etag) {
+        fs.writeSync(doneFd, `${rec.key}\t${etag}\n`);
+        latestEtagByKey.set(rec.key, etag);
       }
       uploaded += 1;
       bytes += body.byteLength;
@@ -1393,4 +1394,68 @@ export async function uploadCommentsToTurso({
   console.log(`  Turso 直传完成：comments ${fmtInt(sentComments)} 行，comment_threads ${fmtInt(sentThreads)} 行` +
     (includeChildBlobs ? `，child_comment_blobs ${fmtInt(sentBlobs)} 个` : "（楼中楼保留在主 R2 透明回读）"));
   return { sentComments, sentThreads, sentBlobs };
+}
+
+/**
+ * 统一构造 --dry-run JSON 与控制台文本后续命令，完整保留用户显式传入的过滤/分片/同步开关。
+ */
+export function buildDryRunFollowUpCommands(opts, explicit = {}) {
+  const exportParts = ["node scripts/upload-to-cloudflare.mjs --export-only"];
+  if (opts.profile && opts.profile !== "full") {
+    exportParts.push(`--profile=${opts.profile}`);
+  }
+  if (opts.profile === "cf-sharded" || explicit.maxShardMb) {
+    exportParts.push(`--max-shard-mb=${opts.maxShardMb}`);
+  }
+  if (Array.isArray(opts.r2Prefixes) && opts.r2Prefixes.length > 0) {
+    exportParts.push(`--r2-prefixes=${opts.r2Prefixes.join(",")}`);
+  } else if (opts.profile === "federated") {
+    exportParts.push("--r2-prefixes=html,childcomments");
+  }
+  if (opts.includeDoneFlag) {
+    exportParts.push("--include-done-image-tasks");
+  } else if (opts.skipDoneFlag) {
+    exportParts.push("--skip-done-image-tasks");
+  }
+  if (explicit.chunkRows) exportParts.push(`--chunk-rows=${opts.chunkRows}`);
+  if (explicit.chunkMb) exportParts.push(`--chunk-mb=${opts.chunkMb}`);
+  if (opts.allowMissingBlobs) exportParts.push("--allow-missing-blobs");
+
+  const executeParts = ["node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote"];
+  if (opts.skipR2Wipe) executeParts.push("--skip-r2-wipe");
+  if (opts.wipeUnlistedR2Prefixes) executeParts.push("--wipe-unlisted-r2-prefixes");
+  if (explicit.concurrency) executeParts.push(`--concurrency=${opts.concurrency}`);
+
+  const shardParts = ["node scripts/upload-to-cloudflare.mjs --execute-shard=1 --target-db=zhihu-comments-1"];
+  if (explicit.concurrency) shardParts.push(`--concurrency=${opts.concurrency}`);
+
+  const tursoParts = ["node scripts/upload-to-cloudflare.mjs --upload-turso"];
+  if (opts.tursoIncludeChildBlobs) tursoParts.push("--turso-include-child-blobs");
+  if (explicit.tursoBatchRows) tursoParts.push(`--turso-batch-rows=${opts.tursoBatchRows}`);
+
+  const s3Prefixes = Array.isArray(opts.s3Prefixes) && opts.s3Prefixes.length > 0 ? opts.s3Prefixes : ["images"];
+  const s3Parts = [`node scripts/upload-to-cloudflare.mjs --upload-s3 --s3-prefixes=${s3Prefixes.join(",")}`];
+  if (explicit.concurrency) s3Parts.push(`--concurrency=${opts.concurrency}`);
+
+  const exportCmd = exportParts.join(" ");
+  const executeRemoteCmd = executeParts.join(" ");
+  const executeShardCmd = shardParts.join(" ");
+  const uploadTursoCmd = tursoParts.join(" ");
+  const uploadS3Cmd = s3Parts.join(" ");
+
+  const commands =
+    opts.profile === "cf-sharded"
+      ? [exportCmd, executeRemoteCmd, executeShardCmd]
+      : opts.profile === "federated"
+      ? [exportCmd, executeRemoteCmd, uploadTursoCmd, uploadS3Cmd]
+      : [exportCmd, executeRemoteCmd];
+
+  return {
+    exportCmd,
+    executeRemoteCmd,
+    executeShardCmd,
+    uploadTursoCmd,
+    uploadS3Cmd,
+    commands
+  };
 }

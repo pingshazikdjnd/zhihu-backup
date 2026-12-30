@@ -51,6 +51,7 @@ import Database from "better-sqlite3";
 import {
   CORE_D1_TABLES,
   MAX_FREE_CF_SHARDS,
+  buildDryRunFollowUpCommands,
   buildWranglerError,
   exportCommentShards,
   planCommentShards,
@@ -179,6 +180,13 @@ function isPreservedRemoteR2Key(key) {
 // ---------------------------------------------------------------------------
 const argv = process.argv.slice(2);
 const VALID_PROFILES = new Set(["full", "cf-core", "cf-sharded", "federated"]);
+const explicitFlags = {
+  maxShardMb: false,
+  concurrency: false,
+  chunkRows: false,
+  chunkMb: false,
+  tursoBatchRows: false
+};
 const opts = {
   dryRun: false,
   exportOnly: false,
@@ -236,6 +244,7 @@ for (const arg of argv) {
     opts.profile = p;
   } else if (arg.startsWith("--max-shard-mb=")) {
     opts.maxShardMb = Math.max(20, Math.min(480, Number(arg.split("=")[1]) || 360));
+    explicitFlags.maxShardMb = true;
   } else if (arg.startsWith("--r2-prefixes=")) {
     const raw = arg.slice("--r2-prefixes=".length);
     const list = raw.split(",").map(s => s.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean);
@@ -263,10 +272,17 @@ for (const arg of argv) {
     opts.targetDb = arg.slice("--target-db=".length).trim();
   } else if (arg.startsWith("--turso-batch-rows=")) {
     opts.tursoBatchRows = Math.max(20, Math.min(1000, Number(arg.split("=")[1]) || 200));
-  } else if (arg.startsWith("--concurrency=")) opts.concurrency = Math.max(1, Math.min(64, Number(arg.split("=")[1]) || 16));
-  else if (arg.startsWith("--chunk-rows=")) opts.chunkRows = Math.max(1, Number(arg.split("=")[1]) || 2000);
-  else if (arg.startsWith("--chunk-mb=")) opts.chunkMb = Math.max(1, Number(arg.split("=")[1]) || 5);
-  else {
+    explicitFlags.tursoBatchRows = true;
+  } else if (arg.startsWith("--concurrency=")) {
+    opts.concurrency = Math.max(1, Math.min(64, Number(arg.split("=")[1]) || 16));
+    explicitFlags.concurrency = true;
+  } else if (arg.startsWith("--chunk-rows=")) {
+    opts.chunkRows = Math.max(1, Number(arg.split("=")[1]) || 2000);
+    explicitFlags.chunkRows = true;
+  } else if (arg.startsWith("--chunk-mb=")) {
+    opts.chunkMb = Math.max(1, Number(arg.split("=")[1]) || 5);
+    explicitFlags.chunkMb = true;
+  } else {
     console.error(`[FATAL] 未知参数：${arg}（用 --help 查看用法）`);
     process.exit(2);
   }
@@ -624,24 +640,8 @@ if (opts.dryRun) {
     }
   }
 
-  const profileCommands =
-    opts.profile === "cf-sharded"
-      ? [
-          `node scripts/upload-to-cloudflare.mjs --export-only --profile=cf-sharded --max-shard-mb=${opts.maxShardMb}`,
-          "node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote",
-          "node scripts/upload-to-cloudflare.mjs --execute-shard=1 --target-db=zhihu-comments-1"
-        ]
-      : opts.profile === "federated"
-      ? [
-          "node scripts/upload-to-cloudflare.mjs --export-only --profile=federated --r2-prefixes=html,childcomments",
-          "node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote",
-          "node scripts/upload-to-cloudflare.mjs --upload-turso",
-          "node scripts/upload-to-cloudflare.mjs --upload-s3 --s3-prefixes=images"
-        ]
-      : [
-          `node scripts/upload-to-cloudflare.mjs --export-only${opts.profile !== "full" ? ` --profile=${opts.profile}` : ""}`,
-          "node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote"
-        ];
+  const followUp = buildDryRunFollowUpCommands(opts, explicitFlags);
+  const profileCommands = followUp.commands;
 
   const result = {
     mode: "dry-run",
@@ -784,26 +784,26 @@ if (opts.dryRun) {
   if (opts.profile === "cf-sharded") {
     console.log("  [纯 Cloudflare 多 D1 路线]");
     console.log(`  1) 导出主 D1 核心表 + 评论分片（每片 ≤${opts.maxShardMb} MB）：`);
-    console.log(`     node scripts/upload-to-cloudflare.mjs --export-only --profile=cf-sharded --max-shard-mb=${opts.maxShardMb}`);
+    console.log(`     ${followUp.exportCmd}`);
     console.log("  2) 上传主 D1 核心表 + 主 R2：");
-    console.log("     node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote");
+    console.log(`     ${followUp.executeRemoteCmd}`);
     console.log("  3) 按序上传各评论分片 D1（撞每日 10 万行限额后次日重跑自动续传），并在 /settings 填为 Cloudflare D1：");
-    console.log("     node scripts/upload-to-cloudflare.mjs --execute-shard=1 --target-db=zhihu-comments-1");
+    console.log(`     ${followUp.executeShardCmd}`);
   } else if (opts.profile === "federated") {
     console.log("  [多云免费拼装路线：CF 主 D1 + Turso 评论 + B2/外部 R2/Tigris 图片]");
-    console.log("  1) 仅导出主 D1 核心表 + 主 R2（图片走 B2 时可加 --r2-prefixes=html,childcomments）：");
-    console.log("     node scripts/upload-to-cloudflare.mjs --export-only --profile=federated --r2-prefixes=html,childcomments");
+    console.log("  1) 仅导出主 D1 核心表 + 主 R2（默认过滤图片：--r2-prefixes=html,childcomments）：");
+    console.log(`     ${followUp.exportCmd}`);
     console.log("  2) 上传主 D1 核心表 + 主 R2：");
-    console.log("     node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote");
+    console.log(`     ${followUp.executeRemoteCmd}`);
     console.log("  3) 批量直传全部评论到 Turso（需设置 TURSO_URL / TURSO_AUTH_TOKEN）：");
-    console.log("     node scripts/upload-to-cloudflare.mjs --upload-turso");
+    console.log(`     ${followUp.uploadTursoCmd}`);
     console.log("  4) 直传图片到 Backblaze B2 / 外部 R2 / Tigris（需设置 S3_ENDPOINT / S3_BUCKET / S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY）：");
-    console.log("     node scripts/upload-to-cloudflare.mjs --upload-s3 --s3-prefixes=images");
+    console.log(`     ${followUp.uploadS3Cmd}`);
   } else {
     console.log("  1) 本地打包（只读本地库，生成 SQL 分片与 R2 清单，不联网）：");
-    console.log(`     node scripts/upload-to-cloudflare.mjs --export-only${opts.profile !== "full" ? ` --profile=${opts.profile}` : ""}`);
+    console.log(`     ${followUp.exportCmd}`);
     console.log("  2) 等人工确认后真上云（清空线上 D1/R2 + 断点续传导入）：");
-    console.log("     node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote");
+    console.log(`     ${followUp.executeRemoteCmd}`);
     if (d1Bytes > D1_FREE_DB_LIMIT * 0.9) {
       console.log("  提示：当前 D1 已超免费单库 500 MB，建议改用：");
       console.log("     · 纯 CF 多 D1：node scripts/upload-to-cloudflare.mjs --dry-run --profile=cf-sharded");

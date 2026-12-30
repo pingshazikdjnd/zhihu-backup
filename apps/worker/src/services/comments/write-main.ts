@@ -4,9 +4,11 @@ import { withKeyLock } from "../lock.js";
 import { purgeR2EdgeCache } from "../../utils/r2-cache.js";
 import {
   listReadableCommentOffloadTargets,
+  listReadableCommentOffloadTargetsWithStatus,
   recordExternalWriteFailure,
   recordExternalWriteSuccess,
-  resolveActiveOffloadTargets
+  resolveActiveOffloadTargets,
+  type ExternalStorageTarget
 } from "../external-storage/index.js";
 import type { IngestCommentsByRootInput, IngestRootCommentInput } from "shared";
 import {
@@ -22,9 +24,13 @@ import {
   computeRootCommentHash,
   fetchOtherExternalChildHistory,
   fetchOtherExternalLiveRoots,
+  fetchOtherSourceFreshness,
+  isCrossSourceCandidateStale,
   isMeaningfulCommentUpdate,
   clampInt,
   mapStoredChildRow,
+  maxTimestampMs,
+  mergeChildSourcesByTimestamp,
   mergeStoredChildrenLists,
   normalizeChildren,
   parseTimestampMs,
@@ -200,13 +206,119 @@ async function replaceCommentsByRootInner(
   const confirmedFastPathRoots = new Map<string, string | null>();
   const alreadyDeletedRoots: ExistingRootRow[] = [];
 
-  const transitionCandidateIds: string[] = [];
+  const mainDiscovery = await listReadableCommentOffloadTargetsWithStatus(env.BUCKET).catch(() => ({
+    targets: [] as ExternalStorageTarget[],
+    failed: true,
+    partialFailure: true
+  }));
+  const healthyOtherTargets = mainDiscovery.targets.filter(t => !readFailedTargetIds.has(t.id));
+  const hasOtherSources = Boolean(mainDiscovery.failed || mainDiscovery.partialFailure || mainDiscovery.targets.length > 0);
+
+  const emptyIncomingHash = await sha256(JSON.stringify({ children: [], childCount: 0, complete: true }));
+  const rawFastPathCandidates: Array<{ rootId: string; existingThread: ExistingThreadRow }> = [];
   for (const { root, children } of prepared) {
     const existingThread = existingThreads.get(root.id);
     const hasChildren = children.length > 0;
-    const isZeroReplyComplete =
-      !input.partial && !hasChildren && Math.max(root.childCount, children.length) === 0 && root.isChildrenComplete;
-    if ((!existingThread || existingThread.is_complete !== 1) && (hasChildren || isZeroReplyComplete)) {
+    const isChildrenClosed = Boolean(root.isChildrenClosed);
+    const childCount = Math.max(root.childCount, children.length);
+    const isZeroReplyComplete = !input.partial && !hasChildren && childCount === 0 && root.isChildrenComplete;
+    if (isZeroReplyComplete) {
+      if (
+        existingThread &&
+        existingThread.incoming_hash === emptyIncomingHash &&
+        existingThread.is_complete === 1 &&
+        existingThread.thread_hash !== ""
+      ) {
+        rawFastPathCandidates.push({ rootId: root.id, existingThread });
+      }
+      continue;
+    }
+    if (!hasChildren) continue;
+    const incomingHash = await sha256(JSON.stringify({
+      children: canonicalizeChildrenForHash(children),
+      childCount,
+      complete: root.isChildrenComplete,
+      ...(isChildrenClosed ? { closed: true } : {})
+    }));
+    const prevLiveChildCount = Number(existingMap.get(root.id)?.child_count ?? existingThread?.child_count ?? 0);
+    const reopenedFrozen =
+      !isChildrenClosed &&
+      existingThread?.is_complete === 2 &&
+      (childCount > existingThread.child_count || childCount > prevLiveChildCount);
+    if (
+      !reopenedFrozen &&
+      existingThread &&
+      existingThread.incoming_hash === incomingHash &&
+      existingThread.child_count >= childCount &&
+      existingThread.is_complete === 1 &&
+      existingThread.thread_hash !== ""
+    ) {
+      rawFastPathCandidates.push({ rootId: root.id, existingThread });
+    }
+  }
+
+  const staleFastPathRootIds = new Set<string>();
+  if (rawFastPathCandidates.length > 0 && healthyOtherTargets.length > 0) {
+    const freshnessMap = await fetchOtherSourceFreshness({
+      contentPk: input.contentPk,
+      rootIds: rawFastPathCandidates.map(c => c.rootId),
+      remoteTargets: healthyOtherTargets,
+      probeTimeoutMs: env.inactiveProbeTimeoutMs
+    });
+    for (const candidate of rawFastPathCandidates) {
+      if (isCrossSourceCandidateStale(candidate.existingThread, freshnessMap.get(candidate.rootId))) {
+        staleFastPathRootIds.add(candidate.rootId);
+      }
+    }
+  }
+
+  const transitionCandidateIds: string[] = [];
+  const transitionRootIds = new Set<string>();
+  for (const { root, children } of prepared) {
+    const existingThread = existingThreads.get(root.id);
+    const hasChildren = children.length > 0;
+    const isChildrenClosed = Boolean(root.isChildrenClosed);
+    const childCount = Math.max(root.childCount, children.length);
+    const isZeroReplyComplete = !input.partial && !hasChildren && childCount === 0 && root.isChildrenComplete;
+    if (!hasChildren && !isZeroReplyComplete) continue;
+    let willHitFastPath = false;
+    if (isZeroReplyComplete) {
+      willHitFastPath =
+        Boolean(
+          existingThread &&
+            existingThread.incoming_hash === emptyIncomingHash &&
+            existingThread.is_complete === 1 &&
+            existingThread.thread_hash !== ""
+        ) && !staleFastPathRootIds.has(root.id);
+    } else if (hasChildren) {
+      const incomingHash = await sha256(JSON.stringify({
+        children: canonicalizeChildrenForHash(children),
+        childCount,
+        complete: root.isChildrenComplete,
+        ...(isChildrenClosed ? { closed: true } : {})
+      }));
+      const prevLiveChildCount = Number(existingMap.get(root.id)?.child_count ?? existingThread?.child_count ?? 0);
+      const reopenedFrozen =
+        !isChildrenClosed &&
+        existingThread?.is_complete === 2 &&
+        (childCount > existingThread.child_count || childCount > prevLiveChildCount);
+      willHitFastPath =
+        Boolean(
+          !reopenedFrozen &&
+            existingThread &&
+            existingThread.incoming_hash === incomingHash &&
+            existingThread.child_count >= childCount &&
+            (existingThread.is_complete === 1 || (!root.isChildrenComplete && (!isChildrenClosed || existingThread.is_complete === 2))) &&
+            existingThread.thread_hash !== ""
+        ) && !staleFastPathRootIds.has(root.id);
+    }
+    if (
+      !existingThread ||
+      existingThread.is_complete !== 1 ||
+      staleFastPathRootIds.has(root.id) ||
+      (hasOtherSources && !willHitFastPath)
+    ) {
+      transitionRootIds.add(root.id);
       transitionCandidateIds.push(root.id);
     }
   }
@@ -221,7 +333,8 @@ async function replaceCommentsByRootInner(
       : Promise.resolve({
           failed: false,
           childrenByRoot: new Map<string, ChildCommentRecord[]>(),
-          rootIdsWithData: new Set<string>()
+          rootIdsWithData: new Set<string>(),
+          latestTsByRoot: new Map<string, number | null>()
         }),
     !input.partial
       ? fetchOtherExternalLiveRoots({
@@ -655,12 +768,13 @@ async function replaceCommentsByRootInner(
     // 全新 0 回复根则跳过 R2/D1 写入，避免无谓写放大。
     if (!input.partial && !hasChildren && childCount === 0 && root.isChildrenComplete) {
       const key = childCommentsKey(root.id);
-      const emptyIncomingHash = await sha256(JSON.stringify({ children: [], childCount: 0, complete: true }));
       const existingChildCount = Number(existingMap.get(root.id)?.child_count ?? 0);
       const legacyList = legacyChildrenByRoot.get(root.id) ?? [];
+      const isTransitionRoot = transitionRootIds.has(root.id);
 
       // 快路径：上一轮已经是权威 complete 归档且输入未变 → 0 R2 / 0 D1 写
       if (
+        !staleFastPathRootIds.has(root.id) &&
         existingThread &&
         existingThread.incoming_hash === emptyIncomingHash &&
         existingThread.is_complete === 1 &&
@@ -672,11 +786,12 @@ async function replaceCommentsByRootInner(
         continue;
       }
 
-      const otherExternalList = otherExternalHistory.childrenByRoot.get(root.id) ?? [];
-      const hadOtherExternalData =
+      const otherExternalList = isTransitionRoot ? (otherExternalHistory.childrenByRoot.get(root.id) ?? []) : [];
+      const hadOtherExternalData = isTransitionRoot && (
         otherExternalHistory.failed ||
         otherExternalHistory.rootIdsWithData.has(root.id) ||
-        otherExternalList.length > 0;
+        otherExternalList.length > 0
+      );
 
       // 全新 0 回复根（无线程索引、无旧计数、无旧 D1 子评论、无其他外库历史）→ 0 写跳过
       if (!existingThread && existingChildCount === 0 && legacyList.length === 0 && !legacyChildrenReadFailed && !hadOtherExternalData) {
@@ -688,7 +803,7 @@ async function replaceCommentsByRootInner(
       let nextThreadHash = "";
       let previewJson = "[]";
       const stored = await readStoredChildThread(env.BUCKET, root.id, { bypassCache: true });
-      if (stored.status === "error" || legacyChildrenReadFailed || otherExternalHistory.failed) {
+      if (stored.status === "error" || legacyChildrenReadFailed || (isTransitionRoot && otherExternalHistory.failed)) {
         // 读取失败时状态未知：绝不盲写覆盖可能仍可读的旧对象，下面保留重试状态。
         console.warn(`[comments] skip archive empty put for ${key}: previous object unreadable`);
       } else {
@@ -698,7 +813,17 @@ async function replaceCommentsByRootInner(
                 ? mergeStoredChildrenLists(legacyList, stored.children)
                 : stored.children)
             : legacyList;
-        const prevChildren = mergeStoredChildrenLists(otherExternalList, localPrev);
+        const localTsMs =
+          stored.status === "ok"
+            ? maxTimestampMs(stored.updatedAt, existingThread?.synced_at)
+            : parseTimestampMs(existingThread?.synced_at);
+        const prevChildren = mergeChildSourcesByTimestamp([
+          {
+            children: otherExternalList,
+            tsMs: isTransitionRoot ? (otherExternalHistory.latestTsByRoot.get(root.id) ?? null) : null
+          },
+          { children: localPrev, tsMs: localTsMs }
+        ]);
         archivedChildren = archiveMergeChildren(prevChildren, [], true);
         if (archivedChildren.length === 0 && !existingThread && existingChildCount === 0) {
           continue;
@@ -811,6 +936,7 @@ async function replaceCommentsByRootInner(
       childCountGrew;
     const reopenedFrozen = !isChildrenClosed && existingThread?.is_complete === 2 && childCountGrew;
     if (
+      !staleFastPathRootIds.has(root.id) &&
       !grewWithoutChildren &&
       !reopenedFrozen &&
       existingThread &&
@@ -890,9 +1016,13 @@ async function replaceCommentsByRootInner(
 
     const key = childCommentsKey(root.id);
     const legacyList = legacyChildrenByRoot.get(root.id) ?? [];
-    const isTransitionRoot = !existingThread || existingThread.is_complete !== 1;
+    const isTransitionRoot = transitionRootIds.has(root.id);
     const otherExternalList = isTransitionRoot ? (otherExternalHistory.childrenByRoot.get(root.id) ?? []) : [];
-    const baseSeed = mergeStoredChildrenLists(otherExternalList, legacyList);
+    const otherExternalTsMs = isTransitionRoot ? (otherExternalHistory.latestTsByRoot.get(root.id) ?? null) : null;
+    const baseSeed = mergeChildSourcesByTimestamp([
+      { children: otherExternalList, tsMs: otherExternalTsMs },
+      { children: legacyList, tsMs: parseTimestampMs(existingThread?.synced_at) }
+    ]);
     let childrenToStore = archiveMergeChildren(baseSeed, children, root.isChildrenComplete);
     let readFailed = legacyChildrenReadFailed || (isTransitionRoot && otherExternalHistory.failed);
     const needExistingMerge =
@@ -915,7 +1045,10 @@ async function replaceCommentsByRootInner(
           !stored.complete
             ? mergeStoredChildrenLists(legacyList, stored.children)
             : stored.children;
-        const baseChildren = mergeStoredChildrenLists(otherExternalList, localBase);
+        const baseChildren = mergeChildSourcesByTimestamp([
+          { children: otherExternalList, tsMs: otherExternalTsMs },
+          { children: localBase, tsMs: maxTimestampMs(stored.updatedAt, existingThread?.synced_at) }
+        ]);
         childrenToStore = archiveMergeChildren(baseChildren, children, root.isChildrenComplete);
       } else {
         childrenToStore = archiveMergeChildren(baseSeed, children, root.isChildrenComplete);

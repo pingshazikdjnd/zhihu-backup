@@ -724,8 +724,9 @@ export async function listRootCommentsPage(
     nextCursor = encodeRootCommentCursor({ v: 1, after: lastWatermark, skip: skipRemaining });
   }
 
-  // 游标调用方在护栏推进水位且产出 nextCursor 时继续；非游标调用方绝不能在空页时收到 hasMore=true 以免死循环。
-  const scanGuardCanContinue = scanGuardHit && (pageEntries.length > 0 || (parsedCursor !== null && Boolean(nextCursor)));
+  // 只要护栏推进水位并产出有效 nextCursor，无论本页是否有可见条目都允许调用方凭 nextCursor 续扫（严禁空页重试原 offset）；
+  // 若未能产出 nextCursor（例如无护栏截断或外库读失败之外的正常到底），空页仍报告 hasMore=false。
+  const scanGuardCanContinue = scanGuardHit && (pageEntries.length > 0 || Boolean(nextCursor));
   const hasMore = withinRange && (leftoverExists || scanGuardCanContinue || anyRemoteFailed);
 
   const mainRowsInPage = pageEntries.filter(e => e.isMain).map(e => e.row);

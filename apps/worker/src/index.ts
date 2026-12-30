@@ -18,7 +18,7 @@ import { runAndRecord } from "./routes/sync.js";
 import { pruneStaleLogs } from "./services/changes.js";
 import { IMAGE_KEY_PREFIX, IMAGE_OBJECT_NAME_RE, SAFE_INLINE_IMAGE_TYPES, contentTypeForImageName, isZhihuImageUrl } from "./services/images.js";
 import { findImageFallbackUrl, processImageBatch, IMAGE_TASK_BATCH_DEFAULT_LIMIT } from "./services/image-tasks.js";
-import { getExternalObject, listReadableImageOffloadTargets } from "./services/external-storage/index.js";
+import { getExternalObject, listReadableImageOffloadTargetsWithStatus, type ExternalStorageTarget } from "./services/external-storage/index.js";
 import { resolveEdgeCacheOrigin } from "./utils/r2-cache.js";
 import type { Bindings } from "./types.js";
 
@@ -98,6 +98,83 @@ app.use("/api/*", async (c, next) => {
 
 app.get("/api/health", c => c.json({ ok: true }));
 
+type ExternalObjectResult = NonNullable<Awaited<ReturnType<typeof getExternalObject>>>;
+
+async function probeExternalImageBatch(
+  batch: ExternalStorageTarget[],
+  objectKey: string,
+  allowLocalLoopback: boolean,
+  probeTimeoutMs: number
+): Promise<{ hitObj: ExternalObjectResult | null; anyErrored: boolean; probedCount: number }> {
+  const controllers = batch.map(() => new AbortController());
+  const timers = batch.map((_, idx) => setTimeout(() => controllers[idx].abort(), probeTimeoutMs));
+  const outcomes: Array<{ done: boolean; obj: ExternalObjectResult | null; errored: boolean }> = batch.map(() => ({
+    done: false,
+    obj: null,
+    errored: false
+  }));
+  let finished = false;
+  return await new Promise(resolve => {
+    const finish = (res: { hitObj: ExternalObjectResult | null; anyErrored: boolean; probedCount: number }) => {
+      if (finished) return;
+      finished = true;
+      resolve(res);
+    };
+
+    const advance = () => {
+      if (finished) return;
+      let anyErrored = false;
+      for (let k = 0; k < batch.length; k++) {
+        const out = outcomes[k];
+        if (!out.done) return;
+        if (out.errored) anyErrored = true;
+        if (out.obj?.body) {
+          clearTimeout(timers[k]);
+          for (let m = 0; m < batch.length; m++) {
+            if (m === k) continue;
+            clearTimeout(timers[m]);
+            controllers[m].abort();
+            if (outcomes[m].obj?.body) {
+              outcomes[m].obj!.body!.cancel().catch(() => {});
+              outcomes[m].obj = null;
+            }
+          }
+          finish({ hitObj: out.obj, anyErrored: false, probedCount: batch.length });
+          return;
+        }
+      }
+      finish({ hitObj: null, anyErrored, probedCount: batch.length });
+    };
+
+    batch.forEach((target, idx) => {
+      getExternalObject(
+        target,
+        objectKey,
+        { allowLocalLoopback },
+        controllers[idx].signal,
+        { throwOnError: true }
+      )
+        .then(
+          obj => {
+            clearTimeout(timers[idx]);
+            if (finished) {
+              if (obj?.body) obj.body.cancel().catch(() => {});
+              return;
+            }
+            outcomes[idx] = { done: true, obj, errored: false };
+            advance();
+          },
+          () => {
+            clearTimeout(timers[idx]);
+            if (finished) return;
+            outcomes[idx] = { done: true, obj: null, errored: true };
+            advance();
+          }
+        );
+    });
+  });
+}
+
 // 正文图片读取：对象名形如 images/{sha256}.{ext}，key 自带内容哈希所以不可变，
 // 可以放心长缓存；数据由 image_tasks 队列的批量下载写入（ingest 只入队不下载）。
 app.get("/api/images/*", async c => {
@@ -128,45 +205,37 @@ app.get("/api/images/*", async c => {
 
     // 透明回读外部对象存储（Backblaze B2 / 外部 R2 / Tigris / S3）：
     // 主 R2 冻结存历史旧图，新增图片落外部桶，浏览器无感统一经 /api/images/* 读取并享 1 年 immutable 缓存；
-    // 采用小并发（3）+ 全局 10s 截止预算，防止多归档桶顺序串行超时叠加。
+    // 按剩余批次数均分 10s 总预算以覆盖末位归档桶，同批命中最高优先级后立即中断其余探测与 body 流。
     const allowLocalLoopback = isLocalDevRequest(c);
-    const extTargets = await listReadableImageOffloadTargets(bucket, { allowLocalLoopback }).catch(() => []);
+    const extDiscovery = await listReadableImageOffloadTargetsWithStatus(bucket, { allowLocalLoopback }).catch(() => ({
+      targets: [] as ExternalStorageTarget[],
+      failed: true,
+      partialFailure: true
+    }));
+    const extTargets = extDiscovery.targets;
     const extDeadline = Date.now() + EXTERNAL_IMAGE_READ_BUDGET_MS;
-    let hitExtObj: Awaited<ReturnType<typeof getExternalObject>> = null;
+    let hitExtObj: ExternalObjectResult | null = null;
+    let extProbeIncomplete = Boolean(extDiscovery.failed || extDiscovery.partialFailure);
+    let extProbedCount = 0;
     for (let i = 0; i < extTargets.length; i += EXTERNAL_IMAGE_PROBE_CONCURRENCY) {
       const remaining = extDeadline - Date.now();
-      if (remaining < EXTERNAL_IMAGE_MIN_TIMEOUT_MS) break;
-      const batch = extTargets.slice(i, i + EXTERNAL_IMAGE_PROBE_CONCURRENCY);
-      const probeTimeoutMs = Math.min(EXTERNAL_IMAGE_READ_TIMEOUT_MS, remaining);
-      const results = await Promise.all(
-        batch.map(async target => {
-          // 仅用于首包/响应头故障切换；拿到响应头后立即解除计时器，避免大原图下载被提前切断。
-          const extController = new AbortController();
-          const extTimer = setTimeout(() => extController.abort(), probeTimeoutMs);
-          try {
-            return await getExternalObject(
-              target,
-              objectKey,
-              { allowLocalLoopback },
-              extController.signal
-            );
-          } catch {
-            return null;
-          } finally {
-            clearTimeout(extTimer);
-          }
-        })
-      );
-      for (const obj of results) {
-        if (obj?.body) {
-          if (!hitExtObj) {
-            hitExtObj = obj;
-          } else {
-            await obj.body.cancel().catch(() => {});
-          }
-        }
+      if (remaining < EXTERNAL_IMAGE_MIN_TIMEOUT_MS) {
+        extProbeIncomplete = true;
+        break;
       }
-      if (hitExtObj) break;
+      const batch = extTargets.slice(i, i + EXTERNAL_IMAGE_PROBE_CONCURRENCY);
+      const batchesLeft = Math.ceil((extTargets.length - i) / EXTERNAL_IMAGE_PROBE_CONCURRENCY);
+      const probeTimeoutMs = Math.min(
+        EXTERNAL_IMAGE_READ_TIMEOUT_MS,
+        Math.max(EXTERNAL_IMAGE_MIN_TIMEOUT_MS, Math.floor(remaining / batchesLeft))
+      );
+      const batchRes = await probeExternalImageBatch(batch, objectKey, allowLocalLoopback, probeTimeoutMs);
+      extProbedCount += batchRes.probedCount;
+      if (batchRes.anyErrored) extProbeIncomplete = true;
+      if (batchRes.hitObj?.body) {
+        hitExtObj = batchRes.hitObj;
+        break;
+      }
     }
     if (hitExtObj?.body) {
       const headers = new Headers();
@@ -208,8 +277,13 @@ app.get("/api/images/*", async c => {
         });
       }
     }
-    const missHeaders = { "cache-control": `public, max-age=${IMAGE_MISS_CACHE_SECONDS}` };
-    if (edgeCache) {
+    // 仅当全部外部目标均已健康探测且确认为 miss 时才写入 30s 边缘负缓存；
+    // 任意目标超时/报错或因预算提前终止时绝不缓存 404，避免误伤后续归档桶或瞬态恢复请求。
+    const confirmedHealthyFullMiss = !extProbeIncomplete && extProbedCount === extTargets.length;
+    const missHeaders = confirmedHealthyFullMiss
+      ? { "cache-control": `public, max-age=${IMAGE_MISS_CACHE_SECONDS}` }
+      : { "cache-control": "no-store" };
+    if (confirmedHealthyFullMiss && edgeCache) {
       const putPromise = Promise.resolve(
         edgeCache.put(
           negCacheUrl,

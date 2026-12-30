@@ -217,10 +217,10 @@ function markTaskFailed(id: number, message: string, updatedAt: string, claimedA
  * 消费一批图片任务：下载并写 R2，每个并发分组完成后立即通过 db.batch 更新状态。
  * 单条下载失败只影响自己；若某组状态落库 db.batch 失败则不计入该组并重抛异常。
  */
-export async function processImageBatch(
+async function processImageBatchDetailed(
   bucket: R2Bucket,
   limit: number = IMAGE_TASK_BATCH_DEFAULT_LIMIT
-): Promise<ImageBatchResult> {
+): Promise<{ result: ImageBatchResult; effectiveTake: number; totalExternalBuckets: number }> {
   const parsedLimit = Number.isFinite(limit) ? Math.trunc(limit) : IMAGE_TASK_BATCH_DEFAULT_LIMIT;
   const requestedTake = Math.min(Math.max(parsedLimit, 1), IMAGE_TASK_BATCH_MAX_LIMIT);
 
@@ -245,7 +245,7 @@ export async function processImageBatch(
 
   const rows = await claimImageTasks(take);
   const summary: ImageBatchResult = { claimed: rows.length, done: 0, failed: 0, retry: 0 };
-  if (!rows.length) return summary;
+  if (!rows.length) return { result: summary, effectiveTake: take, totalExternalBuckets };
 
   const quality = await getImageQualitySetting(bucket);
   const failedOffloadIds = new Set<string>();
@@ -312,11 +312,22 @@ export async function processImageBatch(
     }
   }
 
-  return summary;
+  return { result: summary, effectiveTake: take, totalExternalBuckets };
 }
 
+export async function processImageBatch(
+  bucket: R2Bucket,
+  limit: number = IMAGE_TASK_BATCH_DEFAULT_LIMIT
+): Promise<ImageBatchResult> {
+  const { result } = await processImageBatchDetailed(bucket, limit);
+  return result;
+}
+
+const IMAGE_DRAIN_MAX_BATCHES = 4;
+const IMAGE_DRAIN_SUBREQUEST_BUDGET = 40;
+
 /**
- * 后台 drain：在单飞的 promise 里连跑若干小批，直到队列清空、达到上限，
+ * 后台 drain：在单飞的 promise 里连跑若干小批，直到队列清空、达到上限/子请求预算，
  * 或整批都在失败重试（避免在同一个 drain 里把 attempts 刷爆）。
  * ingest 只调用它并 waitUntil，不等待结果。
  */
@@ -326,15 +337,22 @@ export async function drainImageTasks(
   maxTotal: number = IMAGE_TASK_KICK_TOTAL_LIMIT
 ): Promise<ImageBatchResult> {
   const total: ImageBatchResult = { claimed: 0, done: 0, failed: 0, retry: 0 };
-  while (total.claimed < maxTotal) {
+  let batches = 0;
+  let estSubrequests = 0;
+  while (total.claimed < maxTotal && batches < IMAGE_DRAIN_MAX_BATCHES && estSubrequests < IMAGE_DRAIN_SUBREQUEST_BUDGET) {
     const remaining = maxTotal - total.claimed;
-    const one = await processImageBatch(bucket, Math.min(limitPerBatch, remaining));
+    const { result: one, effectiveTake, totalExternalBuckets } = await processImageBatchDetailed(
+      bucket,
+      Math.min(limitPerBatch, remaining)
+    );
+    batches += 1;
     total.claimed += one.claimed;
     total.done += one.done;
     total.failed += one.failed;
     total.retry += one.retry;
-    // 队列已空（不足一批），本轮 drain 结束
-    if (one.claimed < Math.min(limitPerBatch, remaining)) break;
+    estSubrequests += Math.max(1, one.claimed) * (1 + totalExternalBuckets * 2);
+    // 用实际收紧后的 effectiveTake 判断队列是否已空，避免多桶收紧至 2 时误判短批退出
+    if (one.claimed < effectiveTake) break;
     // 整批失败回队：先退出，等下一次 ingest/手动批量再重试
     if (one.retry === one.claimed) break;
   }

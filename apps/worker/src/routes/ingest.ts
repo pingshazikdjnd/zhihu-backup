@@ -177,22 +177,11 @@ ingestRoutes.post("/content", async c => {
             htmlOffloadedTo = null;
           }
         }
-        // 外部写入已成功后独立执行旧主 R2 清理与边缘缓存失效，避免清缓存失败误触发重复顺延写入
-        if (htmlOffloadedTo) {
-          if (forceRewriteBody) {
-            try {
-              await bucket.delete(`html/${pk}/${targetHash}`);
-            } catch (err) {
-              // 删除主 R2 旧对象失败时绝不静默放行：回退走主 R2 putIfAbsent 覆盖自愈（不重跑外部库循环）
-              console.warn(`[ingest] failed to delete stale main R2 html/${pk}/${targetHash} during forceRewriteBody:`, err);
-              htmlOffloadedTo = null;
-            }
-          }
-          if (htmlOffloadedTo) {
-            const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
-            await purgeR2EdgeCache(`html/${pk}/${targetHash}`, { cacheOrigins }).catch(() => {});
-            await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins }).catch(() => {});
-          }
+        // 外部写入已成功后仅在非强制路径清理边缘缓存；强制修复路径保留并覆盖写回主 R2 副本。
+        if (htmlOffloadedTo && !forceRewriteBody) {
+          const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+          await purgeR2EdgeCache(`html/${pk}/${targetHash}`, { cacheOrigins }).catch(() => {});
+          await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins }).catch(() => {});
         }
       }
 
@@ -211,7 +200,7 @@ ingestRoutes.post("/content", async c => {
         return true;
       };
 
-      if (storedHtml && !htmlOffloadedTo) {
+      if (storedHtml && (!htmlOffloadedTo || forceRewriteBody)) {
         const wroteHtml = await putIfAbsent(`html/${pk}/${targetHash}`, storedHtml, "text/html; charset=utf-8", "html");
         if (wroteHtml) {
           wroteBodyToStorage = true;

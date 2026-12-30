@@ -55,7 +55,6 @@ let mainCommentCountErrorCooldownUntil = 0;
 export function invalidateExternalTargetsCache(): void {
   cachedExternalTargets = null;
   targetsCacheGeneration += 1;
-  writeCircuitState.clear();
 }
 
 export function isQuotaOrFullWriteError(err: unknown): boolean {
@@ -776,21 +775,43 @@ export async function listReadableContentOffloadTargets(
   );
 }
 
+/** 列出所有可读的外部对象存储图片目标及发现状态（供 /api/images/* 决定是否可安全写入 404 负缓存） */
+export async function listReadableImageOffloadTargetsWithStatus(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<{ targets: ExternalStorageTarget[]; failed: boolean; partialFailure: boolean }> {
+  try {
+    const result = await readExternalTargetsWithVersion(bucket);
+    const allReadsFailed = Boolean(result.d1ReadErr) && (!bucket || Boolean(result.r2ReadErr));
+    const anyReadFailed = Boolean(result.d1ReadErr) || Boolean(result.r2ReadErr);
+    if (allReadsFailed) {
+      return { targets: [], failed: true, partialFailure: true };
+    }
+    return {
+      targets: sortReadableTargets(
+        result.targets.filter(t =>
+          t.enabled &&
+          Array.isArray(t.syncScopes) &&
+          t.syncScopes.includes("images") &&
+          isObjectStorageProvider(t.provider) &&
+          !validateExternalTargetEndpoint(t, policy)
+        )
+      ),
+      failed: false,
+      partialFailure: anyReadFailed
+    };
+  } catch {
+    return { targets: [], failed: true, partialFailure: true };
+  }
+}
+
 /** 列出所有可读的外部对象存储图片目标（供 /api/images/* 在主 R2 未命中时透明回读） */
 export async function listReadableImageOffloadTargets(
   bucket: any,
   policy?: ExternalTargetUrlPolicy
 ): Promise<ExternalStorageTarget[]> {
-  const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
-  return sortReadableTargets(
-    targets.filter(t =>
-      t.enabled &&
-      Array.isArray(t.syncScopes) &&
-      t.syncScopes.includes("images") &&
-      isObjectStorageProvider(t.provider) &&
-      !validateExternalTargetEndpoint(t, policy)
-    )
-  );
+  const { targets } = await listReadableImageOffloadTargetsWithStatus(bucket, policy);
+  return targets;
 }
 
 /** 列出启用了图片镜像双写的外部对象存储目标 */

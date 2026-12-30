@@ -27,6 +27,7 @@ import {
   parseCloudflareD1DatabaseId,
   probeExternalTarget,
   readRemoteResponseBody,
+  resetExternalWriteCircuitBreakers,
   runWithExternalTargetsCas,
   saveExternalTargetsRaw,
   withTimeoutAbort,
@@ -720,6 +721,7 @@ authRoutes.post("/external-targets/delete", async c => {
         expectedR2Etag,
         expectedR2UpdatedMs
       });
+      resetExternalWriteCircuitBreakers(id);
       return c.json({ ok: true, targets: remaining.map(maskTargetForClient) });
     });
   } catch (err) {
