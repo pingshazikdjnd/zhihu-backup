@@ -1274,9 +1274,38 @@ export function computeTursoSourceFingerprint({ d1, r2 = null, d1Path = "", incl
   let blobStats = null;
   if (includeChildBlobs && r2) {
     try {
-      blobStats = r2
-        .prepare(`SELECT COUNT(*) AS c, COALESCE(SUM(size), 0) AS totalBytes FROM _mf_objects WHERE key LIKE 'childcomments/%.json'`)
-        .get() || null;
+      const colNames = new Set(
+        r2.prepare(`PRAGMA table_info(_mf_objects)`).all().map(c => String(c.name || "").toLowerCase())
+      );
+      if (colNames.has("key") && colNames.has("blob_id") && colNames.has("size")) {
+        const optionalCols = ["etag", "version", "uploaded"].filter(col => colNames.has(col));
+        const selectCols = ["key", "blob_id", "size", ...optionalCols];
+        const hasher = crypto.createHash("sha256");
+        let count = 0;
+        let totalBytes = 0;
+        const stmt = r2.prepare(
+          `SELECT ${selectCols.join(", ")} FROM _mf_objects WHERE key LIKE 'childcomments/%.json' ORDER BY key ASC`
+        );
+        for (const row of stmt.iterate()) {
+          count += 1;
+          const sz = Number(row.size ?? 0);
+          if (Number.isFinite(sz)) totalBytes += sz;
+          hasher.update(
+            JSON.stringify([
+              String(row.key ?? ""),
+              String(row.blob_id ?? ""),
+              row.size ?? null,
+              ...optionalCols.map(col => row[col] ?? null)
+            ])
+          );
+          hasher.update("\n");
+        }
+        blobStats = {
+          c: count,
+          totalBytes,
+          identityDigest: hasher.digest("hex").slice(0, 24)
+        };
+      }
     } catch {
       blobStats = null;
     }
@@ -1303,11 +1332,22 @@ export function computeTursoSourceFingerprint({ d1, r2 = null, d1Path = "", incl
     blobs: blobStats
       ? {
           c: Number(blobStats.c || 0),
-          totalBytes: Number(blobStats.totalBytes || 0)
+          totalBytes: Number(blobStats.totalBytes || 0),
+          identityDigest: String(blobStats.identityDigest || "")
         }
       : null
   };
   return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 24);
+}
+
+function extractValidSnapshotUpdatedAt(rawValue) {
+  if (typeof rawValue !== "string") return "";
+  const trimmed = rawValue.trim();
+  if (!trimmed) return "";
+  let normalized = trimmed.replace(" ", "T");
+  if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized)) normalized = `${normalized}Z`;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? trimmed : "";
 }
 
 export async function uploadCommentsToTurso({
@@ -1529,7 +1569,6 @@ export async function uploadCommentsToTurso({
       `SELECT key, blob_id, size FROM _mf_objects WHERE key LIKE 'childcomments/%.json' AND key > ? ORDER BY key ASC LIMIT 200`
     );
 
-    const nowIso = new Date().toISOString();
     let missingCount = 0;
     while (!isInterrupted()) {
       const pageRows = pageStmt.all(progress.childBlobsLastKey || "");
@@ -1581,9 +1620,10 @@ export async function uploadCommentsToTurso({
           const complete = tMeta
             ? (Number(tMeta.is_complete) === 1 || Number(tMeta.is_complete) === 2 ? 1 : parsedPayload?.complete === true ? 1 : 0)
             : (parsedPayload?.complete === true ? 1 : 0);
+          const snapshotUpdatedAt = extractValidSnapshotUpdatedAt(parsedPayload?.updatedAt);
           const stmt = {
             sql: `INSERT OR REPLACE INTO child_comment_blobs (root_id, content_pk, payload_json, complete, updated_at) VALUES (?, ?, ?, ?, ?)`,
-            params: [rootId, contentPk, payloadJson, complete, nowIso]
+            params: [rootId, contentPk, payloadJson, complete, snapshotUpdatedAt]
           };
           const stmtBytes = estimateStatementBytes(stmt);
           if (stmts.length > 0 && (stmts.length >= 40 || batchBytes + stmtBytes > MAX_TURSO_PIPELINE_BYTES)) {

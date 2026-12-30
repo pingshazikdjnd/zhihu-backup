@@ -234,7 +234,7 @@ export async function replaceCommentsByRootOffloaded(
       const placeholders = chunk.map(() => "?").join(", ");
       readBatchStatements.push({
         sql: `SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
-                     img_url, time_text, location, likes, is_author, is_deleted
+                     img_url, time_text, location, likes, is_author, is_deleted, last_seen_at
               FROM comments
               WHERE content_pk = ? AND parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
               ORDER BY first_seen_at ASC`,
@@ -255,6 +255,7 @@ export async function replaceCommentsByRootOffloaded(
     threadChunkResults.flatMap(r => (r?.rows ?? []).map(toRemoteThreadRow)).map(row => [row.root_id, row])
   );
   const remoteLegacyChildrenByRoot = new Map<string, ChildCommentRecord[]>();
+  const remoteLegacyChildTsByRoot = new Map<string, Map<string, number | null>>();
   const remoteLegacyReadFailed: boolean =
     expectedRemoteLegacyChunks > 0 &&
     (remoteLegacyResults.length < expectedRemoteLegacyChunks || remoteLegacyResults.some(r => !r));
@@ -267,6 +268,14 @@ export async function replaceCommentsByRootOffloaded(
         const list = remoteLegacyChildrenByRoot.get(parentId);
         if (list) list.push(child);
         else remoteLegacyChildrenByRoot.set(parentId, [child]);
+        if (child.id) {
+          let tsMap = remoteLegacyChildTsByRoot.get(parentId);
+          if (!tsMap) {
+            tsMap = new Map<string, number | null>();
+            remoteLegacyChildTsByRoot.set(parentId, tsMap);
+          }
+          tsMap.set(child.id, parseTimestampMs(row.last_seen_at));
+        }
       }
     }
   }
@@ -434,6 +443,7 @@ export async function replaceCommentsByRootOffloaded(
   const mainLegacyRootIds = new Set<string>();
   const mainLegacyThreadChildCountByRoot = new Map<string, number>();
   const mainLegacyChildrenByRoot = new Map<string, ChildCommentRecord[]>();
+  const mainLegacyChildTsByRoot = new Map<string, Map<string, number | null>>();
   let mainLegacyQueryFailed = false;
   const remoteLegacyRootIds = new Set<string>();
   let remoteLegacyQueryFailed = false;
@@ -466,7 +476,7 @@ export async function replaceCommentsByRootOffloaded(
             `).bind(input.contentPk, ...chunk).all<{ root_id: string; child_count: number }>(),
             env.DB.prepare(`
               SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
-                     img_url, time_text, location, likes, is_author, is_deleted
+                     img_url, time_text, location, likes, is_author, is_deleted, last_seen_at
               FROM comments
               WHERE content_pk = ? AND parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
               ORDER BY first_seen_at ASC
@@ -502,6 +512,14 @@ export async function replaceCommentsByRootOffloaded(
             const list = mainLegacyChildrenByRoot.get(parentId);
             if (list) list.push(child);
             else mainLegacyChildrenByRoot.set(parentId, [child]);
+            if (child.id) {
+              let tsMap = mainLegacyChildTsByRoot.get(parentId);
+              if (!tsMap) {
+                tsMap = new Map<string, number | null>();
+                mainLegacyChildTsByRoot.set(parentId, tsMap);
+              }
+              tsMap.set(child.id, parseTimestampMs(row.last_seen_at));
+            }
           }
         }
       } catch {
@@ -978,7 +996,10 @@ export async function replaceCommentsByRootOffloaded(
         continue;
       }
 
-      let remoteChildren: ChildCommentRecord[] = [];
+      const remoteLegacyList = remoteLegacyChildrenByRoot.get(root.id) ?? [];
+      const remoteLegacyItemTs = remoteLegacyChildTsByRoot.get(root.id);
+      let remoteBlobChildren: ChildCommentRecord[] = [];
+      let hasRemoteBlob = false;
       let parsedBlobInvalid = false;
       let parsedBlobComplete = false;
       let remoteBlobUpdatedAt: unknown = null;
@@ -988,20 +1009,16 @@ export async function replaceCommentsByRootOffloaded(
           if (!parsed || !Array.isArray(parsed.children)) {
             parsedBlobInvalid = true;
           } else {
+            hasRemoteBlob = true;
             parsedBlobComplete = parsed.complete === true;
             remoteBlobUpdatedAt = parsed.updatedAt;
-            remoteChildren = parsed.children.filter(
+            remoteBlobChildren = parsed.children.filter(
               (c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string"
             );
-            if (!parsedBlobComplete) {
-              remoteChildren = mergeStoredChildrenLists(remoteLegacyChildrenByRoot.get(root.id) ?? [], remoteChildren);
-            }
           }
         } catch {
           parsedBlobInvalid = true;
         }
-      } else {
-        remoteChildren = mergeStoredChildrenLists(remoteLegacyChildrenByRoot.get(root.id) ?? []);
       }
 
       if (parsedBlobInvalid) {
@@ -1009,11 +1026,11 @@ export async function replaceCommentsByRootOffloaded(
         continue;
       }
 
-      // 迁移前主库有历史线程/子评论，或跨库切回：从主 R2/主 D1 及其他外部库捞回并按时间戳合并后再标已删归档
+      // 迁移前主库有历史线程/子评论，或跨库切回：从主 R2/主 D1 及其他外部库捞回并按真实内容时间戳合并后再标已删归档
       const mainLegacyList = mainLegacyChildrenByRoot.get(root.id) ?? [];
+      const mainLegacyItemTs = mainLegacyChildTsByRoot.get(root.id);
       const needsMainHistory = (isTransitionRoot || !parsedBlobComplete) && hadMainLegacyData;
-      let mainHistoryChildren: ChildCommentRecord[] = [];
-      let mainHistoryTsMs: number | null = null;
+      const mainSources: Array<{ children: ChildCommentRecord[]; tsMs: number | null; itemTsById?: ReadonlyMap<string, number | null> }> = [];
       if (needsMainHistory) {
         const mainStored = mainR2StoredByRoot.get(root.id)
           ?? await readStoredChildThread(env.BUCKET, root.id, { bypassCache: true });
@@ -1022,18 +1039,30 @@ export async function replaceCommentsByRootOffloaded(
           pushZeroReplyArchiveRetryRow(root.id, existingThread);
           continue;
         }
-        mainHistoryChildren =
-          mainStored.status === "ok"
-            ? (!mainStored.complete ? mergeStoredChildrenLists(mainLegacyList, mainStored.children) : mainStored.children)
-            : mainLegacyList;
-        mainHistoryTsMs = mainStored.status === "ok" ? maxTimestampMs(mainStored.updatedAt) : null;
+        if (mainStored.status === "ok") {
+          const mainBlobTsMs = maxTimestampMs(mainStored.updatedAt);
+          if (!mainStored.complete) {
+            mainSources.push({ children: mainLegacyList, tsMs: null, itemTsById: mainLegacyItemTs });
+          }
+          mainSources.push({ children: mainStored.children, tsMs: mainBlobTsMs });
+        } else {
+          mainSources.push({ children: mainLegacyList, tsMs: null, itemTsById: mainLegacyItemTs });
+        }
       }
 
       const remoteHistoryTsMs = maxTimestampMs(
         storedBlobUpdatedAtByRoot.get(root.id),
-        remoteBlobUpdatedAt,
-        existingThread?.synced_at
+        remoteBlobUpdatedAt
       );
+      const remoteSources: Array<{ children: ChildCommentRecord[]; tsMs: number | null; itemTsById?: ReadonlyMap<string, number | null> }> =
+        hasRemoteBlob
+          ? (!parsedBlobComplete
+              ? [
+                  { children: remoteLegacyList, tsMs: null, itemTsById: remoteLegacyItemTs },
+                  { children: remoteBlobChildren, tsMs: remoteHistoryTsMs }
+                ]
+              : [{ children: remoteBlobChildren, tsMs: remoteHistoryTsMs }])
+          : [{ children: remoteLegacyList, tsMs: null, itemTsById: remoteLegacyItemTs }];
       const otherExternalTsMs =
         (isTransitionRoot || !parsedBlobComplete) && otherExternalList.length > 0
           ? (otherExternalHistory.latestTsByRoot.get(root.id) ?? null)
@@ -1048,8 +1077,8 @@ export async function replaceCommentsByRootOffloaded(
             ? [{ children: otherExternalList, tsMs: otherExternalTsMs, itemTsById: otherExternalItemTs }]
             : []
         ),
-        { children: mainHistoryChildren, tsMs: mainHistoryTsMs },
-        { children: remoteChildren, tsMs: remoteHistoryTsMs }
+        ...mainSources,
+        ...remoteSources
       ]);
 
       const archivedChildren = archiveMergeChildren(prevChildren, [], true);
@@ -1168,30 +1197,34 @@ export async function replaceCommentsByRootOffloaded(
 
     const key = childCommentsKey(root.id);
     const remoteLegacyList = remoteLegacyChildrenByRoot.get(root.id) ?? [];
+    const remoteLegacyItemTs = remoteLegacyChildTsByRoot.get(root.id);
     const mainLegacyList = mainLegacyChildrenByRoot.get(root.id) ?? [];
+    const mainLegacyItemTs = mainLegacyChildTsByRoot.get(root.id);
     const isTransitionRoot = transitionRootIds.has(root.id);
     const otherExternalList = isTransitionRoot ? (otherExternalHistory.childrenByRoot.get(root.id) ?? []) : [];
     let readFailed: boolean =
       remoteLegacyReadFailed || (isTransitionRoot && (mainLegacyQueryFailed || otherExternalHistory.failed));
 
-    let mainHistoryChildren: ChildCommentRecord[] = [];
-    let mainHistoryTsMs: number | null = null;
+    const mainSources: Array<{ children: ChildCommentRecord[]; tsMs: number | null; itemTsById?: ReadonlyMap<string, number | null> }> = [];
     if (isTransitionRoot && !mainLegacyQueryFailed && mainLegacyRootIds.has(root.id)) {
       const mainStored = mainR2StoredByRoot.get(root.id)
         ?? await readStoredChildThread(env.BUCKET, root.id, { bypassCache: true });
       if (mainStored.status === "error") {
         readFailed = true;
       } else if (mainStored.status === "ok") {
-        mainHistoryChildren = !mainStored.complete
-          ? mergeStoredChildrenLists(mainLegacyList, mainStored.children)
-          : mainStored.children;
-        mainHistoryTsMs = maxTimestampMs(mainStored.updatedAt);
+        const mainBlobTsMs = maxTimestampMs(mainStored.updatedAt);
+        if (!mainStored.complete) {
+          mainSources.push({ children: mainLegacyList, tsMs: null, itemTsById: mainLegacyItemTs });
+        }
+        mainSources.push({ children: mainStored.children, tsMs: mainBlobTsMs });
       } else {
-        mainHistoryChildren = mainLegacyList;
+        mainSources.push({ children: mainLegacyList, tsMs: null, itemTsById: mainLegacyItemTs });
       }
     }
 
-    let remoteHistoryChildren: ChildCommentRecord[] = remoteLegacyList;
+    let remoteBlobChildren: ChildCommentRecord[] = [];
+    let hasRemoteBlob = false;
+    let parsedRemoteBlobComplete = false;
     let remoteBlobUpdatedAt: unknown = null;
     const hadRemoteMergeCandidate =
       !root.isChildrenComplete ||
@@ -1208,14 +1241,12 @@ export async function replaceCommentsByRootOffloaded(
           if (!parsed || !Array.isArray(parsed.children)) {
             readFailed = true;
           } else {
+            hasRemoteBlob = true;
+            parsedRemoteBlobComplete = parsed.complete === true;
             remoteBlobUpdatedAt = parsed.updatedAt;
-            const existingChildren = parsed.children.filter(
+            remoteBlobChildren = parsed.children.filter(
               (c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string"
             );
-            remoteHistoryChildren =
-              parsed.complete !== true
-                ? mergeStoredChildrenLists(remoteLegacyList, existingChildren)
-                : existingChildren;
           }
         } catch {
           readFailed = true;
@@ -1223,17 +1254,25 @@ export async function replaceCommentsByRootOffloaded(
       }
     }
 
+    const remoteBlobTsMs = maxTimestampMs(storedBlobUpdatedAtByRoot.get(root.id), remoteBlobUpdatedAt);
+    const remoteSources: Array<{ children: ChildCommentRecord[]; tsMs: number | null; itemTsById?: ReadonlyMap<string, number | null> }> =
+      hasRemoteBlob
+        ? (!parsedRemoteBlobComplete
+            ? [
+                { children: remoteLegacyList, tsMs: null, itemTsById: remoteLegacyItemTs },
+                { children: remoteBlobChildren, tsMs: remoteBlobTsMs }
+              ]
+            : [{ children: remoteBlobChildren, tsMs: remoteBlobTsMs }])
+        : [{ children: remoteLegacyList, tsMs: null, itemTsById: remoteLegacyItemTs }];
+
     const combinedBaseChildren = mergeChildSourcesByTimestamp([
       {
         children: otherExternalList,
         tsMs: isTransitionRoot ? (otherExternalHistory.latestTsByRoot.get(root.id) ?? null) : null,
         itemTsById: isTransitionRoot ? otherExternalHistory.childTsByRoot.get(root.id) : undefined
       },
-      { children: mainHistoryChildren, tsMs: mainHistoryTsMs },
-      {
-        children: remoteHistoryChildren,
-        tsMs: maxTimestampMs(storedBlobUpdatedAtByRoot.get(root.id), remoteBlobUpdatedAt, existingThread?.synced_at)
-      }
+      ...mainSources,
+      ...remoteSources
     ]);
     const childrenToStore = archiveMergeChildren(combinedBaseChildren, children, root.isChildrenComplete);
 

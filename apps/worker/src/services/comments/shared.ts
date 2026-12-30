@@ -646,6 +646,7 @@ export type ChildSelectRow = {
   likes: number | null;
   is_author: number | null;
   is_deleted?: number | null;
+  last_seen_at?: string | null;
 };
 
 export function mapStoredChildRow(row: ChildSelectRow): ChildCommentRecord {

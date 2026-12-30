@@ -157,6 +157,7 @@ async function replaceCommentsByRootInner(
   // 合并只读 R2 会把迁移前写在 D1 的旧扁平子评论（含已软删历史）弄丢（R2 404 时尤其明显）。
   // 仅按本批提交的根 ID（<=20）走 idx_comments_parent 查询，彻底消除热帖全量扫描。
   const legacyChildrenByRoot = new Map<string, ChildCommentRecord[]>();
+  const legacyChildTsByRoot = new Map<string, Map<string, number | null>>();
   let legacyChildrenReadFailed = false;
   if (batchRootIds.length > 0) {
     try {
@@ -166,7 +167,7 @@ async function replaceCommentsByRootInner(
         const placeholders = chunk.map(() => "?").join(", ");
         const legacyResult = await database.prepare(`
           SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
-                 img_url, time_text, location, likes, is_author, is_deleted
+                 img_url, time_text, location, likes, is_author, is_deleted, last_seen_at
           FROM comments
           WHERE content_pk = ? AND parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
           ORDER BY first_seen_at ASC
@@ -178,6 +179,14 @@ async function replaceCommentsByRootInner(
           const list = legacyChildrenByRoot.get(parentId);
           if (list) list.push(child);
           else legacyChildrenByRoot.set(parentId, [child]);
+          if (child.id) {
+            let tsMap = legacyChildTsByRoot.get(parentId);
+            if (!tsMap) {
+              tsMap = new Map<string, number | null>();
+              legacyChildTsByRoot.set(parentId, tsMap);
+            }
+            tsMap.set(child.id, parseTimestampMs(row.last_seen_at));
+          }
         }
       }
     } catch (err) {
@@ -808,23 +817,24 @@ async function replaceCommentsByRootInner(
         // 读取失败时状态未知：绝不盲写覆盖可能仍可读的旧对象，下面保留重试状态。
         console.warn(`[comments] skip archive empty put for ${key}: previous object unreadable`);
       } else {
-        const localPrev =
+        const legacyItemTs = legacyChildTsByRoot.get(root.id);
+        const storedTsMs = stored.status === "ok" ? parseTimestampMs(stored.updatedAt) : null;
+        const localSources =
           stored.status === "ok"
             ? (!stored.complete
-                ? mergeStoredChildrenLists(legacyList, stored.children)
-                : stored.children)
-            : legacyList;
-        const localTsMs =
-          stored.status === "ok"
-            ? maxTimestampMs(stored.updatedAt, existingThread?.synced_at)
-            : parseTimestampMs(existingThread?.synced_at);
+                ? [
+                    { children: legacyList, tsMs: null, itemTsById: legacyItemTs },
+                    { children: stored.children, tsMs: storedTsMs }
+                  ]
+                : [{ children: stored.children, tsMs: storedTsMs }])
+            : [{ children: legacyList, tsMs: null, itemTsById: legacyItemTs }];
         const prevChildren = mergeChildSourcesByTimestamp([
           {
             children: otherExternalList,
             tsMs: isTransitionRoot ? (otherExternalHistory.latestTsByRoot.get(root.id) ?? null) : null,
             itemTsById: isTransitionRoot ? otherExternalHistory.childTsByRoot.get(root.id) : undefined
           },
-          { children: localPrev, tsMs: localTsMs }
+          ...localSources
         ]);
         archivedChildren = archiveMergeChildren(prevChildren, [], true);
         if (archivedChildren.length === 0 && !existingThread && existingChildCount === 0) {
@@ -1018,13 +1028,14 @@ async function replaceCommentsByRootInner(
 
     const key = childCommentsKey(root.id);
     const legacyList = legacyChildrenByRoot.get(root.id) ?? [];
+    const legacyItemTs = legacyChildTsByRoot.get(root.id);
     const isTransitionRoot = transitionRootIds.has(root.id);
     const otherExternalList = isTransitionRoot ? (otherExternalHistory.childrenByRoot.get(root.id) ?? []) : [];
     const otherExternalTsMs = isTransitionRoot ? (otherExternalHistory.latestTsByRoot.get(root.id) ?? null) : null;
     const otherExternalItemTs = isTransitionRoot ? otherExternalHistory.childTsByRoot.get(root.id) : undefined;
     const baseSeed = mergeChildSourcesByTimestamp([
       { children: otherExternalList, tsMs: otherExternalTsMs, itemTsById: otherExternalItemTs },
-      { children: legacyList, tsMs: parseTimestampMs(existingThread?.synced_at) }
+      { children: legacyList, tsMs: null, itemTsById: legacyItemTs }
     ]);
     let childrenToStore = archiveMergeChildren(baseSeed, children, root.isChildrenComplete);
     let readFailed = legacyChildrenReadFailed || (isTransitionRoot && otherExternalHistory.failed);
@@ -1044,13 +1055,16 @@ async function replaceCommentsByRootInner(
       } else if (readFailed) {
         readFailed = true;
       } else if (stored.status === "ok") {
-        const localBase =
-          !stored.complete
-            ? mergeStoredChildrenLists(legacyList, stored.children)
-            : stored.children;
+        const storedTsMs = parseTimestampMs(stored.updatedAt);
+        const localSources = !stored.complete
+          ? [
+              { children: legacyList, tsMs: null, itemTsById: legacyItemTs },
+              { children: stored.children, tsMs: storedTsMs }
+            ]
+          : [{ children: stored.children, tsMs: storedTsMs }];
         const baseChildren = mergeChildSourcesByTimestamp([
           { children: otherExternalList, tsMs: otherExternalTsMs, itemTsById: otherExternalItemTs },
-          { children: localBase, tsMs: maxTimestampMs(stored.updatedAt, existingThread?.synced_at) }
+          ...localSources
         ]);
         childrenToStore = archiveMergeChildren(baseChildren, children, root.isChildrenComplete);
       } else {
