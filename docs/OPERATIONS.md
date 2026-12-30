@@ -52,7 +52,7 @@ node scripts/local-sync.mjs --type=following-list
 | `--answers` | 等价于 `--type=answers` |
 | `--collections` | 等价于 `--type=collections` |
 | `--fast` | 极速增量模式（连续 20 条无更新早停；回答顺带我的专栏文章连续 5 篇无变化早停） |
-| `--dry-run` | 仅拉取状态、编译爬虫并校验，不占用本地锁也不启动爬虫 |
+| `--dry-run` | 仅拉取状态并校验（不编译爬虫、不写 `INPUT.json`、不占用本地锁也不启动爬虫） |
 
 - **Windows 快捷双击入口**：直接双击仓库根目录的 [local-sync.bat](../local-sync.bat)（执行 `node scripts/local-sync.mjs --type=upvotes`）。
 - **本地原子锁保护**：脚本启动即以 `wx` 模式创建 `apps/apify-crawler/.local-sync.lock`。若上一轮异常终止留下锁文件，脚本**不会自动删除或接管**，而是诊断打印原 PID 状态后安全退出；请确认原进程已退出后手动删除该锁文件。

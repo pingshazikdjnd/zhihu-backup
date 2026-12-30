@@ -230,7 +230,24 @@ export function archiveMergeChildren(
     if (!prev || typeof prev.id !== "string" || !prev.id) continue;
     const updated = incomingById.get(prev.id);
     if (updated) {
-      merged.set(prev.id, updated);
+      if (updated.isDeleted === true) {
+        // 防删归档：原站返回的 is_delete=true 墓碑通常会把正文/作者抹空或改成「匿名/该评论已删除」，
+        // 绝不能覆盖先前已归档的真实评论内容；仅保留 prev 既有非空字段并标记 isDeleted: true。
+        const preserved: ChildCommentRecord = {
+          ...prev,
+          ...(prev.author ? {} : updated.author ? { author: updated.author } : {}),
+          ...(prev.authorAvatar ? {} : updated.authorAvatar ? { authorAvatar: updated.authorAvatar } : {}),
+          ...(prev.content ? {} : updated.content ? { content: updated.content } : {}),
+          ...(prev.img ? {} : updated.img ? { img: updated.img } : {}),
+          ...(prev.time ? {} : updated.time ? { time: updated.time } : {}),
+          ...(prev.location ? {} : updated.location ? { location: updated.location } : {}),
+          ...(Number(prev.likes ?? 0) > 0 ? {} : Number(updated.likes ?? 0) > 0 ? { likes: updated.likes } : {}),
+          isDeleted: true
+        };
+        merged.set(prev.id, preserved);
+      } else {
+        merged.set(prev.id, updated);
+      }
     } else if (markMissingDeleted) {
       merged.set(prev.id, prev.isDeleted === true ? prev : { ...prev, isDeleted: true });
     } else {
@@ -575,9 +592,11 @@ export function chunkIdsForUpdate(ids: string[]): string[][] {
 export function isMeaningfulCommentUpdate(
   exists: { content_md?: string | null; img_url?: string | null; is_deleted: number },
   nextContent: string,
-  nextImg: string
+  nextImg: string,
+  nextDeleted = 0
 ): boolean {
-  if (exists.is_deleted === 1) return true;
+  if (exists.is_deleted === 1) return nextDeleted === 0;
+  if (nextDeleted === 1) return false;
   if (nextContent && normalizeForHash(nextContent) !== normalizeForHash(exists.content_md || "")) {
     return true;
   }

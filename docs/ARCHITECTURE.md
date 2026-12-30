@@ -95,7 +95,7 @@
    - 图片身份串 = `pathname` 剥离 `_Nw` 尺寸后缀；`objectKey = images/{sha256(身份串)}.{ext}`，HTML 立即改写为 `/api/images/{sha256}.{ext}`。因路径确定，重复入库不会使 `content_hash` 抖动。
 2. **`image_tasks` 状态机**：
    - 状态流转：`pending` → `processing` → `done` / `failed`。
-   - 失败重试上限 `MAX_IMAGE_TASK_ATTEMPTS = 3`；`processing` 超过 `10 分钟`视为执行者死亡可被重新领取；`failed` 行经过 `6 小时`冷却期且再次入库同一内容时，可通过 CAS 更新重置 `attempts = 0` 并刷新签名 URL 重新排队。
+   - 失败重试上限 `MAX_IMAGE_TASK_ATTEMPTS = 3`；`processing` 超过 `10 分钟`视为执行者死亡可被重新领取；`failed` 行经过 `72 小时`冷却期且再次入库同一内容时，可通过 CAS 更新重置 `attempts = 0` 并刷新签名 URL 重新排队（永久性 `HTTP 404/410` 死图不再重新入队）。
 3. **子请求预算与内存保护**：
    - 路由 `POST /ingest/image-batch` 单批上限钳制为 `8`（默认 `6`），确保含冷启动读设置 + 尺寸变体 404 回退原图的最坏情况仍控制在 **48 次以内**，低于 Workers Free 单请求 50 子请求上限。
    - `/ingest/content` 响应后通过 `executionCtx.waitUntil` 触发 isolate 内单飞 `kickImageDrain`（单次最多消化 `4` 张）。

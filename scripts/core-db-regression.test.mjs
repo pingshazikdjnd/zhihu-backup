@@ -3297,59 +3297,78 @@ test("PR #24 audit fixes: weak-payload short-body R2 backfill, permanent 404 ima
     // Variant 404 + original URL transient network failure must NOT leak variant "HTTP 404" into last_error
     env.DB.sqlite
       .prepare(`INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('sync_config', ?, ?)`)
-      .run(JSON.stringify({ imageQuality: "720w" }), "2026-12-29T00:00:00.000Z");
+      .run(JSON.stringify({ imageQuality: "compressed" }), "2026-12-29T00:00:00.000Z");
     const imagesMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "images.ts"), workerOverrides));
     imagesMod.resetImageQualityCache();
-    globalThis.fetch = async url => {
-      const u = String(url);
-      if (u.includes("_720w.")) return new Response("Not Found", { status: 404 });
-      throw new Error("socket timeout");
-    };
-    const localized = await dbMod.dbContext.run(env.DB, () =>
-      imagesMod.localizeImageDetailed(
-        "https://picx.zhimg.com/v2-variant404-origtimeout-abcdef123456_r.jpg",
-        env.BUCKET,
-        "720w"
-      )
-    );
-    assert.equal(localized.localPath, null);
-    assert.equal(
-      localized.lastError,
-      "download failed",
-      "Original transient failure must overwrite variant HTTP 404 so valid original is not treated as permanent 404"
-    );
+    try {
+      const fetched1 = [];
+      globalThis.fetch = async url => {
+        const u = String(url);
+        fetched1.push(u);
+        if (u.includes("_720w.")) return new Response("Not Found", { status: 404 });
+        throw new Error("socket timeout");
+      };
+      const localized = await dbMod.dbContext.run(env.DB, () =>
+        imagesMod.localizeImageDetailed(
+          "https://picx.zhimg.com/v2-variant404-origtimeout-abcdef123456_r.jpg",
+          env.BUCKET,
+          "compressed"
+        )
+      );
+      assert.equal(localized.localPath, null);
+      assert.equal(fetched1.length, 2);
+      assert.ok(fetched1[0].includes("_720w."), "First candidate must request _720w variant");
+      assert.ok(fetched1[1].includes("_r.jpg"), "Second candidate must fall back to original _r.jpg");
+      assert.equal(
+        localized.lastError,
+        "download failed",
+        "Original transient failure must overwrite variant HTTP 404 so valid original is not treated as permanent 404"
+      );
 
-    // Symmetric #5: Variant transient failure + original 404 must ALSO stay retryable (not permanent 404),
-    // while BOTH candidates returning 404 must surface "HTTP 404"
-    globalThis.fetch = async url => {
-      const u = String(url);
-      if (u.includes("_720w.")) throw new Error("variant transient timeout");
-      return new Response("Not Found", { status: 404 });
-    };
-    const variantTransient = await dbMod.dbContext.run(env.DB, () =>
-      imagesMod.localizeImageDetailed(
-        "https://picx.zhimg.com/v2-varianttimeout-orig404-abcdef123456_r.jpg",
-        env.BUCKET,
-        "720w"
-      )
-    );
-    assert.equal(variantTransient.localPath, null);
-    assert.equal(
-      variantTransient.lastError,
-      "download failed",
-      "Original 404 must not mask variant transient failure into a permanent 404"
-    );
+      // Symmetric #5: Variant transient failure + original 404 must ALSO stay retryable (not permanent 404),
+      // while BOTH candidates returning 404 must surface "HTTP 404"
+      const fetched2 = [];
+      globalThis.fetch = async url => {
+        const u = String(url);
+        fetched2.push(u);
+        if (u.includes("_720w.")) throw new Error("variant transient timeout");
+        return new Response("Not Found", { status: 404 });
+      };
+      const variantTransient = await dbMod.dbContext.run(env.DB, () =>
+        imagesMod.localizeImageDetailed(
+          "https://picx.zhimg.com/v2-varianttimeout-orig404-abcdef123456_r.jpg",
+          env.BUCKET,
+          "compressed"
+        )
+      );
+      assert.equal(variantTransient.localPath, null);
+      assert.equal(fetched2.length, 2);
+      assert.ok(fetched2[0].includes("_720w.") && fetched2[1].includes("_r.jpg"));
+      assert.equal(
+        variantTransient.lastError,
+        "download failed",
+        "Original 404 must not mask variant transient failure into a permanent 404"
+      );
 
-    globalThis.fetch = async () => new Response("Not Found", { status: 404 });
-    const all404 = await dbMod.dbContext.run(env.DB, () =>
-      imagesMod.localizeImageDetailed(
-        "https://picx.zhimg.com/v2-both404-abcdef123456_r.jpg",
-        env.BUCKET,
-        "720w"
-      )
-    );
-    assert.equal(all404.localPath, null);
-    assert.equal(all404.lastError, "HTTP 404", "All candidates returning 404 must surface permanent HTTP 404");
+      const fetched3 = [];
+      globalThis.fetch = async url => {
+        fetched3.push(String(url));
+        return new Response("Not Found", { status: 404 });
+      };
+      const all404 = await dbMod.dbContext.run(env.DB, () =>
+        imagesMod.localizeImageDetailed(
+          "https://picx.zhimg.com/v2-both404-abcdef123456_r.jpg",
+          env.BUCKET,
+          "compressed"
+        )
+      );
+      assert.equal(all404.localPath, null);
+      assert.equal(fetched3.length, 2);
+      assert.ok(fetched3[0].includes("_720w.") && fetched3[1].includes("_r.jpg"));
+      assert.equal(all404.lastError, "HTTP 404", "All candidates returning 404 must surface permanent HTTP 404");
+    } finally {
+      imagesMod.resetImageQualityCache();
+    }
 
     // #3: Status metadata change (open -> restricted) with unchanged body must trigger mirror forward,
     // while pure counter update (voteupCount only) must still skip mirror forward
@@ -3692,6 +3711,309 @@ test("PR #24 audit fixes: weak-payload short-body R2 backfill, permanent 404 ima
     assert.equal(o3Json.offloadedCounts.threadUpserts, 0);
     await flushWaitUntil();
     assert.equal(offMirrors.length, 2, "Canonical zero-write offload repeat must skip mirror forward");
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+    remoteDb.close();
+  }
+});
+
+test("PR24 final audit: explicit isDeleted tombstones preserve archived root & child comments on main and offload without spurious updates", async () => {
+  // Part A: Main D1 + R2
+  const env = makeEnv();
+  const cRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "99401",
+      sourceUrl: "https://www.zhihu.com/question/99401/answer/99401",
+      title: "评论墓碑防删保护测试",
+      contentHtml: "<p>正文</p>",
+      contentMd: "正文",
+      excerpt: "正文",
+      commentCount: 2
+    })
+  );
+  assert.equal(cRes.status, 200);
+
+  // 1. Archive live root + live child
+  const liveRes = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: false,
+      allRootIds: ["tomb-r1"],
+      roots: [
+        {
+          id: "tomb-r1",
+          author: "张三",
+          authorAvatar: "https://picx.zhimg.com/v2-avatar-zhangsan_l.jpg",
+          content: "重要原根评论内容",
+          likes: 88,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [
+            {
+              id: "tomb-c1",
+              parentId: "tomb-r1",
+              author: "李四",
+              authorAvatar: "https://picx.zhimg.com/v2-avatar-lisi_l.jpg",
+              content: "关键原楼中楼内容",
+              likes: 12
+            }
+          ]
+        }
+      ]
+    })
+  );
+  assert.equal(liveRes.status, 200);
+
+  // 2. Receive Zhihu is_delete=true tombstone with anonymized/placeholder fields
+  const tombRes1 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "tomb-r1",
+          author: "匿名",
+          content: "该评论已删除",
+          likes: 0,
+          isDeleted: true,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [
+            {
+              id: "tomb-c1",
+              parentId: "tomb-r1",
+              author: "匿名",
+              content: "该评论已删除",
+              likes: 0,
+              isDeleted: true
+            }
+          ]
+        }
+      ]
+    })
+  );
+  assert.equal(tombRes1.status, 200);
+  const tombJson1 = await tombRes1.json();
+  assert.equal(tombJson1.deleted, 1);
+  assert.equal(tombJson1.updated, 0);
+
+  const rootAfter1 = env.DB.sqlite
+    .prepare(`SELECT author_name, content_md, likes, is_deleted FROM comments WHERE id = 'tomb-r1'`)
+    .get();
+  assert.equal(rootAfter1.author_name, "张三", "Tombstone must NOT overwrite archived root author");
+  assert.equal(rootAfter1.content_md, "重要原根评论内容", "Tombstone must NOT overwrite archived root content");
+  assert.equal(rootAfter1.likes, 88, "Tombstone must NOT overwrite archived root likes");
+  assert.equal(rootAfter1.is_deleted, 1);
+
+  const childObj = await env.BUCKET.get("childcomments/tomb-r1.json");
+  assert.ok(childObj);
+  const childPayload = JSON.parse(await childObj.text());
+  assert.equal(childPayload.children.length, 1);
+  assert.equal(childPayload.children[0].author, "李四", "Tombstone must NOT overwrite archived child author");
+  assert.equal(childPayload.children[0].content, "关键原楼中楼内容", "Tombstone must NOT overwrite archived child content");
+  assert.equal(childPayload.children[0].likes, 12, "Tombstone must NOT overwrite archived child likes");
+  assert.equal(childPayload.children[0].isDeleted, true);
+
+  const eventsAfter1 = env.DB.sqlite
+    .prepare(`SELECT event_type FROM change_events WHERE entity_pk = 'tomb-r1' ORDER BY id ASC`)
+    .all()
+    .map(r => r.event_type);
+  assert.deepEqual(eventsAfter1, ["comment.deleted"]);
+
+  // 3. Repeat same tombstone submission -> must NOT emit spurious comment.updated or increment updated/deleted
+  const tombRes2 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "tomb-r1",
+          author: "匿名",
+          content: "该评论已删除",
+          likes: 0,
+          isDeleted: true,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [
+            {
+              id: "tomb-c1",
+              parentId: "tomb-r1",
+              author: "匿名",
+              content: "该评论已删除",
+              likes: 0,
+              isDeleted: true
+            }
+          ]
+        }
+      ]
+    })
+  );
+  assert.equal(tombRes2.status, 200);
+  const tombJson2 = await tombRes2.json();
+  assert.equal(tombJson2.deleted, 0);
+  assert.equal(tombJson2.updated, 0);
+  const eventsAfter2 = env.DB.sqlite
+    .prepare(`SELECT event_type FROM change_events WHERE entity_pk = 'tomb-r1' ORDER BY id ASC`)
+    .all()
+    .map(r => r.event_type);
+  assert.deepEqual(eventsAfter2, ["comment.deleted"], "Repeated tombstone must not emit spurious comment.updated");
+
+  // Part B: Offloaded Turso root & child tombstone preservation
+  const offEnv = makeEnv();
+  const remoteDb = new Database(":memory:");
+  const offContent = await callWorker(
+    offEnv,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "99402",
+      sourceUrl: "https://www.zhihu.com/question/99402/answer/99402",
+      title: "外库评论墓碑防删保护测试",
+      contentHtml: "<p>正文</p>",
+      contentMd: "正文",
+      excerpt: "正文",
+      commentCount: 2
+    })
+  );
+  assert.equal(offContent.status, 200);
+  const regOffload = await callWorker(
+    offEnv,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Tombstone Offload Turso",
+      provider: "turso",
+      endpointUrl: "https://tombstone-offload.turso.io",
+      authToken: "tomb-token",
+      syncScopes: ["comments"],
+      storageRole: "offload",
+      enabled: true
+    })
+  );
+  assert.equal(regOffload.status, 200);
+
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body || "{}"));
+      const results = (payload.requests || []).map(req => {
+        if (req.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = req.stmt.sql;
+        const args = (req.stmt.args || []).map(a =>
+          a.type === "null" ? null : a.type === "integer" ? Number(a.value) : a.value
+        );
+        const stmt = remoteDb.prepare(sql);
+        if (/^\s*(SELECT|PRAGMA)\b/i.test(sql)) {
+          const rows = stmt.all(...args);
+          const cols = rows.length > 0 ? Object.keys(rows[0]).map(name => ({ name })) : [];
+          return {
+            type: "ok",
+            response: {
+              type: "execute",
+              result: {
+                cols,
+                rows: rows.map(r =>
+                  cols.map(c => {
+                    const v = r[c.name];
+                    if (v === null || v === undefined) return { type: "null" };
+                    if (typeof v === "number") return { type: "integer", value: String(v) };
+                    return { type: "text", value: String(v) };
+                  })
+                )
+              }
+            }
+          };
+        }
+        const info = stmt.run(...args);
+        return {
+          type: "ok",
+          response: {
+            type: "execute",
+            result: { cols: [], rows: [], affected_row_count: info.changes }
+          }
+        };
+      });
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    };
+
+    const offLive = await callWorker(
+      offEnv,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99402",
+        partial: true,
+        roots: [
+          {
+            id: "off-tomb-r1",
+            author: "王五",
+            content: "外库原根评论",
+            likes: 66,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [
+              { id: "off-tomb-c1", parentId: "off-tomb-r1", author: "赵六", content: "外库原楼中楼", likes: 9 }
+            ]
+          }
+        ]
+      })
+    );
+    assert.equal(offLive.status, 200);
+
+    const offTomb = await callWorker(
+      offEnv,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99402",
+        partial: true,
+        roots: [
+          {
+            id: "off-tomb-r1",
+            author: "匿名",
+            content: "该评论已删除",
+            likes: 0,
+            isDeleted: true,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [
+              { id: "off-tomb-c1", parentId: "off-tomb-r1", author: "匿名", content: "该评论已删除", likes: 0, isDeleted: true }
+            ]
+          }
+        ]
+      })
+    );
+    assert.equal(offTomb.status, 200);
+    const offTombJson = await offTomb.json();
+    assert.equal(offTombJson.offloadedCounts.deleted, 1);
+    assert.equal(offTombJson.offloadedCounts.updated, 0);
+
+    const remoteRoot = remoteDb
+      .prepare(`SELECT author_name, content_md, likes, is_deleted FROM comments WHERE id = 'off-tomb-r1'`)
+      .get();
+    assert.equal(remoteRoot.author_name, "王五");
+    assert.equal(remoteRoot.content_md, "外库原根评论");
+    assert.equal(remoteRoot.likes, 66);
+    assert.equal(remoteRoot.is_deleted, 1);
+
+    const remoteBlob = remoteDb
+      .prepare(`SELECT payload_json FROM child_comment_blobs WHERE root_id = 'off-tomb-r1'`)
+      .get();
+    const remoteChildren = JSON.parse(remoteBlob.payload_json).children;
+    assert.equal(remoteChildren[0].author, "赵六");
+    assert.equal(remoteChildren[0].content, "外库原楼中楼");
+    assert.equal(remoteChildren[0].likes, 9);
+    assert.equal(remoteChildren[0].isDeleted, true);
   } finally {
     await flushWaitUntil();
     globalThis.fetch = origFetch;

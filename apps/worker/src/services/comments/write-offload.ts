@@ -305,9 +305,37 @@ export async function replaceCommentsByRootOffloaded(
     }
 
     const explicitDeleted = root.isDeleted === true ? 1 : 0;
-    const isRevived = exists.is_deleted === 1 && explicitDeleted === 0;
-    const isNewlyExplicitDeleted = exists.is_deleted === 0 && explicitDeleted === 1;
-    if (exists.comment_hash !== hash || isRevived || isNewlyExplicitDeleted) {
+    if (explicitDeleted === 1) {
+      // 防删归档：原站返回 is_delete=true 墓碑时绝不覆盖已备份的 author_name / content_md / likes / comment_hash
+      const nextChildCount = Math.max(Number(exists.child_count ?? 0), liveChildCount);
+      if (exists.is_deleted === 0) {
+        rootStatements.push({
+          sql: `
+            UPDATE comments
+            SET is_deleted = 1,
+                deleted_at = COALESCE(deleted_at, ?),
+                last_seen_at = ?,
+                child_count = MAX(COALESCE(child_count, 0), ?)
+            WHERE id = ?
+          `,
+          params: [now, now, nextChildCount, root.id]
+        });
+        deleted++;
+      } else {
+        if (nextChildCount > Number(exists.child_count ?? 0)) {
+          rootStatements.push({
+            sql: `UPDATE comments SET child_count = ?, last_seen_at = ? WHERE id = ?`,
+            params: [nextChildCount, now, root.id]
+          });
+          refreshed++;
+        }
+        if (!input.partial) alreadyDeletedRoots.push(exists);
+      }
+      continue;
+    }
+
+    const isRevived = exists.is_deleted === 1;
+    if (exists.comment_hash !== hash || isRevived) {
       // 入参省略徽标字段时保留库内已有值：不能把「没传」当成 false 冲掉已有的答主/置顶/精选/折叠/审核标记
       const updateIsAuthor = root.isAuthor !== undefined ? (root.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
       const updateIsTop = root.isTop !== undefined ? (root.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
@@ -327,7 +355,7 @@ export async function replaceCommentsByRootOffloaded(
             location = COALESCE(NULLIF(?, ''), location),
             likes = ?, is_author = ?, is_top = ?, is_featured = ?, is_collapsed = ?, is_reviewing = ?,
             comment_hash = ?, child_count = ?, last_seen_at = ?,
-            is_deleted = ?, deleted_at = CASE WHEN ? = 1 THEN COALESCE(deleted_at, ?) ELSE NULL END
+            is_deleted = 0, deleted_at = NULL
         WHERE id = ?
       `,
         params: [
@@ -346,14 +374,10 @@ export async function replaceCommentsByRootOffloaded(
           hash,
           liveChildCount,
           now,
-          explicitDeleted,
-          explicitDeleted,
-          now,
           root.id
         ]
       });
-      if (isNewlyExplicitDeleted) deleted++;
-      else updated++;
+      updated++;
       continue;
     }
 

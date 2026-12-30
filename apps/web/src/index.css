@@ -834,7 +834,7 @@ button { font-family: inherit; }
 .comment-badge.featured { background: var(--zhihu-orange-bg); color: var(--zhihu-orange); }
 .comment-badge.deleted { background: var(--zhihu-red-bg); color: var(--zhihu-red); }
 .comment-badge.collapsed { background: var(--zhihu-orange-bg); color: var(--zhihu-orange); }
-.comment-badge.reviewing { background: var(--zhihu-border-light); color: var(--zhihu-meta); }
+.comment-badge.reviewing { background: var(--zhihu-card); color: var(--zhihu-meta); box-shadow: inset 0 0 0 1px var(--zhihu-border); }
 
 .comment-reply-to { color: var(--zhihu-meta); font-size: 13px; }
 .comment-reply-to strong { color: var(--zhihu-blue-hover); font-weight: 500; }

@@ -1610,6 +1610,7 @@ async function runArticleScraperBody(browser: Awaited<ReturnType<typeof setupBro
         const res = await sendContent(contentInput);
         markContentSyncedThisRun(`article:${articleIdStr}`, res?.prevCommentCount);
         submitted++;
+        let syncedComments = false;
         // 自有文章与回答链路一致：评论数新增走增量，减少或全量同步走完整对账
         if (
           cfg.commentsMyAnswers !== "none" &&
@@ -1622,6 +1623,7 @@ async function runArticleScraperBody(browser: Awaited<ReturnType<typeof setupBro
           !stats.circuitBroken &&
           !stats.riskExhausted
         ) {
+          syncedComments = true;
           const incDelta = resolveIncrementalCommentDelta(
             contentInput.commentCount,
             res?.prevCommentCount,
@@ -1636,8 +1638,8 @@ async function runArticleScraperBody(browser: Awaited<ReturnType<typeof setupBro
             incDelta ? { incrementalDelta: incDelta } : undefined
           );
         }
-        // 极速模式的连续无变化计数：res?.changed === false 才算无变化
-        if (isFast && res?.changed === false) {
+        // 极速模式的连续无变化计数：res?.changed === false 且未触发评论同步才算无变化
+        if (isFast && res?.changed === false && !syncedComments) {
           unchangedStreak++;
         } else {
           unchangedStreak = 0;
@@ -1727,10 +1729,33 @@ export async function syncHotCommentsForContent(
     mode === "full" && typeof opts?.incrementalDelta === "number" && opts.incrementalDelta > 0
       ? Math.trunc(opts.incrementalDelta)
       : 0;
-  const isIncrementalOnly = incrementalDelta > 0;
-  const knownRootChildCounts = isIncrementalOnly
-    ? ((await fetchStoredCommentState(contentPk))?.knownRootChildCounts ?? new Map<string, KnownRootInfo>())
-    : new Map<string, KnownRootInfo>();
+  let isIncrementalOnly = incrementalDelta > 0;
+  let knownRootChildCounts = new Map<string, KnownRootInfo>();
+  if (isIncrementalOnly) {
+    if (commentSyncIncomplete.has(contentPk)) {
+      isIncrementalOnly = false;
+    } else {
+      const storedState = await fetchStoredCommentState(contentPk);
+      const expected = typeof expectedCommentCount === "number" ? expectedCommentCount : 0;
+      const coverageInsufficient =
+        expected > 0 &&
+        storedState !== null &&
+        storedState.roots < 50 &&
+        storedState.storedComments < expected &&
+        (storedState.roots * 3 < expected || storedState.storedComments * 2 < expected);
+      if (
+        !storedState ||
+        storedState.degraded ||
+        storedState.incompleteRoots > 0 ||
+        storedState.roots === 0 ||
+        coverageInsufficient
+      ) {
+        isIncrementalOnly = false;
+      } else {
+        knownRootChildCounts = storedState.knownRootChildCounts;
+      }
+    }
+  }
 
   const isArticle = sourceType === "article";
   const buildUrl = (offset: number, orderByOverride?: "ts" | "score") => {
@@ -1777,8 +1802,8 @@ export async function syncHotCommentsForContent(
     // 非最后一批、增量模式或已回退 score 排序一律 partial=true；最后一批是否对账由调用点按 full + 完整性决定。
     const flushRoots = async (isLast: boolean) => {
       if (rootsBuffer.length === 0) return;
-      const batch = rootsBuffer;
-      rootsBuffer = [];
+      const batch = isLast ? rootsBuffer : rootsBuffer.splice(0, 20);
+      if (isLast) rootsBuffer = [];
       const canReconcile = isLast && mode === "full" && !isIncrementalOnly && !cIncomplete && !fellBackToScore;
       const includeStatus = isLast && Boolean(detectedCommentStatus);
       const res = await postCommentsByRoot(
@@ -1839,8 +1864,14 @@ export async function syncHotCommentsForContent(
           if (pagesFetched > 0) cIncomplete = true;
           cClosed = true;
           detectedCommentStatus = "closed";
-          const reasonMatch = /:\s*([^:]+)$/.exec(errMsg);
-          detectedCommentStatusText = (reasonMatch?.[1] || "评论区已关闭").trim().slice(0, 120);
+          const prefixMatch = /已关闭评论\s*\([^)]*\):\s*(.+)$/.exec(errMsg);
+          const rawReason = (prefixMatch?.[1] || "").trim();
+          let cleanReason = rawReason;
+          if (/^HTTP\s+\d{3}\b/i.test(rawReason)) {
+            const msgMatch = /"message"\s*:\s*"([^"]+)"/.exec(rawReason);
+            cleanReason = msgMatch?.[1]?.trim() || "评论区已关闭";
+          }
+          detectedCommentStatusText = (cleanReason || "评论区已关闭").slice(0, 120);
           console.log(`ℹ️ 评论区已关闭，跳过 (${sourceType}:${sourceId})`);
           if (pagesFetched === 0) {
             try {
@@ -1916,12 +1947,20 @@ export async function syncHotCommentsForContent(
             cFailed = true;
             break;
           }
-          // 评论被整体删光/关闭评论：空 roots 全量对账，让 Worker 软删旧根并清零计数
+          // 评论被整体删光/关闭评论：空 roots 全量对账，让 Worker 软删旧根并清零计数（顺带上报已检测评论状态）
           try {
-            const res = await postCommentsByRoot(contentPk, [], { partial: false, allRootIds: [] });
+            const res = await postCommentsByRoot(contentPk, [], {
+              partial: false,
+              allRootIds: [],
+              ...(detectedCommentStatus
+                ? { commentStatus: detectedCommentStatus, commentStatusText: detectedCommentStatusText }
+                : {})
+            });
             if (res.aborted) {
               cIncomplete = true;
               cFailed = true;
+            } else if (detectedCommentStatus) {
+              statusSubmitted = true;
             }
           } catch (e: any) {
             cIncomplete = true;
@@ -2080,7 +2119,9 @@ export async function syncHotCommentsForContent(
           if (childFailed) cFailed = true;
         }
         rootsBuffer.push(toRootCommentGroup(c, children, childrenComplete, childrenClosed));
-        if (rootsBuffer.length >= 20) await flushRoots(false);
+        // 严格大于 20 时再切片刷出前 20 条，保留尾部交由 flushRoots(true) 一并附带 commentStatus / 全量对账，
+        // 避免恰好 20 条热评或 20 整数倍全量页额外发出一次空 roots 的状态 POST
+        if (rootsBuffer.length > 20) await flushRoots(false);
       }
 
       if (incrementalStoppedEarly) {
