@@ -7466,3 +7466,296 @@ test("PR #25 follow-up round 3: synced_at ignored in history merge, Turso blob u
     }
   }
 });
+
+test("PR25 review follow-ups: offload full sync reconciles main-D1 tombstones and /api/stats includes readable offload rows", async () => {
+  authMod.invalidateExternalTargetsCache();
+  authMod.invalidateMainCommentCountCache();
+  authMod.resetRemoteSchemaCache();
+  const env = makeEnv();
+
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "79950",
+      title: "主库墓碑对账与评论统计扩容测试",
+      sourceUrl: "https://www.zhihu.com/question/1/answer/79950",
+      contentHtml: "<p>Body</p>"
+    })
+  );
+
+  // Seed a historical live root in main D1 (0 child replies, no comment_threads row) BEFORE enabling offload
+  env.DB.sqlite.prepare(
+    `INSERT INTO comments (
+       id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count
+     ) VALUES (
+       'main-legacy-live', 'answer:79950', NULL, 'MainLegacyUser', 'Main D1 historical root', 9, 'h-main-legacy',
+       '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 0, 0
+     )`
+  ).run();
+
+  const remoteDb = new Database(":memory:");
+  for (const sql of [
+    `CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, parent_comment_id TEXT, author_name TEXT, author_avatar TEXT, be_replied TEXT, content_md TEXT, img_url TEXT, time_text TEXT, location TEXT, likes INTEGER NOT NULL DEFAULT 0, is_author INTEGER NOT NULL DEFAULT 0, is_top INTEGER NOT NULL DEFAULT 0, is_featured INTEGER NOT NULL DEFAULT 0, comment_hash TEXT NOT NULL, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, is_deleted INTEGER NOT NULL DEFAULT 0, is_collapsed INTEGER NOT NULL DEFAULT 0, is_reviewing INTEGER NOT NULL DEFAULT 0, deleted_at TEXT, child_count INTEGER NOT NULL DEFAULT 0)`,
+    `CREATE TABLE IF NOT EXISTS comment_threads (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, r2_key TEXT NOT NULL, child_count INTEGER NOT NULL DEFAULT 0, is_complete INTEGER NOT NULL DEFAULT 0, thread_hash TEXT NOT NULL DEFAULT '', incoming_hash TEXT NOT NULL DEFAULT '', preview_json TEXT NOT NULL DEFAULT '[]', synced_at TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS child_comment_blobs (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, payload_json TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS content_blobs (pk TEXT PRIMARY KEY, content_hash TEXT NOT NULL, content_html TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS content_blob_versions (pk TEXT PRIMARY KEY, content_hash TEXT NOT NULL, content_html TEXT NOT NULL, updated_at TEXT NOT NULL)`
+  ]) {
+    remoteDb.exec(sql);
+  }
+
+  let remoteSelectCountCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://stats-reconcile.turso.io/v2/pipeline")) {
+      const body = JSON.parse(String(init.body));
+      const results = (body.requests || []).map(r => {
+        if (r.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = r.stmt.sql;
+        if (/SELECT\s+count\(\*\)/i.test(sql)) remoteSelectCountCalls += 1;
+        const args = (r.stmt.args || []).map(a => {
+          if (a.type === "null") return null;
+          if (a.type === "integer" || a.type === "float") return Number(a.value);
+          return a.value;
+        });
+        const stmt = remoteDb.prepare(sql);
+        if (stmt.reader) {
+          const cols = stmt.columns().map(c => ({ name: c.name }));
+          const rows = stmt.raw().all(...args).map(row =>
+            row.map(v => {
+              if (v === null || v === undefined) return { type: "null" };
+              if (typeof v === "number") return { type: Number.isInteger(v) ? "integer" : "float", value: String(v) };
+              return { type: "text", value: String(v) };
+            })
+          );
+          return { type: "ok", response: { type: "execute", result: { cols, rows } } };
+        }
+        const info = stmt.run(...args);
+        return { type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes } } };
+      });
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    assert.equal(
+      (await callWorker(
+        env,
+        "/api/auth/external-targets",
+        authJson("test-secret", {
+          name: "Stats-Reconcile-Offload",
+          provider: "turso",
+          endpointUrl: "https://stats-reconcile.turso.io",
+          authToken: "tok-stats",
+          storageRole: "offload",
+          syncScopes: ["comments"]
+        })
+      )).status,
+      200
+    );
+
+    // Full sync omits 'main-legacy-live' -> active shard must receive soft-delete tombstone so live_only=1 hides it
+    const syncRes = await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:79950",
+        partial: false,
+        allRootIds: ["off-live-r1", "off-live-r2"],
+        roots: [
+          {
+            id: "off-live-r1",
+            author: "OffUser1",
+            content: "New offloaded root 1",
+            likes: 5,
+            childCount: 0,
+            isChildrenComplete: true,
+            children: []
+          },
+          {
+            id: "off-live-r2",
+            author: "OffUser2",
+            content: "New offloaded root 2",
+            likes: 3,
+            childCount: 0,
+            isChildrenComplete: true,
+            children: []
+          }
+        ]
+      })
+    );
+    assert.equal(syncRes.status, 200);
+
+    const mainRowAfter = env.DB.sqlite.prepare(`SELECT is_deleted FROM comments WHERE id = 'main-legacy-live'`).get();
+    assert.equal(mainRowAfter?.is_deleted, 1, "Writable Main D1 also completes best-effort cleanup");
+
+    const remoteTomb = remoteDb.prepare(`SELECT is_deleted, content_md FROM comments WHERE id = 'main-legacy-live'`).get();
+    assert.equal(remoteTomb?.is_deleted, 1, "Offload shard must record tombstone for removed main-D1 live root");
+    assert.equal(remoteTomb?.content_md, "Main D1 historical root");
+
+    const liveList = await (await callWorker(env, "/api/contents/answer%3A79950/root-comments?live_only=1")).json();
+    assert.equal(
+      (liveList.data || []).some(r => r.id === "main-legacy-live"),
+      false,
+      "live_only=1 must suppress main-D1 root removed by offload full snapshot"
+    );
+    const fullList = await (await callWorker(env, "/api/contents/answer%3A79950/root-comments")).json();
+    assert.equal(
+      (fullList.data || []).find(r => r.id === "main-legacy-live")?.is_deleted,
+      1,
+      "Archived main-D1 deleted root remains visible when live_only is omitted"
+    );
+
+    // Case 2: Even when Main D1 post-commit cleanup fails (e.g. D1 quota full), offload shard tombstone still suppresses main-D1 live root
+    await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "79951",
+        title: "主库只读写入失败时墓碑压制测试",
+        sourceUrl: "https://www.zhihu.com/question/1/answer/79951",
+        contentHtml: "<p>Body 2</p>"
+      })
+    );
+    env.DB.sqlite.prepare(
+      `INSERT INTO comments (
+         id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count
+       ) VALUES (
+         'main-legacy-ro', 'answer:79951', NULL, 'MainROUser', 'Main D1 readonly root', 4, 'h-main-ro',
+         '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 0, 0
+       )`
+    ).run();
+
+    const origPrepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = sql => {
+      const prepared = origPrepare(sql);
+      if (/UPDATE\s+comments\s+SET\s+is_deleted\s*=\s*1/i.test(sql)) {
+        return {
+          _sql: sql,
+          _bound: [],
+          bind: (...args) => ({
+            _sql: sql,
+            _bound: args,
+            run: async () => {
+              throw new Error("D1 quota exceeded");
+            },
+            all: async () => {
+              throw new Error("D1 quota exceeded");
+            },
+            first: async () => {
+              throw new Error("D1 quota exceeded");
+            },
+            raw: async () => {
+              throw new Error("D1 quota exceeded");
+            }
+          }),
+          run: async () => {
+            throw new Error("D1 quota exceeded");
+          }
+        };
+      }
+      return prepared;
+    };
+    const origBatch = env.DB.batch.bind(env.DB);
+    env.DB.batch = async stmts => {
+      if (Array.isArray(stmts) && stmts.some(s => /UPDATE\s+comments\s+SET\s+is_deleted\s*=\s*1/i.test(String(s?._sql ?? "")))) {
+        throw new Error("D1 quota exceeded");
+      }
+      return origBatch(stmts);
+    };
+
+    try {
+      const roSyncRes = await callWorker(
+        env,
+        "/ingest/comments-by-root",
+        authJson("test-secret", {
+          contentPk: "answer:79951",
+          partial: false,
+          allRootIds: ["off-live-r1b"],
+          roots: [
+            {
+              id: "off-live-r1b",
+              author: "OffUser1b",
+              content: "New offloaded root 1b",
+              likes: 2,
+              childCount: 0,
+              isChildrenComplete: true,
+              children: []
+            }
+          ]
+        })
+      );
+      assert.equal(roSyncRes.status, 200);
+    } finally {
+      env.DB.prepare = origPrepare;
+      env.DB.batch = origBatch;
+    }
+
+    const mainRoAfter = env.DB.sqlite.prepare(`SELECT is_deleted FROM comments WHERE id = 'main-legacy-ro'`).get();
+    assert.equal(mainRoAfter?.is_deleted, 0, "Main D1 remains is_deleted=0 when post-commit D1 cleanup fails");
+
+    const remoteRoTomb = remoteDb.prepare(`SELECT is_deleted, content_md FROM comments WHERE id = 'main-legacy-ro'`).get();
+    assert.equal(remoteRoTomb?.is_deleted, 1, "Offload shard still writes tombstone from main-D1 scan");
+    assert.equal(remoteRoTomb?.content_md, "Main D1 readonly root");
+
+    const roLiveList = await (await callWorker(env, "/api/contents/answer%3A79951/root-comments?live_only=1")).json();
+    assert.equal(
+      (roLiveList.data || []).some(r => r.id === "main-legacy-ro"),
+      false,
+      "live_only=1 must suppress stale main-D1 root via active offload tombstone even when main D1 stays is_deleted=0"
+    );
+
+    // /api/stats?fresh=1 includes main D1 (2 rows) + offload shard (5 rows) = 7, and throttles subsequent recount
+    remoteSelectCountCalls = 0;
+    const statsFirst = await (await callWorker(env, "/api/stats?fresh=1")).json();
+    assert.equal(statsFirst.main_total_comments, 2);
+    assert.equal(statsFirst.total_comments, 7);
+    assert.equal(remoteSelectCountCalls, 1);
+
+    remoteDb.prepare(
+      `INSERT INTO comments (id, content_pk, author_name, content_md, comment_hash, first_seen_at, last_seen_at)
+       VALUES ('off-live-r3', 'answer:79950', 'OffUser3', 'Extra row', 'h3', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')`
+    ).run();
+    const statsThrottled = await (await callWorker(env, "/api/stats?fresh=1")).json();
+    assert.equal(statsThrottled.total_comments, 7, "6h throttle must skip remote COUNT(*) after non-zero count");
+    assert.equal(remoteSelectCountCalls, 1);
+
+    // Overflow threshold must still measure main_total_comments rather than combined offload total
+    assert.equal(
+      (await callWorker(
+        env,
+        "/api/auth/external-targets",
+        authJson("test-secret", {
+          name: "Overflow-Check",
+          provider: "turso",
+          endpointUrl: "https://overflow-check.turso.io",
+          authToken: "tok-ov",
+          storageRole: "overflow",
+          overflowThresholdRows: 3,
+          syncScopes: ["comments"]
+        })
+      )).status,
+      200
+    );
+    await dbMod.dbContext.run(env.DB, async () => {
+      authMod.invalidateMainCommentCountCache();
+      const activeTargets = await authMod.resolveActiveOffloadTargets(env.BUCKET, "comments");
+      assert.equal(
+        activeTargets.some(t => t.name === "Overflow-Check"),
+        false,
+        "Overflow check must compare against main_total_comments (2 < 3), not combined offload total (7 >= 3)"
+      );
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+    remoteDb.close();
+  }
+});

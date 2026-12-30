@@ -1052,21 +1052,24 @@ export async function fetchOtherExternalChildHistory(opts: {
 }
 
 /**
- * 全量同步（!input.partial）时并发查询其他可读外部库中尚未软删的旧活根，
- * 供当前写入库（保持只读归档库不变）为其补写软删墓碑，彻底阻止跨库旧活根复活。
+ * 全量同步（!input.partial）时并发查询其他可读历史写入库（可读外部库 + 可选主 D1）中尚未软删的旧活根，
+ * 供当前写入库（保持只读归档库/历史主库不变）为其补写软删墓碑，彻底阻止跨库旧活根复活。
  */
 export async function fetchOtherExternalLiveRoots(opts: {
   bucket: R2Bucket | undefined;
   contentPk: string;
   excludeTargetId?: string;
   failedTargetIds?: Set<string>;
+  mainDatabase?: D1Database | null;
 }): Promise<{ failed: boolean; roots: RemoteLiveRootRow[] }> {
-  if (!opts.bucket) return { failed: false, roots: [] };
-  const discovery = await listReadableCommentOffloadTargetsWithStatus(opts.bucket).catch(() => ({
-    targets: [] as ExternalStorageTarget[],
-    failed: true,
-    partialFailure: true
-  }));
+  if (!opts.bucket && !opts.mainDatabase) return { failed: false, roots: [] };
+  const discovery = opts.bucket
+    ? await listReadableCommentOffloadTargetsWithStatus(opts.bucket).catch(() => ({
+        targets: [] as ExternalStorageTarget[],
+        failed: true,
+        partialFailure: true
+      }))
+    : { targets: [] as ExternalStorageTarget[], failed: false, partialFailure: false };
   let failed = Boolean(discovery.failed || discovery.partialFailure);
   if (failed) {
     console.warn(`[comments] partial/failed target discovery while scanning stale live roots for pk=${opts.contentPk}`);
@@ -1081,7 +1084,7 @@ export async function fetchOtherExternalLiveRoots(opts: {
     }
     healthyTargets.push(t);
   }
-  if (healthyTargets.length === 0) return { failed, roots: [] };
+  if (healthyTargets.length === 0 && !opts.mainDatabase) return { failed, roots: [] };
 
   const fullSql = `
     SELECT id, content_pk, author_name, author_avatar, be_replied, content_md,
@@ -1098,19 +1101,43 @@ export async function fetchOtherExternalLiveRoots(opts: {
     WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 0
   `;
 
-  const settled = await Promise.allSettled(
-    healthyTargets.map(async target => {
+  type LiveRootQuerySpec = {
+    label: string;
+    run: () => Promise<Record<string, any>[]>;
+  };
+  const querySpecs: LiveRootQuerySpec[] = healthyTargets.map(target => ({
+    label: target.name || target.id,
+    run: async () => {
       try {
-        return await executeRemoteSql(target, fullSql, [opts.contentPk]);
+        return (await executeRemoteSql(target, fullSql, [opts.contentPk])).rows ?? [];
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err ?? "");
         if (/no such column/i.test(msg)) {
-          return await executeRemoteSql(target, legacySql, [opts.contentPk]);
+          return (await executeRemoteSql(target, legacySql, [opts.contentPk])).rows ?? [];
         }
         throw err;
       }
-    })
-  );
+    }
+  }));
+  if (opts.mainDatabase) {
+    const mainDb = opts.mainDatabase;
+    querySpecs.push({
+      label: "main-d1",
+      run: async () => {
+        try {
+          return (await mainDb.prepare(fullSql).bind(opts.contentPk).all<Record<string, any>>()).results ?? [];
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err ?? "");
+          if (/no such column/i.test(msg)) {
+            return (await mainDb.prepare(legacySql).bind(opts.contentPk).all<Record<string, any>>()).results ?? [];
+          }
+          throw err;
+        }
+      }
+    });
+  }
+
+  const settled = await Promise.allSettled(querySpecs.map(spec => spec.run()));
 
   const byId = new Map<string, RemoteLiveRootRow>();
   for (let i = 0; i < settled.length; i++) {
@@ -1118,12 +1145,12 @@ export async function fetchOtherExternalLiveRoots(opts: {
     if (outcome.status !== "fulfilled") {
       failed = true;
       console.warn(
-        `[comments] failed to scan stale live roots on ${healthyTargets[i].name || healthyTargets[i].id} for pk=${opts.contentPk}:`,
+        `[comments] failed to scan stale live roots on ${querySpecs[i].label} for pk=${opts.contentPk}:`,
         outcome.reason
       );
       continue;
     }
-    for (const raw of outcome.value.rows ?? []) {
+    for (const raw of outcome.value) {
       const id = raw?.id == null ? "" : String(raw.id);
       if (!id) continue;
       const row: RemoteLiveRootRow = {

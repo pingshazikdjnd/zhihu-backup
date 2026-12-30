@@ -627,9 +627,14 @@ async function readCommentCountFromR2StatsSnapshot(bucket: any): Promise<number 
     const obj = await bucket.get(R2_STATS_CACHE_KEY);
     if (!obj) return null;
     const parsed = JSON.parse(await obj.text()) as {
-      data?: { total_comments?: unknown; comments_counted_at?: unknown };
+      data?: { main_total_comments?: unknown; total_comments?: unknown; comments_counted_at?: unknown };
     };
-    const total = Number(parsed?.data?.total_comments);
+    const rawMain = parsed?.data?.main_total_comments;
+    const total = Number(
+      rawMain !== undefined && rawMain !== null && rawMain !== ""
+        ? rawMain
+        : parsed?.data?.total_comments
+    );
     const countedAt = Number(parsed?.data?.comments_counted_at);
     const ageMs = Date.now() - countedAt;
     if (

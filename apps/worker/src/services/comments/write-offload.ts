@@ -454,7 +454,8 @@ export async function replaceCommentsByRootOffloaded(
           bucket: env.BUCKET,
           contentPk: input.contentPk,
           excludeTargetId: target.id,
-          failedTargetIds
+          failedTargetIds,
+          mainDatabase: env.DB
         })
       : Promise.resolve({ failed: false, roots: [] }),
     (async () => {

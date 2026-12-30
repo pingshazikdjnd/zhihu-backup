@@ -1,5 +1,11 @@
 import { Hono } from "hono";
 import { db, dbContext } from "../db.js";
+import {
+  executeRemoteSql,
+  isNoSuchTableError,
+  listReadableCommentOffloadTargetsWithStatus,
+  type ExternalStorageTarget
+} from "../services/external-storage/index.js";
 import type { Bindings } from "../types.js";
 
 export const statsRoutes = new Hono<{ Bindings: Bindings }>();
@@ -10,6 +16,8 @@ const R2_STATS_CACHE_KEY = "meta/stats_cache.json";
 
 const COMMENTS_RECOUNT_MS = 6 * 60 * 60_000;
 const STATS_BG_REFRESH_LEASE_MS = 30_000;
+const STATS_REMOTE_COUNT_TIMEOUT_MS = 4_000;
+const STATS_REMOTE_COUNT_CONCURRENCY = 6;
 
 type StatsCacheEntry = { at: number; data: Record<string, unknown> };
 type DbStatsState = {
@@ -61,7 +69,9 @@ async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Pr
   if (!prevEntry && env.BUCKET) {
     prevEntry = await readStatsFromR2(env.BUCKET);
   }
-  const prev = prevEntry?.data as { total_comments?: number; comments_counted_at?: number } | undefined;
+  const prev = prevEntry?.data as
+    | { total_comments?: number; main_total_comments?: number; comments_counted_at?: number }
+    | undefined;
   const reuseComments =
     !!prev &&
     Number(prev.total_comments) > 0 &&
@@ -91,15 +101,66 @@ async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Pr
     );
   }
 
-  const results = await db.batch(stmts);
+  const countRemoteComments = async (): Promise<{ total: number; failed: boolean }> => {
+    if (reuseComments || !env.BUCKET) {
+      return { total: 0, failed: false };
+    }
+    const discovery = await listReadableCommentOffloadTargetsWithStatus(env.BUCKET).catch(() => ({
+      targets: [] as ExternalStorageTarget[],
+      failed: true,
+      partialFailure: true
+    }));
+    let failed = Boolean(discovery.failed || discovery.partialFailure);
+    const targets = discovery.targets;
+    if (targets.length === 0) {
+      return { total: 0, failed };
+    }
+    let total = 0;
+    for (let i = 0; i < targets.length; i += STATS_REMOTE_COUNT_CONCURRENCY) {
+      const slice = targets.slice(i, i + STATS_REMOTE_COUNT_CONCURRENCY);
+      const settled = await Promise.allSettled(
+        slice.map(target =>
+          executeRemoteSql(target, `SELECT count(*) AS c FROM comments`, [], {
+            timeoutMs: STATS_REMOTE_COUNT_TIMEOUT_MS
+          })
+        )
+      );
+      for (const outcome of settled) {
+        if (outcome.status === "fulfilled") {
+          const raw = outcome.value.rows?.[0];
+          const val = Number(raw?.c ?? (raw ? Object.values(raw)[0] : 0) ?? 0);
+          if (Number.isFinite(val) && val > 0) total += val;
+        } else if (!isNoSuchTableError(outcome.reason)) {
+          failed = true;
+        }
+      }
+    }
+    return { total, failed };
+  };
+
+  const [results, remoteComments] = await Promise.all([
+    db.batch(stmts),
+    countRemoteComments()
+  ]);
   const countAt = (idx: number) => Number(results[idx]?.results?.[0]?.c ?? 0) || 0;
+  const mainCommentsCount = reuseComments
+    ? Number(prev?.main_total_comments ?? prev?.total_comments) || 0
+    : countAt(4);
+  const freshTotalComments = mainCommentsCount + remoteComments.total;
+  const prevTotalComments = Number(prev?.total_comments) || 0;
+  const totalComments = reuseComments
+    ? prevTotalComments
+    : (remoteComments.failed && prevTotalComments > freshTotalComments
+        ? prevTotalComments
+        : freshTotalComments);
 
   const data = {
     total_contents: countAt(0),
     total_answers: countAt(1),
     total_articles: countAt(2),
     total_upvotes: countAt(3),
-    total_comments: reuseComments ? Number(prev!.total_comments) || 0 : countAt(4),
+    total_comments: totalComments,
+    main_total_comments: mainCommentsCount,
     comments_counted_at: reuseComments ? Number(prev!.comments_counted_at) : Date.now(),
     comments_max_rowid: countAt(8),
     total_collections: countAt(5),
