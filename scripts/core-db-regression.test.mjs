@@ -6030,7 +6030,10 @@ test("PR #25 CodeRabbit 14 fixes: forceRewrite main R2, scanGuard empty nextCurs
     ).run();
 
     const executedBatchesOnA = [];
-    let failThreadsOnA = false;
+    let failBlobOnA = false;
+    let suspendBlobOnA = false;
+    let onBlobSuspended = null;
+    let releaseSuspendedBlob = null;
     let shardBDown = false;
     const origFetchMs = globalThis.fetch;
     globalThis.fetch = async (input, init = {}) => {
@@ -6040,8 +6043,16 @@ test("PR #25 CodeRabbit 14 fixes: forceRewrite main R2, scanGuard empty nextCurs
         const sqls = (body.requests || []).filter(r => r.type === "execute").map(r => r.stmt.sql);
         if (sqls.some(s => /\b(INSERT|UPDATE|DELETE)\b/i.test(s))) {
           executedBatchesOnA.push(sqls);
-          if (failThreadsOnA && sqls.some(s => /INTO comment_threads/i.test(s))) {
-            return new Response("injected thread flush failure", { status: 500 });
+          if (failBlobOnA && sqls.some(s => /INTO child_comment_blobs/i.test(s))) {
+            return new Response("injected blob flush failure", { status: 500 });
+          }
+          if (suspendBlobOnA && sqls.some(s => /INTO child_comment_blobs/i.test(s))) {
+            const blocker = new Promise(resolve => {
+              releaseSuspendedBlob = resolve;
+            });
+            onBlobSuspended?.();
+            onBlobSuspended = null;
+            await blocker;
           }
         }
         return new Response(JSON.stringify({ results: execTurso(dbA, body.requests) }), { status: 200, headers: { "content-type": "application/json" } });
@@ -6083,9 +6094,13 @@ test("PR #25 CodeRabbit 14 fixes: forceRewrite main R2, scanGuard empty nextCurs
       assert.ok(mainR2Copy, "forceRewriteBody must retain & overwrite main R2 HTML copy even when offloaded");
       assert.match(await mainR2Copy.text(), /Repaired canonical HTML/);
 
-      // #4: 2-phase flush puts child_comment_blobs strictly before comment_threads
+      // #4(a): 2-phase flush puts child_comment_blobs strictly before comment_threads (verified while blob write is suspended)
       executedBatchesOnA.length = 0;
-      const sync1 = await callWorker(envMs, "/ingest/comments-by-root", authJson("test-secret", {
+      suspendBlobOnA = true;
+      const blobStarted = new Promise(resolve => {
+        onBlobSuspended = resolve;
+      });
+      const sync1Promise = callWorker(envMs, "/ingest/comments-by-root", authJson("test-secret", {
         contentPk: "answer:99020",
         partial: false,
         allRootIds: ["r-sb"],
@@ -6094,10 +6109,40 @@ test("PR #25 CodeRabbit 14 fixes: forceRewrite main R2, scanGuard empty nextCurs
           children: [{ id: "c-x", parentId: "r-sb", author: "X", content: "child-X", likes: 1 }]
         }]
       }));
+      await blobStarted;
+      await new Promise(r => setTimeout(r, 20));
+      assert.equal(
+        executedBatchesOnA.some(sqls => sqls.some(s => /comment_threads/i.test(s))),
+        false,
+        "comment_threads must NOT be flushed before child_comment_blobs phase completes"
+      );
+      suspendBlobOnA = false;
+      releaseSuspendedBlob?.();
+      const sync1 = await sync1Promise;
       assert.equal(sync1.status, 200);
       const blobBatchIdx = executedBatchesOnA.findIndex(sqls => sqls.some(s => /child_comment_blobs/i.test(s)));
       const threadBatchIdx = executedBatchesOnA.findIndex(sqls => sqls.some(s => /comment_threads/i.test(s)));
       assert.ok(blobBatchIdx >= 0 && threadBatchIdx > blobBatchIdx, "Blob write phase must precede comment_threads write phase");
+
+      // #4(b): blob flush failure (HTTP 500) must abort phase 1 without issuing any comment_threads write on A
+      executedBatchesOnA.length = 0;
+      failBlobOnA = true;
+      const syncFail = await callWorker(envMs, "/ingest/comments-by-root", authJson("test-secret", {
+        contentPk: "answer:99020",
+        partial: false,
+        allRootIds: ["r-sb-fail"],
+        roots: [{
+          id: "r-sb-fail", author: "U", content: "RootFail", likes: 1, childCount: 1, isChildrenComplete: true,
+          children: [{ id: "c-fail", parentId: "r-sb-fail", author: "F", content: "child-F", likes: 1 }]
+        }]
+      }));
+      failBlobOnA = false;
+      assert.equal(syncFail.status, 200);
+      assert.equal(
+        executedBatchesOnA.some(sqls => sqls.some(s => /INTO comment_threads/i.test(s))),
+        false,
+        "Failed child_comment_blobs flush must NOT issue comment_threads writes"
+      );
 
       // Fail phase 2 on A and ensure previous complete state works only when both phases succeed (test partial phase error propagation)
       // Simulate failover to B writing [X, Y] at T2 > T1:
@@ -6383,16 +6428,28 @@ test("PR #25 CodeRabbit 14 fixes: forceRewrite main R2, scanGuard empty nextCurs
       assert.equal(cleanMissRes.headers.get("cache-control"), "public, max-age=30");
       assert.equal(negCacheWrites.length, 1);
 
-      // #9: outer abort during offload PUT must NOT trip quarantine & still fall back to bucket.put
+      // #9: outer abort during offload PUT must NOT invoke onOffloadFailure / trip quarantine & still fall back to bucket.put
       const tImg1Creds = { ...tImg1, accessKeyId: "a1", authToken: "s1" };
       b2Mode = "hang_put";
+      let offloadFailureCallbacks = 0;
       const abortCtrl = new AbortController();
       setTimeout(() => abortCtrl.abort(), 30);
-      await imagesModTop.localizeImageDetailed("https://pic1.zhimg.com/v2-outer-abort-test.png", envImg.BUCKET, "original", abortCtrl.signal, {
-        offloadTargets: [tImg1Creds, tImg1Creds],
-        readableTargets: []
-      });
+      const abortFallbackRes = await imagesModTop.localizeImageDetailed(
+        "https://pic1.zhimg.com/v2-outer-abort-test.png",
+        envImg.BUCKET,
+        "original",
+        abortCtrl.signal,
+        {
+          offloadTargets: [tImg1Creds, tImg1Creds, tImg1Creds],
+          readableTargets: [],
+          onOffloadFailure: () => { offloadFailureCallbacks += 1; }
+        }
+      );
+      assert.equal(offloadFailureCallbacks, 0, "Outer abort must not trigger onOffloadFailure callback");
       assert.equal(authMod.isExternalWriteQuarantined(tImg1Creds), false, "Outer abort must not record target failure/quarantine");
+      assert.ok(abortFallbackRes.localPath, "Outer abort after download must fall back to main R2 and return localPath");
+      const abortFallbackObj = await envImg.BUCKET.get(`images/${abortFallbackRes.localPath.slice("/api/images/".length)}`);
+      assert.ok(abortFallbackObj, "Main R2 bucket must store the fallback image object after outer abort");
 
       // #10: HEAD precheck independent short budget (60ms) preserves outer 400ms download signal & writes main R2
       b2Mode = "hang_all_head";
@@ -6526,7 +6583,9 @@ test("PR #25 CodeRabbit 14 fixes: forceRewrite main R2, scanGuard empty nextCurs
         chunkRows: 2000,
         chunkMb: 5,
         s3Prefixes: ["images", "covers"],
-        skipR2Wipe: true
+        skipR2Wipe: true,
+        tursoIncludeChildBlobs: true,
+        allowMissingBlobs: true
       },
       { concurrency: true }
     );
@@ -6534,8 +6593,31 @@ test("PR #25 CodeRabbit 14 fixes: forceRewrite main R2, scanGuard empty nextCurs
     assert.ok(fedCmds.exportCmd.includes("--r2-prefixes=html"));
     assert.ok(!fedCmds.exportCmd.includes("html,childcomments"), "Explicit --r2-prefixes must NOT be overwritten by federated default");
     assert.ok(fedCmds.exportCmd.includes("--include-done-image-tasks"));
+    assert.ok(fedCmds.exportCmd.includes("--allow-missing-blobs"));
     assert.ok(fedCmds.executeRemoteCmd.includes("--skip-r2-wipe"));
+    assert.ok(fedCmds.uploadTursoCmd.includes("--turso-include-child-blobs"));
+    assert.ok(fedCmds.uploadTursoCmd.includes("--allow-missing-blobs"), "Turso command must preserve --allow-missing-blobs when child blobs are included");
     assert.ok(fedCmds.uploadS3Cmd.includes("--s3-prefixes=images,covers"));
+    assert.ok(fedCmds.uploadS3Cmd.includes("--allow-missing-blobs"), "S3 command must preserve --allow-missing-blobs");
+
+    const fedWithoutBlobsCmds = fedMod.buildDryRunFollowUpCommands(
+      {
+        profile: "federated",
+        r2Prefixes: ["html"],
+        includeDoneFlag: false,
+        skipDoneFlag: false,
+        maxShardMb: 360,
+        concurrency: 8,
+        chunkRows: 2000,
+        chunkMb: 5,
+        s3Prefixes: ["images"],
+        tursoIncludeChildBlobs: false,
+        allowMissingBlobs: true
+      },
+      {}
+    );
+    assert.ok(!fedWithoutBlobsCmds.uploadTursoCmd.includes("--allow-missing-blobs"), "Turso command must omit --allow-missing-blobs when --turso-include-child-blobs is disabled");
+    assert.ok(fedWithoutBlobsCmds.uploadS3Cmd.includes("--allow-missing-blobs"), "S3 command must still preserve --allow-missing-blobs even when Turso child blobs are disabled");
 
     const shardedCmds = fedMod.buildDryRunFollowUpCommands(
       {
@@ -6556,5 +6638,293 @@ test("PR #25 CodeRabbit 14 fixes: forceRewrite main R2, scanGuard empty nextCurs
     assert.ok(shardedCmds.exportCmd.includes("--r2-prefixes=html,md"));
     assert.ok(shardedCmds.exportCmd.includes("--skip-done-image-tasks"));
     assert.deepEqual(shardedCmds.commands, [shardedCmds.exportCmd, shardedCmds.executeRemoteCmd, shardedCmds.executeShardCmd]);
+  }
+});
+
+test("PR #25 6 follow-up fixes: per-child timestamps, pre-batch image budget & coalescing, head batch timeout split", async () => {
+  const imageTasksMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "image-tasks.ts"), workerOverrides));
+  const storeMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "store.ts"), workerOverrides));
+
+  // Fix #1: fetchOtherExternalChildHistory preserves per-child itemTsById without polluting ChildCommentRecord,
+  // and mergeChildSourcesByTimestamp avoids letting a newer sibling reply promote an older reply's timestamp.
+  {
+    const envTs = makeEnv();
+    const remoteSchemaSql = readFileSync(path.join(workerSrc, "services", "external-storage", "remote-sql.ts"), "utf8");
+    const ddlMatches = [...remoteSchemaSql.matchAll(/`((?:CREATE TABLE|CREATE INDEX)[^`]+)`/g)].map(m => m[1]);
+    const dbB = new Database(":memory:");
+    dbB.exec(ddlMatches.join(";\n"));
+    // Shard-B has two flat child replies under r-perchild: c-old seen at T1, sibling c-new seen at T3
+    const t1Iso = "2026-01-01T00:01:00.000Z";
+    const t2Iso = "2026-01-01T00:02:00.000Z";
+    const t3Iso = "2026-01-01T00:03:00.000Z";
+    dbB.prepare(`
+      INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, is_author, is_deleted, comment_hash, first_seen_at, last_seen_at)
+      VALUES
+        ('c-old', 'answer:99100', 'r-perchild', 'AuthorOld', 'Shard-B T1 stale c-old', 1, 0, 0, 'h1', ?, ?),
+        ('c-new', 'answer:99100', 'r-perchild', 'AuthorNew', 'Shard-B T3 c-new', 2, 0, 0, 'h2', ?, ?)
+    `).run(t1Iso, t1Iso, t3Iso, t3Iso);
+
+    const execTursoLocal = (sqliteDb, requests) => requests.map(r => {
+      if (r.type === "close") return { type: "ok", response: { type: "close" } };
+      const sql = r.stmt.sql;
+      const args = (r.stmt.args || []).map(a =>
+        a.type === "null" ? null : (a.type === "integer" || a.type === "float") ? Number(a.value) : a.value
+      );
+      const stmt = sqliteDb.prepare(sql);
+      if (stmt.reader) {
+        const cols = stmt.columns().map(c => ({ name: c.name }));
+        const rawRows = stmt.raw().all(...args);
+        const rows = rawRows.map(row => row.map(v => {
+          if (v === null || v === undefined) return { type: "null" };
+          if (typeof v === "number") return { type: Number.isInteger(v) ? "integer" : "float", value: String(v) };
+          return { type: "text", value: String(v) };
+        }));
+        return { type: "ok", response: { type: "execute", result: { cols, rows, affected_row_count: 0 } } };
+      }
+      const info = stmt.run(...args);
+      return { type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes } } };
+    });
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.startsWith("https://perchild-b.turso.io/v2/pipeline")) {
+        const body = JSON.parse(String(init.body));
+        return new Response(JSON.stringify({ results: execTursoLocal(dbB, body.requests) }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        });
+      }
+      return origFetch(input, init);
+    };
+
+    try {
+      await callWorker(envTs, "/api/auth/external-targets", authJson("test-secret", {
+        name: "PerChild-B",
+        provider: "turso",
+        endpointUrl: "https://perchild-b.turso.io",
+        authToken: "tb",
+        storageRole: "archive",
+        syncScopes: ["comments"]
+      }));
+
+      const history = await dbMod.dbContext.run(envTs.DB, () =>
+        commentsSharedMod.fetchOtherExternalChildHistory({
+          bucket: envTs.BUCKET,
+          contentPk: "answer:99100",
+          rootIds: ["r-perchild"]
+        })
+      );
+      assert.equal(history.failed, false);
+      assert.equal(history.latestTsByRoot.get("r-perchild"), Date.parse(t3Iso));
+      const perChildTs = history.childTsByRoot.get("r-perchild");
+      assert.ok(perChildTs, "childTsByRoot must be populated for r-perchild");
+      assert.equal(perChildTs.get("c-old"), Date.parse(t1Iso), "c-old must keep its own T1 timestamp rather than sibling T3");
+      assert.equal(perChildTs.get("c-new"), Date.parse(t3Iso));
+
+      const bRecords = history.childrenByRoot.get("r-perchild") || [];
+      for (const rec of bRecords) {
+        assert.equal("tsMs" in rec, false, "Internal tsMs must NEVER pollute ChildCommentRecord");
+        assert.equal("itemTsById" in rec, false, "Internal metadata must NEVER pollute ChildCommentRecord");
+      }
+
+      const merged = commentsSharedMod.mergeChildSourcesByTimestamp([
+        {
+          children: bRecords,
+          tsMs: history.latestTsByRoot.get("r-perchild") ?? null,
+          itemTsById: perChildTs
+        },
+        {
+          children: [{ id: "c-old", parentId: "r-perchild", author: "AuthorOld", content: "Main T2 newer c-old", likes: 9 }],
+          tsMs: Date.parse(t2Iso)
+        }
+      ]);
+      assert.equal(merged.find(c => c.id === "c-old")?.content, "Main T2 newer c-old", "c-old must pick T2 over T1 instead of being overridden by sibling T3");
+      assert.equal(merged.find(c => c.id === "c-new")?.content, "Shard-B T3 c-new", "c-new from Shard-B must be preserved");
+    } finally {
+      globalThis.fetch = origFetch;
+      dbB.close();
+    }
+  }
+
+  // Fix #2: Pre-batch subrequest budget reservation (0 external buckets & 12 external buckets + cold-start coalescing)
+  {
+    // (a) 0 external buckets: oversized limit=20 is clamped BEFORE claimImageTasks, and tight budget stops drain before Batch 2 claim
+    const envZero = makeEnv();
+    storeMod.invalidateExternalTargetsCache();
+    imageTasksMod.resetImageQualityCache();
+    await envZero.DB.prepare(
+      `INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_hash, first_seen_at, last_seen_at)
+       VALUES ('answer:99110', 'answer', '99110', 'Zero Buckets Budget', 'https://www.zhihu.com/question/1/answer/99110', '', 'hz', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
+    ).run();
+    for (let i = 1; i <= 12; i++) {
+      await envZero.DB.prepare(
+        `INSERT INTO image_tasks (content_pk, image_url, object_key, status, attempts, created_at, updated_at)
+         VALUES ('answer:99110', ?, ?, 'pending', 0, ?, ?)`
+      ).bind(`https://pic1.zhimg.com/v2-zero-${i}.png`, `images/${"1".repeat(62)}${String(i).padStart(2, "0")}.png`, `2026-01-01T00:00:${String(i).padStart(2, "0")}Z`, `2026-01-01T00:00:${String(i).padStart(2, "0")}Z`).run();
+    }
+
+    const origFetchZero = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.startsWith("https://pic1.zhimg.com/")) {
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2]), { status: 200, headers: { "content-type": "image/png" } });
+      }
+      return origFetchZero(input, init);
+    };
+    try {
+      const batchRes = await dbMod.dbContext.run(envZero.DB, () => imageTasksMod.processImageBatch(envZero.BUCKET, 20));
+      assert.ok(batchRes.claimed >= 1 && batchRes.claimed <= 8, `0-bucket batch limit=20 must be clamped <=8 under 48 subrequest budget (got ${batchRes.claimed})`);
+      assert.equal(batchRes.done, batchRes.claimed);
+
+      const pendingCountBefore = envZero.DB.sqlite.prepare(`SELECT COUNT(*) AS c FROM image_tasks WHERE status = 'pending'`).get().c;
+      const drainZero = await dbMod.dbContext.run(envZero.DB, () => imageTasksMod.drainImageTasks(envZero.BUCKET, 10, 12, 12));
+      assert.equal(drainZero.claimed, 1, "Budget=12 with warm caches allows only 1 task (3+1+5=9 <= 12) and stops before Batch 2");
+      const pendingCountAfter = envZero.DB.sqlite.prepare(`SELECT COUNT(*) AS c FROM image_tasks WHERE status = 'pending'`).get().c;
+      assert.equal(pendingCountAfter, pendingCountBefore - 1);
+    } finally {
+      globalThis.fetch = origFetchZero;
+    }
+
+    // (b) 12 external buckets (6 offload + 4 mirror + 2 archive): cold-start coalescing hits R2 targets once,
+    // and Batch 1 itself clamps effectiveTake from 2 -> 1 before claimImageTasks & stops before Batch 2.
+    const envMany = makeEnv();
+    await envMany.DB.prepare(
+      `INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_hash, first_seen_at, last_seen_at)
+       VALUES ('answer:99111', 'answer', '99111', 'Many Buckets Budget', 'https://www.zhihu.com/question/1/answer/99111', '', 'hm', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
+    ).run();
+    for (let i = 0; i < 6; i++) {
+      await callWorker(envMany, "/api/auth/external-targets", authJson("test-secret", {
+        name: `Many-Off-${i}`, provider: "backblaze_b2", endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: `many-off-${i}`, accessKeyId: `ak-${i}`, authToken: `sk-${i}`, storageRole: "offload", syncScopes: ["images"]
+      }));
+    }
+    for (let i = 0; i < 4; i++) {
+      await callWorker(envMany, "/api/auth/external-targets", authJson("test-secret", {
+        name: `Many-Mir-${i}`, provider: "backblaze_b2", endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: `many-mir-${i}`, accessKeyId: `ak-m${i}`, authToken: `sk-m${i}`, storageRole: "mirror", syncScopes: ["images"]
+      }));
+    }
+    for (let i = 0; i < 2; i++) {
+      await callWorker(envMany, "/api/auth/external-targets", authJson("test-secret", {
+        name: `Many-Arch-${i}`, provider: "backblaze_b2", endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+        databaseId: `many-arch-${i}`, accessKeyId: `ak-a${i}`, authToken: `sk-a${i}`, storageRole: "archive", syncScopes: ["images"]
+      }));
+    }
+    for (let i = 1; i <= 3; i++) {
+      await envMany.DB.prepare(
+        `INSERT INTO image_tasks (content_pk, image_url, object_key, status, attempts, created_at, updated_at)
+         VALUES ('answer:99111', ?, ?, 'pending', 0, ?, ?)`
+      ).bind(`https://pic1.zhimg.com/v2-many-${i}.png`, `images/${"2".repeat(62)}${String(i).padStart(2, "0")}.png`, `2026-01-01T00:00:0${i}Z`, `2026-01-01T00:00:0${i}Z`).run();
+    }
+
+    storeMod.invalidateExternalTargetsCache();
+    imageTasksMod.resetImageQualityCache();
+    let r2TargetsGetCount = 0;
+    const origManyGet = envMany.BUCKET.get.bind(envMany.BUCKET);
+    envMany.BUCKET.get = async key => {
+      if (key === "meta/external_storage_targets.json") r2TargetsGetCount += 1;
+      return origManyGet(key);
+    };
+    let claimSelectCount = 0;
+    const origManyPrepare = envMany.DB.prepare.bind(envMany.DB);
+    envMany.DB.prepare = sql => {
+      if (/FROM image_tasks\s+WHERE status = 'pending'/i.test(sql)) claimSelectCount += 1;
+      return origManyPrepare(sql);
+    };
+
+    const origFetchMany = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      const method = (init.method || "GET").toUpperCase();
+      if (url.startsWith("https://pic1.zhimg.com/")) {
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 5, 6]), { status: 200, headers: { "content-type": "image/png" } });
+      }
+      if (url.startsWith("https://s3.us-west-004.backblazeb2.com/")) {
+        return new Response(null, { status: method === "HEAD" ? 404 : 200 });
+      }
+      return origFetchMany(input, init);
+    };
+    try {
+      const drainMany = await dbMod.dbContext.run(envMany.DB, () => imageTasksMod.drainImageTasks(envMany.BUCKET, 4, 4));
+      assert.equal(r2TargetsGetCount, 1, "Cold-start concurrent target reads must coalesce to 1 R2 read instead of 3");
+      assert.equal(drainMany.claimed, 1, "12-bucket perImageCost=23 must tighten Batch 1 itself to take=1 & stop before Batch 2");
+      assert.equal(drainMany.done, 1);
+      assert.equal(claimSelectCount, 1, "Stopped Batch 2 must NOT call claimImageTasks when budget cannot fit 1 task");
+      const remainingPending = envMany.DB.sqlite.prepare(`SELECT COUNT(*) AS c FROM image_tasks WHERE status = 'pending'`).get().c;
+      assert.equal(remainingPending, 2);
+    } finally {
+      globalThis.fetch = origFetchMany;
+    }
+  }
+
+  // Fix #3: headAnyExternalTarget splits remaining budget across remaining batches so hanging batches 0..1 don't starve target #9
+  {
+    const envHead = makeEnv();
+    const nineTargets = Array.from({ length: 9 }, (_, idx) => ({
+      id: `split-head-${idx}`,
+      name: `Split-${idx}`,
+      provider: "backblaze_b2",
+      enabled: true,
+      syncScopes: ["images"],
+      storageRole: "offload",
+      overflowThresholdRows: 0,
+      endpointUrl: "https://s3.us-west-004.backblazeb2.com",
+      databaseId: `split-bucket-${idx}`,
+      accessKeyId: `ak-${idx}`,
+      authToken: `sk-${idx}`,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z"
+    }));
+    const headCalls = [];
+    let zhihuFetched = false;
+    const origFetchHead = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.startsWith("https://s3.us-west-004.backblazeb2.com/split-bucket-8/")) {
+        headCalls.push("split-bucket-8");
+        return new Response(null, { status: 200 });
+      }
+      if (url.startsWith("https://s3.us-west-004.backblazeb2.com/split-bucket-")) {
+        const idx = url.match(/split-bucket-(\d+)/)?.[1] ?? "?";
+        headCalls.push(`split-bucket-${idx}`);
+        return await new Promise((_, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new Error("batch head slice aborted")), { once: true });
+        });
+      }
+      if (url.startsWith("https://pic1.zhimg.com/")) {
+        zhihuFetched = true;
+        return new Response("unexpected fetch", { status: 500 });
+      }
+      return origFetchHead(input, init);
+    };
+    const outerCtrl = new AbortController();
+    const outerTimer = setTimeout(() => outerCtrl.abort(), 800);
+    try {
+      const start = Date.now();
+      const hitRes = await dbMod.dbContext.run(envHead.DB, () =>
+        imagesModTop.localizeImageDetailed(
+          "https://pic1.zhimg.com/v2-split-head-9th.png",
+          envHead.BUCKET,
+          "original",
+          outerCtrl.signal,
+          {
+            offloadTargets: nineTargets,
+            mirrorTargets: [],
+            readableTargets: nineTargets,
+            headPrecheckBudgetMs: 240
+          }
+        )
+      );
+      const elapsed = Date.now() - start;
+      assert.ok(hitRes.localPath, "9th bucket in Batch 2 must still be reached and return localPath despite batches 0..1 hanging");
+      assert.ok(headCalls.includes("split-bucket-8"), "Batch 2 target #9 (split-bucket-8) must be probed");
+      assert.equal(zhihuFetched, false, "Precheck hit on 9th bucket must skip upstream Zhihu fetch");
+      assert.equal(outerCtrl.signal.aborted, false, "Outer signal must remain un-aborted");
+      assert.ok(elapsed < 600, `Expected split batch precheck to finish well inside 240ms budget, took ${elapsed}ms`);
+    } finally {
+      clearTimeout(outerTimer);
+      globalThis.fetch = origFetchHead;
+    }
   }
 });

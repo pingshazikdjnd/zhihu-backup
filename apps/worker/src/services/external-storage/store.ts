@@ -1,4 +1,4 @@
-import { db } from "../../db.js";
+import { db, dbContext } from "../../db.js";
 import { withKeyLock } from "../lock.js";
 import {
   DEFAULT_STORAGE_ROLE,
@@ -49,11 +49,30 @@ let cachedExternalTargets: {
 } | null = null;
 let lastExternalTargetsWriteMs = 0;
 let targetsCacheGeneration = 0;
+let inFlightTargetsRead: {
+  gen: number;
+  dbStore: unknown;
+  bucket: unknown;
+  promise: Promise<{
+    targets: ExternalStorageTarget[];
+    d1UpdatedAt: string | null;
+    r2Etag: string | null | undefined;
+    r2UpdatedMs: number;
+    d1ReadErr?: unknown;
+    r2ReadErr?: unknown;
+    configVersion: string;
+  }>;
+} | null = null;
 let cachedMainCommentCount: { at: number; count: number; configVersion: string } | null = null;
 let mainCommentCountErrorCooldownUntil = 0;
 
+export function hasWarmExternalTargetsCache(): boolean {
+  return Boolean(cachedExternalTargets && Date.now() - cachedExternalTargets.at < EXTERNAL_TARGETS_CACHE_TTL_MS);
+}
+
 export function invalidateExternalTargetsCache(): void {
   cachedExternalTargets = null;
+  inFlightTargetsRead = null;
   targetsCacheGeneration += 1;
 }
 
@@ -200,128 +219,150 @@ export async function readExternalTargetsWithVersion(
     };
   }
   const readGen = targetsCacheGeneration;
-
-  let d1Targets: any[] | null = null;
-  let d1UpdatedMs = 0;
-  let d1UpdatedAt: string | null = null;
-  let d1ReadErr: unknown = null;
-  try {
-    const row = await db.prepare(
-      `SELECT value, updated_at FROM app_settings WHERE key = ?`
-    ).get<{ value: string; updated_at?: string | null }>(EXTERNAL_TARGETS_KEY);
-    if (row) {
-      d1UpdatedAt = typeof row.updated_at === "string" ? row.updated_at : null;
-    }
-    if (row?.value) {
-      const parsed = JSON.parse(row.value);
-      if (Array.isArray(parsed)) {
-        d1Targets = parsed;
-        d1UpdatedMs = resolveTargetsUpdatedMs(parsed, row.updated_at);
-      }
-    }
-  } catch (err) {
-    d1ReadErr = err;
+  const dbStore = dbContext.getStore();
+  if (
+    inFlightTargetsRead &&
+    inFlightTargetsRead.gen === readGen &&
+    inFlightTargetsRead.dbStore === dbStore &&
+    inFlightTargetsRead.bucket === bucket
+  ) {
+    const shared = await inFlightTargetsRead.promise;
+    return { ...shared, targets: cloneTargets(shared.targets) };
   }
 
-  let r2Targets: any[] | null = null;
-  let r2UpdatedMs = 0;
-  let r2Etag: string | null | undefined;
-  let r2ReadErr: unknown = null;
-  let r2Corrupt = false;
-  if (bucket) {
+  const readPromise = (async () => {
+    let d1Targets: any[] | null = null;
+    let d1UpdatedMs = 0;
+    let d1UpdatedAt: string | null = null;
+    let d1ReadErr: unknown = null;
     try {
-      const obj = await bucket.get(R2_EXTERNAL_TARGETS_KEY);
-      if (obj) {
-        r2Etag = readR2ObjectEtag(obj);
-        const rawText = await obj.text();
-        try {
-          const parsed = JSON.parse(rawText);
-          if (Array.isArray(parsed)) {
-            r2Targets = parsed;
-            r2UpdatedMs = resolveTargetsUpdatedMs(
-              parsed,
-              obj.customMetadata?.updatedAt ?? obj.uploaded
-            );
-          } else {
-            r2Corrupt = true;
-          }
-        } catch (parseErr) {
-          if (parseErr instanceof SyntaxError) {
-            // R2 对象体 JSON 损坏：保留已读 etag 且不标记为 IO 故障，允许 CAS 覆写自愈
-            r2Corrupt = true;
-            console.warn("[external-targets] R2 targets JSON corrupted; preserving etag for CAS recovery:", parseErr.message);
-          } else {
-            throw parseErr;
-          }
+      const row = await db.prepare(
+        `SELECT value, updated_at FROM app_settings WHERE key = ?`
+      ).get<{ value: string; updated_at?: string | null }>(EXTERNAL_TARGETS_KEY);
+      if (row) {
+        d1UpdatedAt = typeof row.updated_at === "string" ? row.updated_at : null;
+      }
+      if (row?.value) {
+        const parsed = JSON.parse(row.value);
+        if (Array.isArray(parsed)) {
+          d1Targets = parsed;
+          d1UpdatedMs = resolveTargetsUpdatedMs(parsed, row.updated_at);
         }
-      } else {
-        r2Etag = null;
       }
     } catch (err) {
-      r2Etag = undefined;
-      r2ReadErr = err;
+      d1ReadErr = err;
     }
-  }
 
-  let targets: any[] = [];
-  if (d1Targets && r2Targets) {
-    targets = r2UpdatedMs > d1UpdatedMs ? r2Targets : d1Targets;
-  } else {
-    targets = d1Targets ?? r2Targets ?? [];
-  }
-  if (!Array.isArray(targets)) targets = [];
+    let r2Targets: any[] | null = null;
+    let r2UpdatedMs = 0;
+    let r2Etag: string | null | undefined;
+    let r2ReadErr: unknown = null;
+    let r2Corrupt = false;
+    if (bucket) {
+      try {
+        const obj = await bucket.get(R2_EXTERNAL_TARGETS_KEY);
+        if (obj) {
+          r2Etag = readR2ObjectEtag(obj);
+          const rawText = await obj.text();
+          try {
+            const parsed = JSON.parse(rawText);
+            if (Array.isArray(parsed)) {
+              r2Targets = parsed;
+              r2UpdatedMs = resolveTargetsUpdatedMs(
+                parsed,
+                obj.customMetadata?.updatedAt ?? obj.uploaded
+              );
+            } else {
+              r2Corrupt = true;
+            }
+          } catch (parseErr) {
+            if (parseErr instanceof SyntaxError) {
+              // R2 对象体 JSON 损坏：保留已读 etag 且不标记为 IO 故障，允许 CAS 覆写自愈
+              r2Corrupt = true;
+              console.warn("[external-targets] R2 targets JSON corrupted; preserving etag for CAS recovery:", parseErr.message);
+            } else {
+              throw parseErr;
+            }
+          }
+        } else {
+          r2Etag = null;
+        }
+      } catch (err) {
+        r2Etag = undefined;
+        r2ReadErr = err;
+      }
+    }
 
-  const cleaned: ExternalStorageTarget[] = [];
-  for (const raw of targets) {
-    if (!raw || typeof raw !== "object" || !raw.id || !raw.name) continue;
-    if (!VALID_PROVIDERS.has(raw.provider)) continue;
-    const scopes: ExternalSyncScope[] = Array.isArray(raw.syncScopes)
-      ? raw.syncScopes.filter((s: any): s is ExternalSyncScope => VALID_SYNC_SCOPES.has(s))
-      : ["contents", "comments"];
-    cleaned.push({
-      id: String(raw.id),
-      name: String(raw.name).trim().slice(0, 60),
-      provider: raw.provider,
-      enabled: Boolean(raw.enabled),
-      syncScopes: scopes.length ? scopes : ["contents", "comments"],
-      storageRole: normalizeStorageRole(raw.storageRole),
-      overflowThresholdRows: normalizeOverflowThreshold(raw.overflowThresholdRows),
-      endpointUrl: String(raw.endpointUrl || "").trim(),
-      databaseId: raw.databaseId ? String(raw.databaseId).trim() : undefined,
-      accessKeyId: raw.accessKeyId ? String(raw.accessKeyId).trim() : undefined,
-      region: raw.region ? String(raw.region).trim() : undefined,
-      authToken: raw.authToken ? String(raw.authToken).trim() : undefined,
-      createdAt: raw.createdAt || new Date().toISOString(),
-      updatedAt: raw.updatedAt || new Date().toISOString(),
-      lastTestAt: raw.lastTestAt ?? null,
-      lastTestOk: raw.lastTestOk ?? null,
-      lastTestMsg: raw.lastTestMsg ?? null
-    });
-    if (cleaned.length >= MAX_EXTERNAL_TARGETS) break;
-  }
+    let targets: any[] = [];
+    if (d1Targets && r2Targets) {
+      targets = r2UpdatedMs > d1UpdatedMs ? r2Targets : d1Targets;
+    } else {
+      targets = d1Targets ?? r2Targets ?? [];
+    }
+    if (!Array.isArray(targets)) targets = [];
 
-  const allReadsFailed = Boolean(d1ReadErr) && (!bucket || Boolean(r2ReadErr));
-  const anyReadFailed = Boolean(d1ReadErr) || Boolean(r2ReadErr);
-  const configVersion = computeExternalTargetsVersion(cleaned, d1UpdatedAt, r2Etag);
-  if (!anyReadFailed && !r2Corrupt && readGen === targetsCacheGeneration) {
-    cachedExternalTargets = {
-      at: Date.now(),
-      list: cloneTargets(cleaned),
+    const cleaned: ExternalStorageTarget[] = [];
+    for (const raw of targets) {
+      if (!raw || typeof raw !== "object" || !raw.id || !raw.name) continue;
+      if (!VALID_PROVIDERS.has(raw.provider)) continue;
+      const scopes: ExternalSyncScope[] = Array.isArray(raw.syncScopes)
+        ? raw.syncScopes.filter((s: any): s is ExternalSyncScope => VALID_SYNC_SCOPES.has(s))
+        : ["contents", "comments"];
+      cleaned.push({
+        id: String(raw.id),
+        name: String(raw.name).trim().slice(0, 60),
+        provider: raw.provider,
+        enabled: Boolean(raw.enabled),
+        syncScopes: scopes.length ? scopes : ["contents", "comments"],
+        storageRole: normalizeStorageRole(raw.storageRole),
+        overflowThresholdRows: normalizeOverflowThreshold(raw.overflowThresholdRows),
+        endpointUrl: String(raw.endpointUrl || "").trim(),
+        databaseId: raw.databaseId ? String(raw.databaseId).trim() : undefined,
+        accessKeyId: raw.accessKeyId ? String(raw.accessKeyId).trim() : undefined,
+        region: raw.region ? String(raw.region).trim() : undefined,
+        authToken: raw.authToken ? String(raw.authToken).trim() : undefined,
+        createdAt: raw.createdAt || new Date().toISOString(),
+        updatedAt: raw.updatedAt || new Date().toISOString(),
+        lastTestAt: raw.lastTestAt ?? null,
+        lastTestOk: raw.lastTestOk ?? null,
+        lastTestMsg: raw.lastTestMsg ?? null
+      });
+      if (cleaned.length >= MAX_EXTERNAL_TARGETS) break;
+    }
+
+    const allReadsFailed = Boolean(d1ReadErr) && (!bucket || Boolean(r2ReadErr));
+    const anyReadFailed = Boolean(d1ReadErr) || Boolean(r2ReadErr);
+    const configVersion = computeExternalTargetsVersion(cleaned, d1UpdatedAt, r2Etag);
+    if (!anyReadFailed && !r2Corrupt && readGen === targetsCacheGeneration) {
+      cachedExternalTargets = {
+        at: Date.now(),
+        list: cloneTargets(cleaned),
+        d1UpdatedAt,
+        r2Etag,
+        r2UpdatedMs,
+        configVersion
+      };
+    }
+    return {
+      targets: allReadsFailed ? [] : cleaned,
       d1UpdatedAt,
       r2Etag,
       r2UpdatedMs,
+      d1ReadErr,
+      r2ReadErr,
       configVersion
     };
+  })();
+
+  inFlightTargetsRead = { gen: readGen, dbStore, bucket, promise: readPromise };
+  try {
+    const res = await readPromise;
+    return { ...res, targets: cloneTargets(res.targets) };
+  } finally {
+    if (inFlightTargetsRead?.promise === readPromise) {
+      inFlightTargetsRead = null;
+    }
   }
-  return {
-    targets: allReadsFailed ? [] : cleaned,
-    d1UpdatedAt,
-    r2Etag,
-    r2UpdatedMs,
-    d1ReadErr,
-    r2ReadErr,
-    configVersion
-  };
 }
 
 export async function getExternalTargetsRaw(bucket?: any): Promise<ExternalStorageTarget[]> {

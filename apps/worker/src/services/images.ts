@@ -144,6 +144,10 @@ function releaseImageSlot(token: number | null): void {
 const IMAGE_QUALITY_CACHE_TTL_MS = 60_000;
 let cachedImageQuality: { at: number; quality: ImageQuality } | null = null;
 
+export function hasWarmImageQualityCache(): boolean {
+  return Boolean(cachedImageQuality && Date.now() - cachedImageQuality.at < IMAGE_QUALITY_CACHE_TTL_MS);
+}
+
 /** 重置图片质量缓存（单测 / 冷隔离模拟用） */
 export function resetImageQualityCache(): void {
   cachedImageQuality = null;
@@ -469,10 +473,12 @@ async function headAnyExternalTarget(
       const remaining = deadline - Date.now();
       if (signal?.aborted || precheckController.signal.aborted || remaining <= 0) return false;
       const batch = targets.slice(i, i + IMAGE_HEAD_CONCURRENCY);
+      const remainingBatches = Math.max(1, Math.ceil((targets.length - i) / IMAGE_HEAD_CONCURRENCY));
+      const batchTimeoutMs = Math.max(1, Math.floor(remaining / remainingBatches));
       for (const t of batch) checkedTargetIds?.add(t.id);
       const hits = await Promise.all(
         batch.map(target =>
-          headExternalObject(target, objectKey, undefined, precheckController.signal, remaining).catch(() => false)
+          headExternalObject(target, objectKey, undefined, precheckController.signal, batchTimeoutMs).catch(() => false)
         )
       );
       if (hits.some(Boolean)) return true;

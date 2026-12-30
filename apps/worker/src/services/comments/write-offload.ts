@@ -520,7 +520,8 @@ export async function replaceCommentsByRootOffloaded(
           failed: false,
           childrenByRoot: new Map<string, ChildCommentRecord[]>(),
           rootIdsWithData: new Set<string>(),
-          latestTsByRoot: new Map<string, number | null>()
+          latestTsByRoot: new Map<string, number | null>(),
+          childTsByRoot: new Map<string, Map<string, number | null>>()
         })
   ]);
   void mainLegacyResult;
@@ -1037,10 +1038,14 @@ export async function replaceCommentsByRootOffloaded(
         (isTransitionRoot || !parsedBlobComplete) && otherExternalList.length > 0
           ? (otherExternalHistory.latestTsByRoot.get(root.id) ?? null)
           : null;
+      const otherExternalItemTs =
+        (isTransitionRoot || !parsedBlobComplete) && otherExternalList.length > 0
+          ? otherExternalHistory.childTsByRoot.get(root.id)
+          : undefined;
       const prevChildren = mergeChildSourcesByTimestamp([
         ...(
           (isTransitionRoot || !parsedBlobComplete) && otherExternalList.length > 0
-            ? [{ children: otherExternalList, tsMs: otherExternalTsMs }]
+            ? [{ children: otherExternalList, tsMs: otherExternalTsMs, itemTsById: otherExternalItemTs }]
             : []
         ),
         { children: mainHistoryChildren, tsMs: mainHistoryTsMs },
@@ -1221,7 +1226,8 @@ export async function replaceCommentsByRootOffloaded(
     const combinedBaseChildren = mergeChildSourcesByTimestamp([
       {
         children: otherExternalList,
-        tsMs: isTransitionRoot ? (otherExternalHistory.latestTsByRoot.get(root.id) ?? null) : null
+        tsMs: isTransitionRoot ? (otherExternalHistory.latestTsByRoot.get(root.id) ?? null) : null,
+        itemTsById: isTransitionRoot ? otherExternalHistory.childTsByRoot.get(root.id) : undefined
       },
       { children: mainHistoryChildren, tsMs: mainHistoryTsMs },
       {

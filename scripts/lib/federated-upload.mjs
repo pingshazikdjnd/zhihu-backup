@@ -1431,11 +1431,13 @@ export function buildDryRunFollowUpCommands(opts, explicit = {}) {
 
   const tursoParts = ["node scripts/upload-to-cloudflare.mjs --upload-turso"];
   if (opts.tursoIncludeChildBlobs) tursoParts.push("--turso-include-child-blobs");
+  if (opts.tursoIncludeChildBlobs && opts.allowMissingBlobs) tursoParts.push("--allow-missing-blobs");
   if (explicit.tursoBatchRows) tursoParts.push(`--turso-batch-rows=${opts.tursoBatchRows}`);
 
   const s3Prefixes = Array.isArray(opts.s3Prefixes) && opts.s3Prefixes.length > 0 ? opts.s3Prefixes : ["images"];
   const s3Parts = [`node scripts/upload-to-cloudflare.mjs --upload-s3 --s3-prefixes=${s3Prefixes.join(",")}`];
   if (explicit.concurrency) s3Parts.push(`--concurrency=${opts.concurrency}`);
+  if (opts.allowMissingBlobs) s3Parts.push("--allow-missing-blobs");
 
   const exportCmd = exportParts.join(" ");
   const executeRemoteCmd = executeParts.join(" ");

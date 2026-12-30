@@ -738,22 +738,26 @@ function acceptTimestampedChild(
  * 时间戳相同或缺失时保持入参顺序（排在后面的列表胜出，如当前写入目标优先）。
  */
 export function mergeChildSourcesByTimestamp(
-  sources: Array<{ children: ChildCommentRecord[]; tsMs: number | null }>
+  sources: Array<{
+    children: ChildCommentRecord[];
+    tsMs: number | null;
+    itemTsById?: ReadonlyMap<string, number | null>;
+  }>
 ): ChildCommentRecord[] {
-  const nonEmpty = sources
-    .map((s, idx) => ({ ...s, idx }))
-    .filter(s => s.children.length > 0);
+  const nonEmpty = sources.filter(s => s.children.length > 0);
   if (nonEmpty.length === 0) return [];
   if (nonEmpty.length === 1) return mergeStoredChildrenLists(nonEmpty[0].children);
-  nonEmpty.sort((a, b) => {
-    if (a.tsMs !== null && b.tsMs !== null && a.tsMs !== b.tsMs) {
-      return a.tsMs - b.tsMs;
+  const merged = new Map<string, TimestampedChildItem>();
+  for (const source of nonEmpty) {
+    for (const child of source.children) {
+      if (!child || typeof child.id !== "string" || !child.id) continue;
+      const itemTs = source.itemTsById?.has(child.id)
+        ? (source.itemTsById.get(child.id) ?? null)
+        : source.tsMs;
+      acceptTimestampedChild(merged, { record: child, tsMs: itemTs });
     }
-    if (a.tsMs !== null && b.tsMs === null) return 1;
-    if (a.tsMs === null && b.tsMs !== null) return -1;
-    return a.idx - b.idx;
-  });
-  return mergeStoredChildrenLists(...nonEmpty.map(s => s.children));
+  }
+  return Array.from(merged.values(), item => item.record);
 }
 
 export type CrossSourceRootFreshness = {
@@ -903,13 +907,15 @@ export async function fetchOtherExternalChildHistory(opts: {
   childrenByRoot: Map<string, ChildCommentRecord[]>;
   rootIdsWithData: Set<string>;
   latestTsByRoot: Map<string, number | null>;
+  childTsByRoot: Map<string, Map<string, number | null>>;
 }> {
   const childrenByRoot = new Map<string, ChildCommentRecord[]>();
   const rootIdsWithData = new Set<string>();
   const latestTsByRoot = new Map<string, number | null>();
+  const childTsByRoot = new Map<string, Map<string, number | null>>();
   const uniqueIds = Array.from(new Set(opts.rootIds.filter(Boolean)));
   if (!opts.bucket || uniqueIds.length === 0) {
-    return { failed: false, childrenByRoot, rootIdsWithData, latestTsByRoot };
+    return { failed: false, childrenByRoot, rootIdsWithData, latestTsByRoot, childTsByRoot };
   }
 
   const discovery = await listReadableCommentOffloadTargetsWithStatus(opts.bucket).catch(() => ({
@@ -928,7 +934,7 @@ export async function fetchOtherExternalChildHistory(opts: {
     healthyTargets.push(t);
   }
   if (healthyTargets.length === 0) {
-    return { failed, childrenByRoot, rootIdsWithData, latestTsByRoot };
+    return { failed, childrenByRoot, rootIdsWithData, latestTsByRoot, childTsByRoot };
   }
 
   const perTargetResults = await Promise.all(
@@ -1027,18 +1033,21 @@ export async function fetchOtherExternalChildHistory(opts: {
   }
   for (const [rid, byId] of mergedItemsByRoot) {
     const records: ChildCommentRecord[] = [];
+    const perChildTs = new Map<string, number | null>();
     let latestTs: number | null = null;
-    for (const item of byId.values()) {
+    for (const [cid, item] of byId) {
       records.push(item.record);
+      perChildTs.set(cid, item.tsMs);
       if (item.tsMs !== null && (latestTs === null || item.tsMs > latestTs)) {
         latestTs = item.tsMs;
       }
     }
     childrenByRoot.set(rid, records);
     latestTsByRoot.set(rid, latestTs);
+    childTsByRoot.set(rid, perChildTs);
   }
 
-  return { failed, childrenByRoot, rootIdsWithData, latestTsByRoot };
+  return { failed, childrenByRoot, rootIdsWithData, latestTsByRoot, childTsByRoot };
 }
 
 /**

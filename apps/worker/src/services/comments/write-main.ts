@@ -334,7 +334,8 @@ async function replaceCommentsByRootInner(
           failed: false,
           childrenByRoot: new Map<string, ChildCommentRecord[]>(),
           rootIdsWithData: new Set<string>(),
-          latestTsByRoot: new Map<string, number | null>()
+          latestTsByRoot: new Map<string, number | null>(),
+          childTsByRoot: new Map<string, Map<string, number | null>>()
         }),
     !input.partial
       ? fetchOtherExternalLiveRoots({
@@ -820,7 +821,8 @@ async function replaceCommentsByRootInner(
         const prevChildren = mergeChildSourcesByTimestamp([
           {
             children: otherExternalList,
-            tsMs: isTransitionRoot ? (otherExternalHistory.latestTsByRoot.get(root.id) ?? null) : null
+            tsMs: isTransitionRoot ? (otherExternalHistory.latestTsByRoot.get(root.id) ?? null) : null,
+            itemTsById: isTransitionRoot ? otherExternalHistory.childTsByRoot.get(root.id) : undefined
           },
           { children: localPrev, tsMs: localTsMs }
         ]);
@@ -1019,8 +1021,9 @@ async function replaceCommentsByRootInner(
     const isTransitionRoot = transitionRootIds.has(root.id);
     const otherExternalList = isTransitionRoot ? (otherExternalHistory.childrenByRoot.get(root.id) ?? []) : [];
     const otherExternalTsMs = isTransitionRoot ? (otherExternalHistory.latestTsByRoot.get(root.id) ?? null) : null;
+    const otherExternalItemTs = isTransitionRoot ? otherExternalHistory.childTsByRoot.get(root.id) : undefined;
     const baseSeed = mergeChildSourcesByTimestamp([
-      { children: otherExternalList, tsMs: otherExternalTsMs },
+      { children: otherExternalList, tsMs: otherExternalTsMs, itemTsById: otherExternalItemTs },
       { children: legacyList, tsMs: parseTimestampMs(existingThread?.synced_at) }
     ]);
     let childrenToStore = archiveMergeChildren(baseSeed, children, root.isChildrenComplete);
@@ -1046,7 +1049,7 @@ async function replaceCommentsByRootInner(
             ? mergeStoredChildrenLists(legacyList, stored.children)
             : stored.children;
         const baseChildren = mergeChildSourcesByTimestamp([
-          { children: otherExternalList, tsMs: otherExternalTsMs },
+          { children: otherExternalList, tsMs: otherExternalTsMs, itemTsById: otherExternalItemTs },
           { children: localBase, tsMs: maxTimestampMs(stored.updatedAt, existingThread?.synced_at) }
         ]);
         childrenToStore = archiveMergeChildren(baseChildren, children, root.isChildrenComplete);
