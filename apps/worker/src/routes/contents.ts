@@ -26,11 +26,16 @@ export const contentRoutes = new Hono<{ Bindings: Bindings }>();
  * 主 R2 未命中时，从外部扩容库透明回读正文 HTML。
  * 正文被 offload 到 Turso / 跨账号 D1 的 content_blobs 或外部 S3 时，详情页依然无感可读。
  */
-async function readOffloadedHtml(
+const EXTERNAL_HTML_READ_BUDGET_MS = 18_000;
+const EXTERNAL_HTML_PER_TARGET_TIMEOUT_MS = 4_500;
+const EXTERNAL_HTML_MIN_TIMEOUT_MS = 1_000;
+
+export async function readOffloadedHtml(
   pk: string,
   hash: string | null | undefined,
   bucket: any,
-  policy?: ExternalTargetUrlPolicy
+  policy?: ExternalTargetUrlPolicy,
+  budgetOpts?: { budgetMs?: number; perTargetTimeoutMs?: number; minTimeoutMs?: number }
 ): Promise<string | null> {
   if (!bucket) return null;
   let targets: ExternalStorageTarget[] = [];
@@ -39,11 +44,56 @@ async function readOffloadedHtml(
   } catch {
     return null;
   }
-  for (const target of targets) {
-    const html = await readOffloadedContentHtml(target, pk, hash || undefined, policy, {
-      allowLegacyFallback: true
-    }).catch(() => null);
-    if (html) return html;
+  const budgetMs = budgetOpts?.budgetMs ?? EXTERNAL_HTML_READ_BUDGET_MS;
+  const perTargetTimeoutMs = budgetOpts?.perTargetTimeoutMs ?? EXTERNAL_HTML_PER_TARGET_TIMEOUT_MS;
+  const minTimeoutMs = budgetOpts?.minTimeoutMs ?? EXTERNAL_HTML_MIN_TIMEOUT_MS;
+  const deadline = Date.now() + budgetMs;
+  const failedTargetIds = new Set<string>();
+  // 有明确 hash 时先跨全部外部库（活跃库优先于归档库）跑一轮精确 hash 匹配，
+  // 防止旧归档库里的无 hash 遗留对象遮蔽新库里的最新版本；按剩余待探测目标数切分预算并封顶 4.5s，
+  // 防止前 4 个活跃库挂起吞光 18s 预算而饿死第 5+ 归档库与无 hash 兼容轮。
+  if (hash) {
+    for (let i = 0; i < targets.length; i++) {
+      const target = targets[i];
+      const remaining = deadline - Date.now();
+      if (remaining < minTimeoutMs) return null;
+      const remainingTargets = Math.max(1, targets.length - i);
+      const timeoutMs = Math.min(
+        perTargetTimeoutMs,
+        Math.max(minTimeoutMs, Math.floor(remaining / remainingTargets))
+      );
+      try {
+        const html = await readOffloadedContentHtml(target, pk, hash, policy, {
+          exactHashOnly: true,
+          timeoutMs,
+          throwOnTransportError: true
+        });
+        if (html) return html;
+      } catch {
+        failedTargetIds.add(target.id);
+      }
+    }
+  }
+  const fallbackTargets = targets.filter(t => !failedTargetIds.has(t.id));
+  for (let i = 0; i < fallbackTargets.length; i++) {
+    const target = fallbackTargets[i];
+    const remaining = deadline - Date.now();
+    if (remaining < minTimeoutMs) break;
+    const remainingTargets = Math.max(1, fallbackTargets.length - i);
+    const timeoutMs = Math.min(
+      perTargetTimeoutMs,
+      Math.max(minTimeoutMs, Math.floor(remaining / remainingTargets))
+    );
+    try {
+      const html = await readOffloadedContentHtml(target, pk, hash || undefined, policy, {
+        allowLegacyFallback: true,
+        timeoutMs,
+        throwOnTransportError: true
+      });
+      if (html) return html;
+    } catch {
+      failedTargetIds.add(target.id);
+    }
   }
   return null;
 }

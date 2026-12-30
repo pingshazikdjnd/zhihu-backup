@@ -29,7 +29,9 @@ import {
   hasOffloadedContentHtml,
   isLocalDevRequest,
   localDevContext,
-  resolveActiveOffloadTarget,
+  resolveActiveOffloadTargets,
+  recordExternalWriteFailure,
+  recordExternalWriteSuccess,
   ensureRemoteCommentSchema,
   putOffloadedContentHtml,
   validateExternalTargetUrl,
@@ -152,8 +154,10 @@ ingestRoutes.post("/content", async c => {
     if (!isSameContentHash || !hadStoredBody || forceRewriteBody) {
       if (storedHtml) {
         const targetPolicy = { allowLocalLoopback: isLocalDevRequest(c) };
-        const contentOffload = await resolveActiveOffloadTarget(c.env.BUCKET, "contents", targetPolicy).catch(() => null);
-        if (contentOffload) {
+        const contentOffloads = await resolveActiveOffloadTargets(c.env.BUCKET, "contents", targetPolicy, {
+          excludeQuarantined: true
+        }).catch(() => []);
+        for (const contentOffload of contentOffloads) {
           try {
             const alreadyOffloaded = !forceRewriteBody && isSameContentHash
               ? await hasOffloadedContentHtml(contentOffload, pk, targetHash, targetPolicy).catch(() => false)
@@ -162,19 +166,22 @@ ingestRoutes.post("/content", async c => {
               await ensureRemoteCommentSchema(contentOffload, targetPolicy);
               await putOffloadedContentHtml(contentOffload, pk, targetHash, storedHtml, targetPolicy);
               wroteBodyToStorage = true;
-              if (forceRewriteBody) {
-                await bucket.delete(`html/${pk}/${targetHash}`);
-              }
-              const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
-              await purgeR2EdgeCache(`html/${pk}/${targetHash}`, { cacheOrigins });
-              await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins });
             }
+            recordExternalWriteSuccess(contentOffload);
             htmlOffloadedTo = contentOffload.name;
+            break;
           } catch (err) {
-            // 外部库不可用时绝不能丢正文：降级回主 R2
-            console.warn("[ingest] content offload failed, fallback to main R2:", err);
+            recordExternalWriteFailure(contentOffload, err);
+            // 当前外部库不可用或满额时自动顺延下一库，全部失败则无损降级回主 R2
+            console.warn(`[ingest] content offload failed (${contentOffload.name}), trying next/fallback:`, err);
             htmlOffloadedTo = null;
           }
+        }
+        // 外部写入已成功后仅在非强制路径清理边缘缓存；强制修复路径保留并覆盖写回主 R2 副本。
+        if (htmlOffloadedTo && !forceRewriteBody) {
+          const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
+          await purgeR2EdgeCache(`html/${pk}/${targetHash}`, { cacheOrigins }).catch(() => {});
+          await purgeR2EdgeCache(`html/${pk}`, { cacheOrigins }).catch(() => {});
         }
       }
 
@@ -193,7 +200,7 @@ ingestRoutes.post("/content", async c => {
         return true;
       };
 
-      if (storedHtml && !htmlOffloadedTo) {
+      if (storedHtml && (!htmlOffloadedTo || forceRewriteBody)) {
         const wroteHtml = await putIfAbsent(`html/${pk}/${targetHash}`, storedHtml, "text/html; charset=utf-8", "html");
         if (wroteHtml) {
           wroteBodyToStorage = true;

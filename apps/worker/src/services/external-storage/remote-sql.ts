@@ -61,6 +61,9 @@ export function validateExternalTargetEndpoint(
 
 const DEFAULT_REMOTE_SQL_TIMEOUT_MS = 10_000;
 const REMOTE_SCHEMA_TIMEOUT_MS = 25_000;
+const D1_DEFAULT_READ_CONCURRENCY = 4;
+const D1_MAX_BATCH_CONCURRENCY = 6;
+const READ_ONLY_SQL_RE = /^\s*(?:SELECT|PRAGMA|WITH\b[\s\S]*?\bSELECT)\b/i;
 
 function toTursoArg(p: unknown) {
   if (p === null || p === undefined) return { type: "null" };
@@ -98,10 +101,10 @@ function fromTursoCell(cell: any): any {
   }
 }
 
-function parseTursoExecuteResult(first: any, index: number): RemoteSqlResult {
+function parseTursoExecuteResult(first: any, index: number, secret?: string): RemoteSqlResult {
   if (!first) throw new Error(`Turso 返回缺少 results[${index}]`);
   if (first.type === "error") {
-    throw new Error(`Turso SQL 错误: ${JSON.stringify(first.error ?? first).slice(0, 180)}`);
+    throw new Error(`Turso SQL 错误: ${redactSecret(JSON.stringify(first.error ?? first).slice(0, 180), secret)}`);
   }
   const result = first.response?.result ?? {};
   const cols: Array<{ name?: string }> = Array.isArray(result.cols) ? result.cols : [];
@@ -160,7 +163,7 @@ async function executeTursoBatch(
     if (signal.aborted) throw err;
   }
   const results = Array.isArray(json?.results) ? json.results : [];
-  return statements.map((_, i) => parseTursoExecuteResult(results[i], i));
+  return statements.map((_, i) => parseTursoExecuteResult(results[i], i, target.authToken));
 }
 
 async function executeD1Statement(
@@ -243,19 +246,61 @@ export async function executeRemoteSqlBatch(
       return await executeTursoBatch(target, statements, controller.signal, allowLocalLoopback);
     }
     if (target.provider === "cloudflare_d1") {
-      const results: RemoteSqlResult[] = [];
-      for (const statement of statements) {
-        if (controller.signal.aborted) throw remoteAbortError(controller.signal.reason);
-        results.push(
-          await executeD1Statement(
-            target,
-            statement.sql,
-            statement.params ?? [],
-            controller.signal,
-            allowLocalLoopback
-          )
-        );
+      const requestedConcurrency =
+        typeof opts.concurrency === "number" && Number.isFinite(opts.concurrency)
+          ? Math.min(Math.max(Math.trunc(opts.concurrency), 1), D1_MAX_BATCH_CONCURRENCY)
+          : 0;
+      const allReadOnly = statements.length > 1 && statements.every(s => READ_ONLY_SQL_RE.test(s.sql));
+      const poolSize = requestedConcurrency > 0
+        ? Math.min(requestedConcurrency, statements.length)
+        : allReadOnly
+        ? Math.min(D1_DEFAULT_READ_CONCURRENCY, statements.length)
+        : 1;
+      if (poolSize <= 1) {
+        const results: RemoteSqlResult[] = [];
+        for (const statement of statements) {
+          if (controller.signal.aborted) throw remoteAbortError(controller.signal.reason);
+          results.push(
+            await executeD1Statement(
+              target,
+              statement.sql,
+              statement.params ?? [],
+              controller.signal,
+              allowLocalLoopback
+            )
+          );
+        }
+        return results;
       }
+      const results = new Array<RemoteSqlResult>(statements.length);
+      let nextIdx = 0;
+      let firstError: unknown = null;
+      const workers = Array.from({ length: poolSize }, async () => {
+        while (true) {
+          if (firstError !== null || controller.signal.aborted) return;
+          const idx = nextIdx++;
+          if (idx >= statements.length) return;
+          const statement = statements[idx];
+          try {
+            results[idx] = await executeD1Statement(
+              target,
+              statement.sql,
+              statement.params ?? [],
+              controller.signal,
+              allowLocalLoopback
+            );
+          } catch (err) {
+            if (firstError === null) {
+              firstError = err;
+              controller.abort(err);
+            }
+            return;
+          }
+        }
+      });
+      await Promise.all(workers);
+      if (firstError !== null) throw firstError;
+      if (controller.signal.aborted) throw remoteAbortError(controller.signal.reason);
       return results;
     }
     throw new Error(`外部存储类型 ${target.provider} 不支持远程 SQL`);
@@ -436,40 +481,78 @@ export function resetRemoteSchemaCache(): void {
 /** 统一处理 content_blob_versions -> content_blobs -> 跨 isolate 重探的三段式查询 */
 async function queryVersionedWithLegacyFallback<T>(
   target: ExternalStorageTarget,
-  policy: ExternalTargetUrlPolicy | undefined,
+  sqlOpts: RemoteSqlOptions & { throwOnTransportError?: boolean },
   versionedQuery: { sql: string; params: unknown[] },
   legacyQuery: { sql: string; params: unknown[] },
   extract: (rows: Record<string, any>[]) => T | null
 ): Promise<T | null> {
   const schemaKey = remoteSchemaCacheKey(target);
   const skippedVersioned = missingVersionedContentTableTargets.has(schemaKey);
+  const deadline =
+    typeof sqlOpts.timeoutMs === "number" && sqlOpts.timeoutMs > 0
+      ? Date.now() + sqlOpts.timeoutMs
+      : null;
+  const nextStepOpts = (): (RemoteSqlOptions & { throwOnTransportError?: boolean }) | null => {
+    if (deadline === null) return sqlOpts;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      if (sqlOpts.throwOnTransportError) {
+        throw new Error(`外部库 SQL 超时（${target.name || target.id}）`);
+      }
+      return null;
+    }
+    return { ...sqlOpts, timeoutMs: remaining };
+  };
 
   if (!skippedVersioned) {
+    const stepOpts = nextStepOpts();
+    if (!stepOpts) return null;
     const schemaGen = remoteSchemaCacheGeneration;
     try {
-      const res = await executeRemoteSql(target, versionedQuery.sql, versionedQuery.params, policy);
+      const res = await executeRemoteSql(target, versionedQuery.sql, versionedQuery.params, stepOpts);
       const val = extract(res.rows);
       if (val !== null) return val;
     } catch (err) {
-      if (isNoSuchTableError(err)) markVersionedContentTableMissing(schemaKey, schemaGen);
+      if (isNoSuchTableError(err)) {
+        markVersionedContentTableMissing(schemaKey, schemaGen);
+      } else {
+        // 非缺表错误（超时 / 网络 / 5xx）直接中止：禁止对同一故障目标再发第二条 SQL
+        if (sqlOpts.throwOnTransportError) throw err;
+        return null;
+      }
     }
   }
 
-  try {
-    const res = await executeRemoteSql(target, legacyQuery.sql, legacyQuery.params, policy);
-    const val = extract(res.rows);
-    if (val !== null) return val;
-  } catch { /* fallback to re-probe if versioned was skipped */ }
+  {
+    const stepOpts = nextStepOpts();
+    if (!stepOpts) return null;
+    try {
+      const res = await executeRemoteSql(target, legacyQuery.sql, legacyQuery.params, stepOpts);
+      const val = extract(res.rows);
+      if (val !== null) return val;
+    } catch (err) {
+      if (!isNoSuchTableError(err)) {
+        if (sqlOpts.throwOnTransportError) throw err;
+        return null;
+      }
+    }
+  }
 
   if (skippedVersioned) {
+    const stepOpts = nextStepOpts();
+    if (!stepOpts) return null;
     const reProbeGen = remoteSchemaCacheGeneration;
     try {
-      const res = await executeRemoteSql(target, versionedQuery.sql, versionedQuery.params, policy);
+      const res = await executeRemoteSql(target, versionedQuery.sql, versionedQuery.params, stepOpts);
       missingVersionedContentTableTargets.delete(schemaKey);
       remoteSchemaCacheGeneration += 1;
       return extract(res.rows);
     } catch (err) {
-      if (isNoSuchTableError(err)) markVersionedContentTableMissing(schemaKey, reProbeGen);
+      if (isNoSuchTableError(err)) {
+        markVersionedContentTableMissing(schemaKey, reProbeGen);
+      } else if (sqlOpts.throwOnTransportError) {
+        throw err;
+      }
     }
   }
 
@@ -489,7 +572,7 @@ export async function hasOffloadedContentHtml(
 
   const hit = await queryVersionedWithLegacyFallback<boolean>(
     target,
-    policy,
+    policy ?? {},
     { sql: `SELECT 1 AS hit FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`, params: [pk, hash] },
     { sql: `SELECT 1 AS hit FROM content_blobs WHERE pk = ? AND content_hash = ? LIMIT 1`, params: [pk, hash] },
     rows => (rows.length > 0 ? true : null)
@@ -532,21 +615,35 @@ export async function readOffloadedContentHtml(
   pk: string,
   hash?: string,
   policy?: ExternalTargetUrlPolicy,
-  opts?: { allowLegacyFallback?: boolean }
+  opts?: { allowLegacyFallback?: boolean; exactHashOnly?: boolean; timeoutMs?: number; throwOnTransportError?: boolean }
 ): Promise<string | null> {
   if (validateExternalTargetEndpoint(target, policy)) return null;
-  const allowLegacyFallback = Boolean(opts?.allowLegacyFallback);
+  const allowLegacyFallback = opts?.exactHashOnly ? false : Boolean(opts?.allowLegacyFallback);
+  const deadline =
+    typeof opts?.timeoutMs === "number" && opts.timeoutMs > 0
+      ? Date.now() + opts.timeoutMs
+      : null;
   if (isObjectStorageProvider(target.provider)) {
     const candidates = hash
       ? (allowLegacyFallback ? [`html/${pk}/${hash}`, `html/${pk}`] : [`html/${pk}/${hash}`])
       : [`html/${pk}/latest`, `html/${pk}`];
     for (const key of candidates) {
-      const text = await getExternalObjectText(target, key, policy);
+      const remaining = deadline !== null ? deadline - Date.now() : opts?.timeoutMs;
+      if (typeof remaining === "number" && remaining <= 0) break;
+      const text = await getExternalObjectText(target, key, policy, undefined, {
+        timeoutMs: remaining,
+        throwOnTransportError: opts?.throwOnTransportError
+      });
       if (text) return text;
     }
     return null;
   }
 
+  const sqlOpts: RemoteSqlOptions & { throwOnTransportError?: boolean } = {
+    ...(policy ?? {}),
+    ...(typeof opts?.timeoutMs === "number" && opts.timeoutMs > 0 ? { timeoutMs: opts.timeoutMs } : {}),
+    ...(opts?.throwOnTransportError ? { throwOnTransportError: true } : {})
+  };
   const extractHtml = (rows: Record<string, any>[]) => {
     const html = rows[0]?.content_html;
     return typeof html === "string" && html ? html : null;
@@ -558,7 +655,7 @@ export async function readOffloadedContentHtml(
       : `SELECT content_html FROM content_blobs WHERE pk = ? AND content_hash = ? LIMIT 1`;
     return queryVersionedWithLegacyFallback(
       target,
-      policy,
+      sqlOpts,
       { sql: `SELECT content_html FROM content_blob_versions WHERE pk = ? AND content_hash = ? LIMIT 1`, params: [pk, hash] },
       { sql: legacySql, params: [pk, hash] },
       extractHtml
@@ -566,7 +663,7 @@ export async function readOffloadedContentHtml(
   }
   return queryVersionedWithLegacyFallback(
     target,
-    policy,
+    sqlOpts,
     { sql: `SELECT content_html FROM content_blob_versions WHERE pk = ? ORDER BY updated_at DESC LIMIT 1`, params: [pk] },
     { sql: `SELECT content_html FROM content_blobs WHERE pk = ? LIMIT 1`, params: [pk] },
     extractHtml

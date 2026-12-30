@@ -260,7 +260,8 @@ export async function headExternalObject(
   target: ExternalStorageTarget,
   objectKey: string,
   policy?: ExternalTargetUrlPolicy,
-  outerSignal?: AbortSignal
+  outerSignal?: AbortSignal,
+  timeoutMs: number = S3_REQUEST_TIMEOUT_MS
 ): Promise<boolean> {
   if (!isObjectStorageProvider(target.provider)) return false;
   const url = buildS3Url(target, objectKey);
@@ -268,7 +269,8 @@ export async function headExternalObject(
   if (validateOutboundUrl(url, { allowLocalLoopback: resolveEffectiveAllowLocalLoopback(policy), allowHttpPublic: false })) {
     return false;
   }
-  const { signal, cleanup } = createScopedTimeout(S3_REQUEST_TIMEOUT_MS, outerSignal);
+  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : S3_REQUEST_TIMEOUT_MS;
+  const { signal, cleanup } = createScopedTimeout(effectiveTimeout, outerSignal);
   try {
     const headers = await buildS3AuthHeaders(target, "HEAD", url);
     const res = await fetch(url, { method: "HEAD", redirect: "manual", headers, signal });
@@ -285,7 +287,8 @@ export async function getExternalObject(
   target: ExternalStorageTarget,
   objectKey: string,
   policy?: ExternalTargetUrlPolicy,
-  outerSignal?: AbortSignal
+  outerSignal?: AbortSignal,
+  opts?: { throwOnError?: boolean }
 ): Promise<{ body: ReadableStream | null; contentType: string; etag: string | null } | null> {
   if (!isObjectStorageProvider(target.provider)) return null;
   const url = buildS3Url(target, objectKey);
@@ -300,6 +303,9 @@ export async function getExternalObject(
     const res = await fetch(url, { method: "GET", redirect: "manual", headers, signal });
     if (!res.ok) {
       await cancelResponseBodyQuietly(res);
+      if (opts?.throwOnError && res.status !== 404 && res.status !== 410) {
+        throw new Error(`external object HTTP ${res.status}`);
+      }
       return null;
     }
     const rawBody = res.body;
@@ -375,7 +381,8 @@ export async function getExternalObject(
       contentType: res.headers.get("content-type") || "",
       etag: res.headers.get("etag")
     };
-  } catch {
+  } catch (err) {
+    if (opts?.throwOnError) throw err;
     return null;
   } finally {
     if (!handedOffToStream) cleanup();
@@ -386,7 +393,8 @@ export async function getExternalObjectText(
   target: ExternalStorageTarget,
   objectKey: string,
   policy?: ExternalTargetUrlPolicy,
-  outerSignal?: AbortSignal
+  outerSignal?: AbortSignal,
+  opts?: { timeoutMs?: number; throwOnTransportError?: boolean }
 ): Promise<string | null> {
   if (!isObjectStorageProvider(target.provider)) return null;
   const url = buildS3Url(target, objectKey);
@@ -394,17 +402,24 @@ export async function getExternalObjectText(
   if (validateOutboundUrl(url, { allowLocalLoopback: resolveEffectiveAllowLocalLoopback(policy), allowHttpPublic: false })) {
     return null;
   }
-  const { signal, cleanup } = createScopedTimeout(S3_REQUEST_TIMEOUT_MS, outerSignal);
+  const timeoutMs = typeof opts?.timeoutMs === "number" && opts.timeoutMs > 0
+    ? Math.min(S3_REQUEST_TIMEOUT_MS, opts.timeoutMs)
+    : S3_REQUEST_TIMEOUT_MS;
+  const { signal, cleanup } = createScopedTimeout(timeoutMs, outerSignal);
   try {
     const headers = await buildS3AuthHeaders(target, "GET", url);
     const res = await fetch(url, { method: "GET", redirect: "manual", headers, signal });
     if (!res.ok) {
       await cancelResponseBodyQuietly(res);
+      if (opts?.throwOnTransportError && res.status >= 500) {
+        throw new Error(`对象存储 GET HTTP ${res.status}`);
+      }
       return null;
     }
     const text = await readRemoteResponseBody(res, signal, () => res.text());
     return text.length > 0 ? text : null;
-  } catch {
+  } catch (err) {
+    if (opts?.throwOnTransportError) throw err;
     return null;
   } finally {
     cleanup();

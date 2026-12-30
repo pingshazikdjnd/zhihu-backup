@@ -16,7 +16,7 @@ export type ExternalProviderType =
   | "s3_r2"
   | "webhook";
 export type ExternalSyncScope = "contents" | "comments" | "images" | "collections" | "upvotes";
-export type ExternalStorageRole = "offload" | "overflow" | "mirror";
+export type ExternalStorageRole = "offload" | "overflow" | "archive" | "mirror";
 
 export function isObjectStorageProvider(provider: ExternalProviderType): boolean {
   return (
@@ -27,7 +27,7 @@ export function isObjectStorageProvider(provider: ExternalProviderType): boolean
   );
 }
 
-export const DEFAULT_OVERFLOW_THRESHOLD_ROWS = 1_500_000;
+export const DEFAULT_OVERFLOW_THRESHOLD_ROWS = 450_000;
 
 export type ClientExternalStorageTarget = {
   id: string;

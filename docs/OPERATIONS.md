@@ -1,6 +1,6 @@
 # 运维与本地采集手册
 
-本手册涵盖本项目日常本地增量同步、全新空白本地库全量重扒、存量数据专项补采、本地只读体检与三阶段打包上云的完整实操步骤，所有脚本路径与参数均与仓库当前实现一致。
+本手册涵盖本项目日常本地增量同步、全新空白本地库全量重扒、存量数据专项补采、本地只读体检与多模式打包上云的完整实操步骤，所有脚本路径与参数均与仓库当前实现一致。
 
 > **安全提醒**：下列所有本地运维脚本均严格遵守「凭据不落日志」约定，`.env.local`、`.dev.vars` 与临时 `INPUT.json` 中的 Cookie / 密钥仅在内存使用并在退出时清理。文档示例中所有域名与密钥均使用占位符。
 
@@ -200,40 +200,88 @@ node scripts/verify-local-harvest.mjs
 node scripts/verify-local-harvest.mjs --json
 ```
 
-### 4.2 三阶段打包与安全上云（[scripts/upload-to-cloudflare.mjs](../scripts/upload-to-cloudflare.mjs)）
+### 4.2 多模式打包与安全上云（[scripts/upload-to-cloudflare.mjs](../scripts/upload-to-cloudflare.mjs)）
 
-脚本按外键顺序导出全部 14 张表（含 `image_tasks`），并对 `app_settings` 执行**严格白名单导出（仅导出 `sync_config`）**，清空线上表时自动保留 9 项远端运行态键（`zhihu_cookie`、`fallback_ai_api_key`、`cookie_write_token`、`external_storage_targets`、`sync_config`、`upvotes_cursor`、`apify_last_run`、`ai_daily_neuron_budget`、`sync_lock`），防止本地旧配置覆盖线上凭据或锁。
+脚本支持 **4 种上云档位（`--profile`）**，均对 `app_settings` 执行**严格白名单导出（仅导出 `sync_config`）**，清空线上表时自动保留 9 项远端运行态键（`zhihu_cookie`、`fallback_ai_api_key`、`cookie_write_token`、`external_storage_targets`、`sync_config`、`upvotes_cursor`、`apify_last_run`、`ai_daily_neuron_budget`、`sync_lock`），防止本地旧配置覆盖线上凭据或锁：
 
-#### 阶段 1：纯只读预检（默认模式）
+| `--profile` | 适用人群 | 拆分逻辑 |
+|---|---|---|
+| `full`（默认） | 总 D1 ≤ 450 MB | 全部 14 张表进单个主 D1 + 全部 R2 对象进主 R2 |
+| `cf-core` | 存量评论留本地 / 以后增量走外库 | 仅主 D1 核心小表（跳过评论表与已完成 `image_tasks`）+ 主 R2 |
+| `cf-sharded` | **纯 Cloudflare 免费全家桶（只用 CF）** | 主 D1 仅放核心表（<120 MB）；评论按 `content_pk` 聚合切为多个 ≤360 MB 分片目录导入第 2~10 个 CF D1 |
+| `federated` | **多云免费拼装（白嫖各家额度）** | 主 D1 放核心表；`--upload-turso` 将全量评论一次灌进 Turso 5 GB；`--upload-s3` 将图片直传 Backblaze B2 / 外部 R2 / Tigris |
+
+#### 阶段 1：纯只读预检与路线评估（默认模式）
 
 ```bash
+# 全量只读预检（自动给出纯 CF 多 D1 分片数与多云拼装评估）
 node scripts/upload-to-cloudflare.mjs
-# 或
-node scripts/upload-to-cloudflare.mjs --dry-run --json
+
+# 按纯 CF 多 D1 或多云拼装档位预检
+node scripts/upload-to-cloudflare.mjs --dry-run --profile=cf-sharded --max-shard-mb=360
+node scripts/upload-to-cloudflare.mjs --dry-run --profile=federated --r2-prefixes=html,childcomments
 ```
 
-#### 阶段 2：本地打包（零拷贝清单）
+#### 阶段 2A：单库模式上云（总 D1 ≤ 450 MB）
 
-生成 `data/cf-upload-bundle/d1-chunks/chunk-NNNN.sql`、`0000_wipe_remote_tables.sql` 与直接指向 `blobs/<blob_id>` 的零拷贝清单 `r2-manifest.jsonl`（不复制任何 R2 实体文件）：
-
-```bash
+```powershell
 node scripts/upload-to-cloudflare.mjs --export-only --chunk-rows=2000 --chunk-mb=5
-```
 
-#### 阶段 3：真上云（双重确认 + 断点续传）
-
-必须同时提供 `--execute-remote` 与 `--confirm-wipe-remote` 才会操作线上资源。建议设置环境变量 `CF_ACCOUNT_ID`（或 `CLOUDFLARE_ACCOUNT_ID`）与 `CF_API_TOKEN`（或 `CLOUDFLARE_API_TOKEN`）以启用 Cloudflare REST API 高并发直传与线上 R2 对象枚举清理；未配置时自动回退至 `wrangler` CLI（此时因 wrangler 无法枚举远端全量 R2 对象，需按需附加 `--skip-r2-wipe`）：
-
-```bash
-# PowerShell 设置上云凭据（仅当前终端会话有效，不落盘）
+# PowerShell 设置上云凭据（仅当前终端会话有效，不落盘；bash/zsh 请改用 export VAR=...）
 $env:CF_ACCOUNT_ID = "<你的 Cloudflare Account ID>"
 $env:CF_API_TOKEN  = "<具有 D1 Edit + R2 Edit 权限的 API Token>"
 
-# 执行清空并断点续传导入
+# 清空线上并断点续传导入（双 flag 缺一不可）
 node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote --concurrency=16
 ```
 
-- **R2 `key + etag` 严格断点续传**：每上传成功一片 SQL 或一个 R2 对象会写入 `data/cf-upload-bundle/upload-progress.json` 与 `r2-done.log`（JSON Lines，必须 `key` 与去引号后的 `etag` 完全一致才判定跳过）；中断后重跑同一条命令即可自动续传。如需在已有进度下强行重新清空线上库，需显式追加 `--force-wipe`。
+#### 阶段 2B：纯 Cloudflare 多 D1 分库上云（零第三方账号）
+
+> 前置条件：先在 Cloudflare 控制台新建目标分片 D1（如 `zhihu-comments-1`、`zhihu-comments-2`），并配置好 `CF_ACCOUNT_ID` / `CF_API_TOKEN`（或已执行 `pnpm --dir apps/worker exec wrangler login`）。
+> 若仅使用 `wrangler login` 登录而未配置 `CF_ACCOUNT_ID` / `CF_API_TOKEN`，步骤 2 无法通过 REST 枚举清空线上 R2 旧对象，必须追加 `--skip-r2-wipe`（旧 R2 对象会保留，仅同名 key 被新内容覆盖）。
+
+```powershell
+# 1) 导出主 D1 核心表 + 按 content_pk 聚合的评论分片目录（d1-shards/shard-01..NN）
+node scripts/upload-to-cloudflare.mjs --export-only --profile=cf-sharded --max-shard-mb=360
+
+# 2) 上传主 D1 核心表 + 主 R2（楼中楼 JSON 保留在主 R2 透明回读，省去额外 D1 分片）
+node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote
+# 若仅通过 wrangler login 登录（未配置 CF_ACCOUNT_ID / CF_API_TOKEN），改用：
+# node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote --skip-r2-wipe
+
+# 3) 按序导入在 CF 控制台建好的评论分片 D1（撞每日 10 万行写限额次日重跑自动续传）
+node scripts/upload-to-cloudflare.mjs --execute-shard=1 --target-db=zhihu-comments-1
+node scripts/upload-to-cloudflare.mjs --execute-shard=2 --target-db=zhihu-comments-2
+
+# 4) 在网页 /settings → 外部数据库与多云存储扩展 填入各分片 D1（AccountID/DatabaseID），
+#    已写满的旧分片点「封存只读 (archive)」，最新分片设为「直接分流扩容 (offload)」。
+```
+
+#### 阶段 2C：多云免费拼装上云（CF 主 D1 + Turso 评论 + B2 / 外部 R2 / Tigris 图片）
+
+```powershell
+# 1) 导出主 D1 核心表 + 主 R2（图片走 B2/外部 R2 时主 R2 只需传 html 与 childcomments；
+#    --execute-remote 默认仅清空清单所列前缀，不会误删主 R2 其他前缀）
+node scripts/upload-to-cloudflare.mjs --export-only --profile=federated --r2-prefixes=html,childcomments
+node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote
+
+# 2) 批量高速直传全量评论到 Turso（Hrana /v2/pipeline + 按目标库与 rowid 断点续传）
+$env:TURSO_URL = "https://<你的库>.turso.io"
+$env:TURSO_AUTH_TOKEN = "<Turso Auth Token>"
+node scripts/upload-to-cloudflare.mjs --upload-turso
+# 如希望把楼中楼 JSON 也放进 Turso，可追加 --turso-include-child-blobs
+
+# 3) 直传图片到 Backblaze B2 / 外部 CF R2 / Tigris（AWS4-HMAC-SHA256 + 按目标桶隔离断点续传）
+$env:S3_ENDPOINT = "https://s3.us-west-004.backblazeb2.com"
+$env:S3_BUCKET = "<你的 Bucket 名>"
+$env:S3_ACCESS_KEY_ID = "<Key ID>"
+$env:S3_SECRET_ACCESS_KEY = "<Secret Key>"
+node scripts/upload-to-cloudflare.mjs --upload-s3 --s3-prefixes=images
+
+# 4) 在网页 /settings 填入 Turso 与 B2/外部 R2/Tigris 即可透明回读并承接后续新增写入。
+```
+
+- **严格断点续传**：主 D1/R2 进度记录在 `data/cf-upload-bundle/upload-progress.json` 与 `r2-done.log`（`key + etag` 严格一致才跳过），纯 CF 分片按目标库隔离记录在 `d1-shards/shard-NN/progress.<target-db>.json`，Turso 记录在 `turso-progress.json`（校验目标库 URL 匹配），外部 S3 按目标桶隔离记录在 `s3-done-<hash>.log`；中断后重跑同一条命令即可自动续传。如需在已有进度下强行重新清空主库，需显式追加 `--force-wipe`。
 
 ---
 
@@ -244,7 +292,7 @@ node scripts/upload-to-cloudflare.mjs --execute-remote --confirm-wipe-remote --c
 ```bash
 # 导出线上 D1 全量 SQL（schema + 数据）
 cd apps/worker
-npx wrangler d1 export zhihu-backup --remote --output=../../backups/d1-$(date +%F).sql
+pnpm exec wrangler d1 export zhihu-backup --remote --output=../../backups/d1-$(date +%F).sql
 
 # 使用 rclone 同步线上 R2 存储桶到本地（先配置 Cloudflare R2 S3 凭据）
 rclone config create r2 s3 provider=Cloudflare \
@@ -260,7 +308,7 @@ rclone sync r2:zhihu-backup-storage backups/r2-$(date +%F)/
 | 现象 | 排查与处理方式 |
 |---|---|
 | **提示 Cookie 失效 / 爬虫报 `401`** | 浏览器重新登录 `www.zhihu.com` 复制整行 `cookie`（含 `z_c0`），在前端 `/settings`（或 `/auth`）粘贴保存即可，无需重新部署 Worker 或重启本地脚本。 |
-| **忘记网页端操作密码** | 可直接输入 Worker 环境变量中的 `COOKIE_WRITE_TOKEN` 或 `API_SECRET`（应急恢复主钥）解锁并重设；若需彻底清除 D1 在线密码，在 Cloudflare D1 Console 执行 `DELETE FROM app_settings WHERE key = 'cookie_write_token';`。 |
+| **忘记网页端操作密码** | 可输入 Worker 环境变量中的 `API_SECRET`（应急恢复主钥）解锁并重设（`COOKIE_WRITE_TOKEN` 仅在 D1 尚未设置密码时作为兜底生效）；若需彻底清除 D1 在线密码，在 Cloudflare D1 Console 执行 `DELETE FROM app_settings WHERE key = 'cookie_write_token';`。 |
 | **本地同步报 `409`（云端同步锁占用）** | 说明另一台机器或上一次异常被强杀（退出码 `131`）的同步持有着租约。最多等待 **15 分钟** 租约自动过期；或确认无其他实例在跑后通过 `POST /ingest/sync-lock/release` 释放对应 `ownerId`。 |
 | **本地同步提示 `.local-sync.lock` 已存在** | 检查日志里打印的旧 `PID` 是否仍在运行；确认无 `local-sync.mjs` / 爬虫进程存活后，手动删除 `apps/apify-crawler/.local-sync.lock` 即可。 |
 | **知乎触发 `40352` 人机验证** | 立刻停止并发脚本等待至少 10 分钟（`--cooldown-seconds=600`），用同账号浏览器访问知乎随便点开一个回答并完成滑块验证，再重新执行脚本从断点续跑。 |

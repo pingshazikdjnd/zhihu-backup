@@ -28,7 +28,7 @@ type Props = {
 
 const PROVIDER_META: Record<ExternalProviderType, { name: string; tag: string }> = {
   turso: { name: "Turso (LibSQL)", tag: "SQLite 数据库" },
-  cloudflare_d1: { name: "跨账号 Cloudflare D1", tag: "SQLite 数据库" },
+  cloudflare_d1: { name: "Cloudflare D1（同账号分库 / 跨账号）", tag: "SQLite 数据库" },
   supabase: { name: "Supabase Postgres", tag: "Postgres" },
   backblaze_b2: { name: "Backblaze B2", tag: "10GB 对象存储" },
   cloudflare_r2: { name: "外部 Cloudflare R2", tag: "10GB 对象存储" },
@@ -59,6 +59,11 @@ export default function ExternalStorageCard({
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showTargetForm, setShowTargetForm] = useState(false);
   const [editingTargetId, setEditingTargetId] = useState<string | null>(null);
+  const editingTargetIdRef = useRef<string | null>(null);
+  const setEditingTarget = (id: string | null) => {
+    editingTargetIdRef.current = id;
+    setEditingTargetId(id);
+  };
   const [targetName, setTargetName] = useState("");
   const [targetProvider, setTargetProvider] = useState<ExternalProviderType>("turso");
   const [targetEndpoint, setTargetEndpoint] = useState("");
@@ -66,7 +71,7 @@ export default function ExternalStorageCard({
   const [targetAccessKeyId, setTargetAccessKeyId] = useState("");
   const [targetRegion, setTargetRegion] = useState("");
   const [targetAuthToken, setTargetAuthToken] = useState("");
-  const [targetSyncScopes, setTargetSyncScopes] = useState<ExternalSyncScope[]>(["contents", "comments"]);
+  const [targetSyncScopes, setTargetSyncScopes] = useState<ExternalSyncScope[]>(["comments"]);
   const [targetStorageRole, setTargetStorageRole] = useState<ExternalStorageRole>("offload");
   const [targetOverflowThreshold, setTargetOverflowThreshold] = useState(String(DEFAULT_OVERFLOW_THRESHOLD_ROWS));
   const [targetEnabled, setTargetEnabled] = useState(true);
@@ -74,7 +79,7 @@ export default function ExternalStorageCard({
   const [testingTarget, setTestingTarget] = useState(false);
   const [targetActionMsg, setTargetActionMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [testingTargetId, setTestingTargetId] = useState<string | null>(null);
-  const [mutatingTargetId, setMutatingTargetId] = useState<string | null>(null);
+  const [mutatingTarget, setMutatingTarget] = useState<{ id: string; action: "toggle" | "archive" | "delete" } | null>(null);
 
   const clearResetTimer = () => {
     if (resetTimerRef.current) {
@@ -88,7 +93,7 @@ export default function ExternalStorageCard({
   const resetTargetForm = () => {
     clearResetTimer();
     setShowTargetForm(false);
-    setEditingTargetId(null);
+    setEditingTarget(null);
     setTargetName("");
     setTargetProvider("turso");
     setTargetEndpoint("");
@@ -96,21 +101,25 @@ export default function ExternalStorageCard({
     setTargetAccessKeyId("");
     setTargetRegion("");
     setTargetAuthToken("");
-    setTargetSyncScopes(["contents", "comments"]);
+    setTargetSyncScopes(["comments"]);
     setTargetStorageRole("offload");
     setTargetOverflowThreshold(String(DEFAULT_OVERFLOW_THRESHOLD_ROWS));
     setTargetEnabled(true);
     setTargetActionMsg(null);
   };
 
+  const isActionBusy = savingTarget || mutatingTarget !== null;
+
   const openAddTargetForm = () => {
+    if (isActionBusy) return;
     resetTargetForm();
     setShowTargetForm(true);
   };
 
   const openEditTargetForm = (t: ClientExternalStorageTarget) => {
+    if (isActionBusy) return;
     clearResetTimer();
-    setEditingTargetId(t.id);
+    setEditingTarget(t.id);
     setTargetName(t.name);
     setTargetProvider(t.provider);
     setTargetEndpoint(t.endpointUrl);
@@ -139,6 +148,7 @@ export default function ExternalStorageCard({
   };
 
   const saveTarget = async () => {
+    if (savingTarget || mutatingTarget !== null) return;
     const name = targetName.trim();
     if (!name) return setTargetActionMsg({ type: "err", text: "请输入存储源名称" });
 
@@ -280,10 +290,20 @@ export default function ExternalStorageCard({
   };
 
   const toggleTargetEnabled = async (t: ClientExternalStorageTarget) => {
-    if (mutatingTargetId === t.id) return;
+    if (savingTarget || mutatingTarget !== null) return;
     const reqToken = token.trim();
     if (needToken && !reqToken) return alert("操作需要先输入操作密码");
-    setMutatingTargetId(t.id);
+    const nextEnabled = !t.enabled;
+    if (!nextEnabled && t.storageRole !== "mirror") {
+      if (
+        !window.confirm(
+          `确定暂停【${t.name}】吗？暂停后该库将同时停止写入和网页透明回读，已存入其中的历史评论/正文/图片将暂时不可见（若只想停止写入并保留回读，请使用「封存只读」）。`
+        )
+      ) {
+        return;
+      }
+    }
+    setMutatingTarget({ id: t.id, action: "toggle" });
     try {
       const res = await api<{ ok: boolean; targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets", {
         method: "POST",
@@ -298,25 +318,80 @@ export default function ExternalStorageCard({
           region: t.region,
           syncScopes: t.syncScopes,
           storageRole: isObjectStorageProvider(t.provider) && t.storageRole === "overflow" ? "offload" : t.storageRole,
-          enabled: !t.enabled
+          overflowThresholdRows: t.overflowThresholdRows,
+          enabled: nextEnabled
         })
       });
       persistTokenIfUnchanged(reqToken);
       onTargetsMutated(res.targets || []);
+      if (editingTargetIdRef.current === t.id) setTargetEnabled(nextEnabled);
       onReloadStatus();
     } catch (e: any) {
       alert("切换失败: " + extractErrText(e, "未知错误"));
     } finally {
-      setMutatingTargetId(prev => (prev === t.id ? null : prev));
+      setMutatingTarget(prev => (prev?.id === t.id ? null : prev));
+    }
+  };
+
+  const toggleTargetArchive = async (t: ClientExternalStorageTarget) => {
+    if (savingTarget || mutatingTarget !== null) return;
+    const reqToken = token.trim();
+    if (needToken && !reqToken) return alert("操作需要先输入操作密码");
+    const nextRole: ExternalStorageRole = t.storageRole === "archive" ? "offload" : "archive";
+    let nextEnabled = t.enabled;
+    if (nextRole === "archive" && !t.enabled) {
+      if (!window.confirm(`【${t.name}】当前已暂停，封存为只读归档后需要保持「启用」状态才会参与网页透明回读。是否同时启用并封存为只读？`)) {
+        return;
+      }
+      nextEnabled = true;
+    } else if (nextRole === "archive" && t.storageRole === "overflow") {
+      if (!window.confirm(`确定将【${t.name}】从「满额溢出」封存为只读归档吗？后续若恢复写入将切换为「直接分流」，如需改回满额溢出可在编辑中调整。`)) {
+        return;
+      }
+    }
+    setMutatingTarget({ id: t.id, action: "archive" });
+    try {
+      const res = await api<{ ok: boolean; targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets", {
+        method: "POST",
+        headers: buildHeaders(reqToken),
+        body: JSON.stringify({
+          id: t.id,
+          name: t.name,
+          provider: t.provider,
+          endpointUrl: t.endpointUrl,
+          databaseId: t.databaseId,
+          accessKeyId: t.accessKeyId,
+          region: t.region,
+          syncScopes: t.syncScopes,
+          storageRole: nextRole,
+          overflowThresholdRows: t.overflowThresholdRows,
+          enabled: nextEnabled
+        })
+      });
+      persistTokenIfUnchanged(reqToken);
+      onTargetsMutated(res.targets || []);
+      if (editingTargetIdRef.current === t.id) {
+        setTargetStorageRole(nextRole);
+        setTargetEnabled(nextEnabled);
+      }
+      onReloadStatus();
+    } catch (e: any) {
+      alert("切换归档状态失败: " + extractErrText(e, "未知错误"));
+    } finally {
+      setMutatingTarget(prev => (prev?.id === t.id ? null : prev));
     }
   };
 
   const deleteTarget = async (t: ClientExternalStorageTarget) => {
-    if (mutatingTargetId === t.id) return;
+    if (savingTarget || mutatingTarget !== null) return;
     const reqToken = token.trim();
     if (needToken && !reqToken) return alert("删除外部存储源需要先输入操作密码");
-    if (!window.confirm(`确定删除外部存储源【${t.name}】吗？删除后将停止向其镜像分流。`)) return;
-    setMutatingTargetId(t.id);
+    const warnMsg =
+      t.storageRole === "mirror"
+        ? `确定删除外部存储源【${t.name}】吗？删除后将停止向其双写镜像。`
+        : `确定删除外部存储源【${t.name}】吗？删除后网页将无法再透明回读已存入其中的历史数据（外部库里的文件不会被删，但需重新添加才能恢复读取）。`;
+    if (!window.confirm(warnMsg)) return;
+    setMutatingTarget({ id: t.id, action: "delete" });
     try {
       const res = await api<{ ok: boolean; targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets/delete", {
         method: "POST",
@@ -325,12 +400,12 @@ export default function ExternalStorageCard({
       });
       persistTokenIfUnchanged(reqToken);
       onTargetsMutated(res.targets || []);
-      if (editingTargetId === t.id) resetTargetForm();
+      if (editingTargetIdRef.current === t.id) resetTargetForm();
       onReloadStatus();
     } catch (e: any) {
       alert("删除失败: " + extractErrText(e, "未知错误"));
     } finally {
-      setMutatingTargetId(prev => (prev === t.id ? null : prev));
+      setMutatingTarget(prev => (prev?.id === t.id ? null : prev));
     }
   };
 
@@ -343,13 +418,14 @@ export default function ExternalStorageCard({
             <span className="quiet-pill is-green">分流扩容 · 透明回读</span>
           </h3>
           <div style={{ fontSize: 13, color: "var(--zhihu-meta)", lineHeight: 1.6, maxWidth: 760 }}>
-            可挂载免费数据库（Turso 5GB、跨账号 Cloudflare D1）扩充评论/正文库，或挂载免费对象存储（<strong>Backblaze B2 10GB / 外部 Cloudflare R2 10GB / Tigris 5GB</strong>）直接分流新增正文图片，主 R2 历史旧图冻结不动、浏览时自动透明回读。
+            同时支持<strong>纯 Cloudflare 多 D1 分库</strong>与<strong>多云免费额度拼装</strong>：可挂载同账号第 2~10 个 D1 或 Turso (5GB) 扩充评论/正文库，或挂载 <strong>Backblaze B2 (10GB) / 外部 Cloudflare R2 (10GB) / Tigris (5GB)</strong> 分流新增正文图片；写满的库一键切换为「已满只读归档」即可封存停写、浏览时自动透明回读。
           </div>
         </div>
         <button
           type="button"
           className="btn-primary"
           onClick={openAddTargetForm}
+          disabled={isActionBusy}
         >
           添加外部存储源
         </button>
@@ -373,7 +449,7 @@ export default function ExternalStorageCard({
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <span style={{ width: 8, height: 8, borderRadius: "50%", background: "var(--zhihu-green)", flexShrink: 0 }} aria-hidden="true" />
           <span>
-            <strong>主存储状态：</strong>Cloudflare D1 (5GB) + R2 (10GB) 已绑定并正常运行
+            <strong>主存储状态：</strong>Cloudflare D1（免费单库 500MB，同账号可建 10 库共 5GB）+ R2（免费 10GB）已绑定并正常运行
           </span>
         </div>
         <div style={{ color: "var(--zhihu-meta)", fontSize: 12 }}>
@@ -386,7 +462,7 @@ export default function ExternalStorageCard({
           <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 14, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <span>{editingTargetId ? "编辑外部存储源" : "添加外部数据库 / 存储源"}</span>
             <button type="button" className="btn-ghost" onClick={resetTargetForm} style={{ padding: "3px 8px", fontSize: 12 }}>
-              ✕ 取消
+              取消
             </button>
           </div>
 
@@ -417,6 +493,11 @@ export default function ExternalStorageCard({
                   } else if (targetStorageRole === "overflow") {
                     setTargetStorageRole("offload");
                   }
+                  if (p === "supabase" || p === "webhook") {
+                    setTargetStorageRole("mirror");
+                  } else if (isObjectStorageProvider(p) && targetStorageRole === "overflow") {
+                    setTargetStorageRole("offload");
+                  }
                   if (!editingTargetId) {
                     if (isObjectStorageProvider(p)) {
                       setTargetSyncScopes(["images"]);
@@ -439,7 +520,7 @@ export default function ExternalStorageCard({
                 </optgroup>
                 <optgroup label="关系数据库（扩充 D1 评论 / 正文库）">
                   <option value="turso">Turso / LibSQL（SQLite 兼容云数据库 · 免费 5GB，推荐）</option>
-                  <option value="cloudflare_d1">Cloudflare D1 REST API（跨账号第二套 CF D1 数据库）</option>
+                  <option value="cloudflare_d1">Cloudflare D1 REST API（同账号第 2~10 个 500MB 分库 / 跨账号 D1）</option>
                   <option value="supabase">Supabase / PostgreSQL（REST API 模式）</option>
                 </optgroup>
                 <optgroup label="其他">
@@ -456,7 +537,7 @@ export default function ExternalStorageCard({
                 placeholder={
                   isObjectStorageProvider(targetProvider)
                     ? "例如：Backblaze B2 图片扩展桶 / 二号 R2 图床"
-                    : "例如：备用 Turso 评论库 / 跨账号备份 D1"
+                    : "例如：备用 Turso 评论库 / CF D1 评论分片 #2"
                 }
                 value={targetName}
                 onChange={e => setTargetName(e.target.value)}
@@ -492,7 +573,12 @@ export default function ExternalStorageCard({
               />
               {targetProvider === "turso" && (
                 <div style={{ fontSize: 12, color: "var(--zhihu-meta)", marginTop: 4 }}>
-                  建库建议选 Tokyo (nrt) 或 Singapore (sin) 区域；免费额度 5GB，建议优先仅勾选「评论与楼中楼」分流。
+                  建库建议选 Tokyo (nrt) 或 Singapore (sin) 区域；免费额度 5GB 单库 + 每月 1,000 万行写，建议优先勾选「评论与楼中楼」分流。
+                </div>
+              )}
+              {targetProvider === "cloudflare_d1" && (
+                <div style={{ fontSize: 12, color: "var(--zhihu-meta)", marginTop: 4 }}>
+                  纯 Cloudflare 免费版支持同账号建 10 个 D1（单库 500MB，总计 5GB，全账号共享每日 10 万行写）；填入 AccountID/DatabaseID 与具备 D1 Edit 权限的 API Token 即可热插拔扩容，无需改 wrangler.toml。
                 </div>
               )}
               {targetProvider === "backblaze_b2" && (
@@ -603,26 +689,35 @@ export default function ExternalStorageCard({
             )}
           </div>
 
-          <div style={{ marginTop: 14 }}>
-            <div style={{ ...labelStyle, marginBottom: 6 }}>
+          <fieldset style={{ marginTop: 14, border: 0, padding: 0, marginInline: 0 }}>
+            <legend style={{ ...labelStyle, marginBottom: 6, padding: 0 }}>
               工作模式 (storageRole) — 决定这个外部库是「真扩容」还是「只备份」
-            </div>
+            </legend>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {[
                 {
                   role: "offload" as const,
                   title: "直接分流扩容（推荐）",
-                  desc: "勾选的数据直接存入外部库，不再写入主 D1 / 主 R2，网页读取时自动透明回源拉取"
+                  desc: "勾选的数据直接存入外部库，不再写入主 D1 / 主 R2，网页读取时自动透明回源拉取",
+                  disabled: targetProvider === "supabase" || targetProvider === "webhook"
                 },
                 {
                   role: "overflow" as const,
                   title: "主库满额自动溢出",
-                  desc: "主 D1 评论行数达到设定水位后，新数据自动切入该外部库接力存储；未达水位前不启用"
+                  desc: "主 D1 评论行数达到设定水位后，新数据自动切入该外部库接力存储；未达水位前不启用（仅 SQLite 数据库支持）",
+                  disabled: targetProvider !== "turso" && targetProvider !== "cloudflare_d1"
+                },
+                {
+                  role: "archive" as const,
+                  title: "已满只读归档（封存旧库，继续回读）",
+                  desc: "停止向该库写入任何新数据，但网页浏览时继续透明回读里面的历史评论/图片；适合 500MB D1 或 10GB 桶写满后平滑切入下一库",
+                  disabled: targetProvider === "supabase" || targetProvider === "webhook"
                 },
                 {
                   role: "mirror" as const,
                   title: "双写灾备镜像",
-                  desc: "主库与外部库同时写入，只做异地防丢备份，不节省主库空间"
+                  desc: "主库与外部库同时写入，只做异地防丢备份，不节省主库空间",
+                  disabled: false
                 }
               ]
                 .filter(item => !(isObjectStorageProvider(targetProvider) && item.role === "overflow"))
@@ -638,13 +733,15 @@ export default function ExternalStorageCard({
                     borderRadius: 6,
                     border: targetStorageRole === item.role ? "1px solid var(--zhihu-green)" : "1px solid var(--zhihu-border)",
                     background: targetStorageRole === item.role ? "var(--zhihu-green-bg)" : "var(--zhihu-card)",
-                    cursor: "pointer"
+                    opacity: item.disabled ? 0.5 : 1,
+                    cursor: item.disabled ? "not-allowed" : "pointer"
                   }}
                 >
                   <input
                     id={`ext-role-${item.role}`}
                     type="radio"
                     name="storageRole"
+                    disabled={item.disabled}
                     checked={targetStorageRole === item.role}
                     onChange={() => setTargetStorageRole(item.role)}
                     style={{ marginTop: 3 }}
@@ -670,11 +767,11 @@ export default function ExternalStorageCard({
                   style={{ ...inputStyle, width: 220 }}
                 />
                 <div style={{ fontSize: 12, color: "var(--zhihu-meta)", marginTop: 4 }}>
-                  默认 1,500,000 条 ≈ 约 3.5GB D1 水位；想验证行为可改小，例如 100。
+                  默认 450,000 条 ≈ 约 350~400MB（适配 Cloudflare D1 免费单库 500MB 上限并留足余量）；本地库或付费版可调高，想验证切换可临时改为 100。
                 </div>
               </div>
             )}
-          </div>
+          </fieldset>
 
           <div style={{ marginTop: 14 }}>
             <div style={{ ...labelStyle, marginBottom: 6 }}>同步分流范围 (Sync Scopes)</div>
@@ -701,7 +798,11 @@ export default function ExternalStorageCard({
                 checked={targetEnabled}
                 onChange={e => setTargetEnabled(e.target.checked)}
               />
-              <span style={{ fontWeight: 500 }}>立即启用此备份节点</span>
+              <span style={{ fontWeight: 500 }}>
+                {targetStorageRole === "archive"
+                  ? "保持启用（只读归档节点需保持启用才会参与网页透明回读）"
+                  : "立即启用此备份节点"}
+              </span>
             </label>
           </div>
 
@@ -710,7 +811,7 @@ export default function ExternalStorageCard({
               type="button"
               className="btn-primary"
               onClick={saveTarget}
-              disabled={savingTarget || testingTarget}
+              disabled={isActionBusy || testingTarget}
               style={{ padding: "7px 16px", fontSize: 13 }}
             >
               {savingTarget ? "保存中…" : "保存外部存储源"}
@@ -719,7 +820,7 @@ export default function ExternalStorageCard({
               type="button"
               className="btn-secondary"
               onClick={() => testConnection()}
-              disabled={savingTarget || testingTarget}
+              disabled={isActionBusy || testingTarget}
               style={{ padding: "7px 14px", fontSize: 13 }}
             >
               {testingTarget ? "测试中…" : "先测试连接"}
@@ -728,13 +829,17 @@ export default function ExternalStorageCard({
               type="button"
               className="btn-ghost"
               onClick={resetTargetForm}
-              disabled={savingTarget || testingTarget}
+              disabled={isActionBusy || testingTarget}
               style={{ padding: "7px 12px", fontSize: 13 }}
             >
               取消
             </button>
             {targetActionMsg && (
-              <span style={{ fontSize: 13, color: targetActionMsg.type === "ok" ? "var(--zhihu-green)" : "var(--zhihu-red)" }}>
+              <span
+                role="status"
+                aria-live="polite"
+                style={{ fontSize: 13, color: targetActionMsg.type === "ok" ? "var(--zhihu-green)" : "var(--zhihu-red)" }}
+              >
                 {targetActionMsg.text}
               </span>
             )}
@@ -758,23 +863,28 @@ export default function ExternalStorageCard({
               fontSize: 13
             }}
           >
-            尚未添加任何外部存储目标。点击右上角「添加外部存储源」，即可挂载免费的 Turso 5GB 或第二套 D1/R2。
+            尚未添加任何外部存储目标。点击右上角「添加外部存储源」，即可挂载同账号第 2~10 个 Cloudflare D1，或免费的 Turso 5GB / Backblaze B2 / Tigris / 外部 R2。
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             {targets.map(t => {
               const isTesting = testingTargetId === t.id;
-              const isMutating = mutatingTargetId === t.id;
+              const isMutating = mutatingTarget?.id === t.id;
+              const mutatingAction = isMutating ? mutatingTarget?.action : null;
               const pInfo = PROVIDER_META[t.provider] || { name: t.provider, tag: "外部存储" };
-              const roleInfo =
-                t.storageRole === "overflow"
-                  ? {
-                      label: `满额溢出待命 (阈值 ${(t.overflowThresholdRows || DEFAULT_OVERFLOW_THRESHOLD_ROWS).toLocaleString("zh-CN")} 行)`,
-                      pillClass: "is-orange"
-                    }
-                  : t.storageRole === "mirror"
-                  ? { label: "双写镜像", pillClass: "is-blue" }
-                  : { label: "分流扩容中", pillClass: "is-green" };
+              const supportsArchiveToggle = t.provider !== "supabase" && t.provider !== "webhook" && t.storageRole !== "mirror";
+              const roleInfo = !t.enabled
+                ? { label: "已停用（不参与读写）", pillClass: "" }
+                : t.storageRole === "overflow"
+                ? {
+                    label: `满额溢出待命 (阈值 ${(t.overflowThresholdRows || DEFAULT_OVERFLOW_THRESHOLD_ROWS).toLocaleString("zh-CN")} 行)`,
+                    pillClass: "is-orange"
+                  }
+                : t.storageRole === "archive"
+                ? { label: "已满只读归档", pillClass: "is-blue" }
+                : t.storageRole === "mirror"
+                ? { label: "双写镜像", pillClass: "is-blue" }
+                : { label: "分流扩容中", pillClass: "is-green" };
 
               return (
                 <div
@@ -803,17 +913,22 @@ export default function ExternalStorageCard({
                     </div>
 
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <button type="button" className="btn-ghost" onClick={() => testConnection(t.id)} disabled={isTesting || isMutating} style={{ padding: "4px 10px", fontSize: 12 }}>
+                      <button type="button" className="btn-ghost" onClick={() => testConnection(t.id)} disabled={isTesting || isActionBusy} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}>
                         {isTesting ? "测试中…" : "测试连接"}
                       </button>
-                      <button type="button" className="btn-ghost" onClick={() => toggleTargetEnabled(t)} disabled={isMutating} style={{ padding: "4px 10px", fontSize: 12 }}>
-                        {isMutating ? "处理中…" : t.enabled ? "暂停" : "启用"}
+                      {supportsArchiveToggle && (
+                        <button type="button" className="btn-ghost" onClick={() => toggleTargetArchive(t)} disabled={isActionBusy} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}>
+                          {mutatingAction === "archive" ? "处理中…" : t.storageRole === "archive" ? "恢复写入" : "封存只读"}
+                        </button>
+                      )}
+                      <button type="button" className="btn-ghost" onClick={() => toggleTargetEnabled(t)} disabled={isActionBusy} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}>
+                        {mutatingAction === "toggle" ? "处理中…" : t.enabled ? "暂停" : "启用"}
                       </button>
-                      <button type="button" className="btn-ghost" onClick={() => openEditTargetForm(t)} disabled={isMutating} style={{ padding: "4px 10px", fontSize: 12 }}>
+                      <button type="button" className="btn-ghost" onClick={() => openEditTargetForm(t)} disabled={isActionBusy} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}>
                         编辑
                       </button>
-                      <button type="button" className="btn-ghost" onClick={() => deleteTarget(t)} disabled={isMutating} style={{ padding: "4px 10px", fontSize: 12, color: "var(--zhihu-red)" }}>
-                        删除
+                      <button type="button" className="btn-ghost" onClick={() => deleteTarget(t)} disabled={isActionBusy} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12, color: "var(--zhihu-red)" }}>
+                        {mutatingAction === "delete" ? "删除中…" : "删除"}
                       </button>
                     </div>
                   </div>
@@ -821,18 +936,18 @@ export default function ExternalStorageCard({
                   <div style={{ display: "flex", flexWrap: "wrap", gap: "8px 20px", fontSize: 12, color: "var(--zhihu-meta)" }}>
                     <div>
                       <strong>地址：</strong>
-                      <code style={{ fontSize: 11, background: "var(--zhihu-code-bg)", padding: "2px 6px", borderRadius: 4 }}>{t.endpointUrl}</code>
+                      <code style={{ fontSize: 11, background: "var(--zhihu-code-bg)", padding: "2px 6px", borderRadius: 4, wordBreak: "break-all" }}>{t.endpointUrl}</code>
                     </div>
                     {t.databaseId && (
                       <div>
                         <strong>{isObjectStorageProvider(t.provider) ? "Bucket：" : "标识："}</strong>
-                        <code style={{ fontSize: 11, background: "var(--zhihu-code-bg)", padding: "2px 6px", borderRadius: 4 }}>{t.databaseId}</code>
+                        <code style={{ fontSize: 11, background: "var(--zhihu-code-bg)", padding: "2px 6px", borderRadius: 4, wordBreak: "break-all" }}>{t.databaseId}</code>
                       </div>
                     )}
                     {t.accessKeyId && (
                       <div>
                         <strong>Key ID：</strong>
-                        <code style={{ fontSize: 11, background: "var(--zhihu-code-bg)", padding: "2px 6px", borderRadius: 4 }}>{t.accessKeyId}</code>
+                        <code style={{ fontSize: 11, background: "var(--zhihu-code-bg)", padding: "2px 6px", borderRadius: 4, wordBreak: "break-all" }}>{t.accessKeyId}</code>
                       </div>
                     )}
                     {t.region && (
