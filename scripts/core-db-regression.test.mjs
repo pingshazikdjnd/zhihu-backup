@@ -3409,12 +3409,71 @@ test("PR #24 audit fixes: weak-payload short-body R2 backfill, permanent 404 ima
     );
     assert.equal(counterOnlyRes.status, 200);
     const counterOnlyJson = await counterOnlyRes.json();
+    assert.equal(counterOnlyJson.profileMetadataChanged, false);
     assert.equal(counterOnlyJson.statusMetadataChanged, false);
     await flushWaitUntil();
     assert.equal(
       mirrorCalls.length,
       mirrorsBeforeStatus + 1,
       "Pure counter update with unchanged body & status must skip mirror forward"
+    );
+
+    // Non-counter profile metadata update (author rename, or headline + counter change) with full body MUST forward to mirror
+    const authorRenameRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99301",
+        sourceUrl: "https://www.zhihu.com/question/99301/answer/99301",
+        title: "弱载荷短正文",
+        author: { name: "改名后的作者", urlToken: "renamed-author" },
+        contentHtml: "<p>短正文</p>",
+        contentMd: "短正文",
+        excerpt: "短正文",
+        voteupCount: 120,
+        commentStatus: "restricted",
+        commentStatusText: "作者已设置评论筛选"
+      })
+    );
+    assert.equal(authorRenameRes.status, 200);
+    const authorRenameJson = await authorRenameRes.json();
+    assert.equal(authorRenameJson.changed, false);
+    assert.equal(authorRenameJson.profileMetadataChanged, true);
+    assert.equal(authorRenameJson.statusMetadataChanged, false);
+    await flushWaitUntil();
+    assert.equal(
+      mirrorCalls.length,
+      mirrorsBeforeStatus + 2,
+      "Author rename with unchanged body must still forward to mirror"
+    );
+
+    const headlineAndCounterRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99301",
+        sourceUrl: "https://www.zhihu.com/question/99301/answer/99301",
+        title: "弱载荷短正文",
+        author: { name: "改名后的作者", urlToken: "renamed-author", headline: "新简介" },
+        contentHtml: "<p>短正文</p>",
+        contentMd: "短正文",
+        excerpt: "短正文",
+        voteupCount: 250,
+        commentStatus: "restricted",
+        commentStatusText: "作者已设置评论筛选"
+      })
+    );
+    assert.equal(headlineAndCounterRes.status, 200);
+    const headlineAndCounterJson = await headlineAndCounterRes.json();
+    assert.equal(headlineAndCounterJson.changed, false);
+    assert.equal(headlineAndCounterJson.profileMetadataChanged, true);
+    await flushWaitUntil();
+    assert.equal(
+      mirrorCalls.length,
+      mirrorsBeforeStatus + 3,
+      "Profile metadata update combined with counter update must forward to mirror"
     );
 
     // Pure-image content (empty content_md) repeated resync must NOT re-trigger mirror forward when R2 already has body

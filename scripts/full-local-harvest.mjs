@@ -204,6 +204,7 @@ function emptyProgress() {
     updatedAt: new Date().toISOString(),
     localWorkerUrl: LOCAL_WORKER_URL,
     policy: { ...GOLDEN_POLICY },
+    pendingPolicyR2Backfill: false,
     currentStage: null,
     latestStats: null,
     init: null,
@@ -922,19 +923,22 @@ async function runInitFresh(progress) {
   await writeLocalD1State(cookieString);
   initInfo.cookieWritten = true;
 
-  // 5. 若本地 Worker 已经在跑，顺便把策略写进 R2；否则阶段启动前会再补写
+  // 5. 若本地 Worker 已经在跑，顺便把策略写进 R2；否则标记待补写，下次启动 Worker 续跑时自动补写一次
+  let policySyncedToR2 = false;
   if (await localHealthy()) {
     try {
       const secret = await resolveLocalSecret();
-      await pushPolicyToWorker(secret.value);
+      policySyncedToR2 = await pushPolicyToWorker(secret.value);
     } catch { /* 阶段启动前还会再试 */ }
   } else {
-    log("ℹ️ 本地 Worker 尚未启动：R2 策略副本将在阶段运行前自动补写");
+    log("ℹ️ 本地 Worker 尚未启动：R2 策略副本将在下次启动 Worker 续跑时自动补写一次");
   }
 
+  initInfo.policySyncedToR2 = policySyncedToR2;
   initInfo.finishedAt = new Date().toISOString();
   progress.init = initInfo;
   progress.policy = { ...GOLDEN_POLICY };
+  progress.pendingPolicyR2Backfill = !policySyncedToR2;
   // 全新库：所有阶段状态归零
   for (const stage of STAGES) {
     progress.stages[stage.id].status = "pending";
@@ -1154,6 +1158,16 @@ async function runStageWithCooldown(stage, ctx, progress) {
       ctx.fullModeUsers = Array.isArray(latestState.fullModeUsers) ? latestState.fullModeUsers : [];
       if (latestState.cookieString) ctx.cookieString = latestState.cookieString;
       if (latestState.syncConfig) ctx.syncConfig = latestState.syncConfig;
+    }
+    if (!ctx.syncConfig) {
+      entry.status = "failed";
+      entry.finishedAt = new Date().toISOString();
+      progress.currentStage = null;
+      writeProgress(progress);
+      log(
+        `⛔ 阶段 ${stage.id} 无法从本地 Worker 读取已保存的 syncConfig，为避免静默回退到黄金策略并误标阶段完成，已中止本阶段；请确认本地 Worker 正常后重试。`
+      );
+      return { ok: false, code: 1 };
     }
     if (isUpvotes) {
       const cursor = latestState?.upvotesCursor || null;
@@ -1612,7 +1626,7 @@ async function main() {
   }
   const localSecret = await resolveLocalSecret();
 
-  // 3. 黄金策略仅在 --init-fresh 或显式 --push-policy 时写入，日常断点续跑尊重用户在网页设置页保存的策略
+  // 3. 黄金策略仅在 --init-fresh 或显式 --push-policy 时强制写入，日常断点续跑尊重用户在网页设置页保存的策略
   if (opts.initFresh || opts.pushPolicy) {
     const pushed = await pushPolicyToWorker(localSecret.value);
     if (!pushed) {
@@ -1620,10 +1634,26 @@ async function main() {
         "显式推送黄金策略到 local Worker 失败：为避免继续按旧策略采集，已中止启动；请检查本地 Worker 与凭据后重试。"
       );
     }
+    if (progress.pendingPolicyR2Backfill) {
+      progress.pendingPolicyR2Backfill = false;
+      writeProgress(progress);
+    }
   }
 
   // 4. 拉 cookie / username：优先本地 D1（init-fresh 已写入），否则回退线上只读
   let localState = await fetchLocalSyncState(localSecret.value).catch(() => null);
+  // 若此前离线 --init-fresh 未能同步 R2 策略副本，在 Worker 就绪后自动补写一次：
+  // 仅当用户尚未在网页端保存过自定义策略（syncConfig.updatedAt 为空）时补写，绝不覆盖用户修改。
+  if (!opts.initFresh && !opts.pushPolicy && progress.pendingPolicyR2Backfill && localState?.syncConfig) {
+    if (localState.syncConfig.updatedAt) {
+      progress.pendingPolicyR2Backfill = false;
+      writeProgress(progress);
+    } else if (await pushPolicyToWorker(localSecret.value)) {
+      progress.pendingPolicyR2Backfill = false;
+      writeProgress(progress);
+      localState = (await fetchLocalSyncState(localSecret.value).catch(() => null)) || localState;
+    }
+  }
   let cookieString = localState?.cookieString || "";
   let zhihuUsername = localState?.zhihuUsername || ZHIHU_USERNAME;
   if (!cookieString) {

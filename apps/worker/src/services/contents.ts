@@ -396,6 +396,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
   if (existing.is_labeled !== nextLabeled) {
     bodyChanges.push("标签更新");
   }
+  const profileMetadataChanged = profileChanges.length > 0;
 
   // comments 表尚无评论时先查外部评论分流库，仍无评论才强制返回 0 触发爬虫补抓；
   // 两条「无 body 变更」的返回路径与有变更路径共用同一逻辑。
@@ -533,6 +534,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       changed: false,
       created: false,
       metadataUpdated: true,
+      profileMetadataChanged,
       statusMetadataChanged,
       prevCommentCount: await resolvePrevCommentCount(),
       hash: contentHash
@@ -579,6 +581,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       changed: false,
       created: false,
       metadataUpdated: true,
+      profileMetadataChanged,
       statusMetadataChanged,
       prevCommentCount: await resolvePrevCommentCount(),
       hash: contentHash
@@ -586,7 +589,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
   }
 
   // 什么都没变：不执行任何 UPDATE（无谓的 last_seen_at 写入同样是每日额度黑洞）
-  return { pk, changed: false, created: false, metadataUpdated: false, statusMetadataChanged: false, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
+  return { pk, changed: false, created: false, metadataUpdated: false, profileMetadataChanged: false, statusMetadataChanged: false, prevCommentCount: await resolvePrevCommentCount(), hash: contentHash };
 }
 
 export async function listContents(params: { type?: string; q?: string; author?: string; sort?: string; page?: number }) {

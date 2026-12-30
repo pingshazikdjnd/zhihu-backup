@@ -232,11 +232,12 @@ ingestRoutes.post("/content", async c => {
     }
   }
 
-  // 外部镜像仅在新建、正文/状态元数据实质变更或本次实际补写了存储对象（如弱载荷首次补全）时触发；
+  // 外部镜像仅在新建、正文/非计数资料或状态元数据实质变更或本次实际补写了存储对象（如弱载荷首次补全）时触发；
   // 纯计数刷新与纯图无字重复同步（wroteBodyToStorage=false）均不重复转发。
   const hasFullBody = Boolean(storedHtml || mdToStore);
+  const profileMetadataChanged = Boolean((result as any)?.profileMetadataChanged);
   const statusMetadataChanged = Boolean((result as any)?.statusMetadataChanged);
-  if (result.created || (hasFullBody && (result.changed || statusMetadataChanged || wroteBodyToStorage))) {
+  if (result.created || (hasFullBody && (result.changed || profileMetadataChanged || statusMetadataChanged || wroteBodyToStorage))) {
     triggerExternalForward(c, "contents", "/content", parsed.data, pk);
   }
 
