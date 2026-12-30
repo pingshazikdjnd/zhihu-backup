@@ -351,6 +351,16 @@ const followedAgg = has("followed_users")
 const changeEventsTotal = has("change_events")
   ? safeGet(d1, "SELECT COUNT(*) AS c FROM change_events")?.c ?? 0
   : 0;
+const imageTasksByStatus = has("image_tasks")
+  ? safeAll(d1, "SELECT status, COUNT(*) AS c FROM image_tasks GROUP BY status ORDER BY c DESC")
+  : [];
+const contentsStatusSummary = safeGet(
+  d1,
+  `SELECT COALESCE(SUM(CASE WHEN is_collapsed = 1 THEN 1 ELSE 0 END), 0) AS collapsed,
+          COALESCE(SUM(CASE WHEN comment_status = 'closed' THEN 1 ELSE 0 END), 0) AS closed_comments,
+          COALESCE(SUM(CASE WHEN comment_status = 'restricted' THEN 1 ELSE 0 END), 0) AS restricted_comments
+     FROM contents`
+);
 
 // 全量导入到线上 D1 需要写入的总行数（用于对照免费计划每日 10 万行写入额度）
 const IMPORT_ROW_TABLES = [
@@ -632,7 +642,13 @@ const d1EffectiveBytes = d1LogicalBytes + d1WalBytes;
 
 let r2ActiveBytes = 0;
 let r2ActiveCount = 0;
-const r2Prefix = { html: { count: 0, bytes: 0 }, childcomments: { count: 0, bytes: 0 }, meta: { count: 0, bytes: 0 }, other: { count: 0, bytes: 0 } };
+const r2Prefix = {
+  html: { count: 0, bytes: 0 },
+  childcomments: { count: 0, bytes: 0 },
+  images: { count: 0, bytes: 0 },
+  meta: { count: 0, bytes: 0 },
+  other: { count: 0, bytes: 0 }
+};
 for (const obj of r2Objects.values()) {
   r2ActiveBytes += obj.size;
   r2ActiveCount += 1;
@@ -712,6 +728,8 @@ const report = {
     followedUsersUnfollowed: followedAgg?.unfollowed ?? 0,
     followedUsersEverSynced: followedAgg?.ever_synced ?? 0,
     changeEventsTotal,
+    imageTasksByStatus,
+    contentsStatusSummary,
     followedMeta
   },
   reconciliation: {
@@ -830,6 +848,15 @@ if (followedMeta.exists) {
   item("R2 followed_users.json", "未找到或不可解析", followedMeta.error || "");
 }
 item("change_events 变更事件", fmtInt(changeEventsTotal));
+if (imageTasksByStatus.length > 0) {
+  item("image_tasks 图片队列", imageTasksByStatus.map((r) => `${r.status}=${fmtInt(r.c)}`).join("  |  "));
+}
+if (contentsStatusSummary) {
+  item(
+    "内容显式状态标签",
+    `已折叠 ${fmtInt(contentsStatusSummary.collapsed)} / 已闭评 ${fmtInt(contentsStatusSummary.closed_comments)} / 限评 ${fmtInt(contentsStatusSummary.restricted_comments)}`
+  );
+}
 
 section("二、D1 ↔ 本地 R2 跨库对账（核心）");
 item(
@@ -956,7 +983,7 @@ item(
 );
 item(
   "  按前缀",
-  `html ${fmtInt(r2Prefix.html.count)} 个 ${fmtBytes(r2Prefix.html.bytes)}  |  childcomments ${fmtInt(r2Prefix.childcomments.count)} 个 ${fmtBytes(r2Prefix.childcomments.bytes)}  |  meta ${fmtInt(r2Prefix.meta.count)} 个 ${fmtBytes(r2Prefix.meta.bytes)}`
+  `images ${fmtInt(r2Prefix.images.count)} 个 ${fmtBytes(r2Prefix.images.bytes)}  |  childcomments ${fmtInt(r2Prefix.childcomments.count)} 个 ${fmtBytes(r2Prefix.childcomments.bytes)}  |  html ${fmtInt(r2Prefix.html.count)} 个 ${fmtBytes(r2Prefix.html.bytes)}  |  meta ${fmtInt(r2Prefix.meta.count)} 个 ${fmtBytes(r2Prefix.meta.bytes)}`
 );
 item(
   "R2 blobs 磁盘实际",

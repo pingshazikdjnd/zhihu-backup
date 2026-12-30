@@ -14,6 +14,13 @@ const fmtNum = (n: any) => {
   return String(num);
 };
 
+function formatCommentStatusTag(status: "closed" | "restricted", rawText: unknown): string {
+  const base = status === "closed" ? "评论区已关闭" : "评论权限受限";
+  const text = typeof rawText === "string" ? rawText.trim() : "";
+  if (!text || text === base) return base;
+  return `${base}：${text}`;
+}
+
 export default function ContentDetailPage() {
   const { pk = "" } = useParams();
   const handleBack = useSafeBack("/contents");
@@ -172,10 +179,20 @@ export default function ContentDetailPage() {
       <div className="card">
         <h1 className="question-title">{c.title || c.question_title || c.pk}</h1>
 
-        <div style={{ marginBottom: 12 }}>
+        <div style={{ marginBottom: 12, display: "flex", flexWrap: "wrap", gap: "6px 0" }}>
           <span className="detail-tag blue">{formatSourceType(c.source_type)}</span>
           {c.is_deleted === 1 && <span className="detail-tag red">已删除</span>}
-          {c.is_collapsed === 1 && <span className="detail-tag orange">该回答被建议折叠</span>}
+          {c.is_collapsed === 1 && (
+            <span className="detail-tag orange" title={c.collapse_reason || undefined}>
+              {c.collapse_reason ? `已折叠：${c.collapse_reason}` : "该回答被建议折叠"}
+            </span>
+          )}
+          {c.comment_status === "closed" && (
+            <span className="detail-tag red">{formatCommentStatusTag("closed", c.comment_status_text)}</span>
+          )}
+          {c.comment_status === "restricted" && (
+            <span className="detail-tag orange">{formatCommentStatusTag("restricted", c.comment_status_text)}</span>
+          )}
           {c.is_labeled === 1 && <span className="detail-tag orange">存在争议/特定标签</span>}
         </div>
 
@@ -225,6 +242,12 @@ export default function ContentDetailPage() {
       <div className="card">
         <div className="comment-section-title">
           <span>评论区</span>
+          {c.comment_status === "closed" && (
+            <span className="detail-tag red" style={{ marginRight: 0 }}>{formatCommentStatusTag("closed", c.comment_status_text)}</span>
+          )}
+          {c.comment_status === "restricted" && (
+            <span className="detail-tag orange" style={{ marginRight: 0 }}>{formatCommentStatusTag("restricted", c.comment_status_text)}</span>
+          )}
           <button className="btn-ghost" onClick={() => syncCommentsLive()} style={{ padding: "4px 10px", fontSize: 12 }}>
             如何刷新
           </button>

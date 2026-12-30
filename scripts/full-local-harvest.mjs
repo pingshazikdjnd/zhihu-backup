@@ -14,23 +14,9 @@
  *   node scripts/full-local-harvest.mjs --only=stage3_collections_full
  *   node scripts/full-local-harvest.mjs --from=stage4_following_full
  *   node scripts/full-local-harvest.mjs --cooldown-seconds=600  # 覆盖风控冷却秒数（默认 600，最多 12 轮）
- *   node scripts/full-local-harvest.mjs --repair-comments      # 独立运维入口：补采存量被 v4 截断的评论
- *   node scripts/full-local-harvest.mjs --repair-images       # 独立运维入口：从本地正文重建缺失图片任务并有限批补下
  *
- * 存量评论补采（--repair-comments）：
- *   修复前的 v4 根评论端点对高评论回答假 is_end，存量内容只入库第一页 20 条根评论。
- *   本模式从本地 D1 查出「根评论数明显少于评论总数」的 answer/article：
- *     - 原判定：根评论 * 3 < 评论总数 且 根评论 < 50（根评论数量级明显不足）；
- *     - 截断判定：评论总数 > 20 且 根评论 = 20（正好停在第一页 20 条，是 v4 假 is_end 的签名）。
- *   每 50 条一批交给爬虫 runType=repair-comments 全量重抓（翻到 is_end + 删除对账）。
- *   它不写进度文件、不参与 stage1-5 状态机，默认不运行，必须显式传参触发；
- *   中途被风控打断或进程退出后重跑同一条命令即可，已补齐的内容会因根评论数增长自动从清单消失。
- *
- * 存量图片补采（--repair-images）：
- *   独立入口，转交 scripts/repair-local-images.mjs：只读本地 D1/R2 已有正文，按 Worker
- *   生产图片身份规则重建 image_tasks，再有限批调用本地 Worker /ingest/image-batch。
- *   它不访问知乎正文/评论、不写阶段进度，也不会 upsert 正文或改 content_hash。
- *   --image-batch-size / --image-max-batches / --image-scan-only / --dry-run 原样透传。
+ * 注：存量评论补采请直接使用 scripts/run-comment-repair.mjs；
+ *     存量图片补采请直接使用 scripts/repair-local-images.mjs 或 scripts/download-images-direct.mjs。
  *
  * 风控冷却续跑：
  *   任意阶段返回 partial_risk_controlled（知乎临时风控 40352）时不会直接退出，
@@ -121,49 +107,49 @@ const STAGE_IDS = new Set(STAGES.map(s => s.id));
 const opts = {
   initFresh: false,
   resetProgress: false,
+  pushPolicy: false,
   only: "",
   from: "",
   build: true,
-  // 存量评论补采（独立运维入口）：默认关闭，必须显式 --repair-comments 才跑
-  repairComments: false,
-  repairBatchSize: 50,
-  // 单次最多补采多少条（0=不限制）：先小批量试跑、确认风控表现后再全量
-  repairMax: 0,
-  // 存量图片补采（独立入口，转交 scripts/repair-local-images.mjs）：默认关闭
-  repairImages: false,
-  imageBatchSize: 20,
-  imageMaxBatches: 0,
-  imageScanOnly: false,
-  dryRun: false,
   // 知乎 40352 滑窗风控冷却：默认休息 10 分钟再自动续跑
   cooldownSeconds: 600,
   waitWorkerSeconds: 120,
-  help: false
+  help: false,
+  removedArgs: []
 };
 
+function matchRemovedRepairArg(arg) {
+  if (
+    arg === "--repair-images" ||
+    arg === "--image-scan-only" ||
+    arg === "--dry-run" ||
+    arg.startsWith("--image-batch-size=") ||
+    arg.startsWith("--image-max-batches=")
+  ) {
+    return "图片补采/只读扫描已拆分为独立脚本，请改用：node scripts/repair-local-images.mjs --repair-images（支持 --dry-run / --image-scan-only / --image-batch-size=N / --image-max-batches=N）或 node scripts/download-images-direct.mjs";
+  }
+  if (
+    arg === "--repair-comments" ||
+    arg.startsWith("--repair-batch-size=") ||
+    arg.startsWith("--repair-max=")
+  ) {
+    return "存量评论补采已拆分为独立脚本，请改用：node scripts/run-comment-repair.mjs";
+  }
+  return "";
+}
+
 for (const arg of process.argv.slice(2)) {
+  const removedHint = matchRemovedRepairArg(arg);
+  if (removedHint) {
+    opts.removedArgs.push({ arg, hint: removedHint });
+    continue;
+  }
   if (arg === "--init-fresh" || arg === "--init") opts.initFresh = true;
   else if (arg === "--reset-progress") opts.resetProgress = true;
+  else if (arg === "--push-policy") opts.pushPolicy = true;
   else if (arg.startsWith("--only=")) opts.only = arg.slice("--only=".length).trim();
   else if (arg.startsWith("--from=")) opts.from = arg.slice("--from=".length).trim();
   else if (arg === "--skip-build") opts.build = false;
-  else if (arg === "--repair-comments") opts.repairComments = true;
-  else if (arg.startsWith("--repair-batch-size=")) {
-    const n = Number(arg.slice("--repair-batch-size=".length));
-    if (Number.isFinite(n) && n > 0) opts.repairBatchSize = Math.trunc(n);
-  } else if (arg.startsWith("--repair-max=")) {
-    const n = Number(arg.slice("--repair-max=".length));
-    if (Number.isFinite(n) && n >= 0) opts.repairMax = Math.trunc(n);
-  } else if (arg === "--repair-images") opts.repairImages = true;
-  else if (arg.startsWith("--image-batch-size=")) {
-    // 透传给 scripts/repair-local-images.mjs（1..100，越界由该脚本收敛）
-    const n = Number(arg.slice("--image-batch-size=".length));
-    if (Number.isFinite(n) && n > 0) opts.imageBatchSize = Math.trunc(n);
-  } else if (arg.startsWith("--image-max-batches=")) {
-    const n = Number(arg.slice("--image-max-batches=".length));
-    if (Number.isFinite(n) && n >= 0) opts.imageMaxBatches = Math.trunc(n);
-  } else if (arg === "--image-scan-only") opts.imageScanOnly = true;
-  else if (arg === "--dry-run") opts.dryRun = true;
   else if (arg.startsWith("--cooldown-seconds=")) {
     const n = Number(arg.slice("--cooldown-seconds=".length));
     if (Number.isFinite(n) && n >= 0) opts.cooldownSeconds = Math.trunc(n);
@@ -218,6 +204,7 @@ function emptyProgress() {
     updatedAt: new Date().toISOString(),
     localWorkerUrl: LOCAL_WORKER_URL,
     policy: { ...GOLDEN_POLICY },
+    pendingPolicyR2Backfill: false,
     currentStage: null,
     latestStats: null,
     init: null,
@@ -577,7 +564,8 @@ async function fetchLocalSyncState(secret) {
       json.followedProgress && typeof json.followedProgress === "object" ? json.followedProgress : {},
     fullModeUsers: Array.isArray(json.fullModeUsers)
       ? json.fullModeUsers.filter(token => typeof token === "string" && token)
-      : []
+      : [],
+    syncConfig: json.syncConfig && typeof json.syncConfig === "object" ? json.syncConfig : null
   };
 }
 
@@ -935,19 +923,22 @@ async function runInitFresh(progress) {
   await writeLocalD1State(cookieString);
   initInfo.cookieWritten = true;
 
-  // 5. 若本地 Worker 已经在跑，顺便把策略写进 R2；否则阶段启动前会再补写
+  // 5. 若本地 Worker 已经在跑，顺便把策略写进 R2；否则标记待补写，下次启动 Worker 续跑时自动补写一次
+  let policySyncedToR2 = false;
   if (await localHealthy()) {
     try {
       const secret = await resolveLocalSecret();
-      await pushPolicyToWorker(secret.value);
+      policySyncedToR2 = await pushPolicyToWorker(secret.value);
     } catch { /* 阶段启动前还会再试 */ }
   } else {
-    log("ℹ️ 本地 Worker 尚未启动：R2 策略副本将在阶段运行前自动补写");
+    log("ℹ️ 本地 Worker 尚未启动：R2 策略副本将在下次启动 Worker 续跑时自动补写一次");
   }
 
+  initInfo.policySyncedToR2 = policySyncedToR2;
   initInfo.finishedAt = new Date().toISOString();
   progress.init = initInfo;
   progress.policy = { ...GOLDEN_POLICY };
+  progress.pendingPolicyR2Backfill = !policySyncedToR2;
   // 全新库：所有阶段状态归零
   for (const stage of STAGES) {
     progress.stages[stage.id].status = "pending";
@@ -1064,8 +1055,8 @@ function buildCrawlerInput(stage, ctx) {
     apiUrl: LOCAL_WORKER_URL,
     zhihuUsername: ctx.zhihuUsername,
     // 明文凭据（apiSecret / cookieString）不再落盘 INPUT.json：Windows 上 chmod 0o600
-    // 不保护 NTFS 继承 ACL，改由 runCrawlerStage / runRepairBatch 通过子进程 env 内存传递
-    syncConfig: { ...GOLDEN_POLICY },
+    // 不保护 NTFS 继承 ACL，改由 runCrawlerStage 通过子进程 env 内存传递
+    syncConfig: ctx.syncConfig ? { ...GOLDEN_POLICY, ...ctx.syncConfig } : { ...GOLDEN_POLICY },
     ...(stage.runType === "upvotes" && ctx.upvotesCursor ? { upvotesCursor: ctx.upvotesCursor } : {}),
     ...(stage.runType === "following" && ctx.followedProgress ? { followedProgress: ctx.followedProgress } : {}),
     ...(stage.runType === "following" && Array.isArray(ctx.fullModeUsers) && ctx.fullModeUsers.length > 0
@@ -1130,244 +1121,8 @@ async function runCrawlerStage(stage, ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// 存量评论补采（--repair-comments，独立运维入口）
+// 执行单个阶段（遇风控自动冷却续跑）
 // ---------------------------------------------------------------------------
-/**
- * 只读查询本地 D1（固定 --local，绝不允许 --remote）。
- * --json 结果可能几百 KB，单独放宽内存抓取上限，并静默执行（不把大段 JSON 回显到控制台）。
- */
-async function queryLocalD1Json(sql, label) {
-  const bin = wranglerBin();
-  if (!bin) throw new Error("找不到 wrangler：请先在仓库根目录执行 pnpm install");
-  const result = await runChild(
-    process.execPath,
-    [bin, "d1", "execute", DB_NAME, "--local", "--yes", "--json", "--command", sql],
-    { cwd: WORKER_DIR, silent: true, maxCapture: 8 * 1024 * 1024 }
-  );
-  if (result.code !== 0) {
-    const detail = String(result.stderr || "").replace(/\s+/g, " ").slice(0, 300);
-    throw new Error(`本地 D1 查询失败（${label}，退出码 ${result.code}）${detail ? `: ${detail}` : ""}`);
-  }
-  const text = String(result.stdout || "");
-  const start = text.search(/\[\s*[{[]/);
-  const end = text.lastIndexOf("]");
-  if (start < 0 || end <= start) throw new Error(`本地 D1 查询结果不是 JSON（${label}）`);
-  let parsed;
-  try {
-    parsed = JSON.parse(text.slice(start, end + 1));
-  } catch (err) {
-    throw new Error(`本地 D1 查询结果解析失败（${label}）: ${err?.message || err}`);
-  }
-  // wrangler --json 输出形如 [{ results: [...], success, meta }]，兼容旧版本的扁平数组
-  if (!Array.isArray(parsed)) throw new Error(`本地 D1 查询结果结构异常（${label}）`);
-  const first = parsed[0];
-  if (Array.isArray(first)) return first;
-  if (first && Array.isArray(first.results)) return first.results;
-  return [];
-}
-
-/**
- * 补采候选：根评论数明显少于评论总数，或正好停在第一页 20 条的 answer/article。
- *
- * 两条判定取并集：
- *   1. 原判定（与爬虫 shouldSyncCommentsDeep 一致）：roots * 3 < comment_count 且 roots < 50。
- *      上限 50 保证「根评论本来就多、只是回复占比高」的正常内容不会被反复补采。
- *   2. 首 20 条截断：comment_count > 20 且 roots = 20。v4 根评论端点对高评论回答假 is_end，
- *      结果恰好只入库第一页 20 条根评论，这是该 bug 的精确签名；只认 roots=20 这一个点，
- *      不是 roots<=20 的区间，因此不会顺手把 roots 很少的内容全拉进重抓，
- *      更不会退化成「根评论 < 评论总数就重抓」（回复占比高的内容会反复抓同一批根评论）。
- *      代价：真实只有 20 条根评论、回复很多的内容会在补采后仍留在清单里，
- *      重跑一次的代价是翻到 is_end（请求数远小于全量重抓），可接受。
- */
-const REPAIR_CANDIDATE_SQL = [
-  "SELECT c.pk AS pk",
-  "FROM contents c",
-  "LEFT JOIN (",
-  "  SELECT content_pk AS cp, COUNT(*) AS roots",
-  "  FROM comments",
-  "  WHERE parent_comment_id IS NULL AND is_deleted = 0",
-  "  GROUP BY content_pk",
-  ") r ON r.cp = c.pk",
-  "WHERE c.is_deleted = 0",
-  "  AND c.source_type IN ('answer', 'article')",
-  "  AND c.comment_count > 0",
-  "  AND (",
-  "    (COALESCE(r.roots, 0) * 3 < c.comment_count AND COALESCE(r.roots, 0) < 50)",
-  "    OR (c.comment_count > 20 AND COALESCE(r.roots, 0) = 20)",
-  "  )",
-  "ORDER BY c.pk"
-].join("\n");
-
-async function queryRepairCommentTargets() {
-  log("🔎 从本地 D1 查询待补采内容（根评论数 < 评论总数/3 且根评论 < 50，或评论数 > 20 且根评论 = 20）...");
-  const rows = await queryLocalD1Json(REPAIR_CANDIDATE_SQL, "补采候选清单");
-  const targets = [];
-  for (const row of rows) {
-    const pk = String(row?.pk || "").trim();
-    // 只下发 answer/article 且 id 干净的目标，脏数据不进爬虫子进程
-    if (/^(answer|article):\d+$/.test(pk)) targets.push(pk);
-  }
-  return targets;
-}
-
-/** 解析爬虫终态里的「本轮评论补采：成功 X 条 / 跳过 Y 条 / 失败 Z 条」汇总行 */
-function parseRepairSummary(tail) {
-  const m = /本轮评论补采：成功 (\d+) 条 \/ 跳过 (\d+) 条 \/ 失败 (\d+) 条/.exec(String(tail || ""));
-  if (!m) return null;
-  return { ok: Number(m[1]), skipped: Number(m[2]), failed: Number(m[3]) };
-}
-
-/** 用一批 repairTargets 启动一次爬虫子进程（runType=repair-comments） */
-async function runRepairBatch(batch, ctx) {
-  const payload = {
-    runType: "repair-comments",
-    isFast: false,
-    apiUrl: LOCAL_WORKER_URL,
-    zhihuUsername: ctx.zhihuUsername,
-    // 明文凭据不再落盘 INPUT.json（Windows NTFS 继承 ACL 保护不了 chmod 0o600），改走子进程 env
-    syncConfig: { ...GOLDEN_POLICY },
-    repairTargets: batch
-  };
-  writeInputJson(payload);
-  try {
-    const result = await runChild(process.execPath, ["dist/main.js"], {
-      cwd: CRAWLER_DIR,
-      env: {
-        WORKER_URL: LOCAL_WORKER_URL,
-        API_SECRET: ctx.secret,
-        ZHIHU_COOKIE: ctx.cookieString,
-        UNLIMITED_LOCAL_WRITES: "1",
-        APIFY_LOCAL_STORAGE_DIR: STORAGE_DIR,
-        CRAWLEE_STORAGE_DIR: STORAGE_DIR
-      }
-    });
-    return { code: result.code, tail: result.tail };
-  } finally {
-    // 明文凭据（cookie / apiSecret）随 INPUT.json 立即清除
-    try { fs.rmSync(INPUT_JSON_PATH, { force: true }); } catch { /* ignore */ }
-  }
-}
-
-/**
- * 存量评论补采主流程：分批下发 → 每批结束检查风控/失败 → 命中即停。
- * 不写 full-harvest-progress.json：补采是独立运维操作，不能污染 stage1-5 的状态机。
- * 重跑同一命令即可续跑——已补齐的内容根评论数增长后会自动从候选清单消失。
- */
-async function runRepairCommentsMode(ctx) {
-  const allTargets = await queryRepairCommentTargets();
-  if (allTargets.length === 0) {
-    log("✅ 没有需要补采的内容（所有内容根评论数与评论总数匹配）");
-    return true;
-  }
-  const limit = opts.repairMax > 0 ? Math.min(opts.repairMax, allTargets.length) : allTargets.length;
-  const targets = allTargets.slice(0, limit);
-  const batchSize = Math.max(1, opts.repairBatchSize);
-  const batches = Math.ceil(targets.length / batchSize);
-  log(
-    `🩹 待补采 ${allTargets.length} 条，本轮处理 ${targets.length} 条，分 ${batches} 批` +
-      `（每批 ${batchSize} 条，full 模式重抓根评论+楼中楼）`
-  );
-
-  let processed = 0;
-  let okTotal = 0;
-  let skippedTotal = 0;
-  let failedTotal = 0;
-  let completed = true;
-
-  for (let i = 0; i < targets.length; i += batchSize) {
-    // 信号中断期间不得再开启下一批：否则会与正在收尾的子进程/锁状态打架
-    if (shuttingDown) {
-      completed = false;
-      log("⏹️ 已收到停止信号，不再开启新的补采批次");
-      break;
-    }
-    const batch = targets.slice(i, i + batchSize);
-    const batchNo = Math.floor(i / batchSize) + 1;
-    log(`🩹 补采批次 ${batchNo}/${batches}：${batch.length} 条`);
-    const { code, tail } = await runRepairBatch(batch, ctx);
-    const parsed = parseRepairSummary(tail);
-    if (parsed) {
-      okTotal += parsed.ok;
-      skippedTotal += parsed.skipped;
-      failedTotal += parsed.failed;
-    }
-    processed += batch.length;
-
-    // code 2 = 连续失败断路器；partial_risk_controlled 末尾标记 = 被知乎风控中断
-    const riskTerminal = code === 2 || detectRiskTerminal(tail);
-    if (riskTerminal) {
-      completed = false;
-      log(
-        `⛔ 补采批次 ${batchNo} 被风控/熔断中断（退出码 ${code}），已入库部分保留；` +
-          `建议按 ${Math.max(1, Math.round(opts.cooldownSeconds / 60))} 分钟冷却后重跑 --repair-comments，` +
-          `剩余目标会自动继续`
-      );
-      break;
-    }
-    if (code !== 0) {
-      completed = false;
-      const markers = detectRiskMarkers(tail);
-      log(
-        `❌ 补采批次 ${batchNo} 失败（退出码 ${code}${markers.length ? `，命中标记 ${markers.join(" / ")}` : ""}），` +
-          `停止后续批次；修复后重跑 --repair-comments 继续`
-      );
-      break;
-    }
-    log(
-      `✅ 补采批次 ${batchNo} 完成` +
-        (parsed ? `（成功 ${parsed.ok} / 跳过 ${parsed.skipped} / 失败 ${parsed.failed}）` : "")
-    );
-  }
-
-  const remaining = await queryRepairCommentTargets().catch(() => null);
-  log("════════════════════════════════════════════════════════");
-  log(
-    `📊 评论补采结束：下发 ${processed}/${targets.length} 条；` +
-      `爬虫汇总 成功 ${okTotal} / 跳过 ${skippedTotal} / 失败 ${failedTotal} 条`
-  );
-  if (!remaining) {
-    log("ℹ️ 本次未能复核剩余待补采数（D1 查询失败，不影响已入库数据）");
-  } else if (remaining.length === 0) {
-    log("✅ 本地 D1 候选清单已清空：本轮补采内容根评论数均已达到判定阈值");
-  } else {
-    log(
-      `🔁 本地 D1 仍有 ${remaining.length} 条待补采（含本轮失败/未下发的目标），` +
-        `重跑 --repair-comments 继续`
-    );
-  }
-  log("════════════════════════════════════════════════════════");
-  return completed;
-}
-
-/**
- * 存量图片补采（--repair-images）：独立入口，转交 scripts/repair-local-images.mjs。
- * 该子脚本只读本地 D1/R2 已有正文，按 Worker 生产图片身份规则重建 image_tasks，
- * 再有限批调用本地 Worker /ingest/image-batch；不访问知乎正文/评论、不写阶段进度、
- * 不 upsert 正文、不改 content_hash。这里只透传参数并继承退出码。
- */
-function runRepairImagesMode() {
-  const scriptPath = path.join(__dirname, "repair-local-images.mjs");
-  if (!fs.existsSync(scriptPath)) {
-    throw new Error(`找不到图片补采脚本：${scriptPath}`);
-  }
-  const args = [
-    scriptPath,
-    "--repair-images",
-    `--image-batch-size=${opts.imageBatchSize}`,
-    `--image-max-batches=${opts.imageMaxBatches}`
-  ];
-  if (opts.imageScanOnly) args.push("--image-scan-only");
-  if (opts.dryRun) args.push("--dry-run");
-  log("🖼️ 转入独立图片补采入口 scripts/repair-local-images.mjs（只读本地正文，不访问知乎正文/评论）");
-  return new Promise(resolve => {
-    const child = spawn(process.execPath, args, { cwd: ROOT, stdio: "inherit" });
-    child.on("error", err => {
-      log(`❌ 启动图片补采脚本失败: ${err?.message || err}`);
-      resolve(1);
-    });
-    child.on("close", code => resolve(code ?? 1));
-  });
-}
 
 /**
  * 执行单个阶段，遇到知乎临时风控（partial_risk_controlled）时冷却续跑：
@@ -1402,9 +1157,30 @@ async function runStageWithCooldown(stage, ctx, progress) {
       ctx.followedProgress = latestState.followedProgress || undefined;
       ctx.fullModeUsers = Array.isArray(latestState.fullModeUsers) ? latestState.fullModeUsers : [];
       if (latestState.cookieString) ctx.cookieString = latestState.cookieString;
+      if (latestState.syncConfig) ctx.syncConfig = latestState.syncConfig;
+    }
+    if (!ctx.syncConfig) {
+      entry.status = "failed";
+      entry.finishedAt = new Date().toISOString();
+      progress.currentStage = null;
+      writeProgress(progress);
+      log(
+        `⛔ 阶段 ${stage.id} 无法从本地 Worker 读取已保存的 syncConfig，为避免静默回退到黄金策略并误标阶段完成，已中止本阶段；请确认本地 Worker 正常后重试。`
+      );
+      return { ok: false, code: 1 };
     }
     if (isUpvotes) {
-      const cursor = latestState?.upvotesCursor || null;
+      if (!latestState) {
+        entry.status = "failed";
+        entry.finishedAt = new Date().toISOString();
+        progress.currentStage = null;
+        writeProgress(progress);
+        log(
+          `⛔ 阶段 ${stage.id} 无法从本地 Worker 读取最新 upvotes_cursor，为避免清空历史断点并从头重扫，已中止本阶段；请确认本地 Worker 正常后重试。`
+        );
+        return { ok: false, code: 1 };
+      }
+      const cursor = latestState.upvotesCursor || null;
       ctx.upvotesCursor = cursor || undefined;
       log(
         `🔁 ${stage.id} 第 ${round}/${MAX_COOLDOWN_ROUNDS} 轮 | 起始游标: ` +
@@ -1571,19 +1347,14 @@ function printHelp() {
       "  node scripts/full-local-harvest.mjs --reset-progress",
       "  node scripts/full-local-harvest.mjs --only=stage4_following_full",
       "  node scripts/full-local-harvest.mjs --from=stage3_collections_full",
-      "  node scripts/full-local-harvest.mjs --repair-comments   补采存量被 v4 截断的评论（独立运维入口，不写阶段进度）",
-      "  node scripts/full-local-harvest.mjs --repair-images    从本地已有正文重建缺失图片任务并有限批补下（独立运维入口）",
       "",
       "可选参数：",
+      "  --push-policy               覆盖本地 Worker 的 sync_config 为 GOLDEN_POLICY（默认仅 --init-fresh 写入）",
       "  --skip-build                跳过爬虫编译（直接使用现有 dist/main.js）",
-      "  --repair-batch-size=50      补采每批下发的内容条数（默认 50）",
-      "  --repair-max=0              单次评论补采最多处理多少条（0=不限制，便于先小批量试跑）",
-      "  --image-batch-size=20       图片补采每批领取张数（1..100，默认 20）",
-      "  --image-max-batches=0       图片补采最多消费多少批（0=持续消费至队列清空或遇到失败）",
-      "  --image-scan-only           图片补采只扫描入队，不调用 /ingest/image-batch",
-      "  --dry-run                   图片补采只扫描统计：不写库、不下载",
       `  --cooldown-seconds=600      知乎临时风控（partial_risk_controlled）冷却秒数（默认 600 秒，最多 12 轮）`,
       "  --wait-worker-seconds=120   等待本地 Worker 就绪的秒数（默认 120）",
+      "",
+      "提示：存量评论补采请运行 scripts/run-comment-repair.mjs；存量图片补采请运行 scripts/repair-local-images.mjs。",
       "",
       `阶段：`,
       ...STAGES.map(s => `  ${s.id}  ${s.title}`)
@@ -1809,15 +1580,12 @@ async function main() {
     printHelp();
     return;
   }
-  // 独立图片补采入口：在拿实例锁之前分流。它不碰知乎、不写阶段进度，
-  // 与正在跑的全量阶段互不干扰（image_tasks 的领取本身是乐观锁 CAS）。
-  if (opts.repairImages) {
-    if (opts.repairComments) {
-      log("❌ --repair-comments 与 --repair-images 不能同时使用");
-      process.exitCode = 1;
-      return;
-    }
-    process.exitCode = await runRepairImagesMode();
+  if (opts.removedArgs.length > 0) {
+    const flags = opts.removedArgs.map(x => x.arg).join(" ");
+    const hints = [...new Set(opts.removedArgs.map(x => x.hint))];
+    console.error(`❌ 拒绝执行：已移除旧参数 ${flags}（避免误入迁移或全量采集流程）。`);
+    for (const hint of hints) console.error(`   👉 ${hint}`);
+    process.exitCode = 2;
     return;
   }
   if (!acquireInstanceLock()) {
@@ -1862,17 +1630,40 @@ async function main() {
   }
   if (!(await waitForLocalWorker(opts.waitWorkerSeconds))) {
     throw new Error(
-      `本地 Worker 未就绪（${LOCAL_WORKER_URL}/api/stats 无响应）。请先执行 ` +
+      `本地 Worker 未就绪（${LOCAL_WORKER_URL}/api/health 无响应）。请先执行 ` +
         `"pnpm --filter worker dev" 或现有本地 Worker 启动流程后再重跑本脚本`
     );
   }
   const localSecret = await resolveLocalSecret();
 
-  // 3. 黄金策略补写（init-fresh 时若 Worker 未启动，R2 副本在这里补上；日常重跑也无害）
-  await pushPolicyToWorker(localSecret.value);
+  // 3. 黄金策略仅在 --init-fresh 或显式 --push-policy 时强制写入，日常断点续跑尊重用户在网页设置页保存的策略
+  if (opts.initFresh || opts.pushPolicy) {
+    const pushed = await pushPolicyToWorker(localSecret.value);
+    if (!pushed) {
+      throw new Error(
+        "显式推送黄金策略到 local Worker 失败：为避免继续按旧策略采集，已中止启动；请检查本地 Worker 与凭据后重试。"
+      );
+    }
+    if (progress.pendingPolicyR2Backfill) {
+      progress.pendingPolicyR2Backfill = false;
+      writeProgress(progress);
+    }
+  }
 
   // 4. 拉 cookie / username：优先本地 D1（init-fresh 已写入），否则回退线上只读
   let localState = await fetchLocalSyncState(localSecret.value).catch(() => null);
+  // 若此前离线 --init-fresh 未能同步 R2 策略副本，在 Worker 就绪后自动补写一次：
+  // 仅当用户尚未在网页端保存过自定义策略（syncConfig.updatedAt 为空）时补写，绝不覆盖用户修改。
+  if (!opts.initFresh && !opts.pushPolicy && progress.pendingPolicyR2Backfill && localState?.syncConfig) {
+    if (localState.syncConfig.updatedAt) {
+      progress.pendingPolicyR2Backfill = false;
+      writeProgress(progress);
+    } else if (await pushPolicyToWorker(localSecret.value)) {
+      progress.pendingPolicyR2Backfill = false;
+      writeProgress(progress);
+      localState = (await fetchLocalSyncState(localSecret.value).catch(() => null)) || localState;
+    }
+  }
   let cookieString = localState?.cookieString || "";
   let zhihuUsername = localState?.zhihuUsername || ZHIHU_USERNAME;
   if (!cookieString) {
@@ -1894,18 +1685,11 @@ async function main() {
     cookieString,
     zhihuUsername,
     upvotesCursor: localState?.upvotesCursor || undefined,
+    syncConfig: localState?.syncConfig || null,
     // 断点状态必须带到子进程：history_done 的答主秒跳过，full 模式用户从 resumeOffset 续跑
     followedProgress: localState?.followedProgress || undefined,
     fullModeUsers: Array.isArray(localState?.fullModeUsers) ? localState.fullModeUsers : []
   };
-
-  // 5.5 存量评论补采：独立运维入口，只有显式 --repair-comments 才触发。
-  // 不写进度文件、不参与 stage1-5 状态机，避免每次全量重扒都重抓几千条存量内容。
-  if (opts.repairComments) {
-    const ok = await runRepairCommentsMode(ctx);
-    process.exitCode = ok ? 0 : 1;
-    return;
-  }
 
   const stages = selectStages();
   let failed = false;

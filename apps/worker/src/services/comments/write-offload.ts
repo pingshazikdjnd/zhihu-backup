@@ -1,4 +1,4 @@
-import { isAvatarUrlChanged, normalizeForHash, sha256 } from "../../utils/hash.js";
+import { isAvatarUrlChanged, isSignificantCounterDelta, sha256 } from "../../utils/hash.js";
 import {
   ensureRemoteCommentSchema,
   executeRemoteSql,
@@ -15,9 +15,11 @@ import {
   ROOT_BATCH_SIZE,
   archiveMergeChildren,
   buildPreviewReplies,
+  canonicalizeChildrenForHash,
   childCommentsKey,
   chunkIdsForUpdate,
   clampInt,
+  computeRootCommentHash,
   mapRemoteChildRow,
   mapStoredChildRow,
   mergeStoredChildrenLists,
@@ -52,6 +54,8 @@ function toRemoteRootRow(row: Record<string, any>): ExistingRootRow {
     is_author: Number(row.is_author ?? 0) || 0,
     is_top: Number(row.is_top ?? 0) || 0,
     is_featured: Number(row.is_featured ?? 0) || 0,
+    is_collapsed: Number(row.is_collapsed ?? 0) || 0,
+    is_reviewing: Number(row.is_reviewing ?? 0) || 0,
     child_count: Number(row.child_count ?? 0) || 0,
     last_seen_at: row.last_seen_at == null ? null : String(row.last_seen_at),
     deleted_at: row.deleted_at == null ? null : String(row.deleted_at)
@@ -144,22 +148,56 @@ export async function replaceCommentsByRootOffloaded(
   for (const root of input.roots) uniqueRoots.set(root.id, root);
   const batchRootIds = Array.from(uniqueRoots.keys());
 
-  // 远端现状：根评论 + 线程索引（仅按本批根 ID IN 查询旧扁平子评论）合成 1 次 pipeline 读取
-  const readBatchStatements: RemoteSqlStatement[] = [
-    {
-      sql: `SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location,
-                   is_author, is_top, is_featured, child_count, last_seen_at, deleted_at
-            FROM comments
-            WHERE content_pk = ? AND parent_comment_id IS NULL`,
-      params: [input.contentPk]
-    },
-    {
-      sql: `SELECT root_id, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at
-            FROM comment_threads
-            WHERE content_pk = ?`,
-      params: [input.contentPk]
+  // 远端现状：partial=true 中间批按本批根 ID IN 查询（保护 Turso 按行读配额，消除 O(R^2/20) 放大）
+  const readBatchStatements: RemoteSqlStatement[] = [];
+  let rootReadChunks = 0;
+  let threadReadChunks = 0;
+  if (input.partial) {
+    if (batchRootIds.length > 0) {
+      const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
+      for (let i = 0; i < batchRootIds.length; i += maxIdsPerChunk) {
+        const chunk = batchRootIds.slice(i, i + maxIdsPerChunk);
+        const placeholders = chunk.map(() => "?").join(", ");
+        readBatchStatements.push({
+          sql: `SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location,
+                       is_author, is_top, is_featured, is_collapsed, is_reviewing, child_count, last_seen_at, deleted_at
+                FROM comments
+                WHERE content_pk = ? AND parent_comment_id IS NULL AND id IN (${placeholders})`,
+          params: [input.contentPk, ...chunk]
+        });
+        rootReadChunks++;
+      }
+      for (let i = 0; i < batchRootIds.length; i += maxIdsPerChunk) {
+        const chunk = batchRootIds.slice(i, i + maxIdsPerChunk);
+        const placeholders = chunk.map(() => "?").join(", ");
+        readBatchStatements.push({
+          sql: `SELECT root_id, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at
+                FROM comment_threads
+                WHERE content_pk = ? AND root_id IN (${placeholders})`,
+          params: [input.contentPk, ...chunk]
+        });
+        threadReadChunks++;
+      }
     }
-  ];
+  } else {
+    readBatchStatements.push(
+      {
+        sql: `SELECT id, comment_hash, is_deleted, author_name, author_avatar, likes, time_text, location,
+                     is_author, is_top, is_featured, is_collapsed, is_reviewing, child_count, last_seen_at, deleted_at
+              FROM comments
+              WHERE content_pk = ? AND parent_comment_id IS NULL`,
+        params: [input.contentPk]
+      },
+      {
+        sql: `SELECT root_id, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at
+              FROM comment_threads
+              WHERE content_pk = ?`,
+        params: [input.contentPk]
+      }
+    );
+    rootReadChunks = 1;
+    threadReadChunks = 1;
+  }
   let expectedRemoteLegacyChunks = 0;
   if (batchRootIds.length > 0) {
     const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 1;
@@ -170,19 +208,23 @@ export async function replaceCommentsByRootOffloaded(
         sql: `SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
                      img_url, time_text, location, likes, is_author, is_deleted
               FROM comments
-              WHERE content_pk = ? AND parent_comment_id IN (${placeholders})
+              WHERE content_pk = ? AND parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
               ORDER BY first_seen_at ASC`,
         params: [input.contentPk, ...chunk]
       });
       expectedRemoteLegacyChunks++;
     }
   }
-  const batchResults = await executeRemoteSqlBatch(target, readBatchStatements);
-  const [existingResult, threadResult, ...remoteLegacyResults] = batchResults;
-  const existingRoots = existingResult.rows.map(toRemoteRootRow);
+  const batchResults = readBatchStatements.length > 0
+    ? await executeRemoteSqlBatch(target, readBatchStatements)
+    : [];
+  const rootChunkResults = batchResults.slice(0, rootReadChunks);
+  const threadChunkResults = batchResults.slice(rootReadChunks, rootReadChunks + threadReadChunks);
+  const remoteLegacyResults = batchResults.slice(rootReadChunks + threadReadChunks);
+  const existingRoots = rootChunkResults.flatMap(r => (r?.rows ?? []).map(toRemoteRootRow));
   const existingMap = new Map(existingRoots.map(row => [row.id, row]));
   const existingThreads = new Map(
-    (threadResult?.rows ?? []).map(toRemoteThreadRow).map(row => [row.root_id, row])
+    threadChunkResults.flatMap(r => (r?.rows ?? []).map(toRemoteThreadRow)).map(row => [row.root_id, row])
   );
   const remoteLegacyChildrenByRoot = new Map<string, ChildCommentRecord[]>();
   const remoteLegacyReadFailed: boolean =
@@ -209,7 +251,7 @@ export async function replaceCommentsByRootOffloaded(
   }> = [];
   for (const root of uniqueRoots.values()) {
     const img = root.img || root.imageUrl || "";
-    const hash = await sha256(normalizeForHash(`${root.content}|${img}|${root.likes}`));
+    const hash = await computeRootCommentHash(root.content, img);
     prepared.push({ root, img, hash, children: normalizeChildren(root.children) });
   }
 
@@ -224,6 +266,8 @@ export async function replaceCommentsByRootOffloaded(
   let added = 0;
   let updated = 0;
   let deleted = 0;
+  let refreshed = 0;
+  let statusUpdated = false;
 
   // 1) 根评论 upsert + 删除对账（SQLite 目标合并多行 INSERT 与 IN 删除，单句参数 <= 90）
   const rootStatements: RemoteSqlStatement[] = [];
@@ -233,6 +277,7 @@ export async function replaceCommentsByRootOffloaded(
     const liveChildCount = Math.max(root.childCount, children.length);
 
     if (!exists) {
+      const explicitDeleted = root.isDeleted === true ? 1 : 0;
       newRootParamRows.push([
         root.id,
         input.contentPk,
@@ -246,20 +291,59 @@ export async function replaceCommentsByRootOffloaded(
         root.isAuthor ? 1 : 0,
         root.isTop ? 1 : 0,
         root.isFeatured ? 1 : 0,
+        root.isCollapsed ? 1 : 0,
+        root.isReviewing ? 1 : 0,
         hash,
         liveChildCount,
         now,
-        now
+        now,
+        explicitDeleted,
+        explicitDeleted ? now : null
       ]);
       added++;
       continue;
     }
 
-    if (exists.comment_hash !== hash || exists.is_deleted === 1) {
-      // 入参省略徽标字段时保留库内已有值：不能把「没传」当成 false 冲掉已有的答主/置顶/精选标记
+    const explicitDeleted = root.isDeleted === true ? 1 : 0;
+    if (explicitDeleted === 1) {
+      // 防删归档：原站返回 is_delete=true 墓碑时绝不覆盖已备份的 author_name / content_md / likes / comment_hash
+      const nextChildCount = Math.max(Number(exists.child_count ?? 0), liveChildCount);
+      if (exists.is_deleted === 0) {
+        rootStatements.push({
+          sql: `
+            UPDATE comments
+            SET is_deleted = 1,
+                deleted_at = COALESCE(deleted_at, ?),
+                last_seen_at = ?,
+                child_count = MAX(COALESCE(child_count, 0), ?)
+            WHERE id = ?
+          `,
+          params: [now, now, nextChildCount, root.id]
+        });
+        deleted++;
+      } else {
+        const bumpedChildCount = nextChildCount > Number(exists.child_count ?? 0);
+        if (bumpedChildCount) {
+          rootStatements.push({
+            sql: `UPDATE comments SET child_count = ?, last_seen_at = ? WHERE id = ?`,
+            params: [nextChildCount, now, root.id]
+          });
+          refreshed++;
+        }
+        // 显式墓碑已是权威删除确认：即使在 partial 批次也要参与非活跃库过期活根收敛
+        alreadyDeletedRoots.push(bumpedChildCount ? { ...exists, last_seen_at: now } : exists);
+      }
+      continue;
+    }
+
+    const isRevived = exists.is_deleted === 1;
+    if (exists.comment_hash !== hash || isRevived) {
+      // 入参省略徽标字段时保留库内已有值：不能把「没传」当成 false 冲掉已有的答主/置顶/精选/折叠/审核标记
       const updateIsAuthor = root.isAuthor !== undefined ? (root.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
       const updateIsTop = root.isTop !== undefined ? (root.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
       const updateIsFeatured = root.isFeatured !== undefined ? (root.isFeatured ? 1 : 0) : Number(exists.is_featured ?? 0);
+      const updateIsCollapsed = root.isCollapsed !== undefined ? (root.isCollapsed ? 1 : 0) : Number(exists.is_collapsed ?? 0);
+      const updateIsReviewing = root.isReviewing !== undefined ? (root.isReviewing ? 1 : 0) : Number(exists.is_reviewing ?? 0);
       rootStatements.push({
         sql: `
         UPDATE comments
@@ -271,7 +355,7 @@ export async function replaceCommentsByRootOffloaded(
             img_url = COALESCE(NULLIF(?, ''), img_url),
             time_text = COALESCE(NULLIF(?, ''), time_text),
             location = COALESCE(NULLIF(?, ''), location),
-            likes = ?, is_author = ?, is_top = ?, is_featured = ?,
+            likes = ?, is_author = ?, is_top = ?, is_featured = ?, is_collapsed = ?, is_reviewing = ?,
             comment_hash = ?, child_count = ?, last_seen_at = ?,
             is_deleted = 0, deleted_at = NULL
         WHERE id = ?
@@ -287,6 +371,8 @@ export async function replaceCommentsByRootOffloaded(
           updateIsAuthor,
           updateIsTop,
           updateIsFeatured,
+          updateIsCollapsed,
+          updateIsReviewing,
           hash,
           liveChildCount,
           now,
@@ -298,23 +384,29 @@ export async function replaceCommentsByRootOffloaded(
     }
 
     const nextAuthor = root.author || "";
-    // 入参省略徽标字段时保留库内已有值，避免弱数据源把已有的答主/置顶/精选标记刷成 0
+    // 入参省略徽标字段时保留库内已有值，避免弱数据源把已有的标记刷成 0
     const nextIsAuthor = root.isAuthor !== undefined ? (root.isAuthor ? 1 : 0) : Number(exists.is_author ?? 0);
     const nextIsTop = root.isTop !== undefined ? (root.isTop ? 1 : 0) : Number(exists.is_top ?? 0);
     const nextIsFeatured = root.isFeatured !== undefined ? (root.isFeatured ? 1 : 0) : Number(exists.is_featured ?? 0);
+    const nextIsCollapsed = root.isCollapsed !== undefined ? (root.isCollapsed ? 1 : 0) : Number(exists.is_collapsed ?? 0);
+    const nextIsReviewing = root.isReviewing !== undefined ? (root.isReviewing ? 1 : 0) : Number(exists.is_reviewing ?? 0);
     const nextTime = root.time || "";
     const nextLocation = root.location || "";
     const needsRefresh =
       isAvatarUrlChanged(exists.author_avatar, root.authorAvatar) ||
+      isSignificantCounterDelta(exists.likes, root.likes) ||
       (nextTime !== "" && (exists.time_text || "") !== nextTime) ||
       (nextLocation !== "" && (exists.location || "") !== nextLocation) ||
       Number(exists.child_count ?? 0) !== liveChildCount ||
       (nextAuthor !== "" && (exists.author_name || "") !== nextAuthor) ||
       Number(exists.is_author ?? 0) !== nextIsAuthor ||
       Number(exists.is_top ?? 0) !== nextIsTop ||
-      Number(exists.is_featured ?? 0) !== nextIsFeatured;
+      Number(exists.is_featured ?? 0) !== nextIsFeatured ||
+      Number(exists.is_collapsed ?? 0) !== nextIsCollapsed ||
+      Number(exists.is_reviewing ?? 0) !== nextIsReviewing;
 
     if (needsRefresh) {
+      refreshed++;
       rootStatements.push({
         sql: `
         UPDATE comments
@@ -324,8 +416,8 @@ export async function replaceCommentsByRootOffloaded(
             time_text = COALESCE(NULLIF(?, ''), time_text),
             location = COALESCE(NULLIF(?, ''), location),
             child_count = ?,
-            is_author = ?, is_top = ?, is_featured = ?,
-            is_deleted = 0, deleted_at = NULL
+            is_author = ?, is_top = ?, is_featured = ?, is_collapsed = ?, is_reviewing = ?,
+            is_deleted = ?, deleted_at = CASE WHEN ? = 1 THEN COALESCE(deleted_at, ?) ELSE NULL END
         WHERE id = ?
       `,
         params: [
@@ -339,6 +431,11 @@ export async function replaceCommentsByRootOffloaded(
           nextIsAuthor,
           nextIsTop,
           nextIsFeatured,
+          nextIsCollapsed,
+          nextIsReviewing,
+          explicitDeleted,
+          explicitDeleted,
+          now,
           root.id
         ]
       });
@@ -350,39 +447,42 @@ export async function replaceCommentsByRootOffloaded(
       INSERT INTO comments (
         id, content_pk, parent_comment_id, author_name, author_avatar, be_replied,
         content_md, img_url, time_text, location, likes, is_author, is_top, is_featured,
+        is_collapsed, is_reviewing,
         comment_hash, child_count, first_seen_at, last_seen_at, is_deleted, deleted_at
       ) VALUES ${placeholders}
       ON CONFLICT(id) DO UPDATE SET
         content_pk = excluded.content_pk,
         parent_comment_id = NULL,
-        author_name = COALESCE(NULLIF(excluded.author_name, ''), comments.author_name),
-        author_avatar = COALESCE(NULLIF(excluded.author_avatar, ''), comments.author_avatar),
+        author_name = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(NULLIF(comments.author_name, ''), excluded.author_name) ELSE COALESCE(NULLIF(excluded.author_name, ''), comments.author_name) END,
+        author_avatar = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(NULLIF(comments.author_avatar, ''), excluded.author_avatar) ELSE COALESCE(NULLIF(excluded.author_avatar, ''), comments.author_avatar) END,
         be_replied = NULL,
-        content_md = COALESCE(NULLIF(excluded.content_md, ''), comments.content_md),
-        img_url = COALESCE(NULLIF(excluded.img_url, ''), comments.img_url),
-        time_text = COALESCE(NULLIF(excluded.time_text, ''), comments.time_text),
-        location = COALESCE(NULLIF(excluded.location, ''), comments.location),
-        likes = excluded.likes,
-        is_author = excluded.is_author,
-        is_top = excluded.is_top,
-        is_featured = excluded.is_featured,
-        comment_hash = excluded.comment_hash,
-        child_count = excluded.child_count,
+        content_md = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(NULLIF(comments.content_md, ''), excluded.content_md) ELSE COALESCE(NULLIF(excluded.content_md, ''), comments.content_md) END,
+        img_url = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(NULLIF(comments.img_url, ''), excluded.img_url) ELSE COALESCE(NULLIF(excluded.img_url, ''), comments.img_url) END,
+        time_text = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(NULLIF(comments.time_text, ''), excluded.time_text) ELSE COALESCE(NULLIF(excluded.time_text, ''), comments.time_text) END,
+        location = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(NULLIF(comments.location, ''), excluded.location) ELSE COALESCE(NULLIF(excluded.location, ''), comments.location) END,
+        likes = CASE WHEN excluded.is_deleted = 1 THEN comments.likes ELSE excluded.likes END,
+        is_author = CASE WHEN excluded.is_deleted = 1 THEN comments.is_author ELSE excluded.is_author END,
+        is_top = CASE WHEN excluded.is_deleted = 1 THEN comments.is_top ELSE excluded.is_top END,
+        is_featured = CASE WHEN excluded.is_deleted = 1 THEN comments.is_featured ELSE excluded.is_featured END,
+        is_collapsed = CASE WHEN excluded.is_deleted = 1 THEN comments.is_collapsed ELSE excluded.is_collapsed END,
+        is_reviewing = CASE WHEN excluded.is_deleted = 1 THEN comments.is_reviewing ELSE excluded.is_reviewing END,
+        comment_hash = CASE WHEN excluded.is_deleted = 1 THEN comments.comment_hash ELSE excluded.comment_hash END,
+        child_count = CASE WHEN excluded.is_deleted = 1 THEN MAX(COALESCE(comments.child_count, 0), excluded.child_count) ELSE excluded.child_count END,
         last_seen_at = excluded.last_seen_at,
-        is_deleted = 0,
-        deleted_at = NULL
+        is_deleted = excluded.is_deleted,
+        deleted_at = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(comments.deleted_at, excluded.deleted_at) ELSE NULL END
     `;
     if (isSqliteRemote) {
       appendChunkedMultiRowSql(
         rootStatements,
         newRootParamRows,
         buildInsertCommentsSql,
-        "(?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)"
+        "(?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       );
     } else {
       for (const row of newRootParamRows) {
         rootStatements.push({
-          sql: buildInsertCommentsSql("(?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)"),
+          sql: buildInsertCommentsSql("(?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
           params: row
         });
       }
@@ -426,6 +526,44 @@ export async function replaceCommentsByRootOffloaded(
   }
 
   await flushRemoteStatements(target, rootStatements);
+
+  if (input.commentStatus) {
+    const hasExplicitStatusText = input.commentStatusText !== undefined;
+    const statusText = input.commentStatus === "open" ? null : ((input.commentStatusText || "").trim() || null);
+    try {
+      const statusRes = input.commentStatus === "open"
+        ? await env.DB.prepare(`
+          UPDATE contents
+          SET comment_status = 'open', comment_status_text = NULL
+          WHERE pk = ? AND comment_status = 'closed'
+        `).bind(input.contentPk).run()
+        : !hasExplicitStatusText
+        ? await env.DB.prepare(`
+          UPDATE contents
+          SET comment_status = ?, comment_status_text = NULL
+          WHERE pk = ? AND COALESCE(comment_status, '') != ?
+        `).bind(
+          input.commentStatus,
+          input.contentPk,
+          input.commentStatus
+        ).run()
+        : await env.DB.prepare(`
+          UPDATE contents
+          SET comment_status = ?, comment_status_text = ?
+          WHERE pk = ?
+            AND (COALESCE(comment_status, '') != ? OR COALESCE(comment_status_text, '') != COALESCE(?, ''))
+        `).bind(
+          input.commentStatus,
+          statusText,
+          input.contentPk,
+          input.commentStatus,
+          statusText
+        ).run();
+      if (Number((statusRes as any)?.meta?.changes ?? (statusRes as any)?.changes ?? 0) > 0) {
+        statusUpdated = true;
+      }
+    } catch { /* 主库状态标签更新失败不阻塞外部库评论写入 */ }
+  }
 
   // 2) 楼中楼 JSON + 线程索引写外部库
   // 防删归档模式：原站评论被整体清空时，绝不删除外部库残余楼中楼/线程索引或主 R2 旧对象，
@@ -491,6 +629,28 @@ export async function replaceCommentsByRootOffloaded(
     }
   }
 
+  // 外部库收到显式墓碑（isDeleted=true）时，同步软删主 D1 中可能残留的旧活根（保留归档原字段），
+  // 防止 live_only=1 读出主 D1 陈旧活根并反复破坏爬虫增量早停。
+  const explicitDeletedRootIds = prepared.filter(p => p.root.isDeleted === true).map(p => p.root.id);
+  if (explicitDeletedRootIds.length > 0) {
+    try {
+      const maxIdsPerChunk = D1_MAX_SQL_PARAMS - 3;
+      const mainDeletedStmts: any[] = [];
+      for (let i = 0; i < explicitDeletedRootIds.length; i += maxIdsPerChunk) {
+        const chunk = explicitDeletedRootIds.slice(i, i + maxIdsPerChunk);
+        const placeholders = chunk.map(() => "?").join(", ");
+        mainDeletedStmts.push(
+          env.DB.prepare(
+            `UPDATE comments SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), last_seen_at = ? WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 0 AND id IN (${placeholders})`
+          ).bind(now, now, input.contentPk, ...chunk)
+        );
+      }
+      await runBatchedStatements(env.DB, mainDeletedStmts, ROOT_BATCH_SIZE);
+    } catch (err) {
+      console.warn(`[comments] replaceCommentsByRootOffloaded: failed to soft-delete explicit tombstones in main D1 for pk=${input.contentPk}`, err);
+    }
+  }
+
   // 在进入根循环前向本地主 D1 按本批处于迁移过渡期的根（外部尚无线程或 is_complete !== 1）查询旧楼中楼历史，
   // 无论本次 children 为空还是非空，均合并主 D1 旧扁平子评论与主 R2 历史后再执行防删归档，避免被外部新快照遮蔽。
   const mainLegacyRootIds = new Set<string>();
@@ -535,7 +695,7 @@ export async function replaceCommentsByRootOffloaded(
             SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
                    img_url, time_text, location, likes, is_author, is_deleted
             FROM comments
-            WHERE content_pk = ? AND parent_comment_id IN (${placeholders})
+            WHERE content_pk = ? AND parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
             ORDER BY first_seen_at ASC
           `).bind(input.contentPk, ...chunk).all<ChildSelectRow>()
         ]);
@@ -621,12 +781,18 @@ export async function replaceCommentsByRootOffloaded(
       }
       if (!hasChildren) continue;
       const incomingHash = await sha256(JSON.stringify({
-        children,
+        children: canonicalizeChildrenForHash(children),
         childCount,
         complete: root.isChildrenComplete,
         ...(isChildrenClosed ? { closed: true } : {})
       }));
+      const prevLiveChildCount = Number(existingMap.get(root.id)?.child_count ?? existingThread?.child_count ?? 0);
+      const reopenedFrozen =
+        !isChildrenClosed &&
+        existingThread?.is_complete === 2 &&
+        (childCount > existingThread.child_count || childCount > prevLiveChildCount);
       if (
+        !reopenedFrozen &&
         existingThread &&
         existingThread.incoming_hash === incomingHash &&
         existingThread.child_count >= childCount &&
@@ -687,13 +853,19 @@ export async function replaceCommentsByRootOffloaded(
     }
     if (!hasChildren) continue;
     const incomingHash = await sha256(JSON.stringify({
-      children,
+      children: canonicalizeChildrenForHash(children),
       childCount,
       complete: root.isChildrenComplete,
       ...(isChildrenClosed ? { closed: true } : {})
     }));
     incomingHashByRoot.set(root.id, incomingHash);
+    const prevLiveChildCount = Number(existingMap.get(root.id)?.child_count ?? existingThread?.child_count ?? 0);
+    const reopenedFrozen =
+      !isChildrenClosed &&
+      existingThread?.is_complete === 2 &&
+      (childCount > existingThread.child_count || childCount > prevLiveChildCount);
     if (
+      !reopenedFrozen &&
       existingThread &&
       existingThread.incoming_hash === incomingHash &&
       existingThread.child_count >= childCount &&
@@ -931,7 +1103,19 @@ export async function replaceCommentsByRootOffloaded(
       })));
 
     // 完全重复的同步：0 次外部库写入（与主库快路径一致的判定条件）
+    const prevLiveChildCount = Number(existingMap.get(root.id)?.child_count ?? existingThread?.child_count ?? 0);
+    const childCountGrew =
+      Boolean(existingThread) &&
+      (childCount > existingThread!.child_count || childCount > prevLiveChildCount);
+    const grewWithoutChildren =
+      !hasChildren &&
+      !isChildrenClosed &&
+      (existingThread?.is_complete === 1 || existingThread?.is_complete === 2) &&
+      childCountGrew;
+    const reopenedFrozen = !isChildrenClosed && existingThread?.is_complete === 2 && childCountGrew;
     if (
+      !grewWithoutChildren &&
+      !reopenedFrozen &&
       existingThread &&
       existingThread.incoming_hash === incomingHash &&
       existingThread.child_count >= childCount &&
@@ -949,9 +1133,14 @@ export async function replaceCommentsByRootOffloaded(
       continue;
     }
 
-    // 子评论尚未抓取（或页 0 遇闭评）：保留已有楼中楼 JSON/哈希/预览与归档计数；闭评置 2 冻结，否则保留原 is_complete
+    // 子评论尚未抓取（或页 0 遇闭评）：保留已有楼中楼 JSON/哈希/预览与归档计数；
+    // 闭评置 2 冻结；原先完整（is_complete=1）且 childCount 相对归档计数或现网计数增长但未带回子评论时降级置 0 触发补抓，否则保留原 is_complete。
     if (!hasChildren) {
-      const desiredComplete = isChildrenClosed ? 2 : (existingThread?.is_complete ?? 0);
+      const desiredComplete = isChildrenClosed
+        ? 2
+        : grewWithoutChildren
+        ? 0
+        : (existingThread?.is_complete ?? 0);
       const effectiveChildCount = Math.max(childCount, existingThread?.child_count ?? 0);
       if (
         existingThread &&
@@ -975,7 +1164,7 @@ export async function replaceCommentsByRootOffloaded(
         existingThread?.preview_json ?? "[]",
         now
       ];
-      if (isChildrenClosed) {
+      if (isChildrenClosed || grewWithoutChildren) {
         threadCountOnlyClosedRows.push(rowParams);
       } else {
         threadCountOnlyKeepRows.push(rowParams);
@@ -1047,10 +1236,13 @@ export async function replaceCommentsByRootOffloaded(
         )
       : Math.max(childCount, existingThread?.child_count ?? 0, mainLegacyThreadChildCountByRoot.get(root.id) ?? 0);
     const previewJson = JSON.stringify(buildPreviewReplies(childrenToStore));
-    const nextThreadHash = await sha256(JSON.stringify({ children: childrenToStore, complete }));
+    const nextThreadHash = await sha256(JSON.stringify({
+      children: canonicalizeChildrenForHash(childrenToStore),
+      complete
+    }));
     const targetIsComplete = complete
       ? 1
-      : (isChildrenClosed || existingThread?.is_complete === 2)
+      : (isChildrenClosed || (existingThread?.is_complete === 2 && !childCountGrew))
         ? 2
         : 0;
 
@@ -1059,7 +1251,7 @@ export async function replaceCommentsByRootOffloaded(
     let storedIncomingHash = incomingHash;
     if (readFailed) {
       console.warn(`[comments] 跳过外部库楼中楼写入 (${root.id}): 旧 JSON 不可读`);
-      isComplete = complete ? 0 : (existingThread?.is_complete === 2 ? 2 : 0);
+      isComplete = complete ? 0 : (existingThread?.is_complete === 2 && !childCountGrew ? 2 : 0);
       storedThreadHash = existingThread?.thread_hash ?? "";
       storedIncomingHash = "";
     } else if (
@@ -1120,7 +1312,7 @@ export async function replaceCommentsByRootOffloaded(
   // 「已确认收敛却命中快路径」时按需探测非活跃库（主 D1 + 其他可读外部库）：
   // 只有对方存在更晚的未完成活根，才追加一条轻量 synced_at / last_seen_at 刷新；
   // 任何非活跃库查询异常都在探测内部吞掉，绝不影响当前写入；无匹配时保持 0 外部库写入。
-  if (confirmedFastPathRoots.size > 0 || (!input.partial && alreadyDeletedRoots.length > 0)) {
+  if (confirmedFastPathRoots.size > 0 || alreadyDeletedRoots.length > 0) {
     const otherReadableTargets = (await listReadableCommentOffloadTargets(env.BUCKET).catch(() => []))
       .filter(t => t.id !== target.id);
     const candidateIds = Array.from(new Set([
@@ -1256,9 +1448,19 @@ export async function replaceCommentsByRootOffloaded(
     added: 0,
     updated: 0,
     deleted: 0,
+    refreshed: 0,
+    statusUpdated,
     r2Puts: 0,
     threadUpserts: 0,
     offloadedTo: target.name,
-    offloadedCounts: { added, updated, deleted }
+    offloadedCounts: {
+      added,
+      updated,
+      deleted,
+      refreshed,
+      blobUpserts: blobUpsertRows.length,
+      threadUpserts:
+        threadUpsertRows.length + threadCountOnlyKeepRows.length + threadCountOnlyClosedRows.length
+    }
   };
 }

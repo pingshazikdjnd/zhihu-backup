@@ -15,6 +15,8 @@ export type PreviewReply = {
   likes: number;
   isAuthor?: boolean;
   isDeleted?: boolean;
+  isCollapsed?: boolean;
+  isReviewing?: boolean;
 };
 
 export type RootComment = {
@@ -31,6 +33,8 @@ export type RootComment = {
   is_top: number;
   is_featured: number;
   is_deleted: number;
+  is_collapsed?: number;
+  is_reviewing?: number;
   child_count: number;
   is_complete: number;
   preview_replies?: PreviewReply[];
@@ -50,6 +54,8 @@ export type ChildComment = {
   likes: number;
   isAuthor?: boolean;
   isDeleted?: boolean;
+  isCollapsed?: boolean;
+  isReviewing?: boolean;
 };
 
 // 兼容旧接口扁平数据结构
@@ -285,6 +291,8 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
           {comment.is_author === 1 && <span className="comment-badge">答主</span>}
           {comment.is_top === 1 && <span className="comment-badge top">置顶</span>}
           {comment.is_featured === 1 && <span className="comment-badge featured">精选</span>}
+          {comment.is_collapsed === 1 && <span className="comment-badge collapsed">已折叠</span>}
+          {comment.is_reviewing === 1 && <span className="comment-badge reviewing">审核中</span>}
           {comment.is_deleted === 1 && <span className="comment-badge deleted">已删除</span>}
           <span className="time">{fmtTime(comment.time_text)}</span>
           {comment.location && <span className="loc">IP 属地 {comment.location}</span>}
@@ -368,6 +376,8 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
               <div key={reply.id} style={{ margin: "3px 0", opacity: reply.isDeleted ? 0.72 : undefined }}>
                 <span style={{ fontWeight: 600 }}>{reply.author || "匿名"}</span>
                 {reply.isAuthor && <span className="comment-badge" style={{ marginLeft: 4 }}>作者</span>}
+                {reply.isCollapsed && <span className="comment-badge collapsed" style={{ marginLeft: 4 }}>已折叠</span>}
+                {reply.isReviewing && <span className="comment-badge reviewing" style={{ marginLeft: 4 }}>审核中</span>}
                 {reply.isDeleted && <span className="comment-badge deleted" style={{ marginLeft: 4 }}>已删除</span>}
                 {reply.beReplied && (
                   <span style={{ color: "var(--zhihu-meta)", margin: "0 2px" }}>
@@ -501,6 +511,8 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
                   <div className="comment-head" style={{ fontSize: 13 }}>
                     <span className="name">{child.author || "匿名"}</span>
                     {child.isAuthor && <span className="comment-badge">答主</span>}
+                    {child.isCollapsed && <span className="comment-badge collapsed">已折叠</span>}
+                    {child.isReviewing && <span className="comment-badge reviewing">审核中</span>}
                     {child.isDeleted && <span className="comment-badge deleted">已删除</span>}
                     <span className="time">{fmtTime(child.time)}</span>
                     {child.location && <span className="loc">IP 属地 {child.location}</span>}

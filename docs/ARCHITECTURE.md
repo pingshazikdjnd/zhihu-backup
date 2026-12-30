@@ -6,13 +6,13 @@
 
 ## 1. D1 表结构与 R2 Key 命名规范
 
-### 1.1 主 Cloudflare D1 表与关键索引（migrations `0000` ~ `0006`）
+### 1.1 主 Cloudflare D1 表与关键索引（migrations `0000` ~ `0010`）
 
 | 表名 | 引入迁移 | 用途与关键字段 | 核心索引 |
 |---|---|---|---|
-| `contents` | `0000` / `0006` | 内容元数据与检索索引。`pk`（`answer:123` / `article:456` / `pin:789`）、`content_html`（置空，原文在 R2）、`content_md`（4000 字纯文本检索）、`content_hash`（SHA-256）、`comment_count`（现网评论数）、`archived_comment_count`（单调归档评论水位，`0006` 新增） | `idx_contents_type_updated`、`idx_contents_last_seen`、`idx_contents_type_last_seen`、`idx_contents_author_token`、`idx_contents_author_name`、`idx_contents_deleted_type` |
+| `contents` | `0000` / `0006` / `0010` | 内容元数据与检索索引。`pk`（`answer:123` / `article:456` / `pin:789`）、`content_html`（置空，原文在 R2）、`content_md`（4000 字纯文本检索）、`content_hash`（SHA-256）、`comment_count`（现网评论数）、`archived_comment_count`（单调归档评论水位，`0006` 新增）、`collapse_reason` / `comment_status` / `comment_status_text`（知乎显式状态标签，`0010` 新增） | `idx_contents_type_updated`、`idx_contents_last_seen`、`idx_contents_type_last_seen`、`idx_contents_author_token`、`idx_contents_author_name`、`idx_contents_deleted_type`、`idx_contents_voteup_last_seen`（`0009`） |
 | `content_versions` | `0000` | 正文或标题/状态变化时的版本元数据快照（`content_html`/`content_md` 留空，正文在 R2） | `idx_content_versions_pk_time` |
-| `comments` | `0000` / `0004` | 双层评论主表：新链路只写入根评论（`parent_comment_id IS NULL`），`child_count` 记录楼中楼数（`0004` 新增）；保留历史扁平子评论行读取兜底 | `idx_comments_content_pk`、`idx_comments_parent`、`idx_comments_last_seen`、`idx_comments_deleted`、`idx_comments_content_seen` |
+| `comments` | `0000` / `0004` / `0010` | 双层评论主表：新链路只写入根评论（`parent_comment_id IS NULL`），`child_count` 记录楼中楼数（`0004` 新增），`is_collapsed` / `is_reviewing` 记录知乎显式评论状态（`0010` 新增）；保留历史扁平子评论行读取兜底 | `idx_comments_root_rank`（`0007`）、`idx_comments_parent_nonnull`（`0010` 部分索引；`0010` 已清理 5 个冗余旧索引） |
 | `comment_versions` | `0000` | 历史遗留表（当前写入链路已全面停写，仅作历史兼容保留） | `idx_comment_versions_comment` |
 | `comment_threads` | `0004` | 根评论 → R2 楼中楼索引与预览缓存。含 `root_id`、`content_pk`、`r2_key`、`child_count`、`is_complete`（`0/1/2`）、`thread_hash`、`incoming_hash`、`preview_json`、`synced_at` | `idx_comment_threads_content` |
 | `collections` | `0000` | 收藏夹基本元数据 | — |
@@ -95,7 +95,7 @@
    - 图片身份串 = `pathname` 剥离 `_Nw` 尺寸后缀；`objectKey = images/{sha256(身份串)}.{ext}`，HTML 立即改写为 `/api/images/{sha256}.{ext}`。因路径确定，重复入库不会使 `content_hash` 抖动。
 2. **`image_tasks` 状态机**：
    - 状态流转：`pending` → `processing` → `done` / `failed`。
-   - 失败重试上限 `MAX_IMAGE_TASK_ATTEMPTS = 3`；`processing` 超过 `10 分钟`视为执行者死亡可被重新领取；`failed` 行经过 `6 小时`冷却期且再次入库同一内容时，可通过 CAS 更新重置 `attempts = 0` 并刷新签名 URL 重新排队。
+   - 失败重试上限 `MAX_IMAGE_TASK_ATTEMPTS = 3`；`processing` 超过 `10 分钟`视为执行者死亡可被重新领取；`failed` 行经过 `72 小时`冷却期且再次入库同一内容时，可通过 CAS 更新重置 `attempts = 0` 并刷新签名 URL 重新排队（永久性 `HTTP 404/410` 死图不再重新入队）。
 3. **子请求预算与内存保护**：
    - 路由 `POST /ingest/image-batch` 单批上限钳制为 `8`（默认 `6`），确保含冷启动读设置 + 尺寸变体 404 回退原图的最坏情况仍控制在 **48 次以内**，低于 Workers Free 单请求 50 子请求上限。
    - `/ingest/content` 响应后通过 `executionCtx.waitUntil` 触发 isolate 内单飞 `kickImageDrain`（单次最多消化 `4` 张）。

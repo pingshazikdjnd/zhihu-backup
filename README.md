@@ -88,7 +88,7 @@
 ```
 apps/
   worker/                Cloudflare Worker 后端（Hono API、D1、R2、Workers AI、外部分流、Cron 入口）
-    migrations/          D1 数据库迁移文件（0000_schema.sql ~ 0006_archived_comment_count.sql）
+    migrations/          D1 数据库迁移文件（0000_schema.sql ~ 0010_status_tags_and_index_cleanup.sql）
     src/routes/          HTTP 路由（ingest / contents / collections / upvotes / questions / following / recommend / auth / sync / changes / stats）
     src/services/        核心服务（contents / comments / images / image-tasks / recommend / risk / following / collections / upvotes / lock 等）
     src/utils/           哈希与 R2 两层边缘缓存（hash.ts / r2-cache.ts）
@@ -104,14 +104,12 @@ scripts/
   run-comment-repair.mjs         存量被截断评论补采编排脚本（动态本地 Worker 端口 + 断点续传）
   repair-local-images.mjs        存量正文缺失图片重扫描入队与本地 Worker 批量补采
   download-images-direct.mjs     纯 Node 并发直下本地图片（绕开 workerd 内存限制，需先停 workerd）
-  repair-upvotes-and-gaps.mjs    赞同截断正文回源补全与历史缺口复核脚本
   verify-local-harvest.mjs       100% 只读本地 D1/R2 跨库对账与 Cloudflare 免费额度体检器
   upload-to-cloudflare.mjs       本地备份导出与三阶段安全上云脚本（--dry-run / --export-only / --execute-remote）
   auto-sync-silent.vbs           Windows 计划任务后台静默启动器（日志写 logs/auto-sync.log）
   smoke-test.sh                  本地 Worker 端到端接口冒烟测试
-  db-write-regression.test.mjs   数据库写入、分流、防删归档与图片状态机回归测试
-  script-safety-regression.test.mjs  本地运维脚本安全边界与锁语义回归测试
-  web-safety-regression.test.mjs 前端同源口令边界、竞态防护与 Pages 安全头回归测试
+  core-db-regression.test.mjs    数据库写入、分流、防删归档、状态标签与定时日志裁剪核心回归测试
+  core-crawler-and-web-regression.test.mjs  爬虫风控、增量早停与前端安全核心回归测试
 docs/
   ARCHITECTURE.md                架构设计与数据契约详解
   OPERATIONS.md                  本地采集、专项补采、体检与打包上云实操手册
@@ -125,16 +123,16 @@ local-sync.bat                   Windows 手动双击运行本地同步快捷入
 
 ## 部署与配置指南
 
-### 1. 创建 Cloudflare D1 与应用全部 7 个迁移
+### 1. 创建 Cloudflare D1 与应用全部 11 个迁移
 
 1. 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，在 **Storage & Databases → D1 SQL Database** 创建数据库 `zhihu-backup`。
 2. 复制输出的 **Database ID**，填入 `apps/worker/wrangler.toml` 的 `database_id`（占位符 `<你的 D1 database_id>`）。
-3. 执行 `apps/worker/migrations/` 下的全部 7 个迁移文件（`0000_schema.sql` ~ `0006_archived_comment_count.sql`）：
+3. 执行 `apps/worker/migrations/` 下的全部 11 个迁移文件（`0000_schema.sql` ~ `0010_status_tags_and_index_cleanup.sql`）：
    ```bash
    cd apps/worker
    npx wrangler d1 migrations apply zhihu-backup --remote
    ```
-   > 若使用网页端 D1 Console 手动建表，必须按文件名序号从 `0000` 到 `0006` 逐个完整执行。
+   > 若使用网页端 D1 Console 手动建表，必须按文件名序号从 `0000` 到 `0010` 逐个完整执行（`0010` 包含内容/评论状态标签必需字段，缺失将导致入库失败）。
 
 ### 2. 创建 R2 存储桶并部署 Worker
 
@@ -328,7 +326,7 @@ bash scripts/smoke-test.sh
 ## 文档导航
 
 - [系统架构设计与数据契约](docs/ARCHITECTURE.md) — D1/R2 存储结构、双层评论与防删归档状态机、图片异步管线、R2 两层边缘缓存、外部多云联邦、AI 路由预算、风控与安全边界
-- [运维与本地采集手册](docs/OPERATIONS.md) — 日常增量同步、全新全量重扒、存量评论/图片/赞同补采、只读体检、三阶段打包上云与常见排障
+- [运维与本地采集手册](docs/OPERATIONS.md) — 日常增量同步、全新全量重扒、存量评论/图片补采、只读体检、三阶段打包上云与常见排障
 - [更新日志](CHANGELOG.md) — 版本演进与主要架构/安全性改进记录
 - [发版与自动部署指南](docs/RELEASING.md) — GitHub App 机器人 + Changesets 自动发版、production 审批部署与配置清单
 - [知乎字段审计（2026-11-01）](docs/知乎字段审计-2026-11-01/README.md) — 知乎各接口真实返回字段实测证据与对比分析

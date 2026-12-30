@@ -664,13 +664,22 @@ export default function ContentsPage() {
                   </h3>
                   {excerptText && <p className="card-excerpt">{excerptText}</p>}
                   
-                  <div className="card-footer" style={{ gap: 16 }}>
+                  <div className="card-footer">
                     <span className="card-vote-pill">▲ {fmtNum(item.voteup_count)}</span>
                     <span className="stat">评论 <span className="stat-num">{fmtNum(item.comment_count)}</span></span>
                     <span className="stat">收藏 <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>
                     {Number(item.visit_count) > 0 && <span className="stat">浏览 <span className="stat-num">{fmtNum(item.visit_count)}</span></span>}
                     {item.source_type && (
                       <span className="quiet-pill">{formatSourceType(item.source_type)}</span>
+                    )}
+                    {item.is_collapsed === 1 && (
+                      <span className="quiet-pill is-orange" title={item.collapse_reason || undefined}>已折叠</span>
+                    )}
+                    {item.comment_status === "closed" && (
+                      <span className="quiet-pill is-red" title={item.comment_status_text || undefined}>已闭评</span>
+                    )}
+                    {item.comment_status === "restricted" && (
+                      <span className="quiet-pill is-orange" title={item.comment_status_text || undefined}>限评</span>
                     )}
                     <span className="footer-right">
                       {item.upvote_time ? "赞同于 " : (item.updated_time ? "编辑于 " : "")}

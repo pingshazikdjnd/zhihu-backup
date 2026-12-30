@@ -22,7 +22,10 @@ const HttpUrl = z.string().url().refine(
 );
 
 const NullableStringToEmpty = z.string().nullable().optional().transform(v => v ?? "");
+const NullableOptionalString = z.string().nullable().optional().transform(v => (v === null ? undefined : v));
 const NullableOptionalBool = z.boolean().nullable().optional().transform(v => (v === null ? undefined : v));
+export const CommentStatusSchema = z.enum(["open", "closed", "restricted"]);
+const NullableOptionalCommentStatus = CommentStatusSchema.nullable().optional().transform(v => (v === null ? undefined : v));
 
 export const IngestContentSchema = z.object({
   sourceType: ContentTypeSchema,
@@ -46,9 +49,12 @@ export const IngestContentSchema = z.object({
   commentCount: z.number().int().nonnegative().optional().default(0),
   favoriteCount: z.number().int().nonnegative().optional().default(0),
   visitCount: z.number().int().nonnegative().optional().default(0),
-  // 不给默认值：弱数据源（赞同/收藏动态）常不带这两个字段，
-  // 默认 false 会在更新路径把库里已有的折叠/黄标状态冲成 0
+  // 不给默认值：弱数据源（赞同/收藏动态）常不带这些状态字段，
+  // 默认 false/空串会在更新路径把库里已有的折叠/闭评/黄标状态冲掉
   isCollapsed: NullableOptionalBool,
+  collapseReason: NullableOptionalString,
+  commentStatus: NullableOptionalCommentStatus,
+  commentStatusText: NullableOptionalString,
   isLabeled: NullableOptionalBool,
   labelInfo: NullableStringToEmpty,
   createdTime: NullableStringToEmpty,
@@ -107,6 +113,9 @@ export const IngestCommentsByRootSchema = z.object({
     isAuthor: z.boolean().optional(),
     isTop: z.boolean().optional(),
     isFeatured: z.boolean().optional(),
+    isCollapsed: z.boolean().optional(),
+    isReviewing: z.boolean().optional(),
+    isDeleted: z.boolean().optional(),
     childCount: z.number().int().nonnegative().default(0),
     children: z.array(z.object({
       id: z.string().trim().min(1),
@@ -120,11 +129,17 @@ export const IngestCommentsByRootSchema = z.object({
       time: z.string().optional(),
       location: z.string().optional(),
       likes: z.number().int().nonnegative(),
-      isAuthor: z.boolean().optional()
+      isAuthor: z.boolean().optional(),
+      isCollapsed: z.boolean().optional(),
+      isReviewing: z.boolean().optional(),
+      isDeleted: z.boolean().optional()
     })).default([]),
     isChildrenComplete: z.boolean().default(false),
     isChildrenClosed: z.boolean().optional()
   })).max(20),  // ≤20 根/请求，避免超 50 子请求限制
+  // 评论区级别显式状态（来自 comment_v5 顶层 comment_status 或 403 闭评提示）
+  commentStatus: CommentStatusSchema.optional(),
+  commentStatusText: z.string().optional(),
   // 全量 root id 列表（分批时用于删除对账）
   allRootIds: z.array(z.string().trim().min(1)).optional(),
   partial: z.boolean().optional()

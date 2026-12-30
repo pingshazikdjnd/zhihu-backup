@@ -1,6 +1,6 @@
 import { db, dbContext } from "../../db.js";
 import { buildChangeStatement } from "../changes.js";
-import { sha256 } from "../../utils/hash.js";
+import { normalizeAvatarUrlForCompare, normalizeForHash, sha256 } from "../../utils/hash.js";
 import { getR2TextWithEdgeCache } from "../../utils/r2-cache.js";
 import {
   executeRemoteSql,
@@ -36,7 +36,11 @@ export type ExistingRootRow = {
   is_author: number;
   is_top: number;
   is_featured: number;
+  is_collapsed?: number;
+  is_reviewing?: number;
   child_count: number;
+  content_md?: string | null;
+  img_url?: string | null;
   /** 软删根的新鲜度判断用（与 deleted_at 取最大值），随根行一次 SELECT 取回，无额外查询 */
   last_seen_at: string | null;
   deleted_at: string | null;
@@ -65,6 +69,8 @@ export type PreviewReply = {
   likes: number;
   isAuthor: boolean;
   isDeleted?: boolean;
+  isCollapsed?: boolean;
+  isReviewing?: boolean;
 };
 
 /** comment_threads 里已有的线程索引行（快路径判断用） */
@@ -94,6 +100,8 @@ export type RootCommentRow = {
   is_top: number;
   is_featured: number;
   is_deleted: number;
+  is_collapsed?: number;
+  is_reviewing?: number;
   comment_hash: string;
   first_seen_at: string;
   last_seen_at: string;
@@ -118,9 +126,12 @@ export function clampInt(value: number | undefined, fallback: number, min: numbe
 
 /** D1 单批语句数上限 50：超过就拆成多次 batch（每次 batch 计 1 个子请求） */
 export async function runBatchedStatements(database: D1Database, stmts: any[], size: number) {
+  const results: any[] = [];
   for (let i = 0; i < stmts.length; i += size) {
-    await database.batch(stmts.slice(i, i + size));
+    const batchResults = await database.batch(stmts.slice(i, i + size));
+    if (Array.isArray(batchResults)) results.push(...batchResults);
   }
+  return results;
 }
 
 export function normalizeChildComment(c: IngestChildCommentInput): ChildCommentRecord {
@@ -138,7 +149,10 @@ export function normalizeChildComment(c: IngestChildCommentInput): ChildCommentR
     time: c.time ?? "",
     location: c.location ?? "",
     likes: c.likes,
-    isAuthor: c.isAuthor ?? false
+    isAuthor: c.isAuthor ?? false,
+    ...(c.isCollapsed ? { isCollapsed: true } : {}),
+    ...(c.isReviewing ? { isReviewing: true } : {}),
+    ...(c.isDeleted ? { isDeleted: true } : {})
   };
 }
 
@@ -150,6 +164,42 @@ export function normalizeChildren(children: IngestChildCommentInput[]): ChildCom
     map.set(child.id, normalizeChildComment(child));
   }
   return Array.from(map.values());
+}
+
+/**
+ * 计算根评论内容哈希（不含易变 likes，图片 URL 经 CDN 域名/签名归一化）：
+ * 点赞 +1 或知乎图床子域轮换不再打穿 comment_hash 触发无意义全量 UPDATE。
+ */
+export function computeRootCommentHash(content: string, img: string): Promise<string> {
+  return sha256(normalizeForHash(`${content}|${normalizeAvatarUrlForCompare(img)}`));
+}
+
+/**
+ * 归一化子评论列表用于 incomingHash / threadHash 判重：
+ * - 按 id 排序消除知乎内联回复与分页拼接顺序抖动；
+ * - 剔除易变 likes，并归一化 authorAvatar / img CDN 子域与查询签名；
+ * - 落盘 R2/Turso 的原始 JSON 仍保留完整字段（含 likes 与原 URL）。
+ */
+export function canonicalizeChildrenForHash(children: ChildCommentRecord[]) {
+  return [...children]
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map(c => ({
+      id: c.id,
+      parentId: c.parentId ?? null,
+      author: typeof c.author === "string" ? c.author : "",
+      authorAvatar: normalizeAvatarUrlForCompare(typeof c.authorAvatar === "string" ? c.authorAvatar : ""),
+      beReplied: c.beReplied ?? null,
+      content: typeof c.content === "string" ? c.content : "",
+      img: normalizeAvatarUrlForCompare(
+        typeof c.img === "string" && c.img ? c.img : (typeof c.img_url === "string" ? c.img_url : "")
+      ),
+      time: typeof c.time === "string" ? c.time : "",
+      location: typeof c.location === "string" ? c.location : "",
+      isAuthor: c.isAuthor === true,
+      ...(c.isCollapsed === true ? { isCollapsed: true } : {}),
+      ...(c.isReviewing === true ? { isReviewing: true } : {}),
+      ...(c.isDeleted === true ? { isDeleted: true } : {})
+    }));
 }
 
 /**
@@ -167,8 +217,12 @@ export function archiveMergeChildren(
   const incomingById = new Map<string, ChildCommentRecord>();
   for (const child of incoming) {
     if (child && typeof child.id === "string" && child.id) {
-      const { isDeleted: _omit, ...live } = child;
-      incomingById.set(child.id, live as ChildCommentRecord);
+      if (child.isDeleted === true) {
+        incomingById.set(child.id, { ...child, isDeleted: true });
+      } else {
+        const { isDeleted: _omit, ...live } = child;
+        incomingById.set(child.id, live as ChildCommentRecord);
+      }
     }
   }
   const merged = new Map<string, ChildCommentRecord>();
@@ -176,7 +230,24 @@ export function archiveMergeChildren(
     if (!prev || typeof prev.id !== "string" || !prev.id) continue;
     const updated = incomingById.get(prev.id);
     if (updated) {
-      merged.set(prev.id, updated);
+      if (updated.isDeleted === true) {
+        // 防删归档：原站返回的 is_delete=true 墓碑通常会把正文/作者抹空或改成「匿名/该评论已删除」，
+        // 绝不能覆盖先前已归档的真实评论内容；仅保留 prev 既有非空字段并标记 isDeleted: true。
+        const preserved: ChildCommentRecord = {
+          ...prev,
+          ...(prev.author ? {} : updated.author ? { author: updated.author } : {}),
+          ...(prev.authorAvatar ? {} : updated.authorAvatar ? { authorAvatar: updated.authorAvatar } : {}),
+          ...(prev.content ? {} : updated.content ? { content: updated.content } : {}),
+          ...(prev.img ? {} : updated.img ? { img: updated.img } : {}),
+          ...(prev.time ? {} : updated.time ? { time: updated.time } : {}),
+          ...(prev.location ? {} : updated.location ? { location: updated.location } : {}),
+          ...(Number(prev.likes ?? 0) > 0 ? {} : Number(updated.likes ?? 0) > 0 ? { likes: updated.likes } : {}),
+          isDeleted: true
+        };
+        merged.set(prev.id, preserved);
+      } else {
+        merged.set(prev.id, updated);
+      }
     } else if (markMissingDeleted) {
       merged.set(prev.id, prev.isDeleted === true ? prev : { ...prev, isDeleted: true });
     } else {
@@ -255,7 +326,9 @@ export function toPreviewReply(child: Record<string, unknown>): PreviewReply {
     content: content.slice(0, PREVIEW_CONTENT_LENGTH),
     likes: Number.isFinite(likes) ? likes : 0,
     isAuthor: child.isAuthor === true,
-    ...(child.isDeleted === true ? { isDeleted: true } : {})
+    ...(child.isDeleted === true ? { isDeleted: true } : {}),
+    ...(child.isCollapsed === true ? { isCollapsed: true } : {}),
+    ...(child.isReviewing === true ? { isReviewing: true } : {})
   };
 }
 
@@ -306,8 +379,14 @@ export async function readStoredChildThread(
             const children = parsed.children.filter(
               (c): c is ChildCommentRecord => !!c && typeof c === "object" && typeof (c as any).id === "string"
             );
-            const actualHash = await sha256(JSON.stringify({ children, complete: parsed.complete === true }));
-            return actualHash === expectedThreadHash;
+            const complete = parsed.complete === true;
+            const canonicalHash = await sha256(
+              JSON.stringify({ children: canonicalizeChildrenForHash(children), complete })
+            );
+            if (canonicalHash === expectedThreadHash) return true;
+            // 向后兼容迁移前未规范化的历史 thread_hash（以及零回复归档格式）
+            const legacyHash = await sha256(JSON.stringify({ children, complete }));
+            return legacyHash === expectedThreadHash;
           }
         })
       : await getR2TextWithEdgeCache(bucket, key, {
@@ -358,7 +437,7 @@ export const INCOMPLETE_LIVE_ROOT_WHERE_SQL = `
             COALESCE(c.child_count, 0) > 0
             OR EXISTS (
               SELECT 1 FROM comments ch
-              WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0
+              WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id AND ch.is_deleted = 0
             )
           )
         )
@@ -377,7 +456,7 @@ export function buildIncompleteLiveRootProbeSql(contentPk: string, ids: string[]
         (
           SELECT MAX(ch.last_seen_at)
           FROM comments ch
-          WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0
+          WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id AND ch.is_deleted = 0
         ) AS latest_child_seen_at
       ${INCOMPLETE_LIVE_ROOT_WHERE_SQL}
       ${useIdFilter ? `AND c.id IN (${ids.map(() => "?").join(", ")})` : ""}
@@ -503,6 +582,28 @@ export function chunkIdsForUpdate(ids: string[]): string[][] {
   const maxIds = D1_MAX_SQL_PARAMS - 1;
   for (let i = 0; i < ids.length; i += maxIds) chunks.push(ids.slice(i, i + maxIds));
   return chunks;
+}
+
+/**
+ * 判断评论变更是否值得写入 change_events：
+ * 仅在「软删复活」「正文实质修改」「配图变更」时记 comment.updated；
+ * 单纯点赞数波动照常更新 comments 表，但不再刷屏写入 change_events。
+ */
+export function isMeaningfulCommentUpdate(
+  exists: { content_md?: string | null; img_url?: string | null; is_deleted: number },
+  nextContent: string,
+  nextImg: string,
+  nextDeleted = 0
+): boolean {
+  if (exists.is_deleted === 1) return nextDeleted === 0;
+  if (nextDeleted === 1) return false;
+  if (nextContent && normalizeForHash(nextContent) !== normalizeForHash(exists.content_md || "")) {
+    return true;
+  }
+  if (nextImg && normalizeAvatarUrlForCompare(nextImg) !== normalizeAvatarUrlForCompare(exists.img_url || "")) {
+    return true;
+  }
+  return false;
 }
 
 export function buildRootChangeStatement(

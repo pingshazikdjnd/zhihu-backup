@@ -1,5 +1,6 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
@@ -106,6 +107,8 @@ const authMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "
 const dbMod = await import(await moduleUrlFor(path.join(workerSrc, "db.ts"), workerOverrides));
 const aiBudgetMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "ai-budget.ts"), workerOverrides));
 const commentsReadMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments", "read.ts"), workerOverrides));
+const commentsSharedMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments", "shared.ts"), workerOverrides));
+const imagesModTop = await import(await moduleUrlFor(path.join(workerSrc, "services", "images.ts"), workerOverrides));
 const s3ClientMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "s3-client.ts"), workerOverrides));
 
 function createMockD1() {
@@ -225,6 +228,7 @@ function makeEnv(extra = {}) {
   authMod.resetRemoteSchemaCache();
   authMod.resetMirrorSchemaCache();
   aiBudgetMod.resetAiBudgetCache();
+  imagesModTop.resetImageQualityCache();
   const DB = createMockD1();
   const BUCKET = createMockR2();
   return {
@@ -2360,5 +2364,1838 @@ test("CodeRabbit review fixes: AI sensitivity/budget/2-model chain, ingest 412/u
     assert.equal(decodedNext.skip, 5, "Eliminated stale rows must NOT decrement skipRemaining");
   } finally {
     globalThis.fetch = origFetchCur;
+  }
+});
+
+test("Comment change_events skips noisy comment.added and likes-only updates, keeps text edits and deletions", async () => {
+  const env = makeEnv();
+  const contentRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "ce-1",
+      sourceUrl: "https://www.zhihu.com/question/10/answer/ce-1",
+      title: "变更事件防膨胀测试",
+      author: { name: "答主", urlToken: "author-ce" },
+      contentHtml: "<p>正文</p>",
+      contentMd: "正文",
+      excerpt: "正文",
+      voteupCount: 1,
+      commentCount: 1
+    })
+  );
+  assert.equal(contentRes.status, 200);
+
+  const postRoot = (roots, partial = false) =>
+    callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:ce-1",
+        roots,
+        allRootIds: roots.map(r => r.id),
+        partial
+      })
+    );
+
+  // 1) Initial insert must NOT emit comment.added
+  const addRes = await postRoot([
+    { id: "ce-r1", author: "A", content: "原始评论", likes: 5, childCount: 0, children: [], isChildrenComplete: true }
+  ]);
+  assert.equal((await addRes.json()).added, 1);
+
+  // 2) Likes-only big bump (5 -> 99) refreshes comments.likes via lightweight branch without writing change_events
+  const likeRes = await postRoot([
+    { id: "ce-r1", author: "A", content: "原始评论", likes: 99, childCount: 0, children: [], isChildrenComplete: true }
+  ]);
+  assert.equal((await likeRes.json()).updated, 0);
+  const rootCheck = await (await callWorker(env, "/api/contents/answer%3Ace-1/root-comments")).json();
+  assert.equal(rootCheck.data[0].likes, 99);
+
+  const afterLikesRes = await callWorker(env, "/api/changes?only_comments=true");
+  assert.equal(afterLikesRes.status, 200);
+  const afterLikesEvents = ((await afterLikesRes.json()).data || [])
+    .filter(r => r.content_pk === "answer:ce-1")
+    .map(r => r.event_type);
+  assert.deepEqual(afterLikesEvents, []);
+
+  // 3) Real text edit MUST emit comment.updated
+  await postRoot([
+    { id: "ce-r1", author: "A", content: "修改后的评论", likes: 99, childCount: 0, children: [], isChildrenComplete: true }
+  ]);
+  // 4) Soft delete MUST emit comment.deleted
+  await postRoot([], false);
+  // 5) Revival from soft-delete MUST emit comment.updated
+  await postRoot([
+    { id: "ce-r1", author: "A", content: "修改后的评论", likes: 99, childCount: 0, children: [], isChildrenComplete: true }
+  ]);
+
+  const finalEventsRes = await callWorker(env, "/api/changes?only_comments=true");
+  assert.equal(finalEventsRes.status, 200);
+  const finalCommentEvents = ((await finalEventsRes.json()).data || [])
+    .filter(r => r.content_pk === "answer:ce-1")
+    .sort((a, b) => a.id - b.id)
+    .map(r => r.event_type);
+  assert.deepEqual(finalCommentEvents, ["comment.updated", "comment.deleted", "comment.updated"]);
+});
+
+test("pruneStaleLogs enforces tiered retention: prunes old/overflow comment.* & finished sync_runs, preserves content/collection", async () => {
+  const env = makeEnv();
+  const dbMod = await import(await moduleUrlFor(path.join(workerSrc, "db.ts")));
+  const changesMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "changes.ts")));
+
+  const nowMs = Date.parse("2026-12-27T12:00:00.000Z");
+  const oldIso = new Date(nowMs - 120 * 86_400_000).toISOString();
+  const recentIso = new Date(nowMs - 5 * 86_400_000).toISOString();
+
+  await dbMod.dbContext.run(env.DB, async () => {
+    // 2 expired comment.* events + 4 recent comment.* events
+    for (let i = 1; i <= 2; i++) {
+      await dbMod.db.prepare(
+        `INSERT INTO change_events (event_type, entity_type, entity_pk, content_pk, summary, payload_json, created_at) VALUES (?, 'comment', ?, 'answer:p1', 'old', '{}', ?)`
+      ).run("comment.deleted", `old-c-${i}`, oldIso);
+    }
+    for (let i = 1; i <= 4; i++) {
+      await dbMod.db.prepare(
+        `INSERT INTO change_events (event_type, entity_type, entity_pk, content_pk, summary, payload_json, created_at) VALUES (?, 'comment', ?, 'answer:p1', 'recent', '{}', ?)`
+      ).run("comment.deleted", `new-c-${i}`, recentIso);
+    }
+    // 2 old core events (must NEVER be deleted)
+    await dbMod.db.prepare(
+      `INSERT INTO change_events (event_type, entity_type, entity_pk, content_pk, summary, payload_json, created_at) VALUES ('content.updated', 'content', 'answer:p1', 'answer:p1', 'core', '{}', ?)`
+    ).run(oldIso);
+    await dbMod.db.prepare(
+      `INSERT INTO change_events (event_type, entity_type, entity_pk, content_pk, summary, payload_json, created_at) VALUES ('collection.item_removed', 'collection_item', 'col:1', 'answer:p1', 'col', '{}', ?)`
+    ).run(oldIso);
+
+    // sync_runs: 1 old finished (prune), 1 old running (preserve), 1 recent finished (preserve)
+    await dbMod.db.prepare(
+      `INSERT INTO sync_runs (job_type, status, message, started_at, finished_at) VALUES ('cron', 'success', 'old done', ?, ?)`
+    ).run(oldIso, oldIso);
+    await dbMod.db.prepare(
+      `INSERT INTO sync_runs (job_type, status, message, started_at, finished_at) VALUES ('cron', 'running', 'still running', ?, NULL)`
+    ).run(oldIso);
+    await dbMod.db.prepare(
+      `INSERT INTO sync_runs (job_type, status, message, started_at, finished_at) VALUES ('cron', 'success', 'recent done', ?, ?)`
+    ).run(recentIso, recentIso);
+
+    const res = await changesMod.pruneStaleLogs({
+      nowMs,
+      commentRetentionDays: 90,
+      maxCommentRows: 2,
+      syncRunRetentionDays: 90,
+      batchLimit: 100
+    });
+    assert.equal(res.deletedExpiredCommentEvents, 2);
+    assert.equal(res.deletedOverflowCommentEvents, 2);
+    assert.equal(res.deletedSyncRuns, 1);
+
+    const remainingCommentPks = (await dbMod.db.prepare(
+      `SELECT entity_pk FROM change_events WHERE entity_type = 'comment' ORDER BY id ASC`
+    ).all()).map(r => r.entity_pk);
+    assert.deepEqual(remainingCommentPks, ["new-c-3", "new-c-4"]);
+
+    const remainingCoreTypes = (await dbMod.db.prepare(
+      `SELECT event_type FROM change_events WHERE entity_type != 'comment' ORDER BY id ASC`
+    ).all()).map(r => r.event_type);
+    assert.deepEqual(remainingCoreTypes, ["content.updated", "collection.item_removed"]);
+
+    const remainingRuns = (await dbMod.db.prepare(
+      `SELECT message FROM sync_runs ORDER BY id ASC`
+    ).all()).map(r => r.message);
+    assert.deepEqual(remainingRuns, ["still running", "recent done"]);
+  });
+});
+
+test("Write-amplification guards: counter thresholds, likes-free comment hashes, CDN avatar normalization, and silent mirror skip", async () => {
+  const env = makeEnv();
+
+  // 1. Content counter threshold: +2 votes on 100-vote answer is a no-op; +15 votes updates D1
+  const baseContent = {
+    sourceType: "answer",
+    sourceId: "wa-1",
+    sourceUrl: "https://www.zhihu.com/question/99/answer/wa-1",
+    title: "写放大测试",
+    author: { name: "答主A", urlToken: "author-wa", avatarUrl: "https://pic1.zhimg.com/v2-abc_l.jpg?source=1" },
+    contentHtml: "<p>稳定正文</p>",
+    contentMd: "稳定正文",
+    excerpt: "稳定正文",
+    voteupCount: 100,
+    commentCount: 5,
+    favoriteCount: 50,
+    visitCount: 1000
+  };
+  assert.equal((await callWorker(env, "/ingest/content", authJson("test-secret", baseContent))).status, 200);
+
+  const minorBumpRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", { ...baseContent, voteupCount: 102, favoriteCount: 52, visitCount: 1020 })
+  );
+  const minorBumpJson = await minorBumpRes.json();
+  assert.equal(minorBumpJson.changed, false);
+  assert.equal(minorBumpJson.metadataUpdated, false);
+
+  const majorBumpRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", { ...baseContent, voteupCount: 115 })
+  );
+  assert.equal((await majorBumpRes.json()).metadataUpdated, true);
+
+  // 2. Comment likes +1 and child CDN avatar/likes churn hit 0-write fast path
+  const postRoot = (root) =>
+    callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:wa-1",
+        roots: [root],
+        allRootIds: [root.id],
+        partial: true
+      })
+    );
+
+  const c1 = await postRoot({
+    id: "wa-r1",
+    author: "甲",
+    authorAvatar: "https://pic1.zhimg.com/v2-u1.jpg?sign=a",
+    content: "一级评论",
+    likes: 10,
+    childCount: 1,
+    isChildrenComplete: true,
+    children: [
+      {
+        id: "wa-c1",
+        parentId: "wa-r1",
+        author: "乙",
+        authorAvatar: "https://pic1.zhimg.com/v2-u2.jpg?sign=1",
+        content: "二级回复",
+        likes: 3
+      }
+    ]
+  });
+  const c1Json = await c1.json();
+  assert.equal(c1Json.added, 1);
+  assert.equal(c1Json.r2Puts, 1);
+
+  const c2 = await postRoot({
+    id: "wa-r1",
+    author: "甲",
+    authorAvatar: "https://picx.zhimg.com/v2-u1.jpg?sign=b",
+    content: "一级评论",
+    likes: 12, // +2 < max(10, 10%) -> 0 updates
+    childCount: 1,
+    isChildrenComplete: true,
+    children: [
+      {
+        id: "wa-c1",
+        parentId: "wa-r1",
+        author: "乙",
+        authorAvatar: "https://pica.zhimg.com/v2-u2.jpg?sign=2",
+        content: "二级回复",
+        likes: 9 // likes & CDN host rotated -> fast path hit, 0 R2 PUTs
+      }
+    ]
+  });
+  const c2Json = await c2.json();
+  assert.equal(c2Json.updated, 0);
+  assert.equal(c2Json.r2Puts, 0);
+  assert.equal(c2Json.threadUpserts, 0);
+
+  // 3. followed-users ignores followerCount & CDN avatar churn (0 R2 PUTs on unchanged second snapshot)
+  const f1 = await callWorker(
+    env,
+    "/ingest/followed-users",
+    authJson("test-secret", {
+      users: [
+        {
+          urlToken: "u-wa",
+          userId: "1",
+          name: "测试答主",
+          avatarUrl: "https://pic1.zhimg.com/v2-av.jpg?s=1",
+          headline: "bio",
+          answerCount: 10,
+          articlesCount: 2,
+          followerCount: 1000
+        }
+      ]
+    })
+  );
+  assert.equal((await f1.json()).totalFollowed, 1);
+  const etagAfterF1 = (await env.BUCKET.head("meta/followed_users.json"))?.etag;
+
+  const f2 = await callWorker(
+    env,
+    "/ingest/followed-users",
+    authJson("test-secret", {
+      users: [
+        {
+          urlToken: "u-wa",
+          userId: "1",
+          name: "测试答主",
+          avatarUrl: "https://picx.zhimg.com/v2-av.jpg?s=2",
+          headline: "bio",
+          answerCount: 10,
+          articlesCount: 2,
+          followerCount: 1050
+        }
+      ]
+    })
+  );
+  assert.equal((await f2.json()).totalFollowed, 1);
+  const etagAfterF2 = (await env.BUCKET.head("meta/followed_users.json"))?.etag;
+  assert.equal(etagAfterF2, etagAfterF1);
+});
+
+test("Migration 0010: redundant comment indexes dropped, partial parent index active, and explicit Zhihu status tags preserved", async () => {
+  const env = makeEnv();
+
+  // 1. Verify 5 redundant comment indexes were dropped and partial parent index exists
+  const indexes = (await env.DB.prepare(
+    `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'comments'`
+  ).all()).results.map(r => r.name);
+  for (const dropped of [
+    "idx_comments_content_pk",
+    "idx_comments_last_seen",
+    "idx_comments_deleted",
+    "idx_comments_content_seen",
+    "idx_comments_parent"
+  ]) {
+    assert.ok(!indexes.includes(dropped), `Expected redundant index ${dropped} to be dropped`);
+  }
+  assert.ok(indexes.includes("idx_comments_parent_nonnull"), "Partial parent index must exist");
+  assert.ok(indexes.includes("idx_comments_root_rank"), "Hot root rank index must remain");
+
+  // 2. Content explicit status tags (collapseReason + restricted commentStatus) stored & returned by detail/list
+  const cRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "99101",
+      sourceUrl: "https://www.zhihu.com/question/99101/answer/99101",
+      title: "状态标签实测回答",
+      contentHtml: "<p>正文内容</p>",
+      commentCount: 2,
+      isCollapsed: true,
+      collapseReason: "对问题或其他回答的评论",
+      commentStatus: "restricted",
+      commentStatusText: "只有作者关注的人才可以评论"
+    })
+  );
+  assert.equal(cRes.status, 200);
+
+  // 3. Root + child explicit status tags (isCollapsed, isReviewing, explicit isDeleted in partial mode)
+  // Also verify commentStatus: "open" from comment_v5 does NOT clobber "restricted"
+  const r1 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99101",
+      partial: true,
+      commentStatus: "open",
+      roots: [
+        {
+          id: "st-r1",
+          author: "评论者A",
+          content: "一条被折叠且审核中的评论",
+          likes: 5,
+          isCollapsed: true,
+          isReviewing: true,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [
+            {
+              id: "st-c1",
+              parentId: "st-r1",
+              author: "回复者B",
+              content: "显式已删子回复",
+              likes: 1,
+              isCollapsed: true,
+              isDeleted: true
+            }
+          ]
+        },
+        {
+          id: "st-r2",
+          author: "评论者C",
+          content: "知乎显式标删根评论",
+          likes: 2,
+          isDeleted: true,
+          childCount: 0,
+          isChildrenComplete: true,
+          children: []
+        }
+      ]
+    })
+  );
+  assert.equal(r1.status, 200);
+
+  const detail = await (await callWorker(env, "/api/contents/answer:99101")).json();
+  assert.equal(detail.content.is_collapsed, 1);
+  assert.equal(detail.content.collapse_reason, "对问题或其他回答的评论");
+  assert.equal(detail.content.comment_status, "restricted", "comment_v5 open must not clobber restricted");
+  assert.equal(detail.content.comment_status_text, "只有作者关注的人才可以评论");
+
+  const roots = await (await callWorker(env, "/api/contents/answer:99101/root-comments?limit=20")).json();
+  const row1 = roots.data.find(r => r.id === "st-r1");
+  const row2 = roots.data.find(r => r.id === "st-r2");
+  assert.equal(row1.is_collapsed, 1);
+  assert.equal(row1.is_reviewing, 1);
+  assert.equal(row1.is_deleted, 0);
+  assert.equal(row1.preview_replies[0]?.isCollapsed, true);
+  assert.equal(row1.preview_replies[0]?.isDeleted, true);
+  assert.equal(row2.is_deleted, 1, "Explicit isDeleted=true must mark root deleted even in partial mode");
+
+  // 4. Reporting closed comment section (partial=true, roots=[]) sets comment_status='closed' WITHOUT deleting st-r1
+  const closedRes = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99101",
+      partial: true,
+      commentStatus: "closed",
+      commentStatusText: "评论区已关闭",
+      roots: []
+    })
+  );
+  assert.equal(closedRes.status, 200);
+  const detailClosed = await (await callWorker(env, "/api/contents/answer:99101")).json();
+  assert.equal(detailClosed.content.comment_status, "closed");
+  assert.equal(detailClosed.content.comment_status_text, "评论区已关闭");
+
+  const rootsAfterClose = await (await callWorker(env, "/api/contents/answer:99101/root-comments?limit=20")).json();
+  assert.equal(rootsAfterClose.data.find(r => r.id === "st-r1")?.is_deleted, 0, "Closing comments must preserve archived live roots");
+});
+
+test("PR #24 review fixes: upvotes status fields, status text clear, image task retry, cache hash, mirror forward, legacy remote read, and harvest CLI guard", async () => {
+  const env = makeEnv();
+
+  // 1) #6 & #12: comment_status change clears stale comment_status_text; /api/upvotes returns status fields
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(new Uint8Array([137, 80, 78, 71]), {
+      status: 200,
+      headers: { "content-type": "image/png" }
+    });
+    const c1 = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99201",
+        sourceUrl: "https://www.zhihu.com/question/99201/answer/99201",
+        title: "状态测试回答",
+        contentHtml: "<p>正文带图 <img src=\"https://picx.zhimg.com/v2-99201abcdef1234567890abcdef12345_r.jpg\" /></p>",
+        excerpt: "状态测试",
+        isCollapsed: true,
+        collapseReason: "折叠测试原因",
+        commentStatus: "closed",
+        commentStatusText: "评论区已关闭"
+      })
+    );
+    assert.equal(c1.status, 200);
+    await flushWaitUntil();
+
+    // Transition closed -> restricted WITHOUT commentStatusText must clear old "评论区已关闭"
+    const c2 = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99201",
+        sourceUrl: "https://www.zhihu.com/question/99201/answer/99201",
+        title: "状态测试回答",
+        contentHtml: "<p>正文带图 <img src=\"https://picx.zhimg.com/v2-99201abcdef1234567890abcdef12345_r.jpg\" /></p>",
+        excerpt: "状态测试",
+        commentStatus: "restricted"
+      })
+    );
+    assert.equal(c2.status, 200);
+    await flushWaitUntil();
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+  }
+  const detailRes = await (await callWorker(env, "/api/contents/answer:99201")).json();
+  assert.equal(detailRes.content.comment_status, "restricted");
+  assert.equal(detailRes.content.comment_status_text, null, "Switching commentStatus without new text must clear stale text");
+
+  // Upvote & verify /api/upvotes exposes all 4 status columns (#6)
+  const upPost = await callWorker(
+    env,
+    "/ingest/upvote",
+    authJson("test-secret", { contentPk: "answer:99201", upvoteTime: "2026-12-29T10:00:00.000Z" })
+  );
+  assert.equal(upPost.status, 200);
+  const upList = await (await callWorker(env, "/api/upvotes?page=1")).json();
+  const upItem = upList.data.find(x => x.pk === "answer:99201");
+  assert.ok(upItem, "Upvoted answer should appear in /api/upvotes");
+  assert.equal(upItem.is_collapsed, 1);
+  assert.equal(upItem.collapse_reason, "折叠测试原因");
+  assert.equal(upItem.comment_status, "restricted");
+  assert.equal(upItem.comment_status_text, null);
+
+  // 2) #7: Simulate initial image_tasks enqueue failure (no row in image_tasks); unchanged resync must recover it
+  env.DB.sqlite.prepare(`DELETE FROM image_tasks WHERE content_pk = 'answer:99201'`).run();
+  assert.equal(
+    env.DB.sqlite.prepare(`SELECT COUNT(*) AS n FROM image_tasks WHERE content_pk = 'answer:99201'`).get().n,
+    0
+  );
+  try {
+    globalThis.fetch = async () => new Response(new Uint8Array([137, 80, 78, 71]), {
+      status: 200,
+      headers: { "content-type": "image/png" }
+    });
+    const c3 = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99201",
+        sourceUrl: "https://www.zhihu.com/question/99201/answer/99201",
+        title: "状态测试回答",
+        contentHtml: "<p>正文带图 <img src=\"https://picx.zhimg.com/v2-99201abcdef1234567890abcdef12345_r.jpg\" /></p>",
+        excerpt: "状态测试",
+        commentStatus: "restricted"
+      })
+    );
+    assert.equal(c3.status, 200);
+    const c3Json = await c3.json();
+    assert.equal(c3Json.created, false);
+    assert.equal(c3Json.changed, false);
+    await flushWaitUntil();
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+  }
+  assert.equal(
+    env.DB.sqlite.prepare(`SELECT COUNT(*) AS n FROM image_tasks WHERE content_pk = 'answer:99201'`).get().n,
+    1,
+    "Unchanged content resync must re-enqueue missing image_tasks"
+  );
+
+  // 3) #10: readStoredChildThread cache validator must accept canonical thread_hash (with likes in R2 JSON)
+  const rIngest = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99201",
+      partial: true,
+      roots: [
+        {
+          id: "cache-root-1",
+          author: "根评论者",
+          content: "测试缓存校验",
+          likes: 10,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [
+            {
+              id: "cache-child-1",
+              parentId: "cache-root-1",
+              author: "楼中楼作者",
+              content: "带赞数的子评论",
+              likes: 42
+            }
+          ]
+        }
+      ]
+    })
+  );
+  assert.equal(rIngest.status, 200);
+  const threadRow = env.DB.sqlite
+    .prepare(`SELECT thread_hash FROM comment_threads WHERE root_id = 'cache-root-1'`)
+    .get();
+  assert.ok(threadRow?.thread_hash);
+
+  let r2GetCalls = 0;
+  const origGet = env.BUCKET.get.bind(env.BUCKET);
+  env.BUCKET.get = async key => {
+    r2GetCalls++;
+    return origGet(key);
+  };
+  const read1 = await commentsSharedMod.readStoredChildThread(env.BUCKET, "cache-root-1", {
+    threadHash: threadRow.thread_hash
+  });
+  const read2 = await commentsSharedMod.readStoredChildThread(env.BUCKET, "cache-root-1", {
+    threadHash: threadRow.thread_hash
+  });
+  assert.equal(read1.status, "ok");
+  assert.equal(read2.status, "ok");
+  assert.equal(r2GetCalls, 1, "Second read with canonical threadHash must hit in-memory cache (1 R2 GET total)");
+  env.BUCKET.get = origGet;
+
+  // 4) #8: Status-only comment write (closed + empty roots) and root isCollapsed refresh trigger mirror forward
+  const mirrorCalls = [];
+  const createMirrorRes = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Mirror Webhook",
+      provider: "webhook",
+      endpointUrl: "https://mirror.example.com",
+      authToken: "mirror-secret",
+      enabled: true,
+      storageRole: "mirror",
+      syncScopes: ["comments"]
+    })
+  );
+  assert.equal(createMirrorRes.status, 200);
+  try {
+    globalThis.fetch = async (url, init) => {
+      mirrorCalls.push({ url: String(url), method: init?.method || "GET" });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    // First closed-status write -> changes comment_status -> must forward
+    const st1 = await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99201",
+        partial: true,
+        commentStatus: "closed",
+        commentStatusText: "违反社区规范",
+        roots: []
+      })
+    );
+    assert.equal(st1.status, 200);
+    const st1Json = await st1.json();
+    assert.equal(st1Json.statusUpdated, true);
+    await flushWaitUntil();
+    assert.equal(mirrorCalls.length, 1, "Status-only closed update must trigger mirror forward");
+
+    // Identical repeat -> no status change -> must skip mirror
+    const st2 = await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99201",
+        partial: true,
+        commentStatus: "closed",
+        commentStatusText: "违反社区规范",
+        roots: []
+      })
+    );
+    assert.equal(st2.status, 200);
+    const st2Json = await st2.json();
+    assert.equal(st2Json.statusUpdated, false);
+    await flushWaitUntil();
+    assert.equal(mirrorCalls.length, 1, "Repeated identical closed status must skip mirror forward");
+
+    // Lightweight root isCollapsed flag toggle (unchanged hash) -> refreshed=1 -> must forward
+    const collapseToggle = await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99201",
+        partial: true,
+        roots: [
+          {
+            id: "cache-root-1",
+            author: "根评论者",
+            content: "测试缓存校验",
+            likes: 10,
+            isCollapsed: true,
+            childCount: 1,
+            isChildrenComplete: false,
+            children: []
+          }
+        ]
+      })
+    );
+    assert.equal(collapseToggle.status, 200);
+    const collapseJson = await collapseToggle.json();
+    assert.equal(collapseJson.refreshed, 1);
+    await flushWaitUntil();
+    assert.equal(mirrorCalls.length, 2, "Root isCollapsed lightweight refresh must trigger mirror forward");
+
+    // P2-1: Omitting commentStatusText on same status ("closed") must preserve existing text & report statusUpdated=false
+    const stOmitText = await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99201",
+        partial: true,
+        commentStatus: "closed",
+        roots: []
+      })
+    );
+    assert.equal(stOmitText.status, 200);
+    const stOmitJson = await stOmitText.json();
+    assert.equal(stOmitJson.statusUpdated, false);
+    const detailPreserved = await (await callWorker(env, "/api/contents/answer:99201")).json();
+    assert.equal(detailPreserved.content.comment_status, "closed");
+    assert.equal(detailPreserved.content.comment_status_text, "违反社区规范");
+    await flushWaitUntil();
+    assert.equal(mirrorCalls.length, 2, "Omitted commentStatusText with unchanged status must not forward");
+
+    // P1-3: !hasChildren branch when childCount grows on is_complete=1 root must downgrade is_complete -> 0
+    const growNoChildren = await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99201",
+        partial: true,
+        roots: [
+          {
+            id: "cache-root-1",
+            author: "根评论者",
+            content: "测试缓存校验",
+            likes: 10,
+            isCollapsed: true,
+            childCount: 2,
+            isChildrenComplete: false,
+            children: []
+          }
+        ]
+      })
+    );
+    assert.equal(growNoChildren.status, 200);
+    const downgradedRow = env.DB.sqlite
+      .prepare(`SELECT child_count, is_complete FROM comment_threads WHERE root_id = 'cache-root-1'`)
+      .get();
+    assert.equal(downgradedRow.child_count, 2);
+    assert.equal(downgradedRow.is_complete, 0, "Growing childCount without children must downgrade is_complete to 0");
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+  }
+
+  // 5) #9: Reading legacy remote comment DB missing is_collapsed / is_reviewing falls back cleanly
+  const legacyEnv = makeEnv();
+  const createLegacyRes = await callWorker(
+    legacyEnv,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Legacy Turso",
+      provider: "turso",
+      endpointUrl: "https://legacy-turso.example.com",
+      authToken: "turso-token",
+      enabled: true,
+      storageRole: "offload",
+      syncScopes: ["comments"]
+    })
+  );
+  assert.equal(createLegacyRes.status, 200);
+  const remoteSqls = [];
+  try {
+    globalThis.fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body || "{}"));
+      const sql = String(payload?.requests?.[0]?.stmt?.sql || "");
+      remoteSqls.push(sql);
+      if (sql.includes("is_collapsed")) {
+        return new Response(
+          JSON.stringify({
+            results: [{ type: "error", error: { message: "SQLite error: no such column: c.is_collapsed" } }]
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              type: "ok",
+              response: {
+                type: "execute",
+                result: {
+                  cols: [
+                    { name: "id" },
+                    { name: "content_pk" },
+                    { name: "author_name" },
+                    { name: "content_md" },
+                    { name: "likes" },
+                    { name: "is_deleted" },
+                    { name: "child_count" },
+                    { name: "is_complete" }
+                  ],
+                  rows: [
+                    [
+                      { type: "text", value: "legacy-r1" },
+                      { type: "text", value: "answer:99202" },
+                      { type: "text", value: "老库用户" },
+                      { type: "text", value: "来自未升级远端库的根评论" },
+                      { type: "integer", value: "7" },
+                      { type: "integer", value: "0" },
+                      { type: "integer", value: "0" },
+                      { type: "integer", value: "1" }
+                    ]
+                  ]
+                }
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    };
+    const page = await dbMod.dbContext.run(legacyEnv.DB, () =>
+      commentsReadMod.listRootCommentsPage(legacyEnv.DB, "answer:99202", { limit: 20 }, legacyEnv.BUCKET)
+    );
+    assert.equal(Boolean(page.degraded), false, "Legacy remote fallback should succeed without degrading");
+    assert.equal(page.data.length, 1);
+    assert.equal(page.data[0].id, "legacy-r1");
+    assert.equal(page.data[0].is_collapsed, 0);
+    assert.equal(page.data[0].is_reviewing, 0);
+    assert.ok(remoteSqls.some(s => s.includes("is_collapsed")) && remoteSqls.some(s => !s.includes("is_collapsed")));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 6) #13 & P1-6: full-local-harvest.mjs must reject removed repair flags with exact replacement options
+  const cliRes = spawnSync(
+    process.execPath,
+    [path.join(repoRoot, "scripts", "full-local-harvest.mjs"), "--repair-images", "--dry-run"],
+    { encoding: "utf8", timeout: 10_000 }
+  );
+  assert.equal(cliRes.status, 2, "Removed --repair-images --dry-run flags must exit with code 2");
+  assert.match(cliRes.stderr, /repair-local-images\.mjs --repair-images/, "Hint must include required --repair-images flag");
+  assert.match(cliRes.stderr, /--image-scan-only/, "Hint must use actual --image-scan-only flag");
+
+  const cliCommentsRes = spawnSync(
+    process.execPath,
+    [path.join(repoRoot, "scripts", "full-local-harvest.mjs"), "--repair-comments"],
+    { encoding: "utf8", timeout: 10_000 }
+  );
+  assert.equal(cliCommentsRes.status, 2, "Removed --repair-comments flag must exit with code 2");
+  assert.match(cliCommentsRes.stderr, /run-comment-repair\.mjs/, "Error message must point user to run-comment-repair.mjs");
+});
+
+test("PR #24 audit fixes: weak-payload short-body R2 backfill, permanent 404 image skip, and offloaded child-only mirror forward", async () => {
+  const env = makeEnv();
+  const origFetch = globalThis.fetch;
+
+  // Register a webhook mirror for contents + comments
+  const mirrorCalls = [];
+  const regMirror = await callWorker(
+    env,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Audit Mirror",
+      provider: "webhook",
+      endpointUrl: "https://audit-mirror.example.com",
+      authToken: "secret-audit-mirror",
+      enabled: true,
+      storageRole: "mirror",
+      syncScopes: ["contents", "comments"]
+    })
+  );
+  assert.equal(regMirror.status, 200);
+
+  try {
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith("https://audit-mirror.example.com")) {
+        mirrorCalls.push({ url: urlStr, body: init?.body ? String(init.body) : "" });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (urlStr.includes("dead-404")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      return new Response(new Uint8Array([137, 80, 78, 71]), {
+        status: 200,
+        headers: { "content-type": "image/png" }
+      });
+    };
+
+    // P1-1: Weak payload creates row with excerpt="短正文" & content_md="" -> full body backfill has same content_hash
+    const weakRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99301",
+        sourceUrl: "https://www.zhihu.com/question/99301/answer/99301",
+        title: "弱载荷短正文",
+        contentHtml: "",
+        contentMd: "",
+        excerpt: "短正文"
+      })
+    );
+    assert.equal(weakRes.status, 200);
+    await flushWaitUntil();
+    const hashRow = env.DB.sqlite.prepare(`SELECT content_hash, content_md FROM contents WHERE pk = 'answer:99301'`).get();
+    assert.equal(hashRow.content_md, "");
+    assert.equal(env.BUCKET.store.has(`html/answer:99301/${hashRow.content_hash}`), false);
+    const mirrorsAfterWeak = mirrorCalls.length;
+
+    const fullRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99301",
+        sourceUrl: "https://www.zhihu.com/question/99301/answer/99301",
+        title: "弱载荷短正文",
+        contentHtml: "<p>短正文</p>",
+        contentMd: "短正文",
+        excerpt: "短正文"
+      })
+    );
+    assert.equal(fullRes.status, 200);
+    await flushWaitUntil();
+    assert.equal(
+      env.BUCKET.store.has(`html/answer:99301/${hashRow.content_hash}`),
+      true,
+      "Full-body backfill of weak-payload short content must write R2 html even when hash equals excerpt hash"
+    );
+    assert.equal(
+      mirrorCalls.length,
+      mirrorsAfterWeak + 1,
+      "Full-body backfill must trigger mirror forward even when hash did not change"
+    );
+
+    // P2-2: HTTP 404 image persists "HTTP 404" in last_error and is NOT revived even after 72h cooldown
+    const imgContentRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99302",
+        sourceUrl: "https://www.zhihu.com/question/99302/answer/99302",
+        title: "404死图测试",
+        contentHtml: "<p><img src=\"https://picx.zhimg.com/v2-dead-404-1234567890abcdef_r.jpg\" /></p>",
+        excerpt: "死图"
+      })
+    );
+    assert.equal(imgContentRes.status, 200);
+    await flushWaitUntil();
+    // Run image batches until attempts exhausted (3 attempts total)
+    for (let i = 0; i < 4; i++) {
+      await callWorker(env, "/ingest/image-batch", authJson("test-secret", { limit: 4 }));
+    }
+    const deadTask = env.DB.sqlite
+      .prepare(`SELECT status, last_error FROM image_tasks WHERE content_pk = 'answer:99302'`)
+      .get();
+    assert.equal(deadTask.status, "failed");
+    assert.match(deadTask.last_error || "", /\b404\b/, "HTTP 404 must be persisted in image_tasks.last_error");
+
+    // Age updated_at past 72h cooldown and resync unchanged content -> must NOT resurrect permanent 404
+    env.DB.sqlite
+      .prepare(`UPDATE image_tasks SET updated_at = '2020-01-01T00:00:00.000Z' WHERE content_pk = 'answer:99302'`)
+      .run();
+    const resyncDead = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99302",
+        sourceUrl: "https://www.zhihu.com/question/99302/answer/99302",
+        title: "404死图测试",
+        contentHtml: "<p><img src=\"https://picx.zhimg.com/v2-dead-404-1234567890abcdef_r.jpg\" /></p>",
+        excerpt: "死图"
+      })
+    );
+    assert.equal(resyncDead.status, 200);
+    await flushWaitUntil();
+    const deadAfter = env.DB.sqlite
+      .prepare(`SELECT status FROM image_tasks WHERE content_pk = 'answer:99302'`)
+      .get();
+    assert.equal(deadAfter.status, "failed", "Permanent 404 image task must stay failed even past 72h cooldown");
+
+    // Variant 404 + original URL transient network failure must NOT leak variant "HTTP 404" into last_error
+    imagesModTop.resetImageQualityCache();
+    try {
+      const fetched1 = [];
+      globalThis.fetch = async url => {
+        const u = String(url);
+        fetched1.push(u);
+        if (u.includes("_720w.")) return new Response("Not Found", { status: 404 });
+        throw new Error("socket timeout");
+      };
+      const localized = await dbMod.dbContext.run(env.DB, () =>
+        imagesModTop.localizeImageDetailed(
+          "https://picx.zhimg.com/v2-variant404-origtimeout-abcdef123456_r.jpg",
+          env.BUCKET,
+          "compressed"
+        )
+      );
+      assert.equal(localized.localPath, null);
+      assert.equal(fetched1.length, 2);
+      assert.ok(fetched1[0].includes("_720w."), "First candidate must request _720w variant");
+      assert.ok(fetched1[1].includes("_r.jpg"), "Second candidate must fall back to original _r.jpg");
+      assert.equal(
+        localized.lastError,
+        "download failed",
+        "Original transient failure must overwrite variant HTTP 404 so valid original is not treated as permanent 404"
+      );
+
+      // Symmetric #5: Variant transient failure + original 404 must ALSO stay retryable (not permanent 404),
+      // while BOTH candidates returning 404 must surface "HTTP 404"
+      const fetched2 = [];
+      globalThis.fetch = async url => {
+        const u = String(url);
+        fetched2.push(u);
+        if (u.includes("_720w.")) throw new Error("variant transient timeout");
+        return new Response("Not Found", { status: 404 });
+      };
+      const variantTransient = await dbMod.dbContext.run(env.DB, () =>
+        imagesModTop.localizeImageDetailed(
+          "https://picx.zhimg.com/v2-varianttimeout-orig404-abcdef123456_r.jpg",
+          env.BUCKET,
+          "compressed"
+        )
+      );
+      assert.equal(variantTransient.localPath, null);
+      assert.equal(fetched2.length, 2);
+      assert.ok(fetched2[0].includes("_720w.") && fetched2[1].includes("_r.jpg"));
+      assert.equal(
+        variantTransient.lastError,
+        "download failed",
+        "Original 404 must not mask variant transient failure into a permanent 404"
+      );
+
+      const fetched3 = [];
+      globalThis.fetch = async url => {
+        fetched3.push(String(url));
+        return new Response("Not Found", { status: 404 });
+      };
+      const all404 = await dbMod.dbContext.run(env.DB, () =>
+        imagesModTop.localizeImageDetailed(
+          "https://picx.zhimg.com/v2-both404-abcdef123456_r.jpg",
+          env.BUCKET,
+          "compressed"
+        )
+      );
+      assert.equal(all404.localPath, null);
+      assert.equal(fetched3.length, 2);
+      assert.ok(fetched3[0].includes("_720w.") && fetched3[1].includes("_r.jpg"));
+      assert.equal(all404.lastError, "HTTP 404", "All candidates returning 404 must surface permanent HTTP 404");
+    } finally {
+      imagesModTop.resetImageQualityCache();
+    }
+
+    // #3: Status metadata change (open -> restricted) with unchanged body must trigger mirror forward,
+    // while pure counter update (voteupCount only) must still skip mirror forward
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith("https://audit-mirror.example.com")) {
+        mirrorCalls.push({ url: urlStr, body: init?.body ? String(init.body) : "" });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new Uint8Array([137, 80, 78, 71]), {
+        status: 200,
+        headers: { "content-type": "image/png" }
+      });
+    };
+    const mirrorsBeforeStatus = mirrorCalls.length;
+    const statusRestrictRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99301",
+        sourceUrl: "https://www.zhihu.com/question/99301/answer/99301",
+        title: "弱载荷短正文",
+        contentHtml: "<p>短正文</p>",
+        contentMd: "短正文",
+        excerpt: "短正文",
+        commentStatus: "restricted",
+        commentStatusText: "作者已设置评论筛选"
+      })
+    );
+    assert.equal(statusRestrictRes.status, 200);
+    const statusRestrictJson = await statusRestrictRes.json();
+    assert.equal(statusRestrictJson.changed, false);
+    assert.equal(statusRestrictJson.statusMetadataChanged, true);
+    await flushWaitUntil();
+    assert.equal(
+      mirrorCalls.length,
+      mirrorsBeforeStatus + 1,
+      "Status metadata change (open -> restricted) with full body must forward to mirror"
+    );
+
+    const counterOnlyRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99301",
+        sourceUrl: "https://www.zhihu.com/question/99301/answer/99301",
+        title: "弱载荷短正文",
+        contentHtml: "<p>短正文</p>",
+        contentMd: "短正文",
+        excerpt: "短正文",
+        voteupCount: 120,
+        commentStatus: "restricted",
+        commentStatusText: "作者已设置评论筛选"
+      })
+    );
+    assert.equal(counterOnlyRes.status, 200);
+    const counterOnlyJson = await counterOnlyRes.json();
+    assert.equal(counterOnlyJson.profileMetadataChanged, false);
+    assert.equal(counterOnlyJson.statusMetadataChanged, false);
+    await flushWaitUntil();
+    assert.equal(
+      mirrorCalls.length,
+      mirrorsBeforeStatus + 1,
+      "Pure counter update with unchanged body & status must skip mirror forward"
+    );
+
+    // Non-counter profile metadata update (author rename, or headline + counter change) with full body MUST forward to mirror
+    const authorRenameRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99301",
+        sourceUrl: "https://www.zhihu.com/question/99301/answer/99301",
+        title: "弱载荷短正文",
+        author: { name: "改名后的作者", urlToken: "renamed-author" },
+        contentHtml: "<p>短正文</p>",
+        contentMd: "短正文",
+        excerpt: "短正文",
+        voteupCount: 120,
+        commentStatus: "restricted",
+        commentStatusText: "作者已设置评论筛选"
+      })
+    );
+    assert.equal(authorRenameRes.status, 200);
+    const authorRenameJson = await authorRenameRes.json();
+    assert.equal(authorRenameJson.changed, false);
+    assert.equal(authorRenameJson.profileMetadataChanged, true);
+    assert.equal(authorRenameJson.statusMetadataChanged, false);
+    await flushWaitUntil();
+    assert.equal(
+      mirrorCalls.length,
+      mirrorsBeforeStatus + 2,
+      "Author rename with unchanged body must still forward to mirror"
+    );
+
+    const headlineAndCounterRes = await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "99301",
+        sourceUrl: "https://www.zhihu.com/question/99301/answer/99301",
+        title: "弱载荷短正文",
+        author: { name: "改名后的作者", urlToken: "renamed-author", headline: "新简介" },
+        contentHtml: "<p>短正文</p>",
+        contentMd: "短正文",
+        excerpt: "短正文",
+        voteupCount: 250,
+        commentStatus: "restricted",
+        commentStatusText: "作者已设置评论筛选"
+      })
+    );
+    assert.equal(headlineAndCounterRes.status, 200);
+    const headlineAndCounterJson = await headlineAndCounterRes.json();
+    assert.equal(headlineAndCounterJson.changed, false);
+    assert.equal(headlineAndCounterJson.profileMetadataChanged, true);
+    await flushWaitUntil();
+    assert.equal(
+      mirrorCalls.length,
+      mirrorsBeforeStatus + 3,
+      "Profile metadata update combined with counter update must forward to mirror"
+    );
+
+    // Pure-image content (empty content_md) repeated resync must NOT re-trigger mirror forward when R2 already has body
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith("https://audit-mirror.example.com")) {
+        mirrorCalls.push({ url: urlStr, body: init?.body ? String(init.body) : "" });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new Uint8Array([137, 80, 78, 71]), {
+        status: 200,
+        headers: { "content-type": "image/png" }
+      });
+    };
+    const pureImgPayload = {
+      sourceType: "pin",
+      sourceId: "99304",
+      sourceUrl: "https://www.zhihu.com/pin/99304",
+      title: "",
+      contentHtml: "<p><img src=\"https://picx.zhimg.com/v2-pureimg-99304abcdef123456_r.jpg\" /></p>",
+      contentMd: "",
+      excerpt: ""
+    };
+    const pi1 = await callWorker(env, "/ingest/content", authJson("test-secret", pureImgPayload));
+    assert.equal(pi1.status, 200);
+    await flushWaitUntil();
+    const mirrorsAfterPi1 = mirrorCalls.length;
+    const pi2 = await callWorker(env, "/ingest/content", authJson("test-secret", pureImgPayload));
+    assert.equal(pi2.status, 200);
+    await flushWaitUntil();
+    assert.equal(
+      mirrorCalls.length,
+      mirrorsAfterPi1,
+      "Pure-image content resync with already-stored R2 body must skip redundant mirror forward"
+    );
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+  }
+
+  // P1-2: Offloaded child-only write (root unchanged, child updated) sets offloadedCounts.blobUpserts & triggers mirror
+  const offEnv = makeEnv();
+  const offMirrors = [];
+  const remoteDb = new Database(":memory:");
+  await callWorker(
+    offEnv,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "99303",
+      sourceUrl: "https://www.zhihu.com/question/99303/answer/99303",
+      title: "分流镜像测试",
+      contentHtml: "<p>正文</p>",
+      excerpt: "正文"
+    })
+  );
+  await callWorker(
+    offEnv,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Offload Turso",
+      provider: "turso",
+      endpointUrl: "https://offload-audit.example.com",
+      authToken: "turso-secret",
+      enabled: true,
+      storageRole: "offload",
+      syncScopes: ["comments"]
+    })
+  );
+  await callWorker(
+    offEnv,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Offload Mirror",
+      provider: "webhook",
+      endpointUrl: "https://offload-mirror.example.com",
+      authToken: "mirror-secret",
+      enabled: true,
+      storageRole: "mirror",
+      syncScopes: ["comments"]
+    })
+  );
+  try {
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.startsWith("https://offload-mirror.example.com")) {
+        offMirrors.push(urlStr);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      const payload = JSON.parse(String(init?.body || "{}"));
+      const results = (payload.requests || []).map(req => {
+        if (req.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = req.stmt.sql;
+        const args = (req.stmt.args || []).map(a =>
+          a.type === "null" ? null : a.type === "integer" ? Number(a.value) : a.value
+        );
+        const stmt = remoteDb.prepare(sql);
+        if (/^\s*(SELECT|PRAGMA)\b/i.test(sql)) {
+          const rows = stmt.all(...args);
+          const cols = rows.length > 0 ? Object.keys(rows[0]).map(name => ({ name })) : [];
+          return {
+            type: "ok",
+            response: {
+              type: "execute",
+              result: {
+                cols,
+                rows: rows.map(r =>
+                  cols.map(c => {
+                    const v = r[c.name];
+                    if (v === null || v === undefined) return { type: "null" };
+                    if (typeof v === "number") return { type: "integer", value: String(v) };
+                    return { type: "text", value: String(v) };
+                  })
+                )
+              }
+            }
+          };
+        }
+        const info = stmt.run(...args);
+        return {
+          type: "ok",
+          response: {
+            type: "execute",
+            result: { cols: [], rows: [], affected_row_count: info.changes }
+          }
+        };
+      });
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    };
+
+    // First write: root + 1 child (incomplete)
+    const o1 = await callWorker(
+      offEnv,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99303",
+        partial: true,
+        roots: [
+          {
+            id: "off-r1",
+            author: "用户A",
+            content: "根评论",
+            likes: 10,
+            childCount: 1,
+            isChildrenComplete: false,
+            children: [
+              { id: "off-c1", parentId: "off-r1", author: "用户B", content: "初始回复", likes: 1 }
+            ]
+          }
+        ]
+      })
+    );
+    assert.equal(o1.status, 200);
+    await flushWaitUntil();
+    assert.equal(offMirrors.length, 1);
+
+    // Second write: identical root, child edited & thread completed -> root counts 0, blobUpserts=1 -> MUST forward!
+    const o2 = await callWorker(
+      offEnv,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99303",
+        partial: true,
+        roots: [
+          {
+            id: "off-r1",
+            author: "用户A",
+            content: "根评论",
+            likes: 10,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [
+              { id: "off-c1", parentId: "off-r1", author: "用户B", content: "修改后的回复", likes: 1 }
+            ]
+          }
+        ]
+      })
+    );
+    assert.equal(o2.status, 200);
+    const o2Json = await o2.json();
+    assert.equal(o2Json.offloadedCounts.added, 0);
+    assert.equal(o2Json.offloadedCounts.updated, 0);
+    assert.equal(o2Json.offloadedCounts.blobUpserts, 1);
+    assert.equal(o2Json.offloadedCounts.threadUpserts, 1);
+    await flushWaitUntil();
+    assert.equal(offMirrors.length, 2, "Offloaded child-only write must trigger mirror forward");
+
+    // Third write: identical canonical child (only likes changed 1 -> 50) -> 0 writes, must skip mirror!
+    const o3 = await callWorker(
+      offEnv,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99303",
+        partial: true,
+        roots: [
+          {
+            id: "off-r1",
+            author: "用户A",
+            content: "根评论",
+            likes: 10,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [
+              { id: "off-c1", parentId: "off-r1", author: "用户B", content: "修改后的回复", likes: 50 }
+            ]
+          }
+        ]
+      })
+    );
+    assert.equal(o3.status, 200);
+    const o3Json = await o3.json();
+    assert.equal(o3Json.offloadedCounts.blobUpserts, 0);
+    assert.equal(o3Json.offloadedCounts.threadUpserts, 0);
+    await flushWaitUntil();
+    assert.equal(offMirrors.length, 2, "Canonical zero-write offload repeat must skip mirror forward");
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+    remoteDb.close();
+  }
+});
+
+test("PR24 final audit: explicit isDeleted tombstones preserve archived root & child comments on main and offload without spurious updates", async () => {
+  // Part A: Main D1 + R2
+  const env = makeEnv();
+  const cRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "99401",
+      sourceUrl: "https://www.zhihu.com/question/99401/answer/99401",
+      title: "评论墓碑防删保护测试",
+      contentHtml: "<p>正文</p>",
+      contentMd: "正文",
+      excerpt: "正文",
+      commentCount: 2
+    })
+  );
+  assert.equal(cRes.status, 200);
+
+  // 1. Archive live root + live child
+  const liveRes = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: false,
+      allRootIds: ["tomb-r1"],
+      roots: [
+        {
+          id: "tomb-r1",
+          author: "张三",
+          authorAvatar: "https://picx.zhimg.com/v2-avatar-zhangsan_l.jpg",
+          content: "重要原根评论内容",
+          likes: 88,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [
+            {
+              id: "tomb-c1",
+              parentId: "tomb-r1",
+              author: "李四",
+              authorAvatar: "https://picx.zhimg.com/v2-avatar-lisi_l.jpg",
+              content: "关键原楼中楼内容",
+              likes: 12
+            }
+          ]
+        }
+      ]
+    })
+  );
+  assert.equal(liveRes.status, 200);
+
+  // 2. Receive Zhihu is_delete=true tombstone with anonymized/placeholder fields
+  const tombRes1 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "tomb-r1",
+          author: "匿名",
+          content: "该评论已删除",
+          likes: 0,
+          isDeleted: true,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [
+            {
+              id: "tomb-c1",
+              parentId: "tomb-r1",
+              author: "匿名",
+              content: "该评论已删除",
+              likes: 0,
+              isDeleted: true
+            }
+          ]
+        }
+      ]
+    })
+  );
+  assert.equal(tombRes1.status, 200);
+  const tombJson1 = await tombRes1.json();
+  assert.equal(tombJson1.deleted, 1);
+  assert.equal(tombJson1.updated, 0);
+
+  const rootAfter1 = env.DB.sqlite
+    .prepare(`SELECT author_name, content_md, likes, is_deleted FROM comments WHERE id = 'tomb-r1'`)
+    .get();
+  assert.equal(rootAfter1.author_name, "张三", "Tombstone must NOT overwrite archived root author");
+  assert.equal(rootAfter1.content_md, "重要原根评论内容", "Tombstone must NOT overwrite archived root content");
+  assert.equal(rootAfter1.likes, 88, "Tombstone must NOT overwrite archived root likes");
+  assert.equal(rootAfter1.is_deleted, 1);
+
+  const childObj = await env.BUCKET.get("childcomments/tomb-r1.json");
+  assert.ok(childObj);
+  const childPayload = JSON.parse(await childObj.text());
+  assert.equal(childPayload.children.length, 1);
+  assert.equal(childPayload.children[0].author, "李四", "Tombstone must NOT overwrite archived child author");
+  assert.equal(childPayload.children[0].content, "关键原楼中楼内容", "Tombstone must NOT overwrite archived child content");
+  assert.equal(childPayload.children[0].likes, 12, "Tombstone must NOT overwrite archived child likes");
+  assert.equal(childPayload.children[0].isDeleted, true);
+
+  const eventsAfter1 = env.DB.sqlite
+    .prepare(`SELECT event_type FROM change_events WHERE entity_pk = 'tomb-r1' ORDER BY id ASC`)
+    .all()
+    .map(r => r.event_type);
+  assert.deepEqual(eventsAfter1, ["comment.deleted"]);
+
+  // 3. Repeat same tombstone submission -> must NOT emit spurious comment.updated or increment updated/deleted
+  const tombRes2 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "tomb-r1",
+          author: "匿名",
+          content: "该评论已删除",
+          likes: 0,
+          isDeleted: true,
+          childCount: 1,
+          isChildrenComplete: true,
+          children: [
+            {
+              id: "tomb-c1",
+              parentId: "tomb-r1",
+              author: "匿名",
+              content: "该评论已删除",
+              likes: 0,
+              isDeleted: true
+            }
+          ]
+        }
+      ]
+    })
+  );
+  assert.equal(tombRes2.status, 200);
+  const tombJson2 = await tombRes2.json();
+  assert.equal(tombJson2.deleted, 0);
+  assert.equal(tombJson2.updated, 0);
+  const eventsAfter2 = env.DB.sqlite
+    .prepare(`SELECT event_type FROM change_events WHERE entity_pk = 'tomb-r1' ORDER BY id ASC`)
+    .all()
+    .map(r => r.event_type);
+  assert.deepEqual(eventsAfter2, ["comment.deleted"], "Repeated tombstone must not emit spurious comment.updated");
+
+  // P1-4: grewWithoutChildren must compare against prior live comments.child_count (not only high-water comment_threads.child_count)
+  // 5 archived -> 3 deleted (live=2, thread=5, complete=1) -> 1 new reply (live=3) with transient child-fetch failure (children=[])
+  const g1 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "grew-r1",
+          author: "甲",
+          content: "先删后涨评根",
+          likes: 10,
+          childCount: 5,
+          isChildrenComplete: true,
+          children: [1, 2, 3, 4, 5].map(n => ({
+            id: `grew-c${n}`,
+            parentId: "grew-r1",
+            author: `用户${n}`,
+            content: `回复${n}`,
+            likes: 1
+          }))
+        }
+      ]
+    })
+  );
+  assert.equal(g1.status, 200);
+
+  const g2 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "grew-r1",
+          author: "甲",
+          content: "先删后涨评根",
+          likes: 10,
+          childCount: 2,
+          isChildrenComplete: true,
+          children: [1, 2].map(n => ({
+            id: `grew-c${n}`,
+            parentId: "grew-r1",
+            author: `用户${n}`,
+            content: `回复${n}`,
+            likes: 1
+          }))
+        }
+      ]
+    })
+  );
+  assert.equal(g2.status, 200);
+  const g2Row = env.DB.sqlite.prepare(`SELECT child_count FROM comments WHERE id = 'grew-r1'`).get();
+  const g2Thread = env.DB.sqlite.prepare(`SELECT child_count, is_complete FROM comment_threads WHERE root_id = 'grew-r1'`).get();
+  assert.equal(g2Row.child_count, 2);
+  assert.equal(g2Thread.child_count, 5);
+  assert.equal(g2Thread.is_complete, 1);
+
+  const g3 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "grew-r1",
+          author: "甲",
+          content: "先删后涨评根",
+          likes: 10,
+          childCount: 3,
+          isChildrenComplete: false,
+          children: []
+        }
+      ]
+    })
+  );
+  assert.equal(g3.status, 200);
+  const g3Thread = env.DB.sqlite.prepare(`SELECT child_count, is_complete FROM comment_threads WHERE root_id = 'grew-r1'`).get();
+  assert.equal(g3Thread.child_count, 5, "Archived thread child_count must stay monotonic");
+  assert.equal(g3Thread.is_complete, 0, "Growth above prior live child_count without children must downgrade is_complete 1->0");
+
+  // Round-5 P2-1: Frozen closed thread (is_complete=2) that later reopens and grows childCount during hot/partial sync must unfreeze to is_complete=0
+  const fr1 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "frozen-r1",
+          author: "乙",
+          content: "闭评后重开根",
+          likes: 5,
+          childCount: 3,
+          isChildrenComplete: false,
+          isChildrenClosed: true,
+          children: []
+        }
+      ]
+    })
+  );
+  assert.equal(fr1.status, 200);
+  assert.equal(
+    env.DB.sqlite.prepare(`SELECT is_complete FROM comment_threads WHERE root_id = 'frozen-r1'`).get().is_complete,
+    2
+  );
+  const fr2 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "frozen-r1",
+          author: "乙",
+          content: "闭评后重开根",
+          likes: 5,
+          childCount: 4,
+          isChildrenComplete: false,
+          children: [{ id: "frozen-c1", parentId: "frozen-r1", author: "丙", content: "热评内联1", likes: 1 }]
+        }
+      ]
+    })
+  );
+  assert.equal(fr2.status, 200);
+  assert.equal(
+    env.DB.sqlite.prepare(`SELECT is_complete FROM comment_threads WHERE root_id = 'frozen-r1'`).get().is_complete,
+    0,
+    "Reopened frozen root whose childCount grew during partial sync must unfreeze to is_complete=0"
+  );
+
+  // Part B: Offloaded Turso root & child tombstone preservation
+  const offEnv = makeEnv();
+  const remoteDb = new Database(":memory:");
+  const offContent = await callWorker(
+    offEnv,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "99402",
+      sourceUrl: "https://www.zhihu.com/question/99402/answer/99402",
+      title: "外库评论墓碑防删保护测试",
+      contentHtml: "<p>正文</p>",
+      contentMd: "正文",
+      excerpt: "正文",
+      commentCount: 2
+    })
+  );
+  assert.equal(offContent.status, 200);
+  const regOffload = await callWorker(
+    offEnv,
+    "/api/auth/external-targets",
+    authJson("test-secret", {
+      name: "Tombstone Offload Turso",
+      provider: "turso",
+      endpointUrl: "https://tombstone-offload.turso.io",
+      authToken: "tomb-token",
+      syncScopes: ["comments"],
+      storageRole: "offload",
+      enabled: true
+    })
+  );
+  assert.equal(regOffload.status, 200);
+
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body || "{}"));
+      const results = (payload.requests || []).map(req => {
+        if (req.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = req.stmt.sql;
+        const args = (req.stmt.args || []).map(a =>
+          a.type === "null" ? null : a.type === "integer" ? Number(a.value) : a.value
+        );
+        const stmt = remoteDb.prepare(sql);
+        if (/^\s*(SELECT|PRAGMA)\b/i.test(sql)) {
+          const rows = stmt.all(...args);
+          const cols = rows.length > 0 ? Object.keys(rows[0]).map(name => ({ name })) : [];
+          return {
+            type: "ok",
+            response: {
+              type: "execute",
+              result: {
+                cols,
+                rows: rows.map(r =>
+                  cols.map(c => {
+                    const v = r[c.name];
+                    if (v === null || v === undefined) return { type: "null" };
+                    if (typeof v === "number") return { type: "integer", value: String(v) };
+                    return { type: "text", value: String(v) };
+                  })
+                )
+              }
+            }
+          };
+        }
+        const info = stmt.run(...args);
+        return {
+          type: "ok",
+          response: {
+            type: "execute",
+            result: { cols: [], rows: [], affected_row_count: info.changes }
+          }
+        };
+      });
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    };
+
+    // Seed a pre-offload stale live copy of off-tomb-r1 in main D1 to verify offload explicit tombstone converges main D1 too
+    offEnv.DB.sqlite
+      .prepare(
+        `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, child_count, first_seen_at, last_seen_at, is_deleted)
+         VALUES ('off-tomb-r1', 'answer:99402', NULL, '主库老作者', '主库原评论', 66, 'h-main', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 0)`
+      )
+      .run();
+
+    const offLive = await callWorker(
+      offEnv,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99402",
+        partial: true,
+        roots: [
+          {
+            id: "off-tomb-r1",
+            author: "王五",
+            content: "外库原根评论",
+            likes: 66,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [
+              { id: "off-tomb-c1", parentId: "off-tomb-r1", author: "赵六", content: "外库原楼中楼", likes: 9 }
+            ]
+          }
+        ]
+      })
+    );
+    assert.equal(offLive.status, 200);
+
+    const offTomb = await callWorker(
+      offEnv,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:99402",
+        partial: true,
+        roots: [
+          {
+            id: "off-tomb-r1",
+            author: "匿名",
+            content: "该评论已删除",
+            likes: 0,
+            isDeleted: true,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [
+              { id: "off-tomb-c1", parentId: "off-tomb-r1", author: "匿名", content: "该评论已删除", likes: 0, isDeleted: true }
+            ]
+          }
+        ]
+      })
+    );
+    assert.equal(offTomb.status, 200);
+    const offTombJson = await offTomb.json();
+    assert.equal(offTombJson.offloadedCounts.deleted, 1);
+    assert.equal(offTombJson.offloadedCounts.updated, 0);
+
+    const remoteRoot = remoteDb
+      .prepare(`SELECT author_name, content_md, likes, is_deleted FROM comments WHERE id = 'off-tomb-r1'`)
+      .get();
+    assert.equal(remoteRoot.author_name, "王五");
+    assert.equal(remoteRoot.content_md, "外库原根评论");
+    assert.equal(remoteRoot.likes, 66);
+    assert.equal(remoteRoot.is_deleted, 1);
+
+    const remoteBlob = remoteDb
+      .prepare(`SELECT payload_json FROM child_comment_blobs WHERE root_id = 'off-tomb-r1'`)
+      .get();
+    const remoteChildren = JSON.parse(remoteBlob.payload_json).children;
+    assert.equal(remoteChildren[0].author, "赵六");
+    assert.equal(remoteChildren[0].content, "外库原楼中楼");
+    assert.equal(remoteChildren[0].likes, 9);
+    assert.equal(remoteChildren[0].isDeleted, true);
+
+    // P1-2: Pre-offload stale live copy in main D1 must also be soft-deleted without overwriting archived fields,
+    // and live_only=1 must not leak it back to incremental crawlers
+    const mainStaleAfter = offEnv.DB.sqlite
+      .prepare(`SELECT author_name, content_md, is_deleted FROM comments WHERE id = 'off-tomb-r1'`)
+      .get();
+    assert.equal(mainStaleAfter.author_name, "主库老作者");
+    assert.equal(mainStaleAfter.content_md, "主库原评论");
+    assert.equal(mainStaleAfter.is_deleted, 1, "Offload explicit tombstone must soft-delete stale live copy in main D1");
+
+    const liveProbeRes = await callWorker(offEnv, "/api/contents/answer:99402/root-comments?limit=50&live_only=1", {
+      headers: { authorization: "Bearer test-secret" }
+    });
+    assert.equal(liveProbeRes.status, 200);
+    const liveProbeJson = await liveProbeRes.json();
+    assert.equal(
+      (liveProbeJson.data || []).some(r => r.id === "off-tomb-r1"),
+      false,
+      "Soft-deleted tombstone must not leak via live_only=1"
+    );
+
+    // Round-5 P2-2: Even if an inactive DB (main D1 here) still has a stale is_deleted=0 row while active offload DB has a newer tombstone,
+    // live_only=1 must suppress the stale inactive live copy via active-source tombstone check
+    offEnv.DB.sqlite
+      .prepare(`UPDATE comments SET is_deleted = 0, deleted_at = NULL, last_seen_at = '2026-01-01T00:00:00.000Z' WHERE id = 'off-tomb-r1'`)
+      .run();
+    const liveProbeSuppressed = await callWorker(offEnv, "/api/contents/answer:99402/root-comments?limit=50&live_only=1", {
+      headers: { authorization: "Bearer test-secret" }
+    });
+    assert.equal(liveProbeSuppressed.status, 200);
+    const liveProbeSuppressedJson = await liveProbeSuppressed.json();
+    assert.equal(
+      (liveProbeSuppressedJson.data || []).some(r => r.id === "off-tomb-r1"),
+      false,
+      "Active-source tombstone must suppress stale inactive live row on live_only=1"
+    );
+  } finally {
+    await flushWaitUntil();
+    globalThis.fetch = origFetch;
+    remoteDb.close();
   }
 });

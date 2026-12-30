@@ -66,3 +66,17 @@ export function isAvatarUrlChanged(existing?: string | null, incoming?: string |
   if (!prev) return true;
   return normalizeAvatarUrlForCompare(prev) !== normalizeAvatarUrlForCompare(next);
 }
+
+/**
+ * 计数字段（赞数/浏览/收藏/评论赞）显著变化阈值判断：
+ * 变动幅度 >= max(10, floor(原值 * 10%)) 才触发 D1 UPDATE，
+ * 消除 +1/+2 计数抖动引发的大规模写放大。
+ */
+export function isSignificantCounterDelta(prevRaw: number | null | undefined, nextRaw: number | null | undefined): boolean {
+  const prev = Number(prevRaw ?? 0) || 0;
+  const next = Number(nextRaw ?? 0) || 0;
+  if (prev === next) return false;
+  const delta = Math.abs(next - prev);
+  const threshold = Math.max(10, Math.floor(Math.abs(prev) * 0.1));
+  return delta >= threshold;
+}

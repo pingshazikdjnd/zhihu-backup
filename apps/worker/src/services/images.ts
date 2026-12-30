@@ -454,7 +454,7 @@ async function fetchImage(
   slotToken: number | null = null,
   offloadTarget: ExternalStorageTarget | null = null,
   mirrorTargets: ExternalStorageTarget[] = []
-): Promise<{ ext: string } | null> {
+): Promise<{ ext: string } | { error: string } | null> {
   if (signal?.aborted) return null;
 
   const controller = new AbortController();
@@ -475,12 +475,12 @@ async function fetchImage(
     if (res.status >= 300 && res.status < 400) {
       warnImage(`download ${url} rejected redirect with HTTP ${res.status}`);
       await cancelResponseBody(res);
-      return null;
+      return { error: `HTTP ${res.status} redirect` };
     }
     if (!res.ok) {
       warnImage(`download ${url} failed with HTTP ${res.status}`);
       await cancelResponseBody(res);
-      return null;
+      return { error: `HTTP ${res.status}` };
     }
 
     const contentType = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
@@ -617,10 +617,9 @@ async function fetchImage(
 }
 
 /**
- * 单张图片：算 hash → 查 R2 → 未命中则下载并写入 → 返回站内路径。
- * 失败返回 null，由调用方保留原外链。
+ * 单张图片：算 hash → 查 R2 → 未命中则下载并写入 → 返回站内路径与终端失败原因。
  */
-async function localizeOne(
+async function localizeOneDetailed(
   sourceUrl: string,
   bucket: R2Bucket,
   quality: ImageQuality,
@@ -628,7 +627,7 @@ async function localizeOne(
   slotToken: number | null = null,
   offloadTarget?: ExternalStorageTarget | null,
   mirrorTargets?: ExternalStorageTarget[]
-): Promise<string | null> {
+): Promise<{ localPath: string | null; lastError?: string }> {
   // 哈希吃归一化后的身份串而不是完整 URL：图床子域/签名/尺寸抖动不能换来新 key
   const hash = await sha256(imageIdentity(sourceUrl));
   const urlExt = extensionFromUrl(sourceUrl);
@@ -642,9 +641,9 @@ async function localizeOne(
   // URL 自带扩展名时先 HEAD：主 R2（历史旧图）或外部新桶已命中均直接复用，不产生下载流量
   if (urlExt) {
     const expectedKey = `${IMAGE_KEY_PREFIX}${hash}.${urlExt}`;
-    if (await bucket.head(expectedKey)) return `${IMAGE_API_PREFIX}${hash}.${urlExt}`;
+    if (await bucket.head(expectedKey)) return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
     if (resolvedOffload && (await headExternalObject(resolvedOffload, expectedKey, undefined, signal))) {
-      return `${IMAGE_API_PREFIX}${hash}.${urlExt}`;
+      return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
     }
 
     // 历史对象兼容：P0 之前用 sha256(完整 URL) 做 key，现在改用归一化 pathname。
@@ -663,7 +662,7 @@ async function localizeOne(
               },
               customMetadata: obj.customMetadata || {}
             });
-            return `${IMAGE_API_PREFIX}${hash}.${urlExt}`;
+            return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
           }
         } catch (err) {
           warnImage(`copy legacy image ${legacyKey} -> ${expectedKey} failed`, err);
@@ -676,9 +675,12 @@ async function localizeOne(
   // 回退原图，保证「压缩失败」永远不会变成「图片没备份」。
   const variantUrl = applySizeVariant(sourceUrl, quality);
   const candidates = variantUrl === sourceUrl ? [sourceUrl] : [variantUrl, sourceUrl];
+  let allPermanentMissing = true;
+  let lastPermanentError = "";
+  let lastTransientError = "";
   for (const candidate of candidates) {
     // 请求已取消就别再发起下一次尝试（变体失败后的原图回退也一并跳过）
-    if (signal?.aborted) return null;
+    if (signal?.aborted) return { localPath: null, lastError: "aborted" };
     renewImageSlot(slotToken);
     const stored = await fetchImage(
       candidate,
@@ -692,10 +694,68 @@ async function localizeOne(
       resolvedOffload,
       resolvedMirrors
     );
-    if (stored) return `${IMAGE_API_PREFIX}${hash}.${stored.ext}`;
+    if (stored && "ext" in stored) {
+      return { localPath: `${IMAGE_API_PREFIX}${hash}.${stored.ext}` };
+    }
+    // 汇总所有候选的失败类别：只有全部候选均返回 404/410 时才判定永久死图；
+    // 任一候选遇瞬时网络/5xx/非图片错误均保留冷却后重试，避免变体与原图互相污染判定。
+    const candidateErr = stored && "error" in stored ? stored.error : "download failed";
+    if (/\b(?:404|410)\b/.test(candidateErr)) {
+      lastPermanentError = candidateErr;
+    } else {
+      allPermanentMissing = false;
+      lastTransientError = candidateErr;
+    }
     if (candidate !== sourceUrl) warnImage(`variant ${candidate} unavailable, fallback to original`);
   }
-  return null;
+  return {
+    localPath: null,
+    lastError: allPermanentMissing
+      ? (lastPermanentError || "download failed")
+      : (lastTransientError || "download failed")
+  };
+}
+
+async function localizeOne(
+  sourceUrl: string,
+  bucket: R2Bucket,
+  quality: ImageQuality,
+  signal?: AbortSignal,
+  slotToken: number | null = null,
+  offloadTarget?: ExternalStorageTarget | null,
+  mirrorTargets?: ExternalStorageTarget[]
+): Promise<string | null> {
+  return (await localizeOneDetailed(sourceUrl, bucket, quality, signal, slotToken, offloadTarget, mirrorTargets)).localPath;
+}
+
+/** 供图片任务队列调用：下载单张图片并返回站内路径与终端错误（供识别 404/410 永久死图） */
+export async function localizeImageDetailed(
+  sourceUrl: string,
+  bucket: R2Bucket,
+  qualityOverride?: ImageQuality,
+  signal?: AbortSignal,
+  extTargets?: {
+    offloadTarget?: ExternalStorageTarget | null;
+    mirrorTargets?: ExternalStorageTarget[];
+  }
+): Promise<{ localPath: string | null; lastError?: string }> {
+  if (!isZhihuImageUrl(sourceUrl)) return { localPath: null, lastError: "unsupported url" };
+  const quality = qualityOverride ?? (await getImageQualitySetting(bucket));
+  const slotToken = await acquireImageSlot(signal);
+  if (slotToken === null) return { localPath: null, lastError: "aborted" };
+  try {
+    return await localizeOneDetailed(
+      sourceUrl,
+      bucket,
+      quality,
+      signal,
+      slotToken,
+      extTargets?.offloadTarget,
+      extTargets?.mirrorTargets
+    );
+  } finally {
+    releaseImageSlot(slotToken);
+  }
 }
 
 /** 供图片任务队列调用：下载单张图片并返回站内路径（受全局并发槽位限制）；失败返回 null */
@@ -709,23 +769,7 @@ export async function localizeImage(
     mirrorTargets?: ExternalStorageTarget[];
   }
 ): Promise<string | null> {
-  if (!isZhihuImageUrl(sourceUrl)) return null;
-  const quality = qualityOverride ?? (await getImageQualitySetting(bucket));
-  const slotToken = await acquireImageSlot(signal);
-  if (slotToken === null) return null;
-  try {
-    return await localizeOne(
-      sourceUrl,
-      bucket,
-      quality,
-      signal,
-      slotToken,
-      extTargets?.offloadTarget,
-      extTargets?.mirrorTargets
-    );
-  } finally {
-    releaseImageSlot(slotToken);
-  }
+  return (await localizeImageDetailed(sourceUrl, bucket, qualityOverride, signal, extTargets)).localPath;
 }
 
 /** 待本地化的图片：src 是 HTML 里的原始属性值，url 是归一化后的可抓取地址 */

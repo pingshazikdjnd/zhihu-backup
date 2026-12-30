@@ -197,7 +197,7 @@ async function hydrateMainRootPreviews(
         SELECT id, parent_comment_id, author_name, be_replied, content_md, likes, is_author, is_deleted,
                ROW_NUMBER() OVER (PARTITION BY parent_comment_id ORDER BY is_deleted ASC, first_seen_at ASC) AS rn
         FROM comments
-        WHERE parent_comment_id IN (${placeholders})
+        WHERE parent_comment_id IS NOT NULL AND parent_comment_id IN (${placeholders})
       )
       WHERE rn <= 2
       ORDER BY rn ASC
@@ -407,7 +407,9 @@ export async function listRootCommentsPage(
     const outcomes = await Promise.all(
       pending.map(s => fetchRootMergeBatch(database, s, contentPk, batchRows, jumpOffset, liveOnly))
     );
-    subrequestsUsed += pending.length;
+    for (const outcome of outcomes) {
+      subrequestsUsed += outcome.subrequestsUsed;
+    }
     for (let i = 0; i < pending.length; i++) {
       const source = pending[i];
       const outcome = outcomes[i];
@@ -628,6 +630,52 @@ export async function listRootCommentsPage(
     nextCursor = encodeRootCommentCursor({ v: 1, after: lastWatermark, skip: skipRemaining });
   }
 
+  // 多源 live_only=1 场景下，若活跃库已软删该根（is_deleted=1）而旧非活跃库仍留存陈旧活根，
+  // 活跃库的 live_only 查询会漏掉该根导致旧活根复活；对非活跃来源条目向活跃库补做一次批量墓碑核验过滤。
+  if (liveOnly && pageEntries.length > 0) {
+    const activeSource = sources.find(s => s.isActiveSource && !s.failed);
+    const nonActiveEntries = activeSource ? pageEntries.filter(e => !e.isActiveSource) : [];
+    if (activeSource && nonActiveEntries.length > 0) {
+      const suppressedIds = new Set<string>();
+      const nonActiveById = new Map(nonActiveEntries.map(e => [e.row.id, e]));
+      const nonActiveIds = Array.from(nonActiveById.keys());
+      try {
+        const chunkSize = D1_MAX_SQL_PARAMS - 1;
+        for (let i = 0; i < nonActiveIds.length; i += chunkSize) {
+          const chunk = nonActiveIds.slice(i, i + chunkSize);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const sql = `
+            SELECT id, deleted_at, last_seen_at
+            FROM comments
+            WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 1
+              AND id IN (${placeholders})
+          `;
+          const rawRows = activeSource.isMain
+            ? (await database.prepare(sql).bind(contentPk, ...chunk).all<Record<string, any>>()).results ?? []
+            : (await executeRemoteSql(activeSource.target as ExternalStorageTarget, sql, [contentPk, ...chunk])).rows ?? [];
+          for (const raw of rawRows) {
+            const id = raw?.id == null ? "" : String(raw.id);
+            const entry = nonActiveById.get(id);
+            if (!entry) continue;
+            const tombTs = maxTimestampMs(raw?.deleted_at ?? null, raw?.last_seen_at ?? null);
+            const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
+            if (tombTs !== null && (entryTs === null || tombTs >= entryTs)) {
+              suppressedIds.add(id);
+            }
+          }
+        }
+      } catch {
+        anyRemoteFailed = true;
+        nextCursor = undefined;
+      }
+      if (suppressedIds.size > 0) {
+        for (let i = pageEntries.length - 1; i >= 0; i--) {
+          if (suppressedIds.has(pageEntries[i].row.id)) pageEntries.splice(i, 1);
+        }
+      }
+    }
+  }
+
   // 护栏截断且已推进水位、产出了可续扫游标时仍报 hasMore=true；
   // 只有「没推进任何进度且页为空」才不报，避免调用方按 offset + data.length 原地踏步。
   const scanGuardCanContinue = scanGuardHit && (pageEntries.length > 0 || Boolean(nextCursor));
@@ -666,6 +714,8 @@ type RootMergeSource = {
   buffer: RootCommentRow[];
   exhausted: boolean;
   failed: boolean;
+  /** 首次缺列回退后缓存：同次翻页后续批次直走兼容 SQL，避免每轮重复消耗 2 次远端请求 */
+  legacyNoStatusCols?: boolean;
 };
 
 // ---------------------------------------------------------------------------
@@ -677,17 +727,18 @@ type RootProbeRow = {
   is_top: number;
   likes: number;
   last_seen_at: string | null;
+  is_deleted: number;
+  deleted_at: string | null;
   thread_synced_at: string | null;
 };
 
-function buildAuthoritativeCopyProbeSql(liveOnly: boolean, idCount: number): string {
-  const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
+function buildAuthoritativeCopyProbeSql(idCount: number): string {
   const placeholders = new Array(idCount).fill("?").join(", ");
   return `
-    SELECT c.id, c.is_top, c.likes, c.last_seen_at, t.synced_at AS thread_synced_at
+    SELECT c.id, c.is_top, c.likes, c.last_seen_at, c.is_deleted, c.deleted_at, t.synced_at AS thread_synced_at
     FROM comments c
     LEFT JOIN comment_threads t ON t.root_id = c.id
-    WHERE c.content_pk = ? AND c.parent_comment_id IS NULL${liveFilter}
+    WHERE c.content_pk = ? AND c.parent_comment_id IS NULL
       AND c.id IN (${placeholders})
   `;
 }
@@ -698,6 +749,8 @@ function normalizeProbeRow(raw: Record<string, any>): RootProbeRow {
     is_top: Number(raw?.is_top ?? 0) || 0,
     likes: Number(raw?.likes ?? 0) || 0,
     last_seen_at: raw?.last_seen_at == null ? null : String(raw.last_seen_at),
+    is_deleted: Number(raw?.is_deleted ?? 0) === 1 ? 1 : 0,
+    deleted_at: raw?.deleted_at == null ? null : String(raw.deleted_at),
     thread_synced_at: raw?.thread_synced_at == null ? null : String(raw.thread_synced_at)
   };
 }
@@ -739,7 +792,7 @@ async function verifyCursorCandidates(
     return [];
   }
   const ids = batch.map(e => e.row.id);
-  const sql = buildAuthoritativeCopyProbeSql(liveOnly, ids.length);
+  const sql = buildAuthoritativeCopyProbeSql(ids.length);
 
   const foundById = new Map<string, Array<{ row: RootProbeRow; source: RootMergeSource }>>();
   const failedSources: RootMergeSource[] = [];
@@ -767,6 +820,18 @@ async function verifyCursorCandidates(
     const others = (foundById.get(id) ?? []).filter(f => f.source.index !== entry.sourceIndex);
     let defeated = false;
     for (const other of others) {
+      if (liveOnly && other.row.is_deleted === 1) {
+        const tombTs = maxTimestampMs(other.row.deleted_at, other.row.last_seen_at);
+        const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
+        if (
+          tombTs !== null &&
+          (entryTs === null || tombTs > entryTs || (tombTs === entryTs && other.source.isActiveSource && !entry.isActiveSource))
+        ) {
+          defeated = true;
+          break;
+        }
+        continue;
+      }
       const otherEntry: RootMergeEntry = {
         row: {
           id: other.row.id,
@@ -798,7 +863,7 @@ async function fetchRootMergeBatch(
   batchRows: number,
   skipOffset: number,
   liveOnly: boolean
-): Promise<{ rows: RootCommentRow[]; failed: boolean }> {
+): Promise<{ rows: RootCommentRow[]; failed: boolean; subrequestsUsed: number }> {
   const params: unknown[] = [contentPk];
   if (source.cursor) {
     params.push(
@@ -815,16 +880,35 @@ async function fetchRootMergeBatch(
       .prepare(buildMainRootMergeSql(liveOnly, withKeyset))
       .bind(...params)
       .all<RootCommentRow>();
-    return { rows: result.results ?? [], failed: false };
+    return { rows: result.results ?? [], failed: false, subrequestsUsed: 1 };
   }
 
   const target = source.target as ExternalStorageTarget;
+  if (source.legacyNoStatusCols) {
+    try {
+      const fallback = await executeRemoteSql(target, buildLegacyRemoteRootCommentsSql(liveOnly, withKeyset), params);
+      return { rows: normalizeRemoteRootRows(fallback.rows), failed: false, subrequestsUsed: 1 };
+    } catch (fallbackErr) {
+      console.warn(`[comments] 外部扩容库兼容读取根评论失败 (${target.name}):`, fallbackErr);
+      return { rows: [], failed: true, subrequestsUsed: 1 };
+    }
+  }
   try {
     const result = await executeRemoteSql(target, buildRemoteRootCommentsSql(liveOnly, withKeyset), params);
-    return { rows: normalizeRemoteRootRows(result.rows), failed: false };
+    return { rows: normalizeRemoteRootRows(result.rows), failed: false, subrequestsUsed: 1 };
   } catch (err) {
+    if (isMissingCommentStatusColumnError(err)) {
+      source.legacyNoStatusCols = true;
+      try {
+        const fallback = await executeRemoteSql(target, buildLegacyRemoteRootCommentsSql(liveOnly, withKeyset), params);
+        return { rows: normalizeRemoteRootRows(fallback.rows), failed: false, subrequestsUsed: 2 };
+      } catch (fallbackErr) {
+        console.warn(`[comments] 外部扩容库兼容读取根评论失败 (${target.name}):`, fallbackErr);
+        return { rows: [], failed: true, subrequestsUsed: 2 };
+      }
+    }
     console.warn(`[comments] 外部扩容库读取根评论失败 (${target.name}):`, err);
-    return { rows: [], failed: true };
+    return { rows: [], failed: true, subrequestsUsed: 1 };
   }
 }
 
@@ -834,18 +918,18 @@ function buildMainRootMergeSql(liveOnly: boolean, withKeyset: boolean): string {
   const childCountSelectSql = liveOnly
     ? `CASE
          WHEN t.root_id IS NOT NULL THEN COALESCE(c.child_count, 0)
-         ELSE COALESCE(NULLIF(c.child_count, 0), (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0), 0)
+         ELSE COALESCE(NULLIF(c.child_count, 0), (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id AND ch.is_deleted = 0), 0)
        END`
     : `COALESCE(
          t.child_count,
          NULLIF(c.child_count, 0),
-         (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id = c.id),
+         (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id),
          0
        )`;
   return `
     SELECT c.id, c.content_pk, c.author_name, c.author_avatar, c.be_replied,
            c.content_md, c.img_url, c.time_text, c.location, c.likes,
-           c.is_author, c.is_top, c.is_featured, c.is_deleted, c.comment_hash,
+           c.is_author, c.is_top, c.is_featured, c.is_deleted, c.is_collapsed, c.is_reviewing, c.comment_hash,
            c.first_seen_at, c.last_seen_at,
            ${childCountSelectSql} AS child_count,
            COALESCE(t.is_complete, 0) AS is_complete,
@@ -870,24 +954,30 @@ export async function listRootComments(
   return data;
 }
 
+function isMissingCommentStatusColumnError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /no such column\s*:\s*(?:[a-z_]+\.)?(?:is_collapsed|is_reviewing)\b/i.test(msg);
+}
+
 // 与主 D1 查询同构：外部库的 comments 存根评论行，comment_threads 存子评论数与预览
-function buildRemoteRootCommentsSql(liveOnly: boolean, withKeyset = false): string {
+function buildRemoteRootCommentsSql(liveOnly: boolean, withKeyset = false, includeStatusColumns = true): string {
   const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
+  const statusColsSql = includeStatusColumns ? " c.is_collapsed, c.is_reviewing," : "";
   const childCountSelectSql = liveOnly
     ? `CASE
          WHEN t.root_id IS NOT NULL THEN COALESCE(c.child_count, 0)
-         ELSE COALESCE(NULLIF(c.child_count, 0), (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0), 0)
+         ELSE COALESCE(NULLIF(c.child_count, 0), (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id AND ch.is_deleted = 0), 0)
        END`
     : `COALESCE(
          t.child_count,
          NULLIF(c.child_count, 0),
-         (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id = c.id),
+         (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id),
          0
        )`;
   return `
   SELECT c.id, c.content_pk, c.author_name, c.author_avatar, c.be_replied,
          c.content_md, c.img_url, c.time_text, c.location, c.likes,
-         c.is_author, c.is_top, c.is_featured, c.is_deleted, c.comment_hash,
+         c.is_author, c.is_top, c.is_featured, c.is_deleted,${statusColsSql} c.comment_hash,
          c.first_seen_at, c.last_seen_at,
          ${childCountSelectSql} AS child_count,
          COALESCE(t.is_complete, 0) AS is_complete,
@@ -900,6 +990,10 @@ function buildRemoteRootCommentsSql(liveOnly: boolean, withKeyset = false): stri
   ORDER BY c.is_top DESC, c.likes DESC, c.id DESC
   LIMIT ? OFFSET ?
 `;
+}
+
+function buildLegacyRemoteRootCommentsSql(liveOnly: boolean, withKeyset = false): string {
+  return buildRemoteRootCommentsSql(liveOnly, withKeyset, false);
 }
 
 function normalizeRemoteRootRows(rows: Record<string, any>[]): RootCommentRow[] {
@@ -922,6 +1016,8 @@ function normalizeRemoteRootRows(rows: Record<string, any>[]): RootCommentRow[] 
       is_top: Number(row.is_top ?? 0) || 0,
       is_featured: Number(row.is_featured ?? 0) || 0,
       is_deleted: Number(row.is_deleted ?? 0) || 0,
+      is_collapsed: Number(row.is_collapsed ?? 0) || 0,
+      is_reviewing: Number(row.is_reviewing ?? 0) || 0,
       comment_hash: String(row.comment_hash ?? ""),
       first_seen_at: String(row.first_seen_at ?? ""),
       last_seen_at: String(row.last_seen_at ?? ""),
@@ -1008,7 +1104,7 @@ export async function probeIncompleteLiveRoot(
       (
         SELECT MAX(ch.last_seen_at)
         FROM comments ch
-        WHERE ch.parent_comment_id = c.id AND ch.is_deleted = 0
+        WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id AND ch.is_deleted = 0
       ) AS latest_child_seen_at
     ${INCOMPLETE_LIVE_ROOT_WHERE_SQL}
   `;
@@ -1305,7 +1401,7 @@ export async function getChildCommentsDetailed(
     SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
            img_url, time_text, location, likes, is_author, is_deleted
     FROM comments
-    WHERE parent_comment_id = ?
+    WHERE parent_comment_id IS NOT NULL AND parent_comment_id = ?
     ORDER BY first_seen_at ASC
   `).bind(rootId).all<{
     id: string;
@@ -1371,7 +1467,7 @@ async function readRemoteChildRows(
       SELECT id, parent_comment_id, author_name, author_avatar, be_replied, content_md,
              img_url, time_text, location, likes, is_author, is_deleted
       FROM comments
-      WHERE parent_comment_id = ?
+      WHERE parent_comment_id IS NOT NULL AND parent_comment_id = ?
       ORDER BY first_seen_at ASC
     `, [rootId]);
     return { status: "ok", children: result.rows.map(mapRemoteChildRow) };

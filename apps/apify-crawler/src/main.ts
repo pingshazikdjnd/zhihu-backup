@@ -531,6 +531,9 @@ type ChildComment = {
   location?: string;
   likes: number;
   isAuthor?: boolean;
+  isCollapsed?: boolean;
+  isReviewing?: boolean;
+  isDeleted?: boolean;
 };
 
 type RootCommentGroup = {
@@ -546,11 +549,47 @@ type RootCommentGroup = {
   isAuthor?: boolean;
   isTop?: boolean;
   isFeatured?: boolean;
+  isCollapsed?: boolean;
+  isReviewing?: boolean;
+  isDeleted?: boolean;
   childCount: number;
   children: ChildComment[];
   isChildrenComplete: boolean;
   isChildrenClosed?: boolean;
 };
+
+/** 从知乎回答/文章/动态响应对象提取显式状态标签（折叠原因、闭评/限评状态），缺失时不回传以免覆盖旧值 */
+function extractContentStatusTags(item: any): {
+  collapseReason?: string;
+  commentStatus?: "open" | "closed" | "restricted";
+  commentStatusText?: string;
+} {
+  if (!item || typeof item !== "object") return {};
+  const out: {
+    collapseReason?: string;
+    commentStatus?: "open" | "closed" | "restricted";
+    commentStatusText?: string;
+  } = {};
+  if (typeof item.collapse_reason === "string" && item.collapse_reason.trim()) {
+    out.collapseReason = item.collapse_reason.trim();
+  }
+  const canComment = item.can_comment;
+  const reason = typeof canComment?.reason === "string" ? canComment.reason.trim() : "";
+  if (item.admin_closed_comment === true || item.comment_permission === "nobody") {
+    out.commentStatus = "closed";
+    out.commentStatusText = reason || "评论区已关闭";
+  } else if (canComment && typeof canComment === "object" && canComment.status === false) {
+    out.commentStatus = /已关闭|关闭评论|禁止评论/.test(reason) ? "closed" : "restricted";
+    out.commentStatusText = reason || "评论权限受限";
+  } else if (
+    (canComment && typeof canComment === "object" && canComment.status === true) ||
+    item.admin_closed_comment === false
+  ) {
+    out.commentStatus = "open";
+    out.commentStatusText = "";
+  }
+  return out;
+}
 
 function toChildComment(child: any, rootId: string): ChildComment {
   const normalizedImage = normalizeCommentImage(child.content, child);
@@ -571,7 +610,10 @@ function toChildComment(child: any, rootId: string): ChildComment {
     likes: Number(
       child.vote_count ?? child.like_count ?? child.reaction?.statistics?.like_count ?? 0
     ) || 0,
-    isAuthor: child.is_author === true || child.is_author === 1 || child.author?.role === "author"
+    isAuthor: child.is_author === true || child.is_author === 1 || child.author?.role === "author",
+    ...(child.collapsed === true ? { isCollapsed: true } : {}),
+    ...(child.reviewing === true ? { isReviewing: true } : {}),
+    ...(child.is_delete === true ? { isDeleted: true } : {})
   };
 }
 
@@ -598,6 +640,9 @@ function toRootCommentGroup(
     isAuthor: root.is_author === true || root.is_author === 1 || root.author?.role === "author",
     isTop: root.top === true || root.top === 1,
     isFeatured: root.featured === true || root.featured === 1,
+    ...(typeof root.collapsed === "boolean" ? { isCollapsed: root.collapsed } : {}),
+    ...(typeof root.reviewing === "boolean" ? { isReviewing: root.reviewing } : {}),
+    ...(root.is_delete === true ? { isDeleted: true } : {}),
     childCount: Number(root.child_comment_count) || 0,
     children,
     isChildrenComplete,
@@ -615,7 +660,12 @@ function toRootCommentGroup(
 async function postCommentsByRoot(
   contentPk: string,
   rootComments: RootCommentGroup[],
-  opts: { partial?: boolean; allRootIds?: string[] } = {}
+  opts: {
+    partial?: boolean;
+    allRootIds?: string[];
+    commentStatus?: "open" | "closed" | "restricted";
+    commentStatusText?: string;
+  } = {}
 ): Promise<{ batches: number; roots: number; children: number; aborted: boolean }> {
   const BATCH = 20;
   const partial = opts.partial ?? true;
@@ -624,11 +674,9 @@ async function postCommentsByRoot(
   let children = 0;
   let aborted = false;
 
-  // 零根评论 + 非 partial：原站评论被整体删光（comment_count 归零）。
-  // 必须仍发一次空 roots 的全量对账请求，Worker 才会把旧根评论软删、
-  // 清零 contents.comment_count 与线程索引，否则列表页会永远显示旧评论。
+  // 零根评论 + 非 partial（评论清零对账）或显式上报闭评状态（partial=true，绝不删除归档评论）
   if (rootComments.length === 0) {
-    if (!partial) {
+    if (!partial || opts.commentStatus) {
       if (stats.circuitBroken) {
         return { batches, roots, children, aborted: true };
       }
@@ -636,11 +684,20 @@ async function postCommentsByRoot(
         stats.circuitBroken = true;
         return { batches, roots, children, aborted: true };
       }
-      const payload = {
+      const payload: {
+        contentPk: string;
+        roots: RootCommentGroup[];
+        partial: boolean;
+        allRootIds?: string[];
+        commentStatus?: "open" | "closed" | "restricted";
+        commentStatusText?: string;
+      } = {
         contentPk,
         roots: [] as RootCommentGroup[],
-        partial: false,
-        allRootIds: opts.allRootIds ?? []
+        partial,
+        ...(!partial ? { allRootIds: opts.allRootIds ?? [] } : {}),
+        ...(opts.commentStatus ? { commentStatus: opts.commentStatus } : {}),
+        ...(opts.commentStatusText !== undefined ? { commentStatusText: opts.commentStatusText } : {})
       };
       try {
         await post("/ingest/comments-by-root", payload);
@@ -648,7 +705,7 @@ async function postCommentsByRoot(
         if (abortRequested || stats.circuitBroken) {
           return { batches, roots, children, aborted: true };
         }
-        console.warn(`⚠️ 评论清零对账失败，重试一次 (${contentPk}): ${sanitizeErrorForLog(e)}`);
+        console.warn(`⚠️ 评论状态/清零同步失败，重试一次 (${contentPk}): ${sanitizeErrorForLog(e)}`);
         await post("/ingest/comments-by-root", payload);
       }
       batches = 1;
@@ -673,6 +730,8 @@ async function postCommentsByRoot(
       roots: RootCommentGroup[];
       partial: boolean;
       allRootIds?: string[];
+      commentStatus?: "open" | "closed" | "restricted";
+      commentStatusText?: string;
     } = {
       contentPk,
       roots: batch,
@@ -680,6 +739,10 @@ async function postCommentsByRoot(
     };
     if (isLast && !partial && opts.allRootIds && opts.allRootIds.length > 0) {
       payload.allRootIds = opts.allRootIds;
+    }
+    if (isLast && opts.commentStatus) {
+      payload.commentStatus = opts.commentStatus;
+      if (opts.commentStatusText !== undefined) payload.commentStatusText = opts.commentStatusText;
     }
     try {
       await post("/ingest/comments-by-root", payload);
@@ -719,9 +782,79 @@ function shouldSyncComments(commentCount: number, prevCommentCount: number | nul
 // 本轮评论抓取失败/中断的内容：同一进程后续阶段再次遇到时必须补抓，
 // 不能因为 contents.comment_count 已写成新值就跳过。
 const commentSyncIncomplete = new Set<string>();
-// 本轮已经完整翻到 is_end 且无失败的控评/精选内容：同进程后续阶段（如 all 模式多路重合）不重复全量重抓。
+// 本轮已经完整翻到 is_end 且无失败（或已确认闭评）的内容：同进程后续阶段不重复全量重抓。
 const commentSyncConverged = new Set<string>();
+type CommentSyncLevel = "none" | "hot" | "full";
+const COMMENT_LEVEL_RANK: Record<CommentSyncLevel, number> = { none: 0, hot: 1, full: 2 };
+// 跨阶段（我的回答/文章/收藏夹/赞同/关注）正文去重：同一篇内容一轮最多提交一次正文，同时保留 prevCommentCount 与新增/变更标记。
+type RunSeenContentInfo = { prevCommentCount: number | null; created: boolean; changed: boolean };
+const runSeenContentPks = new Map<string, RunSeenContentInfo>();
+// 本轮已成功完成（或确认闭评）的最高评论策略：正文已同步不代表后续阶段更高的评论策略已满足。
+const runSyncedCommentLevel = new Map<string, CommentSyncLevel>();
 
+function markContentSyncedThisRun(
+  pk: string,
+  prevCommentCount?: number | null,
+  created = false,
+  changed = false
+): void {
+  if (pk && !stats.circuitBroken) {
+    const prev = runSeenContentPks.get(pk);
+    if (!prev || prevCommentCount !== undefined || created || changed) {
+      runSeenContentPks.set(pk, {
+        prevCommentCount: prevCommentCount !== undefined ? prevCommentCount : (prev?.prevCommentCount ?? null),
+        created: Boolean(prev?.created || created),
+        changed: Boolean(prev?.changed || changed)
+      });
+    }
+  }
+}
+
+function markCommentsSyncedThisRun(
+  pk: string,
+  mode: "full" | "hot",
+  outcome: "ok" | "closed" | "failed"
+): void {
+  if (!pk || stats.circuitBroken || outcome === "failed") return;
+  const achieved: CommentSyncLevel = outcome === "closed" ? "full" : mode;
+  const prev = runSyncedCommentLevel.get(pk) ?? "none";
+  if (COMMENT_LEVEL_RANK[achieved] > COMMENT_LEVEL_RANK[prev]) {
+    runSyncedCommentLevel.set(pk, achieved);
+  }
+}
+
+function isCommentModeSatisfiedThisRun(pk: string, mode: CommentSyncLevel): boolean {
+  if (mode === "none") return true;
+  if (commentSyncIncomplete.has(pk)) return false;
+  const achieved = runSyncedCommentLevel.get(pk) ?? "none";
+  return COMMENT_LEVEL_RANK[achieved] >= COMMENT_LEVEL_RANK[mode];
+}
+
+/**
+ * 评论增量拉取判定：
+ * 仅当「--fast 增量模式 + full 策略 + 已有存量(prev>0) + 评论数新增(now>prev)」时走增量，
+ * 避免 1000 评回答多 1 条评论就全量重翻 50 页；首次抓取、评论数减少或手动全量一律走完整对账。
+ */
+function resolveIncrementalCommentDelta(
+  commentCount: number,
+  prevCommentCount: number | null | undefined,
+  mode: "full" | "hot" | "none"
+): number | undefined {
+  if (mode !== "full" || !isFast) return undefined;
+  const now = Number(commentCount) || 0;
+  const prev = Number(prevCommentCount) || 0;
+  if (prev > 0 && now > prev) return now - prev;
+  return undefined;
+}
+
+type KnownRootInfo = {
+  childCount: number;
+  complete: boolean;
+  needsRetry: boolean;
+  contentMd: string | null;
+  isCollapsed: boolean;
+  isReviewing: boolean;
+};
 type StoredCommentState = {
   roots: number;
   storedComments: number;
@@ -729,11 +862,17 @@ type StoredCommentState = {
   allRootsThreadSynced?: boolean;
   /** 服务端本页为降级结果（外部库配置/远端读取失败）：残缺页绝不能当作健康态做收敛判断 */
   degraded?: boolean;
+  /** 本页已知存活根评论的 id -> 状态快照，供增量拉取仅跳过完全未变且已收敛的旧根 */
+  knownRootChildCounts: Map<string, KnownRootInfo>;
 };
 type StoredRootCommentRow = {
+  id?: unknown;
+  content_md?: unknown;
   is_complete?: unknown;
   child_count?: unknown;
   is_deleted?: unknown;
+  is_collapsed?: unknown;
+  is_reviewing?: unknown;
   needs_thread_retry?: unknown;
   thread_synced_at?: unknown;
 };
@@ -783,24 +922,39 @@ async function fetchStoredCommentState(contentPk: string): Promise<StoredComment
     let syncedRoots = 0;
     let incompleteRoots = 0;
     let storedComments = 0;
+    const knownRootChildCounts = new Map<string, KnownRootInfo>();
     for (const row of rows) {
       // 防删归档保留的已删除根评论（is_deleted=1）已不在现网，不计入现网有效数与待补抓状态
       if (Number(row.is_deleted ?? 0) === 1) continue;
       liveRoots++;
+      const rowId = row.id != null ? String(row.id) : "";
+      const rowChildCount = Number(row.child_count) || 0;
+      const isCompleteVal = Number(row.is_complete ?? 0);
       // 0 子评论且走 partial 批入库的根不会写 comment_threads，此时 listRootComments 固定返回 is_complete=0；
       // 显式重试信号 needs_thread_retry=1（0 活回复归档/迁移失败遗留）、或已有线程索引但未完成
       // （thread_synced_at 存在且 is_complete=0），必须触发重抓，即使 child_count=0 也不能漏；
       // 全新 0 回复根（无 comment_threads 行）与闭评冻结（is_complete=2）都不触发。
       const needsThreadRetry =
         Number(row.needs_thread_retry ?? 0) === 1 ||
-        (Boolean(row.thread_synced_at) && Number(row.is_complete ?? 0) === 0);
-      if (needsThreadRetry || (Number(row.child_count) > 0 && Number(row.is_complete ?? 0) === 0)) {
+        (Boolean(row.thread_synced_at) && isCompleteVal === 0);
+      const rowComplete = (isCompleteVal === 1 || isCompleteVal === 2) && Boolean(row.thread_synced_at);
+      if (rowId) {
+        knownRootChildCounts.set(rowId, {
+          childCount: rowChildCount,
+          complete: rowComplete,
+          needsRetry: needsThreadRetry,
+          contentMd: typeof row.content_md === "string" ? row.content_md : null,
+          isCollapsed: Number(row.is_collapsed ?? 0) === 1,
+          isReviewing: Number(row.is_reviewing ?? 0) === 1
+        });
+      }
+      if (needsThreadRetry || (rowChildCount > 0 && isCompleteVal === 0)) {
         incompleteRoots++;
       }
-      if (Boolean(row.thread_synced_at) && Number(row.is_complete ?? 0) >= 1) {
+      if (Boolean(row.thread_synced_at) && isCompleteVal >= 1) {
         syncedRoots++;
       }
-      storedComments += 1 + (Number(row.child_count) || 0);
+      storedComments += 1 + rowChildCount;
     }
     // 服务端显式 true 仍保证 >=1（跨库权威信号）；显式 false 只有在非降级页才允许清零本页统计
     let finalIncompleteRoots = incompleteRoots;
@@ -814,7 +968,8 @@ async function fetchStoredCommentState(contentPk: string): Promise<StoredComment
       incompleteRoots: finalIncompleteRoots,
       allRootsThreadSynced:
         !isDegraded && liveRoots > 0 && syncedRoots === liveRoots && finalIncompleteRoots === 0,
-      degraded: isDegraded
+      degraded: isDegraded,
+      knownRootChildCounts
     };
   } catch {
     return null;
@@ -896,6 +1051,7 @@ async function fetchAnswerTrueStats(
   context: any,
   answerId: string
 ): Promise<{ voteupCount: number; visitCount: number; commentCount?: number } | null> {
+  if (stats.riskExhausted || stats.circuitBroken) return null;
   // 温和节流：逐篇详情请求是额外流量，固定 250ms 连打容易被判定为脚本
   await jitterSleep(250, 550);
   try {
@@ -1146,7 +1302,11 @@ function normalizeCommentImage(
   return { content: cleanHtml(text), img, imageUrl: img };
 }
 
-export async function runScraper() {
+export async function runScraper(sharedBrowser?: Awaited<ReturnType<typeof setupBrowser>>) {
+  if (sharedBrowser) {
+    await runScraperBody(sharedBrowser);
+    return;
+  }
   await withBrowser(browser => runScraperBody(browser));
 }
 
@@ -1156,7 +1316,13 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
   const context = await createStealthContext(browser);
   await context.addCookies(getCookiesArray());
 
-  const pendingCommentsQueue: Array<{ answerId: string; url: string; commentCount: number; explicitCommentCount?: number }> = [];
+  const pendingCommentsQueue: Array<{
+    answerId: string;
+    url: string;
+    commentCount: number;
+    explicitCommentCount?: number;
+    incrementalDelta?: number;
+  }> = [];
 
   let isEnd = false;
   let existingCount = 0;
@@ -1207,6 +1373,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
       console.warn(`⚠️ answers 分页返回 ${pageLen} 条（limit 未生效），已按 paging.next 翻页`);
     }
     for (const item of json.data) {
+      if (stats.circuitBroken || stats.riskExhausted) break;
       if (!item?.id || item.type !== "answer") continue;
       const idStr = String(item.id);
       // 分页重叠去重：同一回答可能在相邻页重复出现，重复项不得计入
@@ -1228,7 +1395,9 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
       //   其余条目沿用列表字段，避免每一轮都为全量历史多打几百次详情请求。
       const shouldFetchTrueStats = !isFast || pagesScanned <= 2;
       const trueStats = shouldFetchTrueStats ? await fetchAnswerTrueStats(context, idStr) : null;
-      const finalVoteup = trueStats?.voteupCount ?? item.voteup_count ?? item.reaction?.statistics?.like_count ?? 0;
+      // 严禁把 reaction.statistics.like_count（喜欢数，仅为赞同数 1%~5%）写成 voteupCount，
+      // 否则会覆盖 D1 里的真实赞同数并引发跨模式乒乓写放大；缺失时传 0 由 Worker 保留原值。
+      const finalVoteup = trueStats?.voteupCount ?? item.voteup_count ?? 0;
       const finalFavorite = item.favorite_count ?? item.reaction?.statistics?.favorites ?? 0;
       const finalVisit = trueStats?.visitCount ?? item.visit_count ?? 0;
       const rawCommentCount = trueStats?.commentCount ?? item.comment_count;
@@ -1252,6 +1421,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
         favoriteCount: finalFavorite,
         visitCount: finalVisit,
         isCollapsed: item.is_collapsed,
+        ...extractContentStatusTags(item),
         isLabeled: item.is_labeled,
         labelInfo: item.label_info ? JSON.stringify(item.label_info) : "",
         createdTime: toIsoOrNull(item.created_time),
@@ -1260,6 +1430,7 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
 
       try {
         const dbRes = await sendContent(contentInput);
+        markContentSyncedThisRun(`answer:${idStr}`, dbRes.prevCommentCount, Boolean(dbRes.created), Boolean(dbRes.changed));
         submitted++;
         if (dbRes.created) createdCount++;
         else if (!dbRes.changed) noChangeCount++;
@@ -1274,12 +1445,22 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
             cfg.commentsMyAnswers
           );
         if (needComments) {
-          console.log(`💬 发现待备份/更新评论 (${dbRes.prevCommentCount || 0} -> ${contentInput.commentCount})，加入抓取队列`);
+          const incrementalDelta = resolveIncrementalCommentDelta(
+            contentInput.commentCount,
+            dbRes.prevCommentCount,
+            cfg.commentsMyAnswers
+          );
+          console.log(
+            `💬 发现待备份/更新评论 (${dbRes.prevCommentCount || 0} -> ${contentInput.commentCount})，加入抓取队列${
+              incrementalDelta ? ` [增量 +${incrementalDelta}]` : ""
+            }`
+          );
           pendingCommentsQueue.push({
             answerId: String(item.id),
             url: contentInput.sourceUrl,
             commentCount: contentInput.commentCount,
-            explicitCommentCount: explicitCount
+            explicitCommentCount: explicitCount,
+            incrementalDelta
           });
           existingCount = 0;
         } else if (!dbRes.created && !dbRes.changed) {
@@ -1329,384 +1510,14 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
     console.log(`💬 正在抓取 ${pendingCommentsQueue.length} 篇回答的评论...`);
     for (const task of pendingCommentsQueue) {
       if (stats.circuitBroken || stats.riskExhausted) break;
-      let cOffset = 0;
-      let cIsEnd = false;
-      let cIncomplete = false;
-      let cFailed = false;
-      let rootPages = 0;
-      let rootEnded = false;
-      const contentPk = `answer:${task.answerId}`;
-      // 评论被彻底删光（comment_count === 0 且此前 > 0）：无须再请求知乎评论接口，
-      // 直接发一次空 roots 的全量对账，让 Worker 软删旧根、清零 comment_count 与线程索引。
-      if (task.explicitCommentCount === 0) {
-        try {
-          const res = await postCommentsByRoot(contentPk, [], { partial: false, allRootIds: [] });
-          if (!res.aborted) {
-            commentSyncIncomplete.delete(contentPk);
-            console.log(`🧹 评论已清零，完成删除对账 (回答 ID: ${task.answerId})`);
-          } else {
-            commentSyncIncomplete.add(contentPk);
-            console.warn(`⚠️ 评论清零对账未完成（断路器中止，回答 ${task.answerId}）`);
-          }
-        } catch (e: any) {
-          commentSyncIncomplete.add(contentPk);
-          console.warn(`⚠️ 评论清零对账失败 (回答 ${task.answerId}): ${sanitizeErrorForLog(e)}`);
-        }
-        continue;
-      }
-      const allRootIds: string[] = [];
-      const seenRootIds = new Set<string>();
-      let pendingRoots: RootCommentGroup[] = [];
-      let submittedRoots = 0;
-      let submittedChildren = 0;
-
-      // 根评论每 20 条一批提交；最后一批先留在 pendingRoots，
-      // 等翻页结束再发，才能带上完整 allRootIds 做删除对账。
-      const enqueueRoot = async (group: RootCommentGroup) => {
-        allRootIds.push(group.id);
-        pendingRoots.push(group);
-        if (pendingRoots.length > 20) {
-          const batch = pendingRoots.slice(0, 20);
-          pendingRoots = pendingRoots.slice(20);
-          try {
-            const res = await postCommentsByRoot(contentPk, batch, { partial: true });
-            submittedRoots += res.roots;
-            submittedChildren += res.children;
-            if (res.aborted) {
-              cIncomplete = true;
-              cFailed = true;
-            }
-          } catch (e: any) {
-            // 瞬时失败已在 postCommentsByRoot 内重试过一次；这里只记录，
-            // 整轮标记 partial，避免按不完整数据做删除对账
-            cIncomplete = true;
-            cFailed = true;
-            console.warn(`⚠️ 评论根批次提交失败 (回答 ${task.answerId}): ${sanitizeErrorForLog(e)}`);
-          }
-        }
-      };
-      
-      // 知乎 v4 answers/root_comments 对部分回答会在第 1~2 页就返回 is_end=true
-      //（paging.totals 也明显偏小），根评论被假终止在 20~40 条；comment_v5 的
-      // answers/root_comment 才返回完整游标分页，与文章链路对齐。
-      // full 必须用 order_by=ts：score 排序实测在约 200 根处同样假 is_end。
-      // comment_v5 answers 每页固定 10 条，offset 是游标字符串，需跟随 paging.next。
-      const buildRootCommentsUrl = (offset: number, orderByOverride?: "ts" | "score") => {
-        const orderBy = orderByOverride ?? (cfg.commentsMyAnswers === "full" ? "ts" : "score");
-        return `https://www.zhihu.com/api/v4/comment_v5/answers/${task.answerId}/root_comment?order_by=${orderBy}&limit=20&offset=${offset === 0 ? "" : offset}`;
-      };
-      let currentOrderBy: "ts" | "score" = cfg.commentsMyAnswers === "full" ? "ts" : "score";
-      let fellBackToScore = false;
-      // 任一根评论的楼中楼撞到 MAX_COMMENT_PAGES 页上限：本次数据不完整，
-      // score 回退快路径不得把它洗白成「已收敛」，必须保留补采标记（与 syncHotCommentsForContent 对齐）。
-      let childPageLimited = false;
-      const maxRootPages = cfg.commentsMyAnswers === "full" ? MAX_COMMENT_PAGES : 1;
-      let cNextUrl = buildRootCommentsUrl(0, currentOrderBy);
-      while (!cIsEnd && rootPages < maxRootPages && !stats.riskExhausted && !stats.circuitBroken) {
-        let cJson: any;
-        const canFallbackScore = cfg.commentsMyAnswers === "full" && rootPages === 0 && currentOrderBy === "ts";
-        try {
-          cJson = (await zhihuJson(context, cNextUrl, {
-            label: `回答 ${task.answerId} 根评论`,
-            ...(canFallbackScore ? { allowEmptyPage: true } : {})
-          })).json;
-          if (
-            canFallbackScore &&
-            Array.isArray(cJson?.data) &&
-            cJson.data.length === 0 &&
-            cJson.paging?.is_end !== true
-          ) {
-            console.log(`ℹ️ answer ${task.answerId} order_by=ts 首页空页（is_end=false），回退改用 order_by=score`);
-            await jitterSleep(400, 750);
-            fellBackToScore = true;
-            cIncomplete = true;
-            currentOrderBy = "score";
-            cNextUrl = buildRootCommentsUrl(0, "score");
-            cJson = (
-              await zhihuJson(context, cNextUrl, {
-                label: `回答 ${task.answerId} 根评论(score)`
-              })
-            ).json;
-          }
-        } catch (e: any) {
-          const errMsg = sanitizeErrorForLog(e);
-          if (/已关闭评论/.test(errMsg)) {
-            console.log(`ℹ️ 回答 ${task.answerId} 评论区已关闭，跳过`);
-            if (rootPages === 0) {
-              rootEnded = true;
-            } else {
-              cIncomplete = true;
-            }
-            break;
-          }
-          // 401/403/429/5xx/风控空页都已在 zhihuJson 内重试并计入终态统计
-          console.warn(`⚠️ 回答 ${task.answerId} 根评论中断: ${errMsg}`);
-          cIncomplete = true;
-          cFailed = true;
-          break;
-        }
-        // P1-4: 响应缺失 data 数组（畸形响应）直接判定失败，绝不能误判为空页清零
-        if (!Array.isArray(cJson?.data)) {
-          console.warn(`⚠️ 回答 ${task.answerId} 根评论响应缺少 data 数组，本轮标记失败`);
-          cIncomplete = true;
-          cFailed = true;
-          break;
-        }
-        // 知乎风控会返回 200 + 空数组；该形态已在 zhihuJson 内重试并计数。
-        // 能走到这里的是 is_end 的合法空页（或第 0 页空页）。
-        if (cJson.data.length === 0) {
-          const emptyIsEnd = cJson.paging?.is_end === true;
-          if (rootPages === 0 && emptyIsEnd && !fellBackToScore && cfg.commentsMyAnswers === "full") {
-            let confirmedEmpty = task.explicitCommentCount === 0;
-            if (!confirmedEmpty) {
-              // task.commentCount > 0 时必须复用爬虫请求封装二次确认，防止偶发空响应清空历史评论
-              try {
-                await jitterSleep(300, 600);
-                const confirmJson = (
-                  await zhihuJson(context, buildRootCommentsUrl(0, "ts"), {
-                    label: `回答 ${task.answerId} 根评论空页二次确认`,
-                    allowEmptyPage: true
-                  })
-                ).json;
-                confirmedEmpty =
-                  Array.isArray(confirmJson?.data) &&
-                  confirmJson.data.length === 0 &&
-                  confirmJson.paging?.is_end === true;
-              } catch (confirmErr: any) {
-                console.warn(`⚠️ 回答 ${task.answerId} 空页二次确认失败: ${sanitizeErrorForLog(confirmErr)}`);
-                confirmedEmpty = false;
-              }
-            }
-            if (!confirmedEmpty) {
-              console.warn(`⚠️ 回答 ${task.answerId} commentCount=${task.commentCount} 但空页二次确认未通过，保留既有历史`);
-              cIncomplete = true;
-              cFailed = true;
-              break;
-            }
-            rootEnded = true;
-            cIsEnd = true;
-            try {
-              const res = await postCommentsByRoot(contentPk, [], { partial: false, allRootIds: [] });
-              if (res.aborted) {
-                cIncomplete = true;
-                cFailed = true;
-              }
-            } catch (e: any) {
-              cIncomplete = true;
-              cFailed = true;
-              console.warn(`⚠️ 回答 ${task.answerId} 空页清零对账失败: ${sanitizeErrorForLog(e)}`);
-            }
-          } else if (emptyIsEnd && !fellBackToScore) {
-            rootEnded = true;
-            cIsEnd = true;
-          } else if (emptyIsEnd && fellBackToScore) {
-            cIncomplete = true;
-            cIsEnd = true;
-          } else {
-            cIncomplete = true;
-            cFailed = true;
-          }
-          break;
-        }
-        rootPages++;
-        if (cfg.commentsMyAnswers === "hot" && rootPages >= maxRootPages) {
-          cIncomplete = true;
-        }
-        
-        for (const c of cJson.data) {
-          if (stats.riskExhausted || stats.circuitBroken) break;
-          const rootId = String(c.id);
-          // 点赞序 + offset 翻页期间点赞变化会让同一条根评论漂移到相邻页，
-          // 重复根会重复累计子评论，必须按 id 去重
-          if (seenRootIds.has(rootId)) continue;
-          seenRootIds.add(rootId);
-
-          const childCount = Number(c.child_comment_count) || 0;
-          const children: ChildComment[] = [];
-          const seenChildIds = new Set<string>();
-          const pushChild = (child: any) => {
-            const childId = String(child.id);
-            if (seenChildIds.has(childId)) return;
-            seenChildIds.add(childId);
-            children.push(toChildComment(child, rootId));
-          };
-          // 内联 child_comments 通常只是前几条，先收进来，再翻页补齐（按 id 去重）
-          if (Array.isArray(c.child_comments)) {
-            for (const child of c.child_comments) pushChild(child);
-          }
-
-          let childrenComplete: boolean;
-          let childrenClosed = false;
-          // 与 syncHotCommentsForContent 严格对齐：只有 full 模式才翻楼中楼，
-          // hot 模式绝不因滞后 child_comment_count 误标 childrenComplete=true
-          if (cfg.commentsMyAnswers === "full" && childCount > children.length) {
-            let chOffset = 0;
-            let chIsEnd = false;
-            let chClosed = false;
-            let childFailed = false;
-            let chPages = 0;
-              while (!chIsEnd && chPages < MAX_COMMENT_PAGES && !stats.riskExhausted && !stats.circuitBroken) {
-                // 必须复用带 cookie 的 context.request：裸 fetch 不带登录态，知乎直接 401，
-                // 结果就是该回答的评论永远同步不了。
-                let chJson: any;
-                try {
-                  chJson = (await zhihuJson(
-                    context,
-                    `https://www.zhihu.com/api/v4/comments/${c.id}/child_comments?limit=20&offset=${chOffset}`,
-                    { label: `评论 ${c.id} 子评论` }
-                  )).json;
-                } catch (e: any) {
-                  const errMsg = sanitizeErrorForLog(e);
-                  if (/已关闭评论/.test(errMsg)) {
-                    console.log(`ℹ️ 评论 ${c.id} 子评论已关闭，跳过 (${errMsg})`);
-                    chClosed = true;
-                    break;
-                  }
-                  console.warn(`⚠️ 评论 ${c.id} 子评论中断: ${errMsg}`);
-                  childFailed = true;
-                  cIncomplete = true;
-                  cFailed = true;
-                  break;
-                }
-                if (!chJson.data || chJson.data.length === 0) {
-                  if (chJson.paging?.is_end === true) {
-                    chIsEnd = true;
-                  } else {
-                    childFailed = true;
-                    cIncomplete = true;
-                    cFailed = true;
-                  }
-                  break;
-                }
-                chPages++;
-                for (const child of chJson.data) pushChild(child);
-                chIsEnd = Boolean(chJson.paging?.is_end);
-                chOffset += 20;
-                await jitterSleep(900, 1700);
-              }
-            if (!chIsEnd && !chClosed && chPages >= MAX_COMMENT_PAGES) {
-              cIncomplete = true;
-              childPageLimited = true;
-              console.warn(`⚠️ 评论 ${c.id} 子评论达到 ${MAX_COMMENT_PAGES} 页上限，本轮标记 partial`);
-            }
-            if (!chIsEnd && (stats.riskExhausted || stats.circuitBroken)) {
-              childFailed = true;
-            }
-            // 严格翻到 paging.is_end === true 且无闭评/报错才算子评论完整，绝不凭滞后 child_comment_count 提前截断
-            childrenComplete = !chClosed && !childFailed && chIsEnd;
-            childrenClosed = chClosed;
-            // 楼中楼失败必须传播到整篇失败，避免被 fellBackToScore 快路径洗白成 "ok"
-            if (childFailed) cFailed = true;
-          } else {
-            childrenComplete = childCount === 0 || (cfg.commentsMyAnswers === "full" && children.length >= childCount);
-          }
-
-          await enqueueRoot(toRootCommentGroup(c, children, childrenComplete, childrenClosed));
-        }
-        
-        if (stats.riskExhausted || stats.circuitBroken) {
-          cIncomplete = true;
-          cFailed = true;
-          break;
-        }
-        cIsEnd = Boolean(cJson.paging?.is_end);
-        if (cIsEnd) rootEnded = true;
-        cOffset += 20;
-        if (!cIsEnd && rootPages < maxRootPages) {
-          // comment_v5 的 offset 是游标字符串（如 1380238650_151692731_0），不能按数字步进；
-          // 优先跟随 paging.next，相对路径按知乎域名补全并校验仅允许 https://*.zhihu.com
-          const resolvedNext = resolveZhihuApiUrl(cJson.paging?.next);
-          if (resolvedNext && resolvedNext !== cNextUrl) {
-            cNextUrl = resolvedNext;
-          } else {
-            // 游标链断裂（paging.next 缺失或指向当前页）：数字 offset 只会重复拉第一页
-            // 空转到页数上限，或拿空页误判翻完。立即结束本回答翻页并标记 partial。
-            console.warn(`⚠️ 回答 ${task.answerId} 根评论游标链断裂（paging.next 缺失/重复），本轮标记 partial`);
-            cIncomplete = true;
-            break;
-          }
-        }
-        if (!cIsEnd && rootPages < maxRootPages) {
-          await jitterSleep(1100, 2000);
-        }
-      }
-      // 没正常翻到 is_end（风控/熔断/页数上限/hot 截断）时本轮必须标记 partial，
-      // 否则最后一批会按不完整的根列表做删除对账
-      if (!rootEnded) cIncomplete = true;
-      if (!cIsEnd && cfg.commentsMyAnswers === "full" && rootPages >= maxRootPages) {
-        cIncomplete = true;
-        console.warn(`⚠️ 回答 ${task.answerId} 根评论达到 ${maxRootPages} 页上限，本轮标记 partial`);
-      }
-      
-      if (pendingRoots.length > 0) {
-        // 最后一批：全量且完整且未回退 score 排序时才 partial=false 并带完整 allRootIds 供删除对账；
-        // score 排序会在约 200 根处假 is_end，回退后一律强制 partial=true 仅增量保存。
-        const batch = pendingRoots;
-        pendingRoots = [];
-        try {
-          const partialSubmit = cfg.commentsMyAnswers !== "full" || cIncomplete || fellBackToScore;
-          const res = await postCommentsByRoot(
-            contentPk,
-            batch,
-            partialSubmit ? { partial: true } : { partial: false, allRootIds }
-          );
-          submittedRoots += res.roots;
-          submittedChildren += res.children;
-          if (res.aborted) {
-            cIncomplete = true;
-            cFailed = true;
-          }
-        } catch (err: any) {
-          cIncomplete = true;
-          cFailed = true;
-          console.error(`❌ 保存评论失败: ${sanitizeErrorForLog(err)}`);
-          if (stats.circuitBroken) {
-            commentSyncIncomplete.add(contentPk);
-            break;
-          }
-        }
-      } else if (cfg.commentsMyAnswers === "full" && !cIncomplete && !fellBackToScore && allRootIds.length > 0) {
-        try {
-          const res = await postCommentsByRoot(contentPk, [], { partial: false, allRootIds });
-          if (res.aborted) {
-            cIncomplete = true;
-            cFailed = true;
-          }
-        } catch (err: any) {
-          cIncomplete = true;
-          cFailed = true;
-          console.error(`❌ 评论全量对账失败: ${sanitizeErrorForLog(err)}`);
-          if (stats.circuitBroken) {
-            commentSyncIncomplete.add(contentPk);
-            break;
-          }
-        }
-      }
-      if (submittedRoots > 0) {
-        console.log(`✅ 保存评论: 根 ${submittedRoots} 条 / 子 ${submittedChildren} 条 (回答 ID: ${task.answerId})${cIncomplete ? " [partial]" : ""}`);
-      } else if (cIncomplete) {
-        console.warn(`⚠️ 回答 ${task.answerId} 评论抓取中断且无数据，跳过本轮提交`);
-      }
-      // 与 syncHotCommentsForContent 收尾严格对齐：
-      // 1) 任何失败（cFailed）立即登记补抓；
-      // 2) full 模式下的 partial（楼中楼撞页数上限 / 根评论游标链断裂 / 根评论撞页数上限）同样必须登记，
-      //    否则残缺批次会被当成「本轮已同步」而永久漏采；
-      // 3) 唯一例外：order_by=ts 首页空页回退 score 且完整翻到 is_end、无失败、无楼中楼页数截断，
-      //    此时保留 partial: true 但不再引发补采死循环。
-      if (cFailed) {
-        commentSyncIncomplete.add(contentPk);
-      } else if (cfg.commentsMyAnswers === "full" && cIncomplete) {
-        if (fellBackToScore && cIsEnd && !childPageLimited) {
-          commentSyncIncomplete.delete(contentPk);
-        } else {
-          commentSyncIncomplete.add(contentPk);
-        }
-      } else if (!cIncomplete) {
-        commentSyncIncomplete.delete(contentPk);
-        if (cfg.commentsMyAnswers === "full" && typeof commentSyncConverged !== "undefined" && task.explicitCommentCount !== undefined) {
-          commentSyncConverged.add(`${contentPk}:${task.explicitCommentCount}`);
-        }
-      }
+      await syncHotCommentsForContent(
+        context,
+        "answer",
+        task.answerId,
+        cfg.commentsMyAnswers,
+        task.explicitCommentCount,
+        task.incrementalDelta ? { incrementalDelta: task.incrementalDelta } : undefined
+      );
     }
   }
 
@@ -1725,7 +1536,11 @@ async function runScraperBody(browser: Awaited<ReturnType<typeof setupBrowser>>)
  * scripts/db-write-regression.test.mjs 的 mock 只实现 /answers 与 /root_comments，
  * runScraper 内一旦请求 /articles 会直接抛 "unexpected crawler URL" 让回归测试挂掉。
  */
-export async function runArticleScraper() {
+export async function runArticleScraper(sharedBrowser?: Awaited<ReturnType<typeof setupBrowser>>) {
+  if (sharedBrowser) {
+    await runArticleScraperBody(sharedBrowser);
+    return;
+  }
   await withBrowser(browser => runArticleScraperBody(browser));
 }
 
@@ -1797,6 +1612,7 @@ async function runArticleScraperBody(browser: Awaited<ReturnType<typeof setupBro
         favoriteCount: Number(art.favorite_count ?? art.reaction?.statistics?.favorites ?? 0) || 0,
         visitCount: Number(art.visit_count ?? 0) || 0,
         isCollapsed: typeof art.is_collapsed === "boolean" ? art.is_collapsed : undefined,
+        ...extractContentStatusTags(art),
         isLabeled: typeof art.is_labeled === "boolean" ? art.is_labeled : undefined,
         createdTime: toIsoOrNull(art.created ?? art.created_time),
         updatedTime: toIsoOrNull(art.updated ?? art.updated_time),
@@ -1805,8 +1621,10 @@ async function runArticleScraperBody(browser: Awaited<ReturnType<typeof setupBro
 
       try {
         const res = await sendContent(contentInput);
+        markContentSyncedThisRun(`article:${articleIdStr}`, res?.prevCommentCount, Boolean(res?.created), Boolean(res?.changed));
         submitted++;
-        // 自有文章与回答链路一致：评论数新增或被删（含删光为 0）都要重抓/对账
+        let syncedComments = false;
+        // 自有文章与回答链路一致：评论数新增走增量，减少或全量同步走完整对账
         if (
           cfg.commentsMyAnswers !== "none" &&
           await shouldSyncCommentsDeep(
@@ -1818,10 +1636,23 @@ async function runArticleScraperBody(browser: Awaited<ReturnType<typeof setupBro
           !stats.circuitBroken &&
           !stats.riskExhausted
         ) {
-          await syncHotCommentsForContent(context, "article", articleIdStr, cfg.commentsMyAnswers, articleExplicitCommentCount);
+          syncedComments = true;
+          const incDelta = resolveIncrementalCommentDelta(
+            contentInput.commentCount,
+            res?.prevCommentCount,
+            cfg.commentsMyAnswers
+          );
+          await syncHotCommentsForContent(
+            context,
+            "article",
+            articleIdStr,
+            cfg.commentsMyAnswers,
+            articleExplicitCommentCount,
+            incDelta ? { incrementalDelta: incDelta } : undefined
+          );
         }
-        // 极速模式的连续无变化计数：res?.changed === false 才算无变化
-        if (isFast && res?.changed === false) {
+        // 极速模式的连续无变化计数：res?.changed === false 且未触发评论同步才算无变化
+        if (isFast && res?.changed === false && !syncedComments) {
           unchangedStreak++;
         } else {
           unchangedStreak = 0;
@@ -1879,13 +1710,66 @@ export async function syncHotCommentsForContent(
   sourceType: "answer" | "article" | "pin",
   sourceId: string,
   mode: "full" | "hot" | "none" = "hot",
-  expectedCommentCount?: number
+  expectedCommentCount?: number,
+  opts?: { incrementalDelta?: number }
 ): Promise<"ok" | "closed" | "failed"> {
   if (mode === "none") return "ok";
   if (sourceType !== "answer" && sourceType !== "article") return "closed";
   if (stats.circuitBroken || stats.riskExhausted) return "failed";
 
   const contentPk = `${sourceType}:${sourceId}`;
+  // 评论被彻底删光（explicitCommentCount === 0）：无需再请求知乎，直接空 roots 全量对账
+  if (mode === "full" && expectedCommentCount === 0) {
+    try {
+      const res = await postCommentsByRoot(contentPk, [], { partial: false, allRootIds: [] });
+      if (!res.aborted) {
+        commentSyncIncomplete.delete(contentPk);
+        commentSyncConverged.add(`${contentPk}:0`);
+        markCommentsSyncedThisRun(contentPk, mode, "ok");
+        console.log(`🧹 评论已清零，完成删除对账 (${contentPk})`);
+        return "ok";
+      }
+      commentSyncIncomplete.add(contentPk);
+      return "failed";
+    } catch (e: any) {
+      commentSyncIncomplete.add(contentPk);
+      console.warn(`⚠️ 评论清零对账失败 (${contentPk}): ${sanitizeErrorForLog(e)}`);
+      return "failed";
+    }
+  }
+
+  const incrementalDelta =
+    mode === "full" && typeof opts?.incrementalDelta === "number" && opts.incrementalDelta > 0
+      ? Math.trunc(opts.incrementalDelta)
+      : 0;
+  let isIncrementalOnly = incrementalDelta > 0;
+  let knownRootChildCounts = new Map<string, KnownRootInfo>();
+  if (isIncrementalOnly) {
+    if (commentSyncIncomplete.has(contentPk)) {
+      isIncrementalOnly = false;
+    } else {
+      const storedState = await fetchStoredCommentState(contentPk);
+      const expected = typeof expectedCommentCount === "number" ? expectedCommentCount : 0;
+      const coverageInsufficient =
+        expected > 0 &&
+        storedState !== null &&
+        storedState.roots < 50 &&
+        storedState.storedComments < expected &&
+        (storedState.roots * 3 < expected || storedState.storedComments * 2 < expected);
+      if (
+        !storedState ||
+        storedState.degraded ||
+        storedState.incompleteRoots > 0 ||
+        storedState.roots === 0 ||
+        coverageInsufficient
+      ) {
+        isIncrementalOnly = false;
+      } else {
+        knownRootChildCounts = storedState.knownRootChildCounts;
+      }
+    }
+  }
+
   const isArticle = sourceType === "article";
   const buildUrl = (offset: number, orderByOverride?: "ts" | "score") => {
     const orderBy = orderByOverride ?? (mode === "full" ? "ts" : "score");
@@ -1901,6 +1785,7 @@ export async function syncHotCommentsForContent(
   let cFailed = false;
   let cClosed = false;
   let cIsEnd = false;
+  let incrementalStoppedEarly = false;
   let fellBackToScore = false;
   // 任一根评论的楼中楼撞到 MAX_COMMENT_PAGES 页上限：本次数据不完整，
   // score 回退快路径不得把它洗白成 "ok"，必须保留补采标记。
@@ -1911,26 +1796,44 @@ export async function syncHotCommentsForContent(
     let cOffset = 0;
     let currentOrderBy: "ts" | "score" = mode === "full" ? "ts" : "score";
     let nextUrl = buildUrl(cOffset, currentOrderBy);
-    const maxPages = mode === "full" ? MAX_COMMENT_PAGES : 1;
+    // 增量新增模式：知乎 comment_v5 服务端强制每页 10 条根评论，按 order_by=ts（最新优先）仅翻够覆盖新增条数+重合页
+    let maxPages =
+      mode === "full"
+        ? (isIncrementalOnly
+            ? Math.min(MAX_COMMENT_PAGES, Math.max(2, Math.ceil(incrementalDelta / 10) + 2))
+            : MAX_COMMENT_PAGES)
+        : 1;
+    let consecutiveKnownRoots = 0;
+    let detectedCommentStatus: "open" | "closed" | undefined;
+    let detectedCommentStatusText: string | undefined;
+    let statusSubmitted = false;
     const seenRootIds = new Set<string>();
     const allRootIds: string[] = [];
     let rootsBuffer: RootCommentGroup[] = [];
 
     // 每 20 根一批提交（服务端每根 2 个子请求，仍在 Workers 50 子请求限制内）。
-    // 非最后一批或已回退 score 排序一律 partial=true；最后一批是否对账由调用点按 full + 完整性决定。
+    // 非最后一批、增量模式或已回退 score 排序一律 partial=true；最后一批是否对账由调用点按 full + 完整性决定。
     const flushRoots = async (isLast: boolean) => {
       if (rootsBuffer.length === 0) return;
-      const batch = rootsBuffer;
-      rootsBuffer = [];
-      const canReconcile = isLast && mode === "full" && !cIncomplete && !fellBackToScore;
+      const batch = isLast ? rootsBuffer : rootsBuffer.splice(0, 20);
+      if (isLast) rootsBuffer = [];
+      const canReconcile = isLast && mode === "full" && !isIncrementalOnly && !cIncomplete && !fellBackToScore;
+      const includeStatus = isLast && Boolean(detectedCommentStatus);
       const res = await postCommentsByRoot(
         contentPk,
         batch,
-        canReconcile ? { partial: false, allRootIds } : { partial: true }
+        {
+          ...(canReconcile ? { partial: false, allRootIds } : { partial: true }),
+          ...(includeStatus
+            ? { commentStatus: detectedCommentStatus, commentStatusText: detectedCommentStatusText }
+            : {})
+        }
       );
       if (res.aborted) {
         cIncomplete = true;
         cFailed = true;
+      } else if (includeStatus) {
+        statusSubmitted = true;
       }
     };
 
@@ -1958,6 +1861,8 @@ export async function syncHotCommentsForContent(
           fellBackToScore = true;
           cIncomplete = true;
           currentOrderBy = "score";
+          // score 排序下新 0 赞评论位于尾部，放宽页数上限确保能翻到 is_end 不漏新评
+          maxPages = MAX_COMMENT_PAGES;
           nextUrl = buildUrl(0, "score");
           cJson = (
             await zhihuJson(context, nextUrl, {
@@ -1970,10 +1875,46 @@ export async function syncHotCommentsForContent(
         const errMsg = sanitizeErrorForLog(e);
         if (/已关闭评论/.test(errMsg)) {
           // zhihuJson 已拦截 HTTP 200 comment_status.type===1 与 403 闭评提示：
-          // 属于业务态无评论（非风控空页），标记 cClosed 让调用方计入「跳过」而不计成功/失败
+          // 属于业务态无评论（非风控空页），标记 cClosed 并把闭评标签回写到 contents（partial=true 保留归档评论）
           if (pagesFetched > 0) cIncomplete = true;
           cClosed = true;
+          detectedCommentStatus = "closed";
+          const prefixMatch = /已关闭评论\s*\((?:[^()]|\([^()]*\))*\):\s*(.+)$/.exec(errMsg);
+          const rawReason = (prefixMatch?.[1] || "").trim();
+          let cleanReason = rawReason;
+          if (/^HTTP\s+\d{3}\b/i.test(rawReason)) {
+            const msgMatch = /"message"\s*:\s*("(?:\\.|[^"\\])*")/.exec(rawReason);
+            let parsedMsg = "";
+            if (msgMatch?.[1]) {
+              try {
+                parsedMsg = String(JSON.parse(msgMatch[1]) || "").trim();
+              } catch {
+                parsedMsg = "";
+              }
+            }
+            cleanReason = parsedMsg || "评论区已关闭";
+          }
+          detectedCommentStatusText = (cleanReason || "评论区已关闭").slice(0, 120);
           console.log(`ℹ️ 评论区已关闭，跳过 (${sourceType}:${sourceId})`);
+          if (pagesFetched === 0) {
+            try {
+              const statusRes = await postCommentsByRoot(contentPk, [], {
+                partial: true,
+                commentStatus: "closed",
+                commentStatusText: detectedCommentStatusText
+              });
+              if (statusRes.aborted) {
+                cIncomplete = true;
+                cFailed = true;
+              } else {
+                statusSubmitted = true;
+              }
+            } catch (statusErr: any) {
+              cIncomplete = true;
+              cFailed = true;
+              console.warn(`⚠️ ${sourceType} ${sourceId} 闭评状态回写失败: ${sanitizeErrorForLog(statusErr)}`);
+            }
+          }
           break;
         }
         console.warn(`⚠️ 抓取评论中断 (${sourceType}:${sourceId}): ${errMsg}`);
@@ -1987,6 +1928,15 @@ export async function syncHotCommentsForContent(
         cIncomplete = true;
         cFailed = true;
         break;
+      }
+      if (pagesFetched === 0 && cJson.comment_status && typeof cJson.comment_status === "object") {
+        if (cJson.comment_status.type === 1) {
+          detectedCommentStatus = "closed";
+          detectedCommentStatusText = String(cJson.comment_status.text || "评论区已关闭").trim();
+        } else if (cJson.comment_status.type === 0) {
+          detectedCommentStatus = "open";
+          detectedCommentStatusText = "";
+        }
       }
       const pageData: any[] = cJson.data;
       if (pageData.length === 0) {
@@ -2020,12 +1970,20 @@ export async function syncHotCommentsForContent(
             cFailed = true;
             break;
           }
-          // 评论被整体删光/关闭评论：空 roots 全量对账，让 Worker 软删旧根并清零计数
+          // 评论被整体删光/关闭评论：空 roots 全量对账，让 Worker 软删旧根并清零计数（顺带上报已检测评论状态）
           try {
-            const res = await postCommentsByRoot(contentPk, [], { partial: false, allRootIds: [] });
+            const res = await postCommentsByRoot(contentPk, [], {
+              partial: false,
+              allRootIds: [],
+              ...(detectedCommentStatus
+                ? { commentStatus: detectedCommentStatus, commentStatusText: detectedCommentStatusText }
+                : {})
+            });
             if (res.aborted) {
               cIncomplete = true;
               cFailed = true;
+            } else if (detectedCommentStatus) {
+              statusSubmitted = true;
             }
           } catch (e: any) {
             cIncomplete = true;
@@ -2049,6 +2007,43 @@ export async function syncHotCommentsForContent(
         allRootIds.push(rootId);
 
         const childCount = Number(c.child_comment_count) || 0;
+        const knownRootInfo = knownRootChildCounts.get(rootId);
+        const isKnownRoot = knownRootInfo !== undefined;
+        let rootFieldsChanged = false;
+        if (isKnownRoot) {
+          const incomingContent = normalizeCommentImage(c.content, c).content;
+          if (knownRootInfo.contentMd !== null && incomingContent !== knownRootInfo.contentMd) {
+            rootFieldsChanged = true;
+          } else if (typeof c.collapsed === "boolean" && c.collapsed !== knownRootInfo.isCollapsed) {
+            rootFieldsChanged = true;
+          } else if (typeof c.reviewing === "boolean" && c.reviewing !== knownRootInfo.isReviewing) {
+            rootFieldsChanged = true;
+          } else if (c.is_delete === true) {
+            rootFieldsChanged = true;
+          }
+        }
+        const isSettledUnchangedKnownRoot =
+          isKnownRoot &&
+          !rootFieldsChanged &&
+          childCount <= knownRootInfo.childCount &&
+          (childCount === 0 ? !knownRootInfo.needsRetry : knownRootInfo.complete);
+        if (isIncrementalOnly && currentOrderBy === "ts") {
+          if (isSettledUnchangedKnownRoot) {
+            consecutiveKnownRoots++;
+            if (consecutiveKnownRoots >= 10) {
+              incrementalStoppedEarly = true;
+              break;
+            }
+          } else {
+            consecutiveKnownRoots = 0;
+          }
+        }
+        // 增量模式下，已完整收敛（含闭评冻结）且子评论数未增长的已知老根直接跳过提交：
+        // 既避免冗余根写入，也防止切换空白外部评论库时以 children=[] 写入 is_complete=0 遮蔽旧库完整预览。
+        if (isIncrementalOnly && isSettledUnchangedKnownRoot) {
+          continue;
+        }
+
         const children: ChildComment[] = [];
         const seenChildIds = new Set<string>();
         const pushChild = (child: any) => {
@@ -2062,15 +2057,13 @@ export async function syncHotCommentsForContent(
           for (const child of c.child_comments) pushChild(child);
         }
 
-        // full 模式：楼中楼必须翻页抓全（知乎根评论接口只内联前几条）。
-        // hot 模式（赞同内容）保持轻量：只取 1 页根评论 + 内联楼中楼，不额外翻子评论页。
+        // full 模式：楼中楼翻页抓全；hot 模式（赞同内容）保持轻量：只取 1 页根评论 + 内联楼中楼。
         let childrenComplete = childCount === 0 || (mode === "full" && children.length >= childCount);
         let childrenClosed = false;
         if (mode === "full" && childCount > children.length) {
+          // 实测回答与文章均原生支持 comment_v5/comment/{id}/child_comment（带 collapsed/reviewing/is_delete 标记且分页可靠）
           const buildChildUrl = (offset: number) =>
-            isArticle
-              ? `https://www.zhihu.com/api/v4/comment_v5/comment/${c.id}/child_comment?order_by=ts&limit=20&offset=${offset === 0 ? "" : offset}`
-              : `https://www.zhihu.com/api/v4/comments/${c.id}/child_comments?offset=${offset}&limit=20`;
+            `https://www.zhihu.com/api/v4/comment_v5/comment/${c.id}/child_comment?order_by=ts&limit=20&offset=${offset === 0 ? "" : offset}`;
           let chOffset = 0;
           let chIsEnd = false;
           let chClosed = false;
@@ -2149,7 +2142,14 @@ export async function syncHotCommentsForContent(
           if (childFailed) cFailed = true;
         }
         rootsBuffer.push(toRootCommentGroup(c, children, childrenComplete, childrenClosed));
-        if (rootsBuffer.length >= 20) await flushRoots(false);
+        // 严格大于 20 时再切片刷出前 20 条，保留尾部交由 flushRoots(true) 一并附带 commentStatus / 全量对账，
+        // 避免恰好 20 条热评或 20 整数倍全量页额外发出一次空 roots 的状态 POST
+        if (rootsBuffer.length > 20) await flushRoots(false);
+      }
+
+      if (incrementalStoppedEarly) {
+        cIsEnd = true;
+        break;
       }
 
       if (stats.circuitBroken || stats.riskExhausted) {
@@ -2181,20 +2181,39 @@ export async function syncHotCommentsForContent(
       }
     }
 
-    if (!cIsEnd) cIncomplete = true;
-    if (mode === "full" && !cIsEnd && pagesFetched >= maxPages) {
+    if (!cIsEnd && !isIncrementalOnly) cIncomplete = true;
+    if (mode === "full" && !isIncrementalOnly && !cIsEnd && pagesFetched >= maxPages) {
       console.warn(`⚠️ ${sourceType} ${sourceId} 评论达到 ${maxPages} 页上限，本轮标记 partial`);
     }
 
     if (rootsBuffer.length > 0) {
-      // 最后一批：只有 full 且完整翻到 is_end 且未回退 score 才做删除对账
+      // 最后一批：只有 full 且非增量且完整翻到 is_end 且未回退 score 才做删除对账
       await flushRoots(true);
-    } else if (mode === "full" && !cIncomplete && !fellBackToScore && allRootIds.length > 0) {
-      // 根评论恰好是 20 的整数倍：最后一批已作为中间批发出，这里补一次空 roots 的全量对账
-      const res = await postCommentsByRoot(contentPk, [], { partial: false, allRootIds });
+    } else if (mode === "full" && !isIncrementalOnly && !cIncomplete && !fellBackToScore && allRootIds.length > 0) {
+      // 根评论恰好是 20 的整数倍：最后一批已作为中间批发出，这里补一次空 roots 的全量对账（附带检测到的评论状态）
+      const res = await postCommentsByRoot(contentPk, [], {
+        partial: false,
+        allRootIds,
+        ...(detectedCommentStatus ? { commentStatus: detectedCommentStatus, commentStatusText: detectedCommentStatusText } : {})
+      });
       if (res.aborted) {
         cIncomplete = true;
         cFailed = true;
+      } else if (detectedCommentStatus) {
+        statusSubmitted = true;
+      }
+    } else if (detectedCommentStatus && !statusSubmitted && !cFailed && !stats.circuitBroken && !stats.riskExhausted) {
+      // 尾批缓冲为空（例如增量跳过全部已知根或中途中断）：单独提交状态专用载荷
+      const res = await postCommentsByRoot(contentPk, [], {
+        partial: true,
+        commentStatus: detectedCommentStatus,
+        commentStatusText: detectedCommentStatusText
+      });
+      if (res.aborted) {
+        cIncomplete = true;
+        cFailed = true;
+      } else {
+        statusSubmitted = true;
       }
     }
   } catch (e: any) {
@@ -2210,13 +2229,28 @@ export async function syncHotCommentsForContent(
   }
   if (cClosed && pagesFetched === 0) {
     commentSyncIncomplete.delete(contentPk);
+    if (typeof expectedCommentCount === "number") {
+      commentSyncConverged.add(`${contentPk}:${expectedCommentCount}`);
+    }
+    markCommentsSyncedThisRun(contentPk, mode, "closed");
     return "closed";
+  }
+  if (isIncrementalOnly && !cIncomplete) {
+    commentSyncIncomplete.delete(contentPk);
+    // 仅当增量模式无异常完整翻到 is_end 且未提前早停（已检查全部旧根子评论计数）时才登记收敛；
+    // 提前早停时老根下仍可能有新增回复，不误标收敛以免拦截后续显式全量同步。
+    if (cIsEnd && !incrementalStoppedEarly && typeof expectedCommentCount === "number") {
+      commentSyncConverged.add(`${contentPk}:${expectedCommentCount}`);
+    }
+    markCommentsSyncedThisRun(contentPk, mode, "ok");
+    return "ok";
   }
   if (mode === "full" && cIncomplete) {
     if (fellBackToScore && cIsEnd && !cFailed && !childPageLimited) {
       // order_by=ts 首页空页回退 order_by=score 且完整翻到 is_end 无失败：
       // 保持 partial: true 不做删除对账，但不再置 cFailed 或返回 "failed" 引发补采死循环
       commentSyncIncomplete.delete(contentPk);
+      markCommentsSyncedThisRun(contentPk, mode, "ok");
       return "ok";
     }
     commentSyncIncomplete.add(contentPk);
@@ -2228,6 +2262,7 @@ export async function syncHotCommentsForContent(
       commentSyncConverged.add(`${contentPk}:${expectedCommentCount}`);
     }
   }
+  markCommentsSyncedThisRun(contentPk, mode, "ok");
   return "ok";
 }
 
@@ -2312,7 +2347,11 @@ async function runCommentRepairScraperBody(browser: Awaited<ReturnType<typeof se
   );
 }
 
-export async function runCollectionScraper() {
+export async function runCollectionScraper(sharedBrowser?: Awaited<ReturnType<typeof setupBrowser>>) {
+  if (sharedBrowser) {
+    await runCollectionScraperBody(sharedBrowser);
+    return;
+  }
   await withBrowser(browser => runCollectionScraperBody(browser));
 }
 
@@ -2453,11 +2492,13 @@ async function runCollectionScraperBody(browser: Awaited<ReturnType<typeof setup
                 contentMd: "",
                 // 收藏夹里的专栏文章没有 excerpt，摘要只在 excerpt_title（13-live-collections 实测）
                 excerpt: item.excerpt || item.excerpt_title || "",
-                voteupCount: item.voteup_count || item.reaction?.statistics?.like_count || 0,
+                // 严禁把 like_count（喜欢数）写成 voteupCount；缺失时传 0 保留 Worker 既有真值
+                voteupCount: item.voteup_count || 0,
                 commentCount: itemExplicitCommentCount ?? 0,
                 favoriteCount: item.favorite_count ?? item.reaction?.statistics?.favorites ?? 0,
                 visitCount: item.visit_count ?? 0,
                 isCollapsed: item.is_collapsed,
+                ...extractContentStatusTags(item),
                 isLabeled: item.is_labeled,
                 labelInfo: item.label_info ? JSON.stringify(item.label_info) : "",
                 // 收藏夹条目里专栏文章用 created/updated，回答/想法用 created_time/updated_time，
@@ -2465,19 +2506,40 @@ async function runCollectionScraperBody(browser: Awaited<ReturnType<typeof setup
                 createdTime: toIsoOrNull(item.created ?? item.created_time),
                 updatedTime: toIsoOrNull(item.updated ?? item.updated_time)
               };
+              const itemPk = `${sourceType}:${item.id}`;
+              const seenContentInfo = runSeenContentPks.get(itemPk);
+              const alreadySyncedContent = seenContentInfo !== undefined;
               try {
-                const dbRes = await sendContent(contentInput);
+                const dbRes = alreadySyncedContent
+                  ? { created: seenContentInfo.created, changed: seenContentInfo.changed, prevCommentCount: seenContentInfo.prevCommentCount }
+                  : await sendContent(contentInput);
+                if (!alreadySyncedContent) {
+                  markContentSyncedThisRun(itemPk, dbRes.prevCommentCount, Boolean(dbRes.created), Boolean(dbRes.changed));
+                }
                 contentSaved = true;
                 const needHotComments =
                   cfg.commentsCollections !== "none" &&
+                  !isCommentModeSatisfiedThisRun(itemPk, cfg.commentsCollections) &&
                   await shouldSyncCommentsDeep(
-                    `${sourceType}:${item.id}`,
+                    itemPk,
                     contentInput.commentCount,
                     dbRes.prevCommentCount,
                     cfg.commentsCollections
                   );
                 if (needHotComments && !stats.circuitBroken && !stats.riskExhausted) {
-                  await syncHotCommentsForContent(context, item.type as "answer" | "article" | "pin", String(item.id), cfg.commentsCollections, itemExplicitCommentCount);
+                  const incDelta = resolveIncrementalCommentDelta(
+                    contentInput.commentCount,
+                    dbRes.prevCommentCount,
+                    cfg.commentsCollections
+                  );
+                  await syncHotCommentsForContent(
+                    context,
+                    item.type as "answer" | "article" | "pin",
+                    String(item.id),
+                    cfg.commentsCollections,
+                    itemExplicitCommentCount,
+                    incDelta ? { incrementalDelta: incDelta } : undefined
+                  );
                   // 每抓完一篇带新评论的条目额外缓冲：收藏夹是「条目 → 评论 → 楼中楼」
                   // 三连请求最密集的链路，最容易连续高频触发 40352
                   await jitterSleep(600, 1200);
@@ -2653,7 +2715,11 @@ function isUpvotesTargetTruncated(target: any, cleanedHtml: string): boolean {
   return false;
 }
 
-export async function runUpvotesScraper() {
+export async function runUpvotesScraper(sharedBrowser?: Awaited<ReturnType<typeof setupBrowser>>) {
+  if (sharedBrowser) {
+    await runUpvotesScraperBody(sharedBrowser);
+    return;
+  }
   await withBrowser(browser => runUpvotesScraperBody(browser));
 }
 
@@ -2702,6 +2768,8 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
   let count = 0;
   let existingCount = 0;
   let consecutiveFailures = 0;
+  let pagesSinceCursorReport = 0;
+  let pendingCursorUrl: string | null = null;
 
   while (!isEnd && nextUrl && !stats.riskExhausted) {
     let json: any;
@@ -2713,6 +2781,8 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
       // 仅当游标 URL 本身失效（400/404/410）时才清掉断点；
       // 401/403 风控或 Cookie 过期、429 限流、5xx 服务端抖动必须保留断点！
       if (resuming && (status === 400 || status === 404 || status === 410)) {
+        pendingCursorUrl = null;
+        pagesSinceCursorReport = 0;
         await reportCursor(null);
       }
       break;
@@ -2721,7 +2791,11 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
       // 风控空页已在 zhihuJson 内重试并计数；能到这里的是 is_end 的合法空页。
       // 合法空页意味着历史已到底，必须清掉断点游标：否则每轮都从末尾断点空转，
       // 总控会把「0 新增 + 秒级结束」误判成风控，冷却几轮后要求人机验证（实际并没有滑块）。
-      if (json.paging?.is_end) await reportCursor(null);
+      if (json.paging?.is_end) {
+        pendingCursorUrl = null;
+        pagesSinceCursorReport = 0;
+        await reportCursor(null);
+      }
       break;
     }
 
@@ -2754,15 +2828,17 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
         continue; // skip other types for now
       }
 
+      const upvoteContentPk = `${sourceType}:${sourceId}`;
+      const alreadySyncedInRun = runSeenContentPks.has(upvoteContentPk);
       let contentHtml = cleanHtml(target.content);
       let effectiveExcerpt = target.excerpt || "";
-      let voteupCount = target.voteup_count || target.reaction?.statistics?.like_count || 0;
+      let voteupCount = target.voteup_count || 0;
       let explicitCount = explicitCommentCount(target.comment_count);
       let commentCount = explicitCount ?? 0;
       let favoriteCount = target.favorite_count ?? target.reaction?.statistics?.favorites ?? 0;
       let visitCount = target.visit_count ?? 0;
 
-      if (isUpvotesTargetTruncated(target, contentHtml) && !stats.riskExhausted) {
+      if (!alreadySyncedInRun && isUpvotesTargetTruncated(target, contentHtml) && !stats.riskExhausted) {
         const detail = await fetchFullContentForUpvote(context, sourceType, sourceId);
         if (detail) {
           contentHtml = detail.contentHtml;
@@ -2796,6 +2872,7 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
         favoriteCount,
         visitCount,
         isCollapsed: target.is_collapsed,
+        ...extractContentStatusTags(target),
         isLabeled: target.is_labeled,
         labelInfo: target.label_info ? JSON.stringify(target.label_info) : "",
         // 赞同动态同理：文章 target 只下发 created/updated，回答用 *_time
@@ -2804,12 +2881,19 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
       };
 
       try {
-        const pk = await sendContent(contentInput);
+        const seenUpvoteInfo = runSeenContentPks.get(upvoteContentPk);
+        const pk = alreadySyncedInRun
+          ? { pk: upvoteContentPk, prevCommentCount: seenUpvoteInfo?.prevCommentCount ?? null, created: seenUpvoteInfo?.created ?? false, changed: seenUpvoteInfo?.changed ?? false }
+          : await sendContent(contentInput);
         if (pk) {
+           if (!alreadySyncedInRun) {
+             markContentSyncedThisRun(upvoteContentPk, pk.prevCommentCount, Boolean(pk.created), Boolean(pk.changed));
+           }
            if (
              cfg.commentsUpvotes !== "none" &&
+             !isCommentModeSatisfiedThisRun(upvoteContentPk, cfg.commentsUpvotes) &&
              await shouldSyncCommentsDeep(
-               `${sourceType}:${sourceId}`,
+               upvoteContentPk,
                contentInput.commentCount,
                pk.prevCommentCount,
                cfg.commentsUpvotes
@@ -2817,7 +2901,19 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
              !stats.circuitBroken &&
              !stats.riskExhausted
            ) {
-             await syncHotCommentsForContent(context, sourceType, sourceId, cfg.commentsUpvotes, explicitCount);
+             const incDelta = resolveIncrementalCommentDelta(
+               contentInput.commentCount,
+               pk.prevCommentCount,
+               cfg.commentsUpvotes
+             );
+             await syncHotCommentsForContent(
+               context,
+               sourceType,
+               sourceId,
+               cfg.commentsUpvotes,
+               explicitCount,
+               incDelta ? { incrementalDelta: incDelta } : undefined
+             );
            }
            const upvoteTime = toIsoOrNull(item.created_time);
            // created_time 缺失时为空串：/ingest/upvote 对空串返回 400，
@@ -2897,9 +2993,18 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
       // isEnd 时必须无条件清游标：否则 fast 模式下头部自然翻到末尾且未进入上报分支，
       // 失效游标会一直留在服务端，之后每轮都从它空转
       if (isEnd) {
+        pendingCursorUrl = null;
+        pagesSinceCursorReport = 0;
         await reportCursor(null);
-      } else if (!inHeadBeforeResume && (resuming || !isFast)) {
-        await reportCursor(nextUrl);
+      } else if (nextUrl && !inHeadBeforeResume && (resuming || !isFast)) {
+        // 每 5 页落库一次断点游标（退出/中断时兜底补刷），将 D1 写次数降低 5 倍
+        pendingCursorUrl = nextUrl;
+        pagesSinceCursorReport++;
+        if (pagesSinceCursorReport >= 5) {
+          pagesSinceCursorReport = 0;
+          await reportCursor(pendingCursorUrl);
+          pendingCursorUrl = null;
+        }
       }
     }
 
@@ -2908,6 +3013,11 @@ async function runUpvotesScraperBody(browser: Awaited<ReturnType<typeof setupBro
     // 与其他三段对齐的节流：老账号动态可达数千页，背靠背请求极易触发 429
     // 并升级为账号级风控，连坐 answers/collections 两段
     await jitterSleep(800, 1500);
+  }
+
+  if (pendingCursorUrl) {
+    await reportCursor(pendingCursorUrl);
+    pendingCursorUrl = null;
   }
 
   if (stats.circuitBroken) {
@@ -3027,7 +3137,28 @@ async function evaluateFollowingCandidatesWithAI(
   }
 }
 
-export async function runFollowingScraper(onlyList = false) {
+type CachedFollowedUser = {
+  urlToken: string;
+  userId: string;
+  name: string;
+  avatarUrl: string;
+  headline: string;
+  answerCount: number;
+  articlesCount: number;
+  followerCount: number;
+};
+
+// runType="all" 先同步关注人名录，后同步关注人内容时复用已拉取名单，避免同一轮拉两次、发两次 /ingest/followed-users
+let cachedFollowedUsersForRun: CachedFollowedUser[] | null = null;
+
+export async function runFollowingScraper(
+  onlyList = false,
+  sharedBrowser?: Awaited<ReturnType<typeof setupBrowser>>
+) {
+  if (sharedBrowser) {
+    await runFollowingScraperBody(sharedBrowser, onlyList);
+    return;
+  }
   await withBrowser(browser => runFollowingScraperBody(browser, onlyList));
 }
 
@@ -3037,68 +3168,67 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
   const context = await createStealthContext(browser);
   await context.addCookies(getCookiesArray());
 
-  const followedUsers: Array<{
-    urlToken: string;
-    userId: string;
-    name: string;
-    avatarUrl: string;
-    headline: string;
-    answerCount: number;
-    articlesCount: number;
-    followerCount: number;
-  }> = [];
+  const followedUsers: CachedFollowedUser[] = [];
 
-  let offset = 0;
-  let isEnd = false;
-  let fIncomplete = false;
+  if (!onlyList && cachedFollowedUsersForRun && cachedFollowedUsersForRun.length > 0) {
+    followedUsers.push(...cachedFollowedUsersForRun);
+    console.log(`♻️ 复用本轮已同步的 ${followedUsers.length} 位关注答主名录，跳过重复拉取`);
+  } else {
+    let offset = 0;
+    let isEnd = false;
+    let fIncomplete = false;
 
-  while (!isEnd && !stats.riskExhausted) {
-    let json: any;
-    try {
-      json = (await zhihuJson(
-        context,
-        `https://www.zhihu.com/api/v4/members/${encodeURIComponent(ZHIHU_USERNAME)}/followees?include=data%5B*%5D.answer_count,articles_count,follower_count,headline,avatar_url&limit=20&offset=${offset}`,
-        { label: "关注列表" }
-      )).json;
-    } catch (e: any) {
-      // 401/403/429/5xx/风控空页已在 zhihuJson 内重试并计入终态统计
-      console.error(`❌ 获取关注列表失败: ${sanitizeErrorForLog(e)}`);
-      fIncomplete = true;
-      break;
+    while (!isEnd && !stats.riskExhausted) {
+      let json: any;
+      try {
+        json = (await zhihuJson(
+          context,
+          `https://www.zhihu.com/api/v4/members/${encodeURIComponent(ZHIHU_USERNAME)}/followees?include=data%5B*%5D.answer_count,articles_count,follower_count,headline,avatar_url&limit=20&offset=${offset}`,
+          { label: "关注列表" }
+        )).json;
+      } catch (e: any) {
+        // 401/403/429/5xx/风控空页已在 zhihuJson 内重试并计入终态统计
+        console.error(`❌ 获取关注列表失败: ${sanitizeErrorForLog(e)}`);
+        fIncomplete = true;
+        break;
+      }
+      if (!json.data || json.data.length === 0) {
+        // 风控空页已在 zhihuJson 内重试并计数；能到这里的是 is_end 的合法空页
+        break;
+      }
+
+      for (const u of json.data) {
+        if (!u.url_token || !u.name) continue;
+        followedUsers.push({
+          urlToken: String(u.url_token),
+          userId: String(u.id || ""),
+          name: String(u.name),
+          avatarUrl: String(u.avatar_url || ""),
+          headline: String(u.headline || ""),
+          answerCount: Number(u.answer_count) || 0,
+          articlesCount: Number(u.articles_count) || 0,
+          followerCount: Number(u.follower_count) || 0
+        });
+      }
+
+      isEnd = Boolean(json.paging?.is_end);
+      offset += 20;
+      await new Promise(r => setTimeout(r, 400));
     }
-    if (!json.data || json.data.length === 0) {
-      // 风控空页已在 zhihuJson 内重试并计数；能到这里的是 is_end 的合法空页
-      break;
-    }
 
-    for (const u of json.data) {
-      if (!u.url_token || !u.name) continue;
-      followedUsers.push({
-        urlToken: String(u.url_token),
-        userId: String(u.id || ""),
-        name: String(u.name),
-        avatarUrl: String(u.avatar_url || ""),
-        headline: String(u.headline || ""),
-        answerCount: Number(u.answer_count) || 0,
-        articlesCount: Number(u.articles_count) || 0,
-        followerCount: Number(u.follower_count) || 0
-      });
-    }
-
-    isEnd = Boolean(json.paging?.is_end);
-    offset += 20;
-    await new Promise(r => setTimeout(r, 400));
-  }
-
-  if (followedUsers.length > 0) {
-    try {
-      await post("/ingest/followed-users", {
-        users: followedUsers,
-        incremental: fIncomplete
-      });
-      console.log(`✅ 已同步 ${followedUsers.length} 位关注答主名录`);
-    } catch (e: any) {
-      console.error(`❌ 上报关注答主名录失败: ${sanitizeErrorForLog(e)}`);
+    if (followedUsers.length > 0) {
+      try {
+        await post("/ingest/followed-users", {
+          users: followedUsers,
+          incremental: fIncomplete
+        });
+        console.log(`✅ 已同步 ${followedUsers.length} 位关注答主名录`);
+        if (!fIncomplete) {
+          cachedFollowedUsersForRun = [...followedUsers];
+        }
+      } catch (e: any) {
+        console.error(`❌ 上报关注答主名录失败: ${sanitizeErrorForLog(e)}`);
+      }
     }
   }
 
@@ -3302,12 +3432,9 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
       const plans: Array<{ sortBy: "created" | "voteups"; startOffset: number; maxScan: number; earlyStop: number; trackResume: boolean }> =
         onlyIncrementalNow
           ? [
-              // 有标记点时限制单次增量翻页上限（最多扫 400 条），避免标记点被删或遗漏时拖出 10 万条全扫；
-              // 没有标记点时仍限 40 条（首次增量摸底）。
-              { sortBy: "created", startOffset: 0, maxScan: lastMarkAnswerId ? 400 : 40, earlyStop: 5, trackResume: false },
-              // 补一轮「最热 20」：后来涨赞或被折叠的内容早已沉出 created 最新 40 条，
-              // 只有按 voteups 重扫才能捞进规则/AI 候选池；不做早停、不跟踪断点
-              { sortBy: "voteups", startOffset: 0, maxScan: 20, earlyStop: 999999, trackResume: false }
+              // 日常 --fast 增量仅追最新发布的回答（最多扫 400 条至上次标记点，无标记点限 40 条），
+              // 不再每轮重扫 102 位答主 × Top-20 高赞（代表作仅在首次历史摸底或手动全量时抓）。
+              { sortBy: "created", startOffset: 0, maxScan: lastMarkAnswerId ? 400 : 40, earlyStop: 5, trackResume: false }
             ]
           : isUserFull
           ? [
@@ -3328,6 +3455,8 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
         let aOffset = plan.startOffset;
         let aIsEnd = false;
         let unchanged = 0;
+        let pagesSinceProgressReport = 0;
+        let pendingResumeOffset: number | null = null;
         // 首次摸底 voteups 前 60 篇计数（在 seenAnswerIds 去重之后计）
         let top60Seen = 0;
 
@@ -3443,15 +3572,14 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
               contentHtml: cleanedHtml,
               contentMd: "",
               excerpt: item.excerpt || "",
-              // following 列表不下发顶层 voteup_count/favorite_count（include 也拿不到），
-              // reaction.statistics.like_count/favorites 是默认字段，这里仅作候选评估时的占位回退；
-              // 真正入库前会由 fillTrueAnswerStats 用 /api/v4/answers/{id} 覆盖成
-              // 真实 voteup_count 与真实 visit_count（like_count 是「喜欢数」不是赞同数）。
-              voteupCount: item.voteup_count ?? item.reaction?.statistics?.like_count ?? 0,
+              // 严禁把 like_count（喜欢数）写成 voteupCount；缺失时传 0 保留 Worker 既有真值，
+              // 真正入库前由 fillTrueAnswerStats 补全真实 voteup_count 与 visit_count。
+              voteupCount: item.voteup_count ?? 0,
               commentCount: answerExplicitCommentCount ?? 0,
               favoriteCount: item.favorite_count ?? item.reaction?.statistics?.favorites ?? 0,
               visitCount: item.visit_count ?? 0,
               isCollapsed: item.is_collapsed,
+              ...extractContentStatusTags(item),
               isLabeled: item.is_labeled,
               labelInfo: item.label_info ? JSON.stringify(item.label_info) : "",
               createdTime: toIsoOrNull(item.created_time),
@@ -3503,15 +3631,27 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
               }
             }
 
+            const followAnswerPk = `answer:${item.id}`;
+            const seenFollowAnswer = runSeenContentPks.get(followAnswerPk);
+            const alreadySyncedFollowAnswer = seenFollowAnswer !== undefined;
             try {
               // 入库前补真实赞同数/真实浏览量：列表里的 like_count 只是「❤️ 喜欢数」
-              const trueCommentCount = await fillTrueAnswerStats(contentInput, String(item.id));
-              const finalExplicitCommentCount = trueCommentCount ?? answerExplicitCommentCount;
-              const dbRes = await sendContent(contentInput);
+              let finalExplicitCommentCount = answerExplicitCommentCount;
+              let dbRes: any;
+              if (alreadySyncedFollowAnswer) {
+                dbRes = { created: seenFollowAnswer.created, changed: seenFollowAnswer.changed, prevCommentCount: seenFollowAnswer.prevCommentCount };
+              } else {
+                const trueCommentCount = await fillTrueAnswerStats(contentInput, String(item.id));
+                finalExplicitCommentCount = trueCommentCount ?? answerExplicitCommentCount;
+                dbRes = await sendContent(contentInput);
+                markContentSyncedThisRun(followAnswerPk, dbRes.prevCommentCount, Boolean(dbRes.created), Boolean(dbRes.changed));
+              }
+              let syncedComments = false;
               if (
                 cfg.commentsFollowing !== "none" &&
+                !isCommentModeSatisfiedThisRun(followAnswerPk, cfg.commentsFollowing) &&
                 await shouldSyncCommentsDeep(
-                  `answer:${item.id}`,
+                  followAnswerPk,
                   contentInput.commentCount,
                   dbRes.prevCommentCount,
                   cfg.commentsFollowing
@@ -3519,10 +3659,23 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
                 !stats.circuitBroken &&
                 !stats.riskExhausted
               ) {
-                await syncHotCommentsForContent(context, "answer", String(item.id), cfg.commentsFollowing, finalExplicitCommentCount);
+                syncedComments = true;
+                const incDelta = resolveIncrementalCommentDelta(
+                  contentInput.commentCount,
+                  dbRes.prevCommentCount,
+                  cfg.commentsFollowing
+                );
+                await syncHotCommentsForContent(
+                  context,
+                  "answer",
+                  String(item.id),
+                  cfg.commentsFollowing,
+                  finalExplicitCommentCount,
+                  incDelta ? { incrementalDelta: incDelta } : undefined
+                );
               }
-              savedForUser++;
-              if (!dbRes.created && !dbRes.changed) {
+              if (!alreadySyncedFollowAnswer) savedForUser++;
+              if (!dbRes.created && !dbRes.changed && !syncedComments) {
                 unchanged++;
                 if (unchanged >= plan.earlyStop) {
                   aIsEnd = true;
@@ -3559,9 +3712,19 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
           }
           aOffset = nextOffset;
           if (plan.trackResume && !aIsEnd) {
-            await reportUserProgress(u.urlToken, aOffset, false);
+            pendingResumeOffset = aOffset;
+            pagesSinceProgressReport++;
+            if (pagesSinceProgressReport >= 5) {
+              pagesSinceProgressReport = 0;
+              await reportUserProgress(u.urlToken, pendingResumeOffset, false);
+              pendingResumeOffset = null;
+            }
           }
           await jitterSleep(800, 1500);
+        }
+        if (plan.trackResume && pendingResumeOffset !== null && !aIsEnd) {
+          await reportUserProgress(u.urlToken, pendingResumeOffset, false);
+          pendingResumeOffset = null;
         }
       }
       // 扫描结束后对本轮候选做一次批量 AI 复核（最多 10 条/答主、全局最多 3 次成功调用）
@@ -3571,18 +3734,29 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
       if (answerAiCandidates.length > 0 && !stats.circuitBroken && !stats.riskExhausted) {
         const aiKept = await evaluateFollowingCandidatesWithAI(u.name, answerAiCandidates);
         for (const cand of aiKept) {
-          if (stats.circuitBroken) break;
+          if (stats.circuitBroken || stats.riskExhausted) break;
+          const aiAnswerPk = `answer:${cand.sourceId}`;
+          const seenAiAnswer = runSeenContentPks.get(aiAnswerPk);
+          const alreadySyncedAiAnswer = seenAiAnswer !== undefined;
           try {
             // AI 复核通过、真正要入库的回答：补真实赞同数与真实浏览量后再提交
-            const trueCommentCount = cand.sourceType === "answer"
-              ? await fillTrueAnswerStats(cand.contentInput, cand.sourceId)
-              : undefined;
-            const finalExplicitCommentCount = trueCommentCount ?? cand.explicitCommentCount;
-            const dbRes = await sendContent(cand.contentInput);
+            let finalExplicitCommentCount = cand.explicitCommentCount;
+            let dbRes: any;
+            if (alreadySyncedAiAnswer) {
+              dbRes = { created: seenAiAnswer.created, changed: seenAiAnswer.changed, prevCommentCount: seenAiAnswer.prevCommentCount };
+            } else {
+              const trueCommentCount = cand.sourceType === "answer"
+                ? await fillTrueAnswerStats(cand.contentInput, cand.sourceId)
+                : undefined;
+              finalExplicitCommentCount = trueCommentCount ?? cand.explicitCommentCount;
+              dbRes = await sendContent(cand.contentInput);
+              markContentSyncedThisRun(aiAnswerPk, dbRes?.prevCommentCount, Boolean(dbRes?.created), Boolean(dbRes?.changed));
+            }
             if (
               cfg.commentsFollowing !== "none" &&
+              !isCommentModeSatisfiedThisRun(aiAnswerPk, cfg.commentsFollowing) &&
               await shouldSyncCommentsDeep(
-                `answer:${cand.sourceId}`,
+                aiAnswerPk,
                 Number(cand.contentInput.commentCount ?? cand.commentCount) || 0,
                 dbRes?.prevCommentCount,
                 cfg.commentsFollowing
@@ -3590,9 +3764,21 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
               !stats.circuitBroken &&
               !stats.riskExhausted
             ) {
-              await syncHotCommentsForContent(context, "answer", cand.sourceId, cfg.commentsFollowing, finalExplicitCommentCount);
+              const incDelta = resolveIncrementalCommentDelta(
+                Number(cand.contentInput.commentCount ?? cand.commentCount) || 0,
+                dbRes?.prevCommentCount,
+                cfg.commentsFollowing
+              );
+              await syncHotCommentsForContent(
+                context,
+                "answer",
+                cand.sourceId,
+                cfg.commentsFollowing,
+                finalExplicitCommentCount,
+                incDelta ? { incrementalDelta: incDelta } : undefined
+              );
             }
-            savedForUser++;
+            if (!alreadySyncedAiAnswer) savedForUser++;
           } catch (err) {
             completedAllPlans = false;
             console.error(`❌ 保存 AI 判定回答失败: ${sanitizeErrorForLog(err)}`);
@@ -3685,6 +3871,7 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
             visitCount: item.visit_count ?? 0,
             // 仅在接口显式下发布尔值时透传；缺省保持 undefined，避免覆盖库中既有折叠/黄标标记
             isCollapsed: typeof item.is_collapsed === "boolean" ? item.is_collapsed : undefined,
+            ...extractContentStatusTags(item),
             isLabeled: typeof item.is_labeled === "boolean" ? item.is_labeled : undefined,
             createdTime: toIsoOrNull(item.created || item.created_time),
             updatedTime: toIsoOrNull(item.updated || item.updated_time)
@@ -3732,12 +3919,22 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
           }
 
           try {
-            const dbRes = await sendContent(contentInput);
-            // 关注答主文章：与回答分支一致，评论数新增或被删（含清零）都要同步
+            const followArtPk = `article:${articleIdStr}`;
+            const seenFollowArt = runSeenContentPks.get(followArtPk);
+            const alreadySyncedFollowArt = seenFollowArt !== undefined;
+            const dbRes = alreadySyncedFollowArt
+              ? { created: seenFollowArt.created, changed: seenFollowArt.changed, prevCommentCount: seenFollowArt.prevCommentCount }
+              : await sendContent(contentInput);
+            if (!alreadySyncedFollowArt) {
+              markContentSyncedThisRun(followArtPk, dbRes.prevCommentCount, Boolean(dbRes.created), Boolean(dbRes.changed));
+            }
+            // 关注答主文章：与回答分支一致，新增走增量，减少或全量走完整对账
+            let syncedArtComments = false;
             if (
               cfg.commentsFollowing !== "none" &&
+              !isCommentModeSatisfiedThisRun(followArtPk, cfg.commentsFollowing) &&
               await shouldSyncCommentsDeep(
-                `article:${articleIdStr}`,
+                followArtPk,
                 contentInput.commentCount,
                 dbRes.prevCommentCount,
                 cfg.commentsFollowing
@@ -3745,10 +3942,23 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
               !stats.circuitBroken &&
               !stats.riskExhausted
             ) {
-              await syncHotCommentsForContent(context, "article", articleIdStr, cfg.commentsFollowing, articleExplicitCommentCount);
+              syncedArtComments = true;
+              const incDelta = resolveIncrementalCommentDelta(
+                contentInput.commentCount,
+                dbRes.prevCommentCount,
+                cfg.commentsFollowing
+              );
+              await syncHotCommentsForContent(
+                context,
+                "article",
+                articleIdStr,
+                cfg.commentsFollowing,
+                articleExplicitCommentCount,
+                incDelta ? { incrementalDelta: incDelta } : undefined
+              );
             }
-            savedForUser++;
-            if (!dbRes.created && !dbRes.changed) {
+            if (!alreadySyncedFollowArt) savedForUser++;
+            if (!dbRes.created && !dbRes.changed && !syncedArtComments) {
               unchanged++;
               if (unchanged >= artEarlyStop) {
                 artIsEnd = true;
@@ -3782,13 +3992,22 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
       if (articleAiCandidates.length > 0 && !stats.circuitBroken && !stats.riskExhausted) {
         const aiKept = await evaluateFollowingCandidatesWithAI(u.name, articleAiCandidates);
         for (const cand of aiKept) {
-          if (stats.circuitBroken) break;
+          if (stats.circuitBroken || stats.riskExhausted) break;
+          const aiArtPk = `article:${cand.sourceId}`;
+          const seenAiArt = runSeenContentPks.get(aiArtPk);
+          const alreadySyncedAiArt = seenAiArt !== undefined;
           try {
-            const dbRes = await sendContent(cand.contentInput);
+            const dbRes = alreadySyncedAiArt
+              ? { created: seenAiArt.created, changed: seenAiArt.changed, prevCommentCount: seenAiArt.prevCommentCount }
+              : await sendContent(cand.contentInput);
+            if (!alreadySyncedAiArt) {
+              markContentSyncedThisRun(aiArtPk, dbRes?.prevCommentCount, Boolean(dbRes?.created), Boolean(dbRes?.changed));
+            }
             if (
               cfg.commentsFollowing !== "none" &&
+              !isCommentModeSatisfiedThisRun(aiArtPk, cfg.commentsFollowing) &&
               await shouldSyncCommentsDeep(
-                `article:${cand.sourceId}`,
+                aiArtPk,
                 Number(cand.contentInput.commentCount ?? cand.commentCount) || 0,
                 dbRes?.prevCommentCount,
                 cfg.commentsFollowing
@@ -3796,9 +4015,21 @@ async function runFollowingScraperBody(browser: Awaited<ReturnType<typeof setupB
               !stats.circuitBroken &&
               !stats.riskExhausted
             ) {
-              await syncHotCommentsForContent(context, "article", cand.sourceId, cfg.commentsFollowing, cand.explicitCommentCount);
+              const incDelta = resolveIncrementalCommentDelta(
+                Number(cand.contentInput.commentCount ?? cand.commentCount) || 0,
+                dbRes?.prevCommentCount,
+                cfg.commentsFollowing
+              );
+              await syncHotCommentsForContent(
+                context,
+                "article",
+                cand.sourceId,
+                cfg.commentsFollowing,
+                cand.explicitCommentCount,
+                incDelta ? { incrementalDelta: incDelta } : undefined
+              );
             }
-            savedForUser++;
+            if (!alreadySyncedAiArt) savedForUser++;
           } catch (err) {
             completedAllPlans = false;
             console.error(`❌ 保存 AI 判定文章失败: ${sanitizeErrorForLog(err)}`);
@@ -3854,12 +4085,26 @@ try {
     await runFollowingScraper(true);
   } else if (runType === "following") {
     await runFollowingScraper(false);
+  } else if (runType === "all") {
+    // all 模式复用单个 Chromium 实例（避免连续拉起/销毁 6 个浏览器进程），同时复用关注人名录与跨阶段内容去重
+    await withBrowser(async sharedBrowser => {
+      await runFollowingScraper(true, sharedBrowser);
+      if (!stats.circuitBroken && !stats.riskExhausted) {
+        await runScraper(sharedBrowser);
+        if (!stats.circuitBroken && !stats.riskExhausted) await runArticleScraper(sharedBrowser);
+      }
+      if (!stats.circuitBroken && !stats.riskExhausted) {
+        await runCollectionScraper(sharedBrowser);
+      }
+      if (!stats.circuitBroken && !stats.riskExhausted) {
+        await runUpvotesScraper(sharedBrowser);
+      }
+      if (!stats.circuitBroken && !stats.riskExhausted) {
+        await runFollowingScraper(false, sharedBrowser);
+      }
+    });
   } else {
-    if (runType === "all") {
-      // 先同步关注人名录（写 R2 + D1，耗时仅 3 秒）
-      await runFollowingScraper(true);
-    }
-    if ((runType === "all" || runType === "answers") && !stats.circuitBroken && !stats.riskExhausted) {
+    if (runType === "answers" && !stats.circuitBroken && !stats.riskExhausted) {
       await runScraper();
       // 回答同步结束后顺带备份本人专栏文章；风控/熔断后不再发起新请求
       if (!stats.circuitBroken && !stats.riskExhausted) await runArticleScraper();
@@ -3867,15 +4112,11 @@ try {
     if (runType === "articles" && !stats.circuitBroken && !stats.riskExhausted) {
       await runArticleScraper();
     }
-    if ((runType === "all" || runType === "collections") && !stats.circuitBroken && !stats.riskExhausted) {
+    if (runType === "collections" && !stats.circuitBroken && !stats.riskExhausted) {
       await runCollectionScraper();
     }
-    if ((runType === "all" || runType === "upvotes") && !stats.circuitBroken && !stats.riskExhausted) {
+    if (runType === "upvotes" && !stats.circuitBroken && !stats.riskExhausted) {
       await runUpvotesScraper();
-    }
-    if (runType === "all" && !stats.circuitBroken && !stats.riskExhausted) {
-      // 若自身回答/收藏/赞同跑完后当日 D1 配额仍有富余，继续同步关注答主的回答
-      await runFollowingScraper(false);
     }
   }
 } catch (e) {
