@@ -1864,12 +1864,20 @@ export async function syncHotCommentsForContent(
           if (pagesFetched > 0) cIncomplete = true;
           cClosed = true;
           detectedCommentStatus = "closed";
-          const prefixMatch = /已关闭评论\s*\([^)]*\):\s*(.+)$/.exec(errMsg);
+          const prefixMatch = /已关闭评论\s*\((?:[^()]|\([^()]*\))*\):\s*(.+)$/.exec(errMsg);
           const rawReason = (prefixMatch?.[1] || "").trim();
           let cleanReason = rawReason;
           if (/^HTTP\s+\d{3}\b/i.test(rawReason)) {
-            const msgMatch = /"message"\s*:\s*"([^"]+)"/.exec(rawReason);
-            cleanReason = msgMatch?.[1]?.trim() || "评论区已关闭";
+            const msgMatch = /"message"\s*:\s*("(?:\\.|[^"\\])*")/.exec(rawReason);
+            let parsedMsg = "";
+            if (msgMatch?.[1]) {
+              try {
+                parsedMsg = String(JSON.parse(msgMatch[1]) || "").trim();
+              } catch {
+                parsedMsg = "";
+              }
+            }
+            cleanReason = parsedMsg || "评论区已关闭";
           }
           detectedCommentStatusText = (cleanReason || "评论区已关闭").slice(0, 120);
           console.log(`ℹ️ 评论区已关闭，跳过 (${sourceType}:${sourceId})`);

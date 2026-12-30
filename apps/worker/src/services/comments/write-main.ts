@@ -202,21 +202,21 @@ async function replaceCommentsByRootInner(
         ON CONFLICT(id) DO UPDATE SET
           content_pk = excluded.content_pk,
           parent_comment_id = NULL,
-          author_name = COALESCE(NULLIF(excluded.author_name, ''), comments.author_name),
-          author_avatar = COALESCE(NULLIF(excluded.author_avatar, ''), comments.author_avatar),
+          author_name = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(NULLIF(comments.author_name, ''), excluded.author_name) ELSE COALESCE(NULLIF(excluded.author_name, ''), comments.author_name) END,
+          author_avatar = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(NULLIF(comments.author_avatar, ''), excluded.author_avatar) ELSE COALESCE(NULLIF(excluded.author_avatar, ''), comments.author_avatar) END,
           be_replied = NULL,
-          content_md = COALESCE(NULLIF(excluded.content_md, ''), comments.content_md),
-          img_url = COALESCE(NULLIF(excluded.img_url, ''), comments.img_url),
-          time_text = COALESCE(NULLIF(excluded.time_text, ''), comments.time_text),
-          location = COALESCE(NULLIF(excluded.location, ''), comments.location),
-          likes = excluded.likes,
-          is_author = excluded.is_author,
-          is_top = excluded.is_top,
-          is_featured = excluded.is_featured,
-          is_collapsed = excluded.is_collapsed,
-          is_reviewing = excluded.is_reviewing,
-          comment_hash = excluded.comment_hash,
-          child_count = excluded.child_count,
+          content_md = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(NULLIF(comments.content_md, ''), excluded.content_md) ELSE COALESCE(NULLIF(excluded.content_md, ''), comments.content_md) END,
+          img_url = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(NULLIF(comments.img_url, ''), excluded.img_url) ELSE COALESCE(NULLIF(excluded.img_url, ''), comments.img_url) END,
+          time_text = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(NULLIF(comments.time_text, ''), excluded.time_text) ELSE COALESCE(NULLIF(excluded.time_text, ''), comments.time_text) END,
+          location = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(NULLIF(comments.location, ''), excluded.location) ELSE COALESCE(NULLIF(excluded.location, ''), comments.location) END,
+          likes = CASE WHEN excluded.is_deleted = 1 THEN comments.likes ELSE excluded.likes END,
+          is_author = CASE WHEN excluded.is_deleted = 1 THEN comments.is_author ELSE excluded.is_author END,
+          is_top = CASE WHEN excluded.is_deleted = 1 THEN comments.is_top ELSE excluded.is_top END,
+          is_featured = CASE WHEN excluded.is_deleted = 1 THEN comments.is_featured ELSE excluded.is_featured END,
+          is_collapsed = CASE WHEN excluded.is_deleted = 1 THEN comments.is_collapsed ELSE excluded.is_collapsed END,
+          is_reviewing = CASE WHEN excluded.is_deleted = 1 THEN comments.is_reviewing ELSE excluded.is_reviewing END,
+          comment_hash = CASE WHEN excluded.is_deleted = 1 THEN comments.comment_hash ELSE excluded.comment_hash END,
+          child_count = CASE WHEN excluded.is_deleted = 1 THEN MAX(COALESCE(comments.child_count, 0), excluded.child_count) ELSE excluded.child_count END,
           last_seen_at = excluded.last_seen_at,
           is_deleted = excluded.is_deleted,
           deleted_at = CASE WHEN excluded.is_deleted = 1 THEN COALESCE(comments.deleted_at, excluded.deleted_at) ELSE NULL END
@@ -273,7 +273,8 @@ async function replaceCommentsByRootInner(
         ));
         deleted++;
       } else {
-        if (nextChildCount > Number(exists.child_count ?? 0)) {
+        const bumpedChildCount = nextChildCount > Number(exists.child_count ?? 0);
+        if (bumpedChildCount) {
           rootStmts.push(database.prepare(`
             UPDATE comments
             SET child_count = ?, last_seen_at = ?
@@ -281,7 +282,8 @@ async function replaceCommentsByRootInner(
           `).bind(nextChildCount, now, root.id));
           refreshed++;
         }
-        if (!input.partial) alreadyDeletedRoots.push(exists);
+        // 显式墓碑已是权威删除确认：即使在 partial 批次（如多批全量同步的前几批）也要参与非活跃库过期活根收敛
+        alreadyDeletedRoots.push(bumpedChildCount ? { ...exists, last_seen_at: now } : exists);
       }
       continue;
     }
@@ -651,7 +653,14 @@ async function replaceCommentsByRootInner(
     }));
 
     // 快路径：输入与上次完全一致，且上次 R2 已成功落盘 → 0 GET / 0 PUT / 0 条 comment_threads 写入。
+    const prevLiveChildCount = Number(existingMap.get(root.id)?.child_count ?? existingThread?.child_count ?? 0);
+    const grewWithoutChildren =
+      !hasChildren &&
+      !isChildrenClosed &&
+      existingThread?.is_complete === 1 &&
+      (childCount > existingThread.child_count || childCount > prevLiveChildCount);
     if (
+      !grewWithoutChildren &&
       existingThread &&
       existingThread.incoming_hash === incomingHash &&
       existingThread.child_count >= childCount &&
@@ -671,10 +680,8 @@ async function replaceCommentsByRootInner(
     }
 
     // hasChildren=false 且 childCount>0：子评论尚未抓取（或页 0 遇闭评），保留已有 R2 哈希/预览与归档计数；
-    // 若原先完整（is_complete=1）且 childCount 增长但未带回子评论，必须降级 is_complete=0 以触发后续补抓。
+    // 若原先完整（is_complete=1）且 childCount 相对归档计数或现网计数增长但未带回子评论，必须降级 is_complete=0 以触发后续补抓。
     if (!hasChildren) {
-      const grewWithoutChildren =
-        !isChildrenClosed && existingThread?.is_complete === 1 && childCount > existingThread.child_count;
       const desiredComplete = isChildrenClosed
         ? 2
         : grewWithoutChildren
@@ -869,7 +876,7 @@ async function replaceCommentsByRootInner(
   if (
     !offloadWriteFailed &&
     offloadTarget === null &&
-    (confirmedFastPathRoots.size > 0 || (!input.partial && alreadyDeletedRoots.length > 0))
+    (confirmedFastPathRoots.size > 0 || alreadyDeletedRoots.length > 0)
   ) {
     const readableTargets = await listReadableCommentOffloadTargets(env.BUCKET).catch(() => []);
     if (readableTargets.length > 0) {

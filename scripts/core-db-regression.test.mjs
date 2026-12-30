@@ -3868,6 +3868,91 @@ test("PR24 final audit: explicit isDeleted tombstones preserve archived root & c
     .map(r => r.event_type);
   assert.deepEqual(eventsAfter2, ["comment.deleted"], "Repeated tombstone must not emit spurious comment.updated");
 
+  // P1-4: grewWithoutChildren must compare against prior live comments.child_count (not only high-water comment_threads.child_count)
+  // 5 archived -> 3 deleted (live=2, thread=5, complete=1) -> 1 new reply (live=3) with transient child-fetch failure (children=[])
+  const g1 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "grew-r1",
+          author: "甲",
+          content: "先删后涨评根",
+          likes: 10,
+          childCount: 5,
+          isChildrenComplete: true,
+          children: [1, 2, 3, 4, 5].map(n => ({
+            id: `grew-c${n}`,
+            parentId: "grew-r1",
+            author: `用户${n}`,
+            content: `回复${n}`,
+            likes: 1
+          }))
+        }
+      ]
+    })
+  );
+  assert.equal(g1.status, 200);
+
+  const g2 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "grew-r1",
+          author: "甲",
+          content: "先删后涨评根",
+          likes: 10,
+          childCount: 2,
+          isChildrenComplete: true,
+          children: [1, 2].map(n => ({
+            id: `grew-c${n}`,
+            parentId: "grew-r1",
+            author: `用户${n}`,
+            content: `回复${n}`,
+            likes: 1
+          }))
+        }
+      ]
+    })
+  );
+  assert.equal(g2.status, 200);
+  const g2Row = env.DB.sqlite.prepare(`SELECT child_count FROM comments WHERE id = 'grew-r1'`).get();
+  const g2Thread = env.DB.sqlite.prepare(`SELECT child_count, is_complete FROM comment_threads WHERE root_id = 'grew-r1'`).get();
+  assert.equal(g2Row.child_count, 2);
+  assert.equal(g2Thread.child_count, 5);
+  assert.equal(g2Thread.is_complete, 1);
+
+  const g3 = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:99401",
+      partial: true,
+      roots: [
+        {
+          id: "grew-r1",
+          author: "甲",
+          content: "先删后涨评根",
+          likes: 10,
+          childCount: 3,
+          isChildrenComplete: false,
+          children: []
+        }
+      ]
+    })
+  );
+  assert.equal(g3.status, 200);
+  const g3Thread = env.DB.sqlite.prepare(`SELECT child_count, is_complete FROM comment_threads WHERE root_id = 'grew-r1'`).get();
+  assert.equal(g3Thread.child_count, 5, "Archived thread child_count must stay monotonic");
+  assert.equal(g3Thread.is_complete, 0, "Growth above prior live child_count without children must downgrade is_complete 1->0");
+
   // Part B: Offloaded Turso root & child tombstone preservation
   const offEnv = makeEnv();
   const remoteDb = new Database(":memory:");
@@ -3948,6 +4033,14 @@ test("PR24 final audit: explicit isDeleted tombstones preserve archived root & c
       });
     };
 
+    // Seed a pre-offload stale live copy of off-tomb-r1 in main D1 to verify offload explicit tombstone converges main D1 too
+    offEnv.DB.sqlite
+      .prepare(
+        `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, child_count, first_seen_at, last_seen_at, is_deleted)
+         VALUES ('off-tomb-r1', 'answer:99402', NULL, '主库老作者', '主库原评论', 66, 'h-main', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 0)`
+      )
+      .run();
+
     const offLive = await callWorker(
       offEnv,
       "/ingest/comments-by-root",
@@ -4014,6 +4107,26 @@ test("PR24 final audit: explicit isDeleted tombstones preserve archived root & c
     assert.equal(remoteChildren[0].content, "外库原楼中楼");
     assert.equal(remoteChildren[0].likes, 9);
     assert.equal(remoteChildren[0].isDeleted, true);
+
+    // P1-2: Pre-offload stale live copy in main D1 must also be soft-deleted without overwriting archived fields,
+    // and live_only=1 must not leak it back to incremental crawlers
+    const mainStaleAfter = offEnv.DB.sqlite
+      .prepare(`SELECT author_name, content_md, is_deleted FROM comments WHERE id = 'off-tomb-r1'`)
+      .get();
+    assert.equal(mainStaleAfter.author_name, "主库老作者");
+    assert.equal(mainStaleAfter.content_md, "主库原评论");
+    assert.equal(mainStaleAfter.is_deleted, 1, "Offload explicit tombstone must soft-delete stale live copy in main D1");
+
+    const liveProbeRes = await callWorker(offEnv, "/api/contents/answer:99402/root-comments?limit=50&live_only=1", {
+      headers: { authorization: "Bearer test-secret" }
+    });
+    assert.equal(liveProbeRes.status, 200);
+    const liveProbeJson = await liveProbeRes.json();
+    assert.equal(
+      (liveProbeJson.data || []).some(r => r.id === "off-tomb-r1"),
+      false,
+      "Soft-deleted tombstone must not leak via live_only=1"
+    );
   } finally {
     await flushWaitUntil();
     globalThis.fetch = origFetch;
