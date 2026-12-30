@@ -280,17 +280,231 @@ export function normalizeEtagStrict(raw) {
   return s;
 }
 
-export function normalizeTursoTargetKey(rawUrl) {
-  const normalized = String(rawUrl || "")
-    .trim()
-    .replace(/^libsql:\/\//i, "https://")
-    .replace(/\/+$/, "");
-  try {
-    const u = new URL(normalized);
-    return `${u.protocol}//${u.host}${u.pathname}`.replace(/\/+$/, "");
-  } catch {
-    return normalized;
+// ---------------------------------------------------------------------------
+// 出站上传端点 SSRF 防护（与 apps/worker/src/utils/ssrf.ts 同语义，零外部依赖）
+// ---------------------------------------------------------------------------
+const ALWAYS_BLOCKED_HOSTS = new Set([
+  "169.254.169.254",
+  "100.100.100.200",
+  "fd00:ec2::254",
+  "::ffff:a9fe:a9fe",
+  "::ffff:169.254.169.254",
+  "::ffff:6464:64c8",
+  "::ffff:100.100.100.200",
+  "metadata.google.internal",
+  "metadata"
+]);
+
+const INTERNAL_HOST_SUFFIXES = [".localhost", ".internal", ".local", ".home.arpa", ".localdomain"];
+
+function normalizeHostForSsrf(host) {
+  const raw = String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!raw) return "";
+  if (!raw.includes(":") && !/[\s/?#@]/.test(raw)) {
+    try {
+      const canonical = new URL(`http://${raw}`).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+      if (canonical) return canonical;
+    } catch {
+      // keep raw
+    }
   }
+  return raw;
+}
+
+function parseIpv4Octets(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octets.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return octets;
+}
+
+function parseIpv6Groups(rawHost) {
+  const stripped = normalizeHostForSsrf(rawHost).split("%")[0];
+  if (!stripped || !stripped.includes(":")) return null;
+
+  let ipv6Part = stripped;
+  let embeddedV4Groups = [];
+  const lastColon = stripped.lastIndexOf(":");
+  const tail = stripped.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const octets = parseIpv4Octets(tail);
+    if (!octets) return null;
+    embeddedV4Groups = [(octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]];
+    ipv6Part = stripped.slice(0, lastColon);
+    if (ipv6Part.endsWith(":")) {
+      if (!ipv6Part.endsWith("::")) ipv6Part += ":";
+    } else if (!ipv6Part) {
+      return null;
+    }
+  }
+
+  const dblParts = ipv6Part.split("::");
+  if (dblParts.length > 2) return null;
+
+  const parseHexList = seg => {
+    if (!seg) return [];
+    const parts = seg.split(":");
+    const out = [];
+    for (const p of parts) {
+      if (!/^[0-9a-f]{1,4}$/i.test(p)) return null;
+      out.push(parseInt(p, 16));
+    }
+    return out;
+  };
+
+  if (dblParts.length === 2) {
+    const left = parseHexList(dblParts[0]);
+    const right = parseHexList(dblParts[1]);
+    if (!left || !right) return null;
+    const totalExplicit = left.length + right.length + embeddedV4Groups.length;
+    if (totalExplicit >= 8) return null;
+    const zeros = new Array(8 - totalExplicit).fill(0);
+    return [...left, ...zeros, ...right, ...embeddedV4Groups];
+  }
+
+  const groups = parseHexList(ipv6Part);
+  if (!groups) return null;
+  const full = [...groups, ...embeddedV4Groups];
+  return full.length === 8 ? full : null;
+}
+
+function isAlwaysBlockedIpv4(a, b, c, d) {
+  if (a === 0) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  return false;
+}
+
+function isAlwaysBlockedHost(host) {
+  const h = normalizeHostForSsrf(host);
+  if (!h) return true;
+  if (ALWAYS_BLOCKED_HOSTS.has(h)) return true;
+
+  if (h.includes(":")) {
+    const groups = parseIpv6Groups(h);
+    if (!groups) return true;
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
+      return true;
+    }
+    if (g0 === 0xfd00 && g1 === 0x0ec2 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0x0254) {
+      return true;
+    }
+    if (g0 >= 0xfe80 && g0 <= 0xfebf) return true;
+    const isV4Compat = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
+    const isV4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
+    const isV4Translated = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0;
+    const isNat64 = g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
+    if (isV4Compat || isV4Mapped || isV4Translated || isNat64) {
+      const a = (g6 >> 8) & 0xff;
+      const b = g6 & 0xff;
+      const c = (g7 >> 8) & 0xff;
+      const d = g7 & 0xff;
+      if (a === 127 || isAlwaysBlockedIpv4(a, b, c, d)) return true;
+    }
+    if (g0 === 0x2002) {
+      const a = (g1 >> 8) & 0xff;
+      const b = g1 & 0xff;
+      const c = (g2 >> 8) & 0xff;
+      const d = g2 & 0xff;
+      if (a === 127 || isAlwaysBlockedIpv4(a, b, c, d)) return true;
+    }
+    return false;
+  }
+
+  const ipv4 = parseIpv4Octets(h);
+  if (ipv4) {
+    return isAlwaysBlockedIpv4(ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
+  }
+  return false;
+}
+
+function isPrivateOrLoopbackHost(host) {
+  const h = normalizeHostForSsrf(host);
+  if (!h) return true;
+  if (h === "localhost" || INTERNAL_HOST_SUFFIXES.some(suffix => h.endsWith(suffix))) return true;
+  if (isAlwaysBlockedHost(h)) return true;
+
+  if (h.includes(":")) {
+    const groups = parseIpv6Groups(h);
+    if (!groups) return true;
+    const [g0, g1, g2, g3, g4, g5] = groups;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) return true;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) return true;
+    if (g0 >= 0xfc00 && g0 <= 0xfdff) return true;
+    if (g0 >= 0xfe80 && g0 <= 0xfebf) return true;
+    if (g0 >= 0xfec0 && g0 <= 0xfeff) return true;
+    if (g0 >= 0xff00 && g0 <= 0xffff) return true;
+    if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true;
+    if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true;
+    if (g0 === 0x2002) return true;
+    if (g0 === 0x2001 && g1 === 0) return true;
+    if (g0 === 0x2001 && g1 === 0x0db8) return true;
+    return false;
+  }
+
+  const ipv4 = parseIpv4Octets(h);
+  if (!ipv4) {
+    if (!h.includes(".")) return true;
+    return false;
+  }
+  const [a, b, c] = ipv4;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 88 && c === 99) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+/**
+ * 严格校验并归一化外部上传端点 URL（fail-closed：仅允许公网 https://，禁止内嵌凭据、内网/回环/元数据/单标签与保留后缀）。
+ */
+export function validateUploadEndpointUrl(rawUrl, { label = "上传端点", allowLibsql = false } = {}) {
+  const trimmed = String(rawUrl ?? "").trim();
+  if (!trimmed) {
+    throw new Error(`无效的 ${label} URL 格式`);
+  }
+  const candidate = allowLibsql ? trimmed.replace(/^libsql:\/\//i, "https://") : trimmed;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`无效的 ${label} URL 格式`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} URL 不能包含内嵌账号或密码`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`${label} 仅允许使用 https:// 协议`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`${label} URL 不能包含查询参数或锚点`);
+  }
+  const host = normalizeHostForSsrf(parsed.hostname);
+  if (!host) {
+    throw new Error(`无效的 ${label} URL 格式`);
+  }
+  if (isAlwaysBlockedHost(host)) {
+    throw new Error(`${label} 不允许访问云元数据、链路本地或 IPv6 回环地址`);
+  }
+  if (isPrivateOrLoopbackHost(host)) {
+    throw new Error(`${label} 不允许访问内网、回环、单标签或保留地址`);
+  }
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+}
+
+export function normalizeTursoTargetKey(rawUrl) {
+  return validateUploadEndpointUrl(rawUrl, { label: "Turso", allowLibsql: true });
 }
 
 export function resolveS3DoneLogPath(bundleDir, endpointUrl, bucket) {
@@ -665,12 +879,22 @@ export function resolveS3RegionNode(endpointUrl, explicitRegion = "") {
 }
 
 export function buildS3ObjectUrlNode(endpointUrl, bucket, objectKey) {
-  const base = String(endpointUrl || "").trim().replace(/\/+$/, "");
+  const rawEndpoint = String(endpointUrl || "").trim();
   const cleanBucket = String(bucket || "").trim().replace(/^\/+|\/+$/g, "");
-  if (!base || !cleanBucket) throw new Error("缺少 S3_ENDPOINT 或 S3_BUCKET");
+  if (!rawEndpoint || !cleanBucket) throw new Error("缺少 S3_ENDPOINT 或 S3_BUCKET");
+  if (cleanBucket === "." || cleanBucket === ".." || cleanBucket.includes("..") || cleanBucket.includes("/") || cleanBucket.includes("\\") || /\s/.test(cleanBucket)) {
+    throw new Error("无效的 S3_BUCKET 名称");
+  }
+  const base = validateUploadEndpointUrl(rawEndpoint, { label: "S3 endpoint" });
   const cleanKey = String(objectKey || "").replace(/^\/+/, "");
-  const encodedKey = cleanKey.split("/").map(encodeRfc3986).join("/");
-  return `${base}/${encodeRfc3986(cleanBucket)}/${encodedKey}`;
+  const segments = cleanKey.split("/");
+  if (!cleanKey || segments.some(seg => !seg || seg === "." || seg === "..")) {
+    throw new Error("无效的 S3 对象键");
+  }
+  const encodedKey = segments.map(encodeRfc3986).join("/");
+  const builtUrl = `${base}/${encodeRfc3986(cleanBucket)}/${encodedKey}`;
+  validateUploadEndpointUrl(builtUrl, { label: "S3 请求" });
+  return builtUrl;
 }
 
 export function signS3RequestNode({ method, url, accessKeyId, secretAccessKey, region, headers = {}, now = new Date() }) {
@@ -743,7 +967,8 @@ export async function uploadManifestToS3({
   fmtBytes,
   isInterrupted = () => false
 }) {
-  const effectiveRegion = resolveS3RegionNode(endpoint, region);
+  const safeEndpoint = validateUploadEndpointUrl(endpoint, { label: "S3 endpoint" });
+  const effectiveRegion = resolveS3RegionNode(safeEndpoint, region);
   const prefixSet = new Set((prefixes || ["images"]).map(p => String(p).trim().replace(/\/+$/, "")).filter(Boolean));
   const selected = manifest.filter(m => {
     const p = String(m.key || "").split("/")[0] || "";
@@ -802,7 +1027,8 @@ export async function uploadManifestToS3({
       if (isInterrupted()) return;
       if (!fs.existsSync(rec.blobPath)) throw new Error(`blob 不存在：${rec.blobPath}`);
       const body = fs.readFileSync(rec.blobPath);
-      const url = buildS3ObjectUrlNode(endpoint, bucket, rec.key);
+      const url = buildS3ObjectUrlNode(safeEndpoint, bucket, rec.key);
+      validateUploadEndpointUrl(url, { label: "S3 请求" });
       await withRetry(
         async () => {
           const headers = signS3RequestNode({
@@ -888,9 +1114,9 @@ export function toTursoArg(v) {
   return { type: "text", value: String(v) };
 }
 
-async function execTursoPipeline(baseUrl, authToken, statements, timeoutMs = 45_000) {
-  const normalized = normalizeTursoTargetKey(baseUrl);
-  const url = `${normalized}/v2/pipeline`;
+export async function execTursoPipeline(baseUrl, authToken, statements, timeoutMs = 45_000) {
+  const normalized = validateUploadEndpointUrl(baseUrl, { label: "Turso", allowLibsql: true });
+  const url = validateUploadEndpointUrl(`${normalized}/v2/pipeline`, { label: "Turso pipeline" });
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -1106,7 +1332,7 @@ export async function uploadCommentsToTurso({
   if (!tursoUrl || !authToken) {
     throw new Error("直传 Turso 需要配置环境变量 TURSO_URL 和 TURSO_AUTH_TOKEN");
   }
-  const targetKey = normalizeTursoTargetKey(tursoUrl);
+  const targetKey = validateUploadEndpointUrl(tursoUrl, { label: "Turso", allowLibsql: true });
   const sourceFingerprint = computeTursoSourceFingerprint({ d1, r2, d1Path, includeChildBlobs });
   if (resetProgress && fs.existsSync(progressPath)) {
     fs.rmSync(progressPath, { force: true });

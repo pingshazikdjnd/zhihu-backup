@@ -5789,7 +5789,7 @@ test("Round-2 upload script fixes: interruptible withRetry & runWrangler SIGINT,
 
     globalThis.fetch = async (input) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.startsWith("https://s3.mock.local/")) {
+      if (url.startsWith("https://s3.mock.example/")) {
         return new Response(null, { status: 200 });
       }
       return origFetch(input);
@@ -5797,7 +5797,7 @@ test("Round-2 upload script fixes: interruptible withRetry & runWrangler SIGINT,
     await fedMod.uploadManifestToS3({
       manifest: [{ key: "images/next.png", blobPath: s3Blob, size: 4, etag: "etag-next", contentType: "image/png" }],
       prefixes: ["images"],
-      endpoint: "https://s3.mock.local",
+      endpoint: "https://s3.mock.example",
       bucket: "test-bucket",
       accessKeyId: "ak-1",
       secretAccessKey: "sk-1",
@@ -6926,5 +6926,117 @@ test("PR #25 6 follow-up fixes: per-child timestamps, pre-batch image budget & c
       clearTimeout(outerTimer);
       globalThis.fetch = origFetchHead;
     }
+  }
+});
+
+test("validateUploadEndpointUrl rejects insecure/private/metadata/credential S3 & Turso endpoints before any fetch", async () => {
+  const fedMod = await import(pathToFileURL(path.join(repoRoot, "scripts", "lib", "federated-upload.mjs")).href);
+
+  const rejectedUrls = [
+    "http://s3.us-west-004.backblazeb2.com",
+    "https://user:supersecret@example.com",
+    "https://token@example.com",
+    "https://169.254.169.254",
+    "https://100.100.100.200",
+    "https://[fd00:ec2::254]",
+    "https://127.0.0.1",
+    "https://2130706433",
+    "https://0177.0.0.1",
+    "https://0x7f000001",
+    "https://192.168.1.1",
+    "https://[::1]",
+    "https://[::ffff:127.0.0.1]",
+    "https://[2002:7f00:1::]",
+    "https://[64:ff9b::169.254.169.254]",
+    "https://s3.mock.local",
+    "https://service.internal",
+    "https://metadata",
+    "not a url",
+    "https://example.com?foo=bar",
+    "https://example.com#frag"
+  ];
+
+  // libsql:// is allowed only when allowLibsql=true and still validates normalized https host
+  assert.equal(
+    fedMod.validateUploadEndpointUrl("libsql://my-db.turso.io/", { label: "Turso", allowLibsql: true }),
+    "https://my-db.turso.io"
+  );
+  assert.throws(
+    () => fedMod.validateUploadEndpointUrl("libsql://my-db.turso.io", { label: "S3" }),
+    /https:\/\//
+  );
+  assert.throws(
+    () => fedMod.validateUploadEndpointUrl("libsql://127.0.0.1", { label: "Turso", allowLibsql: true }),
+    /内网|回环|不允许/
+  );
+
+  for (const bad of rejectedUrls) {
+    assert.throws(() => fedMod.validateUploadEndpointUrl(bad, { label: "端点", allowLibsql: true }), err => {
+      assert.equal(err.message.includes("supersecret"), false, "Error must never echo credentials");
+      return true;
+    });
+  }
+
+  const s3Dir = path.join(tempDir, "ssrf-upload-guard");
+  mkdirSync(s3Dir, { recursive: true });
+  const blobPath = path.join(s3Dir, "obj.bin");
+  writeFileSync(blobPath, Buffer.from("abc"));
+  const s3DoneLog = path.join(s3Dir, "s3-done.log");
+  const tursoProgPath = path.join(s3Dir, "turso-progress.json");
+
+  const tursoDb = new Database(":memory:");
+  tursoDb.exec(`
+    CREATE TABLE comments (id TEXT PRIMARY KEY, content_pk TEXT, parent_comment_id TEXT, comment_hash TEXT, first_seen_at TEXT, last_seen_at TEXT);
+    CREATE TABLE comment_threads (root_id TEXT PRIMARY KEY, content_pk TEXT, r2_key TEXT, child_count INTEGER, is_complete INTEGER, thread_hash TEXT, incoming_hash TEXT, preview_json TEXT, synced_at TEXT);
+  `);
+
+  let fetchCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    throw new Error("fetch must never be called for rejected upload endpoints");
+  };
+
+  try {
+    for (const bad of rejectedUrls) {
+      await assert.rejects(() =>
+        fedMod.uploadManifestToS3({
+          manifest: [{ key: "images/a.png", blobPath, size: 3, etag: "etag-1", contentType: "image/png" }],
+          prefixes: ["images"],
+          endpoint: bad,
+          bucket: "test-bucket",
+          accessKeyId: "ak",
+          secretAccessKey: "sk",
+          region: "auto",
+          concurrency: 1,
+          doneLogPath: s3DoneLog,
+          runPool: fedMod.runPool,
+          withRetry: fedMod.withRetry,
+          fmtInt: n => String(n),
+          fmtBytes: n => `${n} B`
+        })
+      );
+      await assert.rejects(() =>
+        fedMod.uploadCommentsToTurso({
+          d1: tursoDb,
+          r2: null,
+          r2BlobDir: s3Dir,
+          tursoUrl: bad,
+          authToken: "tok",
+          progressPath: tursoProgPath,
+          atomicWrite: (f, c) => writeFileSync(f, c, "utf8"),
+          withRetry: fedMod.withRetry,
+          fmtInt: n => String(n),
+          tableInfo: (conn, t) => conn.prepare(`PRAGMA table_info("${t}")`).all(),
+          quoteIdent: n => `"${String(n).replace(/"/g, '""')}"`,
+          isInterrupted: () => false
+        })
+      );
+      await assert.rejects(() => fedMod.execTursoPipeline(bad, "tok", [{ sql: "SELECT 1" }]));
+    }
+    assert.equal(fetchCalls, 0, "Zero fetch calls allowed when upload endpoint fails validation");
+  } finally {
+    globalThis.fetch = origFetch;
+    tursoDb.close();
   }
 });
