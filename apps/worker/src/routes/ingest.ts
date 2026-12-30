@@ -30,6 +30,8 @@ import {
   isLocalDevRequest,
   localDevContext,
   resolveActiveOffloadTargets,
+  recordExternalWriteFailure,
+  recordExternalWriteSuccess,
   ensureRemoteCommentSchema,
   putOffloadedContentHtml,
   validateExternalTargetUrl,
@@ -152,7 +154,9 @@ ingestRoutes.post("/content", async c => {
     if (!isSameContentHash || !hadStoredBody || forceRewriteBody) {
       if (storedHtml) {
         const targetPolicy = { allowLocalLoopback: isLocalDevRequest(c) };
-        const contentOffloads = await resolveActiveOffloadTargets(c.env.BUCKET, "contents", targetPolicy).catch(() => []);
+        const contentOffloads = await resolveActiveOffloadTargets(c.env.BUCKET, "contents", targetPolicy, {
+          excludeQuarantined: true
+        }).catch(() => []);
         for (const contentOffload of contentOffloads) {
           try {
             const alreadyOffloaded = !forceRewriteBody && isSameContentHash
@@ -163,9 +167,11 @@ ingestRoutes.post("/content", async c => {
               await putOffloadedContentHtml(contentOffload, pk, targetHash, storedHtml, targetPolicy);
               wroteBodyToStorage = true;
             }
+            recordExternalWriteSuccess(contentOffload);
             htmlOffloadedTo = contentOffload.name;
             break;
           } catch (err) {
+            recordExternalWriteFailure(contentOffload, err);
             // 当前外部库不可用或满额时自动顺延下一库，全部失败则无损降级回主 R2
             console.warn(`[ingest] content offload failed (${contentOffload.name}), trying next/fallback:`, err);
             htmlOffloadedTo = null;

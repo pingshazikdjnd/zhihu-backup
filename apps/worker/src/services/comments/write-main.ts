@@ -4,6 +4,8 @@ import { withKeyLock } from "../lock.js";
 import { purgeR2EdgeCache } from "../../utils/r2-cache.js";
 import {
   listReadableCommentOffloadTargets,
+  recordExternalWriteFailure,
+  recordExternalWriteSuccess,
   resolveActiveOffloadTargets
 } from "../external-storage/index.js";
 import type { IngestCommentsByRootInput, IngestRootCommentInput } from "shared";
@@ -36,7 +38,7 @@ import {
   type ExistingRootRow,
   type ExistingThreadRow
 } from "./shared.js";
-import { replaceCommentsByRootOffloaded } from "./write-offload.js";
+import { OffloadWritePhaseError, replaceCommentsByRootOffloaded } from "./write-offload.js";
 
 /**
  * 按根同步评论（新爬虫通道）。
@@ -63,17 +65,30 @@ async function replaceCommentsByRootInner(
   // 扩容分流：按序尝试已启用的外部 SQLite 扩容库（支持纯 CF 多 D1 或 Turso 顺延切库）；
   // 命中时整批评论（根评论 + 线程索引 + 楼中楼 JSON）只写外部库，主 D1/R2 零写入；
   // 某外部库写满/限流/超时时自动顺延到下一个启用库，全部失败再无损降级回主库。
-  const offloadTargets = (await resolveActiveOffloadTargets(env.BUCKET, "comments").catch(() => []))
+  const allOffloadTargets = (await resolveActiveOffloadTargets(env.BUCKET, "comments").catch(() => []))
     .filter(t => t.provider === "turso" || t.provider === "cloudflare_d1");
-  // 活跃分流库全部写入失败降级回主 D1 时，本次绝不回头探测故障外库（探测只会再等一次超时）
-  let offloadWriteFailed = false;
-  const failedTargetIds = new Set<string>();
-  for (const target of offloadTargets) {
+  const writableOffloadTargets = (await resolveActiveOffloadTargets(env.BUCKET, "comments", undefined, { excludeQuarantined: true }).catch(() => []))
+    .filter(t => t.provider === "turso" || t.provider === "cloudflare_d1");
+  // 活跃分流库全部写入失败降级回主 D1 时，本次绝不回头探测不可读故障外库（探测只会再等一次超时）；
+  // 仅在写盘阶段失败或处于写满隔离冷却的节点，仍保留可读性以完成跨库删评对账，绝不跳过全量核查。
+  let offloadWriteFailed = allOffloadTargets.length > writableOffloadTargets.length;
+  const readFailedTargetIds = new Set<string>();
+  const isTransportUnreachableErr = (err: unknown): boolean => {
+    const msg = err instanceof Error ? err.message : String(err ?? "");
+    return /超时|timed?\s*out|abort|network|fetch failed|econn|enotfound|502|503|504/i.test(msg);
+  };
+  for (const target of writableOffloadTargets) {
     try {
-      return await replaceCommentsByRootOffloaded(input, target, env, failedTargetIds);
+      const result = await replaceCommentsByRootOffloaded(input, target, env, readFailedTargetIds);
+      recordExternalWriteSuccess(target);
+      return result;
     } catch (err) {
       offloadWriteFailed = true;
-      failedTargetIds.add(target.id);
+      const rootCause = err instanceof OffloadWritePhaseError ? err.cause : err;
+      recordExternalWriteFailure(target, rootCause);
+      if (!(err instanceof OffloadWritePhaseError) || isTransportUnreachableErr(rootCause)) {
+        readFailedTargetIds.add(target.id);
+      }
       console.warn(`[comments] 外部扩容库写入失败 (${target.name})，尝试顺延下一库或降级写回主库:`, err);
     }
   }
@@ -201,7 +216,7 @@ async function replaceCommentsByRootInner(
           bucket: env.BUCKET,
           contentPk: input.contentPk,
           rootIds: transitionCandidateIds,
-          failedTargetIds
+          failedTargetIds: readFailedTargetIds
         })
       : Promise.resolve({
           failed: false,
@@ -212,7 +227,7 @@ async function replaceCommentsByRootInner(
       ? fetchOtherExternalLiveRoots({
           bucket: env.BUCKET,
           contentPk: input.contentPk,
-          failedTargetIds
+          failedTargetIds: readFailedTargetIds
         })
       : Promise.resolve({ failed: false, roots: [] })
   ]);
@@ -564,12 +579,20 @@ async function replaceCommentsByRootInner(
     }
     let archivedTotal = archivedChildMap.size;
     for (const cCount of archivedChildMap.values()) archivedTotal += cCount;
-    rootStmts.push(database.prepare(`
-      UPDATE contents
-      SET archived_comment_count = MAX(COALESCE(archived_comment_count, 0), comment_count, ?),
-          comment_count = 0
-      WHERE pk = ?
-    `).bind(archivedTotal, input.contentPk));
+    rootStmts.push(database.prepare(
+      otherLiveRootsRes.failed
+        ? `
+          UPDATE contents
+          SET archived_comment_count = MAX(COALESCE(archived_comment_count, 0), comment_count, ?)
+          WHERE pk = ?
+        `
+        : `
+          UPDATE contents
+          SET archived_comment_count = MAX(COALESCE(archived_comment_count, 0), comment_count, ?),
+              comment_count = 0
+          WHERE pk = ?
+        `
+    ).bind(archivedTotal, input.contentPk));
   }
 
   // 评论区显式状态回写（例如 comment_v5 顶层 comment_status.type===1 闭评或重开）：
@@ -1009,11 +1032,11 @@ async function replaceCommentsByRootInner(
   // 若本次是从刚失败的活跃外库降级回主 D1，直接跳过外部库探测，避免对刚故障的外部库再等一次超时。
   if (
     !offloadWriteFailed &&
-    !offloadWriteFailed &&
-    offloadTargets.length === 0 &&
+    allOffloadTargets.length === 0 &&
     (confirmedFastPathRoots.size > 0 || alreadyDeletedRoots.length > 0)
   ) {
-    const readableTargets = await listReadableCommentOffloadTargets(env.BUCKET).catch(() => []);
+    const readableTargets = (await listReadableCommentOffloadTargets(env.BUCKET).catch(() => []))
+      .filter(t => t.storageRole !== "archive");
     if (readableTargets.length > 0) {
       const candidateIds = Array.from(new Set([
         ...confirmedFastPathRoots.keys(),
@@ -1045,6 +1068,42 @@ async function replaceCommentsByRootInner(
           ).bind(plan.deletedBumpIso, ...chunk));
         }
       }
+    }
+  }
+
+  // 若全量对账期间未能完整扫描可读外部历史写入库，为首个存活根保留待重试线程信号，
+  // 防止被跳过的历史写入库因主库已标 is_complete=1 而被永久免除后续全量对账。
+  if (!input.partial && otherLiveRootsRes.failed && prepared.length > 0) {
+    const anchor = prepared.find(p => p.root.isDeleted !== true);
+    if (anchor) {
+      confirmedFastPathRoots.delete(anchor.root.id);
+      const existingAnchorThread = existingThreads.get(anchor.root.id);
+      const anchorCount = Math.max(
+        anchor.root.childCount,
+        anchor.children.length,
+        existingAnchorThread?.child_count ?? 0,
+        Number(existingMap.get(anchor.root.id)?.child_count ?? 0)
+      );
+      threadStmts.push(database.prepare(`
+        INSERT INTO comment_threads (
+          root_id, content_pk, r2_key, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at
+        ) VALUES (?, ?, ?, ?, 0, ?, '', ?, ?)
+        ON CONFLICT(root_id) DO UPDATE SET
+          content_pk = excluded.content_pk,
+          r2_key = excluded.r2_key,
+          child_count = MAX(comment_threads.child_count, excluded.child_count),
+          is_complete = 0,
+          incoming_hash = '',
+          synced_at = excluded.synced_at
+      `).bind(
+        anchor.root.id,
+        input.contentPk,
+        childCommentsKey(anchor.root.id),
+        anchorCount,
+        existingAnchorThread?.thread_hash ?? "",
+        existingAnchorThread?.preview_json ?? "[]",
+        now
+      ));
     }
   }
 

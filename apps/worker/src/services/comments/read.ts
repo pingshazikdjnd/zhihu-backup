@@ -364,6 +364,8 @@ export async function listRootCommentsPage(
   let subrequestsUsed = 0;
   // 游标续扫路径的跨源权威副本校验结果（id -> 当前候选是否就是权威副本）
   const verifiedWinnerCache = new Map<string, boolean>();
+  // 非游标 live_only=1 路径的活跃源软删墓碑核验结果（id -> 是否确认存活）
+  const liveVerifiedCache = new Map<string, boolean>();
 
   if (parsedCursor) {
     // 续扫：所有源从 after 排序键之后继续，skipRemaining 用游标里的 skip。
@@ -499,6 +501,7 @@ export async function listRootCommentsPage(
     // 所以此前调用里已被淘汰的旧副本可能在后续页「复活」——它们仍满足新的 keyset 边界。
     // 这里按子请求预算循环校验，直到足够填满本页 + 跳过数 + leftover 检测，绝不消费未校验条目。
     let cursorVerifyExhausted = false;
+    let tombstoneVerifyExhausted = false;
     if (parsedCursor !== null) {
       const targetVerified = Math.max(0, limit - pageEntries.length) + 1 + skipRemaining;
       while (true) {
@@ -546,24 +549,114 @@ export async function listRootCommentsPage(
           if (!isWinner) emittedIds.add(id);
         }
       }
+    } else if (liveOnly && sources.some(s => s.isActiveSource && !s.failed)) {
+      // 非游标 live_only=1 路径：将活跃源墓碑核验移入归并主循环的候选确认阶段，
+      // 确认存活后再占用 skipRemaining 与 limit，避免填满后再 splice 导致返回空页却 hasMore=true 死循环。
+      const targetVerified = Math.max(0, limit - pageEntries.length) + 1 + skipRemaining;
+      while (true) {
+        const currentActive = sources.filter(s => s.isActiveSource && !s.failed);
+        if (currentActive.length === 0) break;
+        let confirmedLive = 0;
+        const batch: RootMergeEntry[] = [];
+        const maxBatch = Math.min(Math.max(1, targetVerified), D1_MAX_SQL_PARAMS - 1);
+        for (const entry of sorted) {
+          if (emittedIds.has(entry.row.id)) continue;
+          const cached = liveVerifiedCache.get(entry.row.id);
+          if (cached === false) {
+            emittedIds.add(entry.row.id);
+            continue;
+          }
+          const needsProbe = currentActive.some(as => as.index !== entry.sourceIndex);
+          if (cached === true || !needsProbe) {
+            if (cached !== true) liveVerifiedCache.set(entry.row.id, true);
+            confirmedLive++;
+            if (confirmedLive >= targetVerified) break;
+            continue;
+          }
+          batch.push(entry);
+          if (batch.length >= maxBatch) break;
+        }
+        if (confirmedLive >= targetVerified || batch.length === 0) break;
+        const probeActiveTargets = currentActive.filter(as => batch.some(e => e.sourceIndex !== as.index));
+        if (probeActiveTargets.length === 0) {
+          for (const e of batch) liveVerifiedCache.set(e.row.id, true);
+          continue;
+        }
+        if (subrequestsUsed + probeActiveTargets.length > MULTI_SOURCE_MAX_SUBREQUESTS) {
+          scanGuardHit = true;
+          tombstoneVerifyExhausted = true;
+          break;
+        }
+        subrequestsUsed += probeActiveTargets.length;
+        const suppressedIds = new Set<string>();
+        await Promise.all(
+          probeActiveTargets.map(async activeSource => {
+            const otherEntries = batch.filter(
+              e => e.sourceIndex !== activeSource.index && !suppressedIds.has(e.row.id)
+            );
+            if (otherEntries.length === 0) return;
+            const otherById = new Map(otherEntries.map(e => [e.row.id, e]));
+            const otherIds = Array.from(otherById.keys());
+            const placeholders = otherIds.map(() => "?").join(", ");
+            const sql = `
+              SELECT id, deleted_at, last_seen_at
+              FROM comments
+              WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 1
+                AND id IN (${placeholders})
+            `;
+            try {
+              const rawRows = activeSource.isMain
+                ? (await database.prepare(sql).bind(contentPk, ...otherIds).all<Record<string, any>>()).results ?? []
+                : (await executeRemoteSql(activeSource.target as ExternalStorageTarget, sql, [contentPk, ...otherIds])).rows ?? [];
+              for (const raw of rawRows) {
+                const id = raw?.id == null ? "" : String(raw.id);
+                const entry = otherById.get(id);
+                if (!entry) continue;
+                const tombTs = maxTimestampMs(raw?.deleted_at ?? null, raw?.last_seen_at ?? null);
+                const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
+                if (tombTs !== null && (entryTs === null || tombTs >= entryTs)) {
+                  suppressedIds.add(id);
+                }
+              }
+            } catch {
+              activeSource.failed = true;
+              activeSource.exhausted = true;
+              anyRemoteFailed = true;
+            }
+          })
+        );
+        for (const entry of batch) {
+          if (suppressedIds.has(entry.row.id)) {
+            liveVerifiedCache.set(entry.row.id, false);
+            emittedIds.add(entry.row.id);
+          } else {
+            liveVerifiedCache.set(entry.row.id, true);
+          }
+        }
+      }
     }
 
     leftoverExists = false;
     let stoppedOnUnverified = false;
     let lastSkippedKey: RootSortKey | null = null;
     let lastEliminatedKey: RootSortKey | null = null;
+    const requireNonCursorTombstoneCheck = parsedCursor === null && liveOnly && sources.some(s => s.isActiveSource && !s.failed);
     for (const entry of sorted) {
       if (emittedIds.has(entry.row.id)) {
         if (
-          parsedCursor !== null &&
           pageEntries.length === 0 &&
-          verifiedWinnerCache.get(entry.row.id) === false
+          (verifiedWinnerCache.get(entry.row.id) === false || liveVerifiedCache.get(entry.row.id) === false)
         ) {
           lastEliminatedKey = rootSortKeyOf(entry.row);
         }
         continue;
       }
       if (parsedCursor !== null && verifiedWinnerCache.get(entry.row.id) !== true) {
+        stoppedOnUnverified = true;
+        scanGuardHit = true;
+        break;
+      }
+      if (requireNonCursorTombstoneCheck && liveVerifiedCache.get(entry.row.id) !== true) {
         stoppedOnUnverified = true;
         scanGuardHit = true;
         break;
@@ -592,7 +685,7 @@ export async function listRootCommentsPage(
         : (lastSkippedKey ?? lastEliminatedKey);
 
     // 仅在真正消费完本水位窗口后推进 lastWatermark；若中途因游标校验预算中断，推进到已安全消费/确认淘汰的最远键
-    if (!stoppedOnUnverified && !cursorVerifyExhausted && !leftoverExists && watermark !== null) {
+    if (!stoppedOnUnverified && !cursorVerifyExhausted && !tombstoneVerifyExhausted && !leftoverExists && watermark !== null) {
       lastWatermark = watermark;
     } else if (advancedKey !== null) {
       if (lastWatermark === null || compareRootSortKeys(advancedKey, lastWatermark) < 0) {
@@ -604,7 +697,7 @@ export async function listRootCommentsPage(
       if (s.buffer.length > 0) s.buffer = s.buffer.filter(r => !emittedIds.has(r.id));
     }
 
-    if (stoppedOnUnverified || cursorVerifyExhausted) break;
+    if (stoppedOnUnverified || cursorVerifyExhausted || tombstoneVerifyExhausted) break;
     if (pageEntries.length >= limit && leftoverExists) break;
     if (sources.every(s => s.exhausted)) break;
   }
@@ -631,61 +724,8 @@ export async function listRootCommentsPage(
     nextCursor = encodeRootCommentCursor({ v: 1, after: lastWatermark, skip: skipRemaining });
   }
 
-  // 多源 live_only=1 场景下，对每个健康活跃源批量核验非该源产出的条目：
-  // 只要任一活跃库持有更新的软删墓碑（tombTs >= entryTs），即压制旧非活跃库或旧顺延库的陈旧活根；
-  // 单活跃源场景下仅触发与此前相同的 1 批核验，不产生额外开销。
-  if (liveOnly && pageEntries.length > 0) {
-    const activeSources = sources.filter(s => s.isActiveSource && !s.failed);
-    if (activeSources.length > 0) {
-      const suppressedIds = new Set<string>();
-      for (const activeSource of activeSources) {
-        const otherEntries = pageEntries.filter(
-          e => e.sourceIndex !== activeSource.index && !suppressedIds.has(e.row.id)
-        );
-        if (otherEntries.length === 0) continue;
-        const otherById = new Map(otherEntries.map(e => [e.row.id, e]));
-        const otherIds = Array.from(otherById.keys());
-        try {
-          const chunkSize = D1_MAX_SQL_PARAMS - 1;
-          for (let i = 0; i < otherIds.length; i += chunkSize) {
-            const chunk = otherIds.slice(i, i + chunkSize);
-            const placeholders = chunk.map(() => "?").join(", ");
-            const sql = `
-              SELECT id, deleted_at, last_seen_at
-              FROM comments
-              WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 1
-                AND id IN (${placeholders})
-            `;
-            const rawRows = activeSource.isMain
-              ? (await database.prepare(sql).bind(contentPk, ...chunk).all<Record<string, any>>()).results ?? []
-              : (await executeRemoteSql(activeSource.target as ExternalStorageTarget, sql, [contentPk, ...chunk])).rows ?? [];
-            for (const raw of rawRows) {
-              const id = raw?.id == null ? "" : String(raw.id);
-              const entry = otherById.get(id);
-              if (!entry) continue;
-              const tombTs = maxTimestampMs(raw?.deleted_at ?? null, raw?.last_seen_at ?? null);
-              const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
-              if (tombTs !== null && (entryTs === null || tombTs >= entryTs)) {
-                suppressedIds.add(id);
-              }
-            }
-          }
-        } catch {
-          anyRemoteFailed = true;
-          nextCursor = undefined;
-        }
-      }
-      if (suppressedIds.size > 0) {
-        for (let i = pageEntries.length - 1; i >= 0; i--) {
-          if (suppressedIds.has(pageEntries[i].row.id)) pageEntries.splice(i, 1);
-        }
-      }
-    }
-  }
-
-  // 护栏截断且已推进水位、产出了可续扫游标时仍报 hasMore=true；
-  // 只有「没推进任何进度且页为空」才不报，避免调用方按 offset + data.length 原地踏步。
-  const scanGuardCanContinue = scanGuardHit && (pageEntries.length > 0 || Boolean(nextCursor));
+  // 游标调用方在护栏推进水位且产出 nextCursor 时继续；非游标调用方绝不能在空页时收到 hasMore=true 以免死循环。
+  const scanGuardCanContinue = scanGuardHit && (pageEntries.length > 0 || (parsedCursor !== null && Boolean(nextCursor)));
   const hasMore = withinRange && (leftoverExists || scanGuardCanContinue || anyRemoteFailed);
 
   const mainRowsInPage = pageEntries.filter(e => e.isMain).map(e => e.row);
@@ -832,7 +872,7 @@ async function verifyCursorCandidates(
         const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
         if (
           tombTs !== null &&
-          (entryTs === null || tombTs > entryTs || (tombTs === entryTs && other.source.isActiveSource && !entry.isActiveSource))
+          (entryTs === null || tombTs > entryTs || (tombTs === entryTs && other.source.isActiveSource))
         ) {
           defeated = true;
           break;

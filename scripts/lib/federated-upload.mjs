@@ -102,6 +102,156 @@ const SHARD_SQLITE_OVERHEAD_FACTOR = 1.6;
 const SHARD_ROW_FIXED_BYTES = 240;
 const D1_HARD_LIMIT_WARNING_BYTES = 480 * 1024 * 1024;
 const MAX_TURSO_PIPELINE_BYTES = 1_500_000;
+export const MAX_FREE_CF_SHARDS = 9;
+
+export function interruptibleSleep(ms, shouldStop = () => false, subscribeWake = null) {
+  const delay = Math.max(0, Number(ms) || 0);
+  if (delay === 0 || shouldStop()) return Promise.resolve();
+  return new Promise(resolve => {
+    let settled = false;
+    let timer = null;
+    let pollTimer = null;
+    let unsubscribe = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (pollTimer) clearInterval(pollTimer);
+      if (typeof unsubscribe === "function") {
+        try {
+          unsubscribe();
+        } catch {
+          /* ignore */
+        }
+      }
+      resolve();
+    };
+    timer = setTimeout(finish, delay);
+    if (typeof subscribeWake === "function") {
+      unsubscribe = subscribeWake(finish);
+    }
+    // 兜底短轮询（≤50ms）：即使调用方仅通过布尔标志触发停止，也能提前唤醒
+    pollTimer = setInterval(() => {
+      if (shouldStop()) finish();
+    }, Math.min(50, delay));
+    if (shouldStop()) finish();
+  });
+}
+
+export async function withRetry(
+  fn,
+  {
+    attempts = 3,
+    label = "operation",
+    baseDelayMs = 1200,
+    shouldStop = () => false,
+    subscribeWake = null
+  } = {}
+) {
+  let lastErr;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    if (shouldStop()) {
+      const stopErr = new Error(`${label} 已收到中断信号，停止执行`);
+      stopErr.fatal = true;
+      stopErr.interrupted = true;
+      throw lastErr || stopErr;
+    }
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastErr = err;
+      if (shouldStop()) {
+        if (err && typeof err === "object") {
+          err.fatal = true;
+          err.interrupted = true;
+        }
+        break;
+      }
+      if (err?.fatal || err?.interrupted) break;
+      if (attempt >= attempts) break;
+      const expDelay = baseDelayMs * 2 ** (attempt - 1);
+      const retryAfterMs = Number(err?.retryAfterMs);
+      const delay = Number.isFinite(retryAfterMs) && retryAfterMs >= 0 ? retryAfterMs : expDelay;
+      const short = String(err?.message || err).replace(/\s+/g, " ").slice(0, 300);
+      console.warn(`  [RETRY] ${label} 第 ${attempt} 次失败：${short}；${Math.max(1, Math.round(delay / 1000))} 秒后重试`);
+      await interruptibleSleep(delay, shouldStop, subscribeWake);
+      if (shouldStop()) {
+        if (lastErr && typeof lastErr === "object") {
+          lastErr.fatal = true;
+          lastErr.interrupted = true;
+        }
+        break;
+      }
+    }
+  }
+  throw lastErr;
+}
+
+export function buildWranglerError(result, { interrupted = false, tailChars = 800 } = {}) {
+  const isSigint = Boolean(interrupted || result?.interrupted || result?.signal === "SIGINT");
+  if (isSigint) {
+    const err = new Error(`wrangler 收到中断信号 (${result?.signal || "SIGINT"})，中止重试`);
+    err.fatal = true;
+    err.interrupted = true;
+    return err;
+  }
+  const tail = String(result?.stderr || result?.stdout || "").slice(-tailChars);
+  return new Error(`wrangler 退出码 ${result?.code}：${tail}`);
+}
+
+export function readJsonProgressFile(filePath, { resetFlag, label = "断点进度文件" } = {}) {
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `${label}损坏无法解析（${filePath}）：${msg}。` +
+        (resetFlag ? `请删除该文件或追加 ${resetFlag} 重置进度。` : "请删除该文件后重试。")
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `${label}格式无效（${filePath}）：期望 JSON 对象。` +
+        (resetFlag ? `请删除该文件或追加 ${resetFlag} 重置进度。` : "请删除该文件后重试。")
+    );
+  }
+  return parsed;
+}
+
+export function resolveSkipDoneImageTasksOption({ skipDoneFlag = false, includeDoneFlag = false, profile = "full" } = {}) {
+  if (skipDoneFlag && includeDoneFlag) {
+    throw new Error("--skip-done-image-tasks 与 --include-done-image-tasks 不能同时使用。");
+  }
+  if (includeDoneFlag) return false;
+  if (skipDoneFlag) return true;
+  return profile !== "full";
+}
+
+export function planRemoteR2ResumeListing({
+  hasApi,
+  wipeR2Done,
+  wipeR2Skipped,
+  wipedR2InCurrentRun = false,
+  hasPriorR2Progress = false,
+  bundleMetaScope,
+  wipeUnlistedR2Prefixes = false
+}) {
+  if (!hasApi || !wipeR2Done || wipeR2Skipped) {
+    return { action: "skip", reason: "no_api_or_wipe_unverified", prefixes: [] };
+  }
+  if (wipedR2InCurrentRun && !hasPriorR2Progress) {
+    return { action: "skip", reason: "wiped_in_current_run", prefixes: [] };
+  }
+  if (!bundleMetaScope?.valid && !wipeUnlistedR2Prefixes) {
+    return { action: "skip", reason: "invalid_bundle_meta", prefixes: [] };
+  }
+  const prefixes = Array.isArray(bundleMetaScope?.prefixes) ? bundleMetaScope.prefixes : null;
+  if (prefixes && prefixes.length > 0 && !wipeUnlistedR2Prefixes) {
+    return { action: "list_prefixes", reason: "scoped_prefixes", prefixes: prefixes.map(p => `${p}/`) };
+  }
+  return { action: "list_all", reason: "full_bucket", prefixes: [""] };
+}
 
 export function redactSecrets(text, secrets = []) {
   let out = String(text ?? "");
@@ -231,13 +381,15 @@ export function planCommentShards(d1, { maxShardMb = 360 } = {}) {
     });
   }
 
-  const groups = Array.from(allPks.values()).sort((a, b) => (a.contentPk < b.contentPk ? -1 : a.contentPk > b.contentPk ? 1 : 0));
+  // First-Fit Decreasing (FFD)：按预估 SQLite 体积降序装箱，优先填入首个仍能容纳的既有分片以最大化填充率、减少碎片分片
+  const groups = Array.from(allPks.values()).sort(
+    (a, b) => b.estSqliteBytes - a.estSqliteBytes || (a.contentPk < b.contentPk ? -1 : a.contentPk > b.contentPk ? 1 : 0)
+  );
   if (!groups.length) return [];
 
   const shards = [];
-  let current = null;
   const openShard = () => {
-    current = {
+    const s = {
       index: shards.length + 1,
       name: `shard-${String(shards.length + 1).padStart(2, "0")}`,
       contentPks: [],
@@ -246,19 +398,21 @@ export function planCommentShards(d1, { maxShardMb = 360 } = {}) {
       estimatedSqliteBytes: 0,
       oversized: false
     };
-    shards.push(current);
+    shards.push(s);
+    return s;
   };
 
   for (const g of groups) {
-    if (!current || (current.contentPks.length > 0 && current.estimatedSqliteBytes + g.estSqliteBytes > maxBytes)) {
-      openShard();
+    let target = shards.find(s => s.estimatedSqliteBytes + g.estSqliteBytes <= maxBytes) || null;
+    if (!target) {
+      target = openShard();
     }
-    current.contentPks.push(g.contentPk);
-    current.commentRows += g.commentRows;
-    current.threadRows += g.threadRows;
-    current.estimatedSqliteBytes += g.estSqliteBytes;
-    if (current.estimatedSqliteBytes > maxBytes || current.estimatedSqliteBytes > D1_HARD_LIMIT_WARNING_BYTES) {
-      current.oversized = true;
+    target.contentPks.push(g.contentPk);
+    target.commentRows += g.commentRows;
+    target.threadRows += g.threadRows;
+    target.estimatedSqliteBytes += g.estSqliteBytes;
+    if (target.estimatedSqliteBytes > maxBytes || target.estimatedSqliteBytes > D1_HARD_LIMIT_WARNING_BYTES) {
+      target.oversized = true;
     }
   }
 
@@ -432,6 +586,14 @@ export function exportCommentShards({
   }
 
   const summaries = Array.from(shardSummaries.values()).sort((a, b) => a.index - b.index);
+  const exceedsFreeShardLimit = summaries.length > MAX_FREE_CF_SHARDS;
+  if (exceedsFreeShardLimit) {
+    console.warn(
+      `  [WARN] 规划评论分片数已达 ${summaries.length} 个（连同 1 个主库共需 ${summaries.length + 1} 个 D1），` +
+        `已超出 Cloudflare 免费计划同账号 10 个 D1 数据库上限（最多 ${MAX_FREE_CF_SHARDS} 个评论分片）。` +
+        `建议增大 --max-shard-mb（最高 480），或改用 --profile=federated（Turso 5 GB 单库）。`
+    );
+  }
   const metaPath = path.join(shardRootDir, "shards-meta.json");
   atomicWrite(
     metaPath,
@@ -439,6 +601,8 @@ export function exportCommentShards({
       {
         generatedAt: new Date().toISOString(),
         shardCount: summaries.length,
+        maxFreeShardCount: MAX_FREE_CF_SHARDS,
+        exceedsFreeShardLimit,
         shards: summaries.map(s => ({
           index: s.index,
           name: s.name,
@@ -454,7 +618,7 @@ export function exportCommentShards({
       2
     )
   );
-  return { metaPath, shards: summaries };
+  return { metaPath, shards: summaries, exceedsFreeShardLimit };
 }
 
 // ---------------------------------------------------------------------------
@@ -587,7 +751,19 @@ export async function uploadManifestToS3({
   });
 
   const doneSet = new Set();
+  let needsLeadingNewline = false;
   if (fs.existsSync(doneLogPath)) {
+    const stat = fs.statSync(doneLogPath);
+    if (stat.size > 0) {
+      const fdCheck = fs.openSync(doneLogPath, "r");
+      try {
+        const lastByte = Buffer.alloc(1);
+        fs.readSync(fdCheck, lastByte, 0, 1, stat.size - 1);
+        needsLeadingNewline = lastByte[0] !== 0x0a;
+      } finally {
+        fs.closeSync(fdCheck);
+      }
+    }
     for (const line of fs.readFileSync(doneLogPath, "utf8").split("\n")) {
       const t = line.trim();
       if (t) doneSet.add(t);
@@ -616,6 +792,9 @@ export async function uploadManifestToS3({
   let lastLog = Date.now();
   const started = Date.now();
   const doneFd = fs.openSync(doneLogPath, "a");
+  if (needsLeadingNewline) {
+    fs.writeSync(doneFd, "\n");
+  }
 
   try {
     await runPool(todo, concurrency, async rec => {
@@ -663,7 +842,7 @@ export async function uploadManifestToS3({
             clearTimeout(timer);
           }
         },
-        { attempts: 4, label: `S3 PUT ${rec.key}` }
+        { attempts: 4, label: `S3 PUT ${rec.key}`, shouldStop: isInterrupted }
       );
       const identity = identityOf(rec);
       if (identity) {
@@ -933,7 +1112,10 @@ export async function uploadCommentsToTurso({
   }
   let progress;
   if (fs.existsSync(progressPath)) {
-    progress = JSON.parse(fs.readFileSync(progressPath, "utf8"));
+    progress = readJsonProgressFile(progressPath, {
+      resetFlag: "--reset-turso-progress",
+      label: "Turso 断点进度文件"
+    });
     if (progress.targetKey && progress.targetKey !== targetKey) {
       throw new Error(
         `Turso 断点文件目标库不匹配：进度记录为 ${progress.targetKey}，当前 TURSO_URL 为 ${targetKey}。` +
@@ -976,17 +1158,42 @@ export async function uploadCommentsToTurso({
     console.log("  1) 初始化 Turso 远程表结构与索引...");
     await withRetry(
       () => execTursoPipeline(tursoUrl, authToken, REMOTE_SHARD_SCHEMA_STATEMENTS.map(sql => ({ sql }))),
-      { attempts: 3, label: "Turso schema init" }
+      { attempts: 3, label: "Turso schema init", shouldStop: isInterrupted }
     );
-    for (const alterSql of [
-      `ALTER TABLE comments ADD COLUMN is_collapsed INTEGER NOT NULL DEFAULT 0`,
-      `ALTER TABLE comments ADD COLUMN is_reviewing INTEGER NOT NULL DEFAULT 0`
-    ]) {
-      try {
-        await execTursoPipeline(tursoUrl, authToken, [{ sql: alterSql }]);
-      } catch (err) {
-        if (!/duplicate column/i.test(String(err?.message || err))) throw err;
+    let existingRemoteCols = null;
+    try {
+      const pragmaRes = await withRetry(
+        () => execTursoPipeline(tursoUrl, authToken, [{ sql: `PRAGMA table_info(comments)` }]),
+        { attempts: 3, label: "Turso pragma comments", shouldStop: isInterrupted }
+      );
+      const resObj = pragmaRes?.[0]?.response?.result;
+      const cols = Array.isArray(resObj?.cols) ? resObj.cols : [];
+      const rows = Array.isArray(resObj?.rows) ? resObj.rows : null;
+      if (rows && rows.length > 0) {
+        const nameIdx = cols.findIndex(c => String(c?.name || "").toLowerCase() === "name");
+        const colPos = nameIdx >= 0 ? nameIdx : 1;
+        existingRemoteCols = new Set(rows.map(r => String(r?.[colPos]?.value ?? "")).filter(Boolean));
       }
+    } catch (err) {
+      if (isInterrupted() || err?.fatal || err?.interrupted) throw err;
+      existingRemoteCols = null;
+    }
+    for (const { col, sql } of [
+      { col: "is_collapsed", sql: `ALTER TABLE comments ADD COLUMN is_collapsed INTEGER NOT NULL DEFAULT 0` },
+      { col: "is_reviewing", sql: `ALTER TABLE comments ADD COLUMN is_reviewing INTEGER NOT NULL DEFAULT 0` }
+    ]) {
+      if (existingRemoteCols && existingRemoteCols.has(col)) continue;
+      await withRetry(
+        async () => {
+          try {
+            await execTursoPipeline(tursoUrl, authToken, [{ sql }]);
+          } catch (err) {
+            if (/duplicate column/i.test(String(err?.message || err))) return;
+            throw err;
+          }
+        },
+        { attempts: 3, label: `Turso alter ${col}`, shouldStop: isInterrupted }
+      );
     }
     progress.schemaDone = true;
     atomicWrite(progressPath, JSON.stringify(progress, null, 2));
@@ -1048,7 +1255,8 @@ export async function uploadCommentsToTurso({
         if (stmts.length) {
           await withRetry(() => execTursoPipeline(tursoUrl, authToken, stmts), {
             attempts: 4,
-            label: `Turso ${table} batch`
+            label: `Turso ${table} batch`,
+            shouldStop: isInterrupted
           });
           progress[progressKey] = lastRowid;
           atomicWrite(progressPath, JSON.stringify(progress, null, 2));
@@ -1163,7 +1371,8 @@ export async function uploadCommentsToTurso({
         if (stmts.length) {
           await withRetry(() => execTursoPipeline(tursoUrl, authToken, stmts), {
             attempts: 4,
-            label: "Turso child_comment_blobs batch"
+            label: "Turso child_comment_blobs batch",
+            shouldStop: isInterrupted
           });
           sentBlobs += stmts.length;
         }

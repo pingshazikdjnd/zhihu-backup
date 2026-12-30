@@ -24,6 +24,20 @@ const MAIN_COMMENT_COUNT_TTL_MS = 5 * 60_000;
 const MAIN_COMMENT_COUNT_R2_REUSE_MS = 6 * 60 * 60_000;
 const MAIN_COMMENT_COUNT_ERROR_COOLDOWN_MS = 60_000;
 const R2_STATS_CACHE_KEY = "meta/stats_cache.json";
+const EXTERNAL_WRITE_QUARANTINE_MS = 10 * 60_000;
+const EXTERNAL_WRITE_FULL_ERROR_THRESHOLD = 2;
+const EXTERNAL_WRITE_FAILURE_THRESHOLD = 3;
+const QUOTA_OR_FULL_ERROR_RE =
+  /quota|exceeded|sqlite_full|disk\s+full|database\s+is\s+full|storage\s+limit|max.*size|read-only|readonly|insufficient\s+storage|\b(?:402|413|507)\b/i;
+
+type WriteCircuitEntry = {
+  consecutiveFailures: number;
+  fullErrorCount: number;
+  quarantinedUntil: number;
+  updatedAt: string;
+};
+
+const writeCircuitState = new Map<string, WriteCircuitEntry>();
 
 let cachedExternalTargets: {
   at: number;
@@ -41,6 +55,72 @@ let mainCommentCountErrorCooldownUntil = 0;
 export function invalidateExternalTargetsCache(): void {
   cachedExternalTargets = null;
   targetsCacheGeneration += 1;
+  writeCircuitState.clear();
+}
+
+export function isQuotaOrFullWriteError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return QUOTA_OR_FULL_ERROR_RE.test(msg);
+}
+
+export function isExternalWriteQuarantined(
+  target: Pick<ExternalStorageTarget, "id" | "updatedAt"> | string,
+  nowMs = Date.now()
+): boolean {
+  const targetId = typeof target === "string" ? target : target.id;
+  const targetUpdatedAt = typeof target === "string" ? undefined : target.updatedAt;
+  const entry = writeCircuitState.get(targetId);
+  if (!entry) return false;
+  if (targetUpdatedAt !== undefined && entry.updatedAt !== targetUpdatedAt) {
+    // 配置经编辑/启用/切换后 updatedAt 发生变化，立即解除旧熔断
+    writeCircuitState.delete(targetId);
+    return false;
+  }
+  if (entry.quarantinedUntil <= 0) return false;
+  if (nowMs >= entry.quarantinedUntil) {
+    // 冷却窗口结束：允许一次半开试探，清零 quarantinedUntil 但保留计数直到成功才彻底恢复
+    entry.quarantinedUntil = 0;
+    return false;
+  }
+  return true;
+}
+
+export function recordExternalWriteSuccess(target: Pick<ExternalStorageTarget, "id"> | string): void {
+  const targetId = typeof target === "string" ? target : target.id;
+  writeCircuitState.delete(targetId);
+}
+
+export function recordExternalWriteFailure(
+  target: Pick<ExternalStorageTarget, "id" | "updatedAt"> | string,
+  err: unknown,
+  nowMs = Date.now()
+): boolean {
+  const targetId = typeof target === "string" ? target : target.id;
+  const targetUpdatedAt = typeof target === "string" ? "" : target.updatedAt;
+  const prev = writeCircuitState.get(targetId);
+  const effectivePrev =
+    prev && (targetUpdatedAt === "" || prev.updatedAt === targetUpdatedAt)
+      ? prev
+      : { consecutiveFailures: 0, fullErrorCount: 0, quarantinedUntil: 0, updatedAt: targetUpdatedAt };
+  const isFull = isQuotaOrFullWriteError(err);
+  const consecutiveFailures = effectivePrev.consecutiveFailures + 1;
+  const fullErrorCount = isFull ? effectivePrev.fullErrorCount + 1 : effectivePrev.fullErrorCount;
+  const shouldTrip =
+    fullErrorCount >= EXTERNAL_WRITE_FULL_ERROR_THRESHOLD ||
+    consecutiveFailures >= EXTERNAL_WRITE_FAILURE_THRESHOLD;
+  const quarantinedUntil = shouldTrip ? nowMs + EXTERNAL_WRITE_QUARANTINE_MS : effectivePrev.quarantinedUntil;
+  writeCircuitState.set(targetId, {
+    consecutiveFailures,
+    fullErrorCount,
+    quarantinedUntil,
+    updatedAt: targetUpdatedAt
+  });
+  return shouldTrip;
+}
+
+export function resetExternalWriteCircuitBreakers(targetId?: string): void {
+  if (targetId) writeCircuitState.delete(targetId);
+  else writeCircuitState.clear();
 }
 
 export function invalidateMainCommentCountCache(): void {
@@ -570,7 +650,8 @@ export function supportsSyncOffload(target: ExternalStorageTarget, scope: Extern
 export async function resolveActiveOffloadTargets(
   bucket: any,
   scope: ExternalSyncScope,
-  policy?: ExternalTargetUrlPolicy
+  policy?: ExternalTargetUrlPolicy,
+  opts?: { excludeQuarantined?: boolean }
 ): Promise<ExternalStorageTarget[]> {
   const { targets, configVersion } = await readExternalTargetsWithVersion(bucket).catch(() => ({
     targets: [] as ExternalStorageTarget[],
@@ -582,6 +663,7 @@ export async function resolveActiveOffloadTargets(
     if (!target.enabled) continue;
     if (!Array.isArray(target.syncScopes) || !target.syncScopes.includes(scope)) continue;
     if (!supportsSyncOffload(target, scope)) continue;
+    if (opts?.excludeQuarantined && isExternalWriteQuarantined(target)) continue;
     const endpointErr = validateExternalTargetEndpoint(target, policy);
     if (endpointErr) {
       console.warn(`[external-offload] skip unsafe target ${target.name || target.id}: ${endpointErr}`);

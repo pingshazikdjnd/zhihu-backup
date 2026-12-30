@@ -92,6 +92,7 @@ export type RemoteSqlOptions = {
   timeoutMs?: number;
   signal?: AbortSignal;
   allowLocalLoopback?: boolean;
+  concurrency?: number;
 };
 
 export const VALID_PROVIDERS = new Set<ExternalProviderType>([

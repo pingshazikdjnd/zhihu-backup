@@ -10,6 +10,8 @@ import {
   listImageMirrorTargets,
   listReadableImageOffloadTargets,
   putExternalObject,
+  recordExternalWriteFailure,
+  recordExternalWriteSuccess,
   resolveActiveOffloadTargets,
   type ExternalStorageTarget
 } from "./external-storage/index.js";
@@ -47,6 +49,8 @@ const IMAGE_API_PREFIX = "/api/images/";
 const MAX_IMAGES_PER_CONTENT = 50;
 // 单张图片下载超时
 const IMAGE_FETCH_TIMEOUT_MS = 10_000;
+const PRECHECK_ARCHIVE_HEAD_LIMIT = 4;
+const IMAGE_HEAD_CONCURRENCY = 4;
 // 单张图片体积上限：10MB 覆盖知乎图床原图/4K 截图，更大的响应直接拒绝。
 // 流式写 R2 时用它拒绝超限响应；响应缺 content-length 时才退回「读进堆再 put」的
 // 兜底路径，这条路径的堆占用同样被这个上限卡死。
@@ -444,6 +448,25 @@ async function readBodyWithLimit(body: ReadableStream, maxBytes: number): Promis
  * isolate 的 JS 堆；缺长度时才退回带 MAX_IMAGE_BYTES 上限的读入堆兜底。
  * 所有放弃路径都显式 cancel body；返回落盘用的扩展名。
  */
+async function headAnyExternalTarget(
+  targets: ExternalStorageTarget[],
+  objectKey: string,
+  signal?: AbortSignal,
+  checkedTargetIds?: Set<string>
+): Promise<boolean> {
+  if (!targets.length || signal?.aborted) return false;
+  for (let i = 0; i < targets.length; i += IMAGE_HEAD_CONCURRENCY) {
+    if (signal?.aborted) return false;
+    const batch = targets.slice(i, i + IMAGE_HEAD_CONCURRENCY);
+    for (const t of batch) checkedTargetIds?.add(t.id);
+    const hits = await Promise.all(
+      batch.map(target => headExternalObject(target, objectKey, undefined, signal).catch(() => false))
+    );
+    if (hits.some(Boolean)) return true;
+  }
+  return false;
+}
+
 async function fetchImage(
   url: string,
   bucket: R2Bucket,
@@ -455,7 +478,8 @@ async function fetchImage(
   slotToken: number | null = null,
   offloadTargets: ExternalStorageTarget[] = [],
   mirrorTargets: ExternalStorageTarget[] = [],
-  onOffloadFailure?: (targetId: string) => void
+  onOffloadFailure?: (targetId: string) => void,
+  precheckArchiveTargets: ExternalStorageTarget[] = []
 ): Promise<{ ext: string } | { error: string } | null> {
   if (signal?.aborted) return null;
 
@@ -514,13 +538,30 @@ async function fetchImage(
     const ext = urlExt ?? extensionFromContentType(contentType) ?? "jpg";
     const key = `${IMAGE_KEY_PREFIX}${hash}.${ext}`;
 
-    // urlExt 存在时调用方已 HEAD 过；无扩展名时这里补一次，命中就不必再消费响应体
-    const primaryOffload = offloadTargets[0] ?? null;
+    // urlExt 存在时调用方已 HEAD 过；无扩展名时这里补一次，命中活跃顺延桶或最近归档桶就不必再消费响应体
     if (!urlExt) {
       const existsInMain = Boolean(await bucket.head(key).catch(() => null));
-      const existsInOffload = !existsInMain && primaryOffload
-        ? await headExternalObject(primaryOffload, key, undefined, signal)
-        : false;
+      let existsInOffload = false;
+      if (!existsInMain) {
+        const dedupTargets: ExternalStorageTarget[] = [];
+        const seenIds = new Set<string>();
+        for (const t of offloadTargets) {
+          if (!seenIds.has(t.id)) {
+            seenIds.add(t.id);
+            dedupTargets.push(t);
+          }
+        }
+        let archiveChecked = 0;
+        for (const t of precheckArchiveTargets) {
+          if (archiveChecked >= PRECHECK_ARCHIVE_HEAD_LIMIT) break;
+          if (!seenIds.has(t.id)) {
+            seenIds.add(t.id);
+            dedupTargets.push(t);
+            archiveChecked += 1;
+          }
+        }
+        existsInOffload = await headAnyExternalTarget(dedupTargets, key, signal);
+      }
       if (existsInMain || existsInOffload) {
         await cancelResponseBody(res);
         return { ext };
@@ -553,9 +594,11 @@ async function fetchImage(
             contentLength: buffered.byteLength,
             signal
           });
+          recordExternalWriteSuccess(target);
           uploadedToOffload = true;
           break;
         } catch (err) {
+          recordExternalWriteFailure(target, err);
           onOffloadFailure?.(target.id);
           warnImage(`offload image to ${target.name} failed, trying next/fallback`, err);
         }
@@ -632,24 +675,33 @@ async function localizeOneDetailed(
   slotToken: number | null = null,
   offloadTargets?: ExternalStorageTarget[],
   mirrorTargets?: ExternalStorageTarget[],
-  onOffloadFailure?: (targetId: string) => void
+  onOffloadFailure?: (targetId: string) => void,
+  readableTargets?: ExternalStorageTarget[]
 ): Promise<{ localPath: string | null; lastError?: string }> {
   // 哈希吃归一化后的身份串而不是完整 URL：图床子域/签名/尺寸抖动不能换来新 key
   const hash = await sha256(imageIdentity(sourceUrl));
   const urlExt = extensionFromUrl(sourceUrl);
   const resolvedOffloads = offloadTargets !== undefined
     ? offloadTargets
-    : await resolveActiveOffloadTargets(bucket, "images").catch(() => []);
-  const primaryOffload = resolvedOffloads[0] ?? null;
+    : await resolveActiveOffloadTargets(bucket, "images", undefined, { excludeQuarantined: true }).catch(() => []);
+  const resolvedReadable = readableTargets !== undefined
+    ? readableTargets
+    : await listReadableImageOffloadTargets(bucket).catch(() => []);
   const resolvedMirrors = mirrorTargets !== undefined
     ? mirrorTargets
     : await listImageMirrorTargets(bucket).catch(() => []);
+  const offloadIdSet = new Set(resolvedOffloads.map(t => t.id));
+  const archiveCandidates = resolvedReadable.filter(
+    t => t.storageRole === "archive" && !offloadIdSet.has(t.id)
+  );
+  const checkedTargetIds = new Set<string>();
 
-  // URL 自带扩展名时先 HEAD：主 R2（历史旧图）或外部新桶已命中均直接复用，不产生下载流量
+  // URL 自带扩展名时先 HEAD：主 R2（历史旧图）、全部活跃顺延桶及前 PRECHECK_ARCHIVE_HEAD_LIMIT 个归档桶已命中均直接复用
   if (urlExt) {
     const expectedKey = `${IMAGE_KEY_PREFIX}${hash}.${urlExt}`;
     if (await bucket.head(expectedKey)) return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
-    if (primaryOffload && (await headExternalObject(primaryOffload, expectedKey, undefined, signal))) {
+    const precheckTargets = [...resolvedOffloads, ...archiveCandidates.slice(0, PRECHECK_ARCHIVE_HEAD_LIMIT)];
+    if (await headAnyExternalTarget(precheckTargets, expectedKey, signal, checkedTargetIds)) {
       return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
     }
 
@@ -700,7 +752,8 @@ async function localizeOneDetailed(
       slotToken,
       resolvedOffloads,
       resolvedMirrors,
-      onOffloadFailure
+      onOffloadFailure,
+      archiveCandidates
     );
     if (stored && "ext" in stored) {
       return { localPath: `${IMAGE_API_PREFIX}${hash}.${stored.ext}` };
@@ -716,18 +769,13 @@ async function localizeOneDetailed(
     }
     if (candidate !== sourceUrl) warnImage(`variant ${candidate} unavailable, fallback to original`);
   }
-  // 知乎图床下载失败（例如历史原图外链过期）时，再检查已归档/其余可读外部桶是否早已存有该图，
-  // 命中即核销成功，避免已安全存放在 archive 桶里的旧图被误标 failed。
+  // 知乎图床下载失败（例如历史原图外链过期）时，再核查其余所有未探测过的可读外部桶（移除 4 个截断上限），
+  // 确保 15 个配置上限内的全部归档桶都可核销命中，避免历史旧图被误标 failed。
   if (urlExt && !signal?.aborted) {
     const expectedKey = `${IMAGE_KEY_PREFIX}${hash}.${urlExt}`;
-    const readableOthers = (await listReadableImageOffloadTargets(bucket).catch(() => []))
-      .filter(t => t.id !== primaryOffload?.id)
-      .slice(0, 4);
-    for (const target of readableOthers) {
-      if (signal?.aborted) break;
-      if (await headExternalObject(target, expectedKey, undefined, signal)) {
-        return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
-      }
+    const remainingReadable = resolvedReadable.filter(t => !checkedTargetIds.has(t.id));
+    if (await headAnyExternalTarget(remainingReadable, expectedKey, signal, checkedTargetIds)) {
+      return { localPath: `${IMAGE_API_PREFIX}${hash}.${urlExt}` };
     }
   }
   return {
@@ -761,6 +809,7 @@ export async function localizeImageDetailed(
     offloadTarget?: ExternalStorageTarget | null;
     offloadTargets?: ExternalStorageTarget[];
     mirrorTargets?: ExternalStorageTarget[];
+    readableTargets?: ExternalStorageTarget[];
     onOffloadFailure?: (targetId: string) => void;
   }
 ): Promise<{ localPath: string | null; lastError?: string }> {
@@ -782,7 +831,8 @@ export async function localizeImageDetailed(
       slotToken,
       resolvedOffloads,
       extTargets?.mirrorTargets,
-      extTargets?.onOffloadFailure
+      extTargets?.onOffloadFailure,
+      extTargets?.readableTargets
     );
   } finally {
     releaseImageSlot(slotToken);
@@ -799,6 +849,7 @@ export async function localizeImage(
     offloadTarget?: ExternalStorageTarget | null;
     offloadTargets?: ExternalStorageTarget[];
     mirrorTargets?: ExternalStorageTarget[];
+    readableTargets?: ExternalStorageTarget[];
     onOffloadFailure?: (targetId: string) => void;
   }
 ): Promise<string | null> {

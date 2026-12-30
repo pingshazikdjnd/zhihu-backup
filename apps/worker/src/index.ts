@@ -23,6 +23,9 @@ import { resolveEdgeCacheOrigin } from "./utils/r2-cache.js";
 import type { Bindings } from "./types.js";
 
 const EXTERNAL_IMAGE_READ_TIMEOUT_MS = 4_500;
+const EXTERNAL_IMAGE_READ_BUDGET_MS = 10_000;
+const EXTERNAL_IMAGE_MIN_TIMEOUT_MS = 500;
+const EXTERNAL_IMAGE_PROBE_CONCURRENCY = 3;
 const IMAGE_MISS_CACHE_SECONDS = 30;
 
 function getDefaultEdgeCache(): any {
@@ -124,43 +127,62 @@ app.get("/api/images/*", async c => {
     }
 
     // 透明回读外部对象存储（Backblaze B2 / 外部 R2 / Tigris / S3）：
-    // 主 R2 冻结存历史旧图，新增图片落外部桶，浏览器无感统一经 /api/images/* 读取并享 1 年 immutable 缓存。
+    // 主 R2 冻结存历史旧图，新增图片落外部桶，浏览器无感统一经 /api/images/* 读取并享 1 年 immutable 缓存；
+    // 采用小并发（3）+ 全局 10s 截止预算，防止多归档桶顺序串行超时叠加。
     const allowLocalLoopback = isLocalDevRequest(c);
     const extTargets = await listReadableImageOffloadTargets(bucket, { allowLocalLoopback }).catch(() => []);
-    for (const target of extTargets) {
-      // 4.5s 仅用于首包/响应头故障切换；拿到响应头后立即解除计时器，
-      // 避免弱网大原图正文下载被提前切断，由 s3-client 的 15s 流级超时与流结束清理钩子接管。
-      const extController = new AbortController();
-      const extTimer = setTimeout(() => extController.abort(), EXTERNAL_IMAGE_READ_TIMEOUT_MS);
-      let extObj: Awaited<ReturnType<typeof getExternalObject>> = null;
-      try {
-        extObj = await getExternalObject(
-          target,
-          objectKey,
-          { allowLocalLoopback },
-          extController.signal
-        );
-      } catch {
-        extObj = null;
-      } finally {
-        clearTimeout(extTimer);
-      }
-      if (extObj?.body) {
-        const headers = new Headers();
-        const rawMetaType = (extObj.contentType || "").split(";")[0].trim().toLowerCase();
-        const resolvedType = SAFE_INLINE_IMAGE_TYPES.has(rawMetaType)
-          ? rawMetaType
-          : contentTypeForImageName(name);
-        headers.set("content-type", resolvedType);
-        if (extObj.etag) headers.set("etag", extObj.etag);
-        headers.set("cache-control", "public, max-age=31536000, immutable");
-        headers.set("x-content-type-options", "nosniff");
-        headers.set("content-security-policy", "default-src 'none'; sandbox");
-        if (name.toLowerCase().endsWith(".svg") || !SAFE_INLINE_IMAGE_TYPES.has(resolvedType)) {
-          headers.set("content-disposition", "attachment");
+    const extDeadline = Date.now() + EXTERNAL_IMAGE_READ_BUDGET_MS;
+    let hitExtObj: Awaited<ReturnType<typeof getExternalObject>> = null;
+    for (let i = 0; i < extTargets.length; i += EXTERNAL_IMAGE_PROBE_CONCURRENCY) {
+      const remaining = extDeadline - Date.now();
+      if (remaining < EXTERNAL_IMAGE_MIN_TIMEOUT_MS) break;
+      const batch = extTargets.slice(i, i + EXTERNAL_IMAGE_PROBE_CONCURRENCY);
+      const probeTimeoutMs = Math.min(EXTERNAL_IMAGE_READ_TIMEOUT_MS, remaining);
+      const results = await Promise.all(
+        batch.map(async target => {
+          // 仅用于首包/响应头故障切换；拿到响应头后立即解除计时器，避免大原图下载被提前切断。
+          const extController = new AbortController();
+          const extTimer = setTimeout(() => extController.abort(), probeTimeoutMs);
+          try {
+            return await getExternalObject(
+              target,
+              objectKey,
+              { allowLocalLoopback },
+              extController.signal
+            );
+          } catch {
+            return null;
+          } finally {
+            clearTimeout(extTimer);
+          }
+        })
+      );
+      for (const obj of results) {
+        if (obj?.body) {
+          if (!hitExtObj) {
+            hitExtObj = obj;
+          } else {
+            await obj.body.cancel().catch(() => {});
+          }
         }
-        return new Response(extObj.body, { headers });
       }
+      if (hitExtObj) break;
+    }
+    if (hitExtObj?.body) {
+      const headers = new Headers();
+      const rawMetaType = (hitExtObj.contentType || "").split(";")[0].trim().toLowerCase();
+      const resolvedType = SAFE_INLINE_IMAGE_TYPES.has(rawMetaType)
+        ? rawMetaType
+        : contentTypeForImageName(name);
+      headers.set("content-type", resolvedType);
+      if (hitExtObj.etag) headers.set("etag", hitExtObj.etag);
+      headers.set("cache-control", "public, max-age=31536000, immutable");
+      headers.set("x-content-type-options", "nosniff");
+      headers.set("content-security-policy", "default-src 'none'; sandbox");
+      if (name.toLowerCase().endsWith(".svg") || !SAFE_INLINE_IMAGE_TYPES.has(resolvedType)) {
+        headers.set("content-disposition", "attachment");
+      }
+      return new Response(hitExtObj.body, { headers });
     }
 
     // 异步下载还没跑完（或已彻底失败）：回退到任务表里的原始知乎外链，

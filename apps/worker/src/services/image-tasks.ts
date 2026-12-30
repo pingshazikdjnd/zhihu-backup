@@ -6,7 +6,11 @@ import {
   resetImageQualityCache,
   type PreparedImageTask
 } from "./images.js";
-import { listImageMirrorTargets, resolveActiveOffloadTargets } from "./external-storage/index.js";
+import {
+  listImageMirrorTargets,
+  listReadableImageOffloadTargets,
+  resolveActiveOffloadTargets
+} from "./external-storage/index.js";
 
 export { resetImageQualityCache };
 
@@ -220,13 +224,24 @@ export async function processImageBatch(
   const parsedLimit = Number.isFinite(limit) ? Math.trunc(limit) : IMAGE_TASK_BATCH_DEFAULT_LIMIT;
   const requestedTake = Math.min(Math.max(parsedLimit, 1), IMAGE_TASK_BATCH_MAX_LIMIT);
 
-  // 先解析外部图片存储目标：开启外部对象存储分流/双写时每张图会多出 HEAD/PUT 子请求，
-  // 自动将单批上限钳制为 4，防止触碰 Cloudflare Workers Free 50 子请求上限。
-  const [offloadTargets, mirrorTargets] = await Promise.all([
-    resolveActiveOffloadTargets(bucket, "images").catch(() => []),
-    listImageMirrorTargets(bucket).catch(() => [])
+  // 先解析全部外部图片存储目标：开启外部对象存储分流/双写/归档时每张图会消耗更多 HEAD/PUT 子请求，
+  // 依据多桶总规模动态收敛单批上限（多桶收紧至 2，单桶收紧至 4），防止触碰 Cloudflare Workers Free 50 子请求上限。
+  const [offloadTargets, mirrorTargets, readableTargets] = await Promise.all([
+    resolveActiveOffloadTargets(bucket, "images", undefined, { excludeQuarantined: true }).catch(() => []),
+    listImageMirrorTargets(bucket).catch(() => []),
+    listReadableImageOffloadTargets(bucket).catch(() => [])
   ]);
-  const take = offloadTargets.length + mirrorTargets.length > 0 ? Math.min(requestedTake, 4) : requestedTake;
+  const totalExternalBuckets = new Set([
+    ...offloadTargets.map(t => t.id),
+    ...mirrorTargets.map(t => t.id),
+    ...readableTargets.map(t => t.id)
+  ]).size;
+  const take =
+    totalExternalBuckets >= 2
+      ? Math.min(requestedTake, 2)
+      : totalExternalBuckets === 1
+      ? Math.min(requestedTake, 4)
+      : requestedTake;
 
   const rows = await claimImageTasks(take);
   const summary: ImageBatchResult = { claimed: rows.length, done: 0, failed: 0, retry: 0 };
@@ -248,6 +263,7 @@ export async function processImageBatch(
         const localized = await localizeImageDetailed(row.image_url, bucket, quality, controller.signal, {
           offloadTargets: activeOffloads,
           mirrorTargets,
+          readableTargets,
           onOffloadFailure: targetId => failedOffloadIds.add(targetId)
         });
         const now = new Date().toISOString();

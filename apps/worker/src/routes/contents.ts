@@ -27,6 +27,7 @@ export const contentRoutes = new Hono<{ Bindings: Bindings }>();
  * 正文被 offload 到 Turso / 跨账号 D1 的 content_blobs 或外部 S3 时，详情页依然无感可读。
  */
 const EXTERNAL_HTML_READ_BUDGET_MS = 18_000;
+const EXTERNAL_HTML_PER_TARGET_TIMEOUT_MS = 4_500;
 const EXTERNAL_HTML_MIN_TIMEOUT_MS = 1_000;
 
 async function readOffloadedHtml(
@@ -45,15 +46,17 @@ async function readOffloadedHtml(
   const deadline = Date.now() + EXTERNAL_HTML_READ_BUDGET_MS;
   const failedTargetIds = new Set<string>();
   // 有明确 hash 时先跨全部外部库（活跃库优先于归档库）跑一轮精确 hash 匹配，
-  // 防止旧归档库里的无 hash 遗留对象遮蔽新库里的最新版本；共享截止预算并记录故障目标供兼容轮跳过。
+  // 防止旧归档库里的无 hash 遗留对象遮蔽新库里的最新版本；每库单次探测封顶 4.5s，
+  // 防止前置活跃库挂起吞光 18s 预算而饿死后续归档库与无 hash 兼容轮。
   if (hash) {
     for (const target of targets) {
       const remaining = deadline - Date.now();
       if (remaining < EXTERNAL_HTML_MIN_TIMEOUT_MS) return null;
+      const timeoutMs = Math.min(remaining, EXTERNAL_HTML_PER_TARGET_TIMEOUT_MS);
       try {
         const html = await readOffloadedContentHtml(target, pk, hash, policy, {
           exactHashOnly: true,
-          timeoutMs: remaining,
+          timeoutMs,
           throwOnTransportError: true
         });
         if (html) return html;
@@ -66,10 +69,11 @@ async function readOffloadedHtml(
     if (failedTargetIds.has(target.id)) continue;
     const remaining = deadline - Date.now();
     if (remaining < EXTERNAL_HTML_MIN_TIMEOUT_MS) break;
+    const timeoutMs = Math.min(remaining, EXTERNAL_HTML_PER_TARGET_TIMEOUT_MS);
     try {
       const html = await readOffloadedContentHtml(target, pk, hash || undefined, policy, {
         allowLegacyFallback: true,
-        timeoutMs: remaining,
+        timeoutMs,
         throwOnTransportError: true
       });
       if (html) return html;

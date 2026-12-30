@@ -108,12 +108,16 @@ export default function ExternalStorageCard({
     setTargetActionMsg(null);
   };
 
+  const isActionBusy = savingTarget || mutatingTarget !== null;
+
   const openAddTargetForm = () => {
+    if (isActionBusy) return;
     resetTargetForm();
     setShowTargetForm(true);
   };
 
   const openEditTargetForm = (t: ClientExternalStorageTarget) => {
+    if (isActionBusy) return;
     clearResetTimer();
     setEditingTarget(t.id);
     setTargetName(t.name);
@@ -144,6 +148,7 @@ export default function ExternalStorageCard({
   };
 
   const saveTarget = async () => {
+    if (savingTarget || mutatingTarget !== null) return;
     const name = targetName.trim();
     if (!name) return setTargetActionMsg({ type: "err", text: "请输入存储源名称" });
 
@@ -285,7 +290,7 @@ export default function ExternalStorageCard({
   };
 
   const toggleTargetEnabled = async (t: ClientExternalStorageTarget) => {
-    if (mutatingTarget?.id === t.id) return;
+    if (savingTarget || mutatingTarget !== null) return;
     const reqToken = token.trim();
     if (needToken && !reqToken) return alert("操作需要先输入操作密码");
     const nextEnabled = !t.enabled;
@@ -329,7 +334,7 @@ export default function ExternalStorageCard({
   };
 
   const toggleTargetArchive = async (t: ClientExternalStorageTarget) => {
-    if (mutatingTarget?.id === t.id) return;
+    if (savingTarget || mutatingTarget !== null) return;
     const reqToken = token.trim();
     if (needToken && !reqToken) return alert("操作需要先输入操作密码");
     const nextRole: ExternalStorageRole = t.storageRole === "archive" ? "offload" : "archive";
@@ -378,7 +383,7 @@ export default function ExternalStorageCard({
   };
 
   const deleteTarget = async (t: ClientExternalStorageTarget) => {
-    if (mutatingTarget?.id === t.id) return;
+    if (savingTarget || mutatingTarget !== null) return;
     const reqToken = token.trim();
     if (needToken && !reqToken) return alert("删除外部存储源需要先输入操作密码");
     const warnMsg =
@@ -420,6 +425,7 @@ export default function ExternalStorageCard({
           type="button"
           className="btn-primary"
           onClick={openAddTargetForm}
+          disabled={isActionBusy}
         >
           添加外部存储源
         </button>
@@ -805,7 +811,7 @@ export default function ExternalStorageCard({
               type="button"
               className="btn-primary"
               onClick={saveTarget}
-              disabled={savingTarget || testingTarget}
+              disabled={isActionBusy || testingTarget}
               style={{ padding: "7px 16px", fontSize: 13 }}
             >
               {savingTarget ? "保存中…" : "保存外部存储源"}
@@ -814,7 +820,7 @@ export default function ExternalStorageCard({
               type="button"
               className="btn-secondary"
               onClick={() => testConnection()}
-              disabled={savingTarget || testingTarget}
+              disabled={isActionBusy || testingTarget}
               style={{ padding: "7px 14px", fontSize: 13 }}
             >
               {testingTarget ? "测试中…" : "先测试连接"}
@@ -823,7 +829,7 @@ export default function ExternalStorageCard({
               type="button"
               className="btn-ghost"
               onClick={resetTargetForm}
-              disabled={savingTarget || testingTarget}
+              disabled={isActionBusy || testingTarget}
               style={{ padding: "7px 12px", fontSize: 13 }}
             >
               取消
@@ -907,21 +913,21 @@ export default function ExternalStorageCard({
                     </div>
 
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <button type="button" className="btn-ghost" onClick={() => testConnection(t.id)} disabled={isTesting || isMutating} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}>
+                      <button type="button" className="btn-ghost" onClick={() => testConnection(t.id)} disabled={isTesting || isActionBusy} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}>
                         {isTesting ? "测试中…" : "测试连接"}
                       </button>
                       {supportsArchiveToggle && (
-                        <button type="button" className="btn-ghost" onClick={() => toggleTargetArchive(t)} disabled={isMutating} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}>
+                        <button type="button" className="btn-ghost" onClick={() => toggleTargetArchive(t)} disabled={isActionBusy} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}>
                           {mutatingAction === "archive" ? "处理中…" : t.storageRole === "archive" ? "恢复写入" : "封存只读"}
                         </button>
                       )}
-                      <button type="button" className="btn-ghost" onClick={() => toggleTargetEnabled(t)} disabled={isMutating} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}>
+                      <button type="button" className="btn-ghost" onClick={() => toggleTargetEnabled(t)} disabled={isActionBusy} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}>
                         {mutatingAction === "toggle" ? "处理中…" : t.enabled ? "暂停" : "启用"}
                       </button>
-                      <button type="button" className="btn-ghost" onClick={() => openEditTargetForm(t)} disabled={isMutating} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}>
+                      <button type="button" className="btn-ghost" onClick={() => openEditTargetForm(t)} disabled={isActionBusy} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12 }}>
                         编辑
                       </button>
-                      <button type="button" className="btn-ghost" onClick={() => deleteTarget(t)} disabled={isMutating} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12, color: "var(--zhihu-red)" }}>
+                      <button type="button" className="btn-ghost" onClick={() => deleteTarget(t)} disabled={isActionBusy} style={{ minHeight: 32, padding: "4px 10px", fontSize: 12, color: "var(--zhihu-red)" }}>
                         {mutatingAction === "delete" ? "删除中…" : "删除"}
                       </button>
                     </div>
