@@ -664,7 +664,7 @@ export default function ContentsPage() {
                   </h3>
                   {excerptText && <p className="card-excerpt">{excerptText}</p>}
                   
-                  <div className="card-footer" style={{ gap: 16 }}>
+                  <div className="card-footer">
                     <span className="card-vote-pill">▲ {fmtNum(item.voteup_count)}</span>
                     <span className="stat">评论 <span className="stat-num">{fmtNum(item.comment_count)}</span></span>
                     <span className="stat">收藏 <span className="stat-num">{fmtNum(item.favorite_count)}</span></span>

@@ -786,7 +786,13 @@ export async function replaceCommentsByRootOffloaded(
         complete: root.isChildrenComplete,
         ...(isChildrenClosed ? { closed: true } : {})
       }));
+      const prevLiveChildCount = Number(existingMap.get(root.id)?.child_count ?? existingThread?.child_count ?? 0);
+      const reopenedFrozen =
+        !isChildrenClosed &&
+        existingThread?.is_complete === 2 &&
+        (childCount > existingThread.child_count || childCount > prevLiveChildCount);
       if (
+        !reopenedFrozen &&
         existingThread &&
         existingThread.incoming_hash === incomingHash &&
         existingThread.child_count >= childCount &&
@@ -853,7 +859,13 @@ export async function replaceCommentsByRootOffloaded(
       ...(isChildrenClosed ? { closed: true } : {})
     }));
     incomingHashByRoot.set(root.id, incomingHash);
+    const prevLiveChildCount = Number(existingMap.get(root.id)?.child_count ?? existingThread?.child_count ?? 0);
+    const reopenedFrozen =
+      !isChildrenClosed &&
+      existingThread?.is_complete === 2 &&
+      (childCount > existingThread.child_count || childCount > prevLiveChildCount);
     if (
+      !reopenedFrozen &&
       existingThread &&
       existingThread.incoming_hash === incomingHash &&
       existingThread.child_count >= childCount &&
@@ -1100,8 +1112,10 @@ export async function replaceCommentsByRootOffloaded(
       !isChildrenClosed &&
       (existingThread?.is_complete === 1 || existingThread?.is_complete === 2) &&
       childCountGrew;
+    const reopenedFrozen = !isChildrenClosed && existingThread?.is_complete === 2 && childCountGrew;
     if (
       !grewWithoutChildren &&
+      !reopenedFrozen &&
       existingThread &&
       existingThread.incoming_hash === incomingHash &&
       existingThread.child_count >= childCount &&

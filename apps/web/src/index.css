@@ -470,7 +470,6 @@ button { font-family: inherit; }
   border-radius: var(--radius-tag);
   font-size: 12px;
   font-weight: 500;
-  white-space: nowrap;
   background: var(--zhihu-surface-subtle);
   color: var(--zhihu-text-2);
   border: 1px solid var(--zhihu-border-light);
@@ -621,6 +620,7 @@ button { font-family: inherit; }
 }
 .card-footer .stat { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .card-footer .stat-num { font-variant-numeric: tabular-nums; }
+.card-footer .quiet-pill { white-space: nowrap; }
 .card-footer .footer-right { margin-left: auto; font-size: 13px; white-space: nowrap; }
 
 /* ===== Tab 切换（知乎风格：文字 + 下划线，统一 8px 圆角与 32px 控件高度） ===== */

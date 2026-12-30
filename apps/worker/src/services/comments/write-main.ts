@@ -662,8 +662,10 @@ async function replaceCommentsByRootInner(
       !isChildrenClosed &&
       (existingThread?.is_complete === 1 || existingThread?.is_complete === 2) &&
       childCountGrew;
+    const reopenedFrozen = !isChildrenClosed && existingThread?.is_complete === 2 && childCountGrew;
     if (
       !grewWithoutChildren &&
+      !reopenedFrozen &&
       existingThread &&
       existingThread.incoming_hash === incomingHash &&
       existingThread.child_count >= childCount &&
@@ -813,7 +815,7 @@ async function replaceCommentsByRootInner(
         // 重开并抓全（complete=true）时 R2 落盘失败必须置 0 可重试，不可沿用闭评冻结态 2。
         console.warn(`[comments] R2 put failed for ${key}:`, err);
         putFailed = true;
-        isComplete = complete ? 0 : (existingThread?.is_complete === 2 ? 2 : 0);
+        isComplete = complete ? 0 : (existingThread?.is_complete === 2 && !childCountGrew ? 2 : 0);
         storedThreadHash = existingThread?.thread_hash ?? "";
         storedIncomingHash = "";
       }
