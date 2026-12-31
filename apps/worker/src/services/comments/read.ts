@@ -407,8 +407,37 @@ export async function listRootCommentsPage(
 
     const activeSources = sources.filter(s => s.isActiveSource && !s.failed);
     const targetSurvivors = Math.min(offset + limit + 1, MAX_MULTI_SOURCE_MERGE_ROWS);
-    const suppressedIds = new Set<string>();
-    const checkedIds = new Set<string>();
+    // 按活跃源缓存已探测到的墓碑最大时间戳（null 表示已查无墓碑，避免跨轮重复 SQL；
+    // 扩窗换入更新副本时按当前副本时间戳实时重算，不跨版本固化压制状态）。
+    const tombstoneCache = new Map<number, Map<string, number | null>>();
+    const getSourceTombMap = (sourceIndex: number) => {
+      let map = tombstoneCache.get(sourceIndex);
+      if (!map) {
+        map = new Map<string, number | null>();
+        tombstoneCache.set(sourceIndex, map);
+      }
+      return map;
+    };
+    const isEntrySuppressed = (entry: RootMergeEntry) => {
+      const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
+      for (const as of activeSources) {
+        if (as.index === entry.sourceIndex) continue;
+        const tombTs = tombstoneCache.get(as.index)?.get(entry.row.id) ?? null;
+        if (tombTs !== null && (entryTs === null || tombTs >= entryTs)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const isEntryFullyChecked = (entry: RootMergeEntry, currentActive: typeof activeSources) =>
+      currentActive.every(
+        as => as.index === entry.sourceIndex || tombstoneCache.get(as.index)?.has(entry.row.id) === true
+      );
+    const isSourceTailAheadOf = (rows: RootCommentRow[], fetchedLimit: number, anchor: RootMergeEntry | undefined) => {
+      if (!anchor || rows.length < fetchedLimit || rows.length === 0) return false;
+      return compareLatestRootComments(rows[rows.length - 1], anchor.row) < 0;
+    };
+
     let subrequestsUsed = remoteResults.reduce((sum, res) => sum + res.subrequestsUsed, 0);
     let truncatedByProbeBudget = false;
     let expandRound = 0;
@@ -442,10 +471,8 @@ export async function listRootCommentsPage(
           const batch: RootMergeEntry[] = [];
           const maxBatch = Math.min(Math.max(1, targetSurvivors), D1_MAX_SQL_PARAMS - 1);
           for (const entry of sorted) {
-            if (suppressedIds.has(entry.row.id)) continue;
-            const needsProbe = currentActive.some(as => as.index !== entry.sourceIndex);
-            if (checkedIds.has(entry.row.id) || !needsProbe) {
-              checkedIds.add(entry.row.id);
+            if (isEntrySuppressed(entry)) continue;
+            if (isEntryFullyChecked(entry, currentActive)) {
               confirmedLiveCount++;
               if (confirmedLiveCount >= targetSurvivors) break;
               continue;
@@ -455,25 +482,24 @@ export async function listRootCommentsPage(
           }
           // 即使 confirmedLiveCount 已达标，若前面还收集了待核验 batch，必须先完成本批墓碑核验再退出。
           if (batch.length === 0) break;
-          const probeActiveTargets = currentActive.filter(as => batch.some(e => e.sourceIndex !== as.index));
-          if (probeActiveTargets.length === 0) {
-            for (const e of batch) checkedIds.add(e.row.id);
-            continue;
-          }
-          if (subrequestsUsed + probeActiveTargets.length > MULTI_SOURCE_MAX_SUBREQUESTS) {
+          const probeTasks = currentActive
+            .map(activeSource => {
+              const map = getSourceTombMap(activeSource.index);
+              const needEntries = batch.filter(e => e.sourceIndex !== activeSource.index && !map.has(e.row.id));
+              return { activeSource, map, needEntries };
+            })
+            .filter(task => task.needEntries.length > 0);
+          if (probeTasks.length === 0) break;
+          if (subrequestsUsed + probeTasks.length > MULTI_SOURCE_MAX_SUBREQUESTS) {
             anyFailed = true;
             truncatedByProbeBudget = true;
             break;
           }
-          subrequestsUsed += probeActiveTargets.length;
+          subrequestsUsed += probeTasks.length;
           await Promise.all(
-            probeActiveTargets.map(async activeSource => {
-              const otherEntries = batch.filter(
-                e => e.sourceIndex !== activeSource.index && !suppressedIds.has(e.row.id)
-              );
-              if (otherEntries.length === 0) return;
-              const otherById = new Map(otherEntries.map(e => [e.row.id, e]));
-              const otherIds = Array.from(otherById.keys());
+            probeTasks.map(async ({ activeSource, map, needEntries }) => {
+              const otherIds = Array.from(new Set(needEntries.map(e => e.row.id)));
+              if (otherIds.length === 0) return;
               const placeholders = otherIds.map(() => "?").join(", ");
               const tombSql = `
                 SELECT id, deleted_at, last_seen_at
@@ -485,14 +511,16 @@ export async function listRootCommentsPage(
                 const rawRows = activeSource.isMain
                   ? (await database.prepare(tombSql).bind(contentPk, ...otherIds).all<Record<string, any>>()).results ?? []
                   : (await executeRemoteSql(activeSource.target as ExternalStorageTarget, tombSql, [contentPk, ...otherIds])).rows ?? [];
+                for (const id of otherIds) {
+                  if (!map.has(id)) map.set(id, null);
+                }
                 for (const raw of rawRows) {
                   const id = raw?.id == null ? "" : String(raw.id);
-                  const entry = otherById.get(id);
-                  if (!entry) continue;
+                  if (!id || !map.has(id)) continue;
                   const tombTs = maxTimestampMs(raw?.deleted_at ?? null, raw?.last_seen_at ?? null);
-                  const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
-                  if (tombTs !== null && (entryTs === null || tombTs >= entryTs)) {
-                    suppressedIds.add(id);
+                  const prevTs = map.get(id) ?? null;
+                  if (tombTs !== null && (prevTs === null || tombTs > prevTs)) {
+                    map.set(id, tombTs);
                   }
                 }
               } catch {
@@ -501,16 +529,32 @@ export async function listRootCommentsPage(
               }
             })
           );
-          for (const e of batch) checkedIds.add(e.row.id);
         }
+        const currentActive = activeSources.filter(s => !s.failed);
         surviving = truncatedByProbeBudget
-          ? sorted.filter(e => checkedIds.has(e.row.id) && !suppressedIds.has(e.row.id))
-          : sorted.filter(e => !suppressedIds.has(e.row.id));
+          ? sorted.filter(e => !isEntrySuppressed(e) && isEntryFullyChecked(e, currentActive))
+          : sorted.filter(e => !isEntrySuppressed(e));
       }
 
-      if (truncatedByProbeBudget || surviving.length >= targetSurvivors) break;
-      const needMainExpand = mainRows.length >= mainFetchedLimit;
-      const unexhaustedRemotes = remoteStates.filter(rs => !rs.failed && rs.rows.length >= rs.fetchedLimit);
+      const pageLast = surviving.length >= offset + limit ? surviving[offset + limit - 1] : undefined;
+      const needAllUnexhausted = surviving.length < targetSurvivors;
+      const hasUncoveredPrefix = Boolean(
+        pageLast &&
+        (isSourceTailAheadOf(mainRows, mainFetchedLimit, pageLast) ||
+          remoteStates.some(rs => !rs.failed && isSourceTailAheadOf(rs.rows, rs.fetchedLimit, pageLast)))
+      );
+      if (truncatedByProbeBudget || (surviving.length >= targetSurvivors && !hasUncoveredPrefix)) {
+        break;
+      }
+      const needMainExpand =
+        mainRows.length >= mainFetchedLimit &&
+        (needAllUnexhausted || isSourceTailAheadOf(mainRows, mainFetchedLimit, pageLast));
+      const unexhaustedRemotes = remoteStates.filter(
+        rs =>
+          !rs.failed &&
+          rs.rows.length >= rs.fetchedLimit &&
+          (needAllUnexhausted || isSourceTailAheadOf(rs.rows, rs.fetchedLimit, pageLast))
+      );
       if ((!needMainExpand && unexhaustedRemotes.length === 0) || fetchCount >= MAX_MULTI_SOURCE_MERGE_ROWS || expandRound >= 2) {
         break;
       }
@@ -548,10 +592,16 @@ export async function listRootCommentsPage(
       });
     }
 
+    const pageLastAfterLoop = surviving.length >= offset + limit ? surviving[offset + limit - 1] : undefined;
+    const hasUncoveredPrefixAfterLoop = Boolean(
+      pageLastAfterLoop &&
+      (isSourceTailAheadOf(mainRows, mainFetchedLimit, pageLastAfterLoop) ||
+        remoteStates.some(rs => !rs.failed && isSourceTailAheadOf(rs.rows, rs.fetchedLimit, pageLastAfterLoop)))
+    );
     const hitMergeCap =
       mainRows.length >= mainFetchedLimit ||
       remoteStates.some(rs => !rs.failed && rs.rows.length >= rs.fetchedLimit);
-    const truncatedAtCap = hitMergeCap && surviving.length <= offset + limit;
+    const truncatedAtCap = (hitMergeCap && surviving.length <= offset + limit) || hasUncoveredPrefixAfterLoop;
     const pageEntries = surviving.slice(offset, offset + limit);
     const hasMore =
       withinRange &&

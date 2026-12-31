@@ -10,9 +10,10 @@ import { computeContentHash, upsertContent, type ExistingContentBeforeWrite } fr
 import { replaceComments, replaceCommentsByRoot } from "../services/comments.js";
 import { upsertCollectionSnapshot } from "../services/collections.js";
 import { upsertUpvote } from "../services/upvotes.js";
-import { prepareContentImages, type PreparedImageTask } from "../services/images.js";
+import { prepareContentImages, type PreparedContentImages, type PreparedImageTask } from "../services/images.js";
 import {
   buildImageTaskStatements,
+  DEFERRED_IMAGE_ERROR,
   FAILED_RETRY_COOLDOWN_MS,
   kickImageDrain,
   PERMANENT_IMAGE_ERROR_RE,
@@ -225,6 +226,7 @@ ingestRoutes.post("/check-existing", async c => {
       WHERE content_pk IN (${placeholders}) AND status = 'failed' AND updated_at < ?
     `).all<{ content_pk: string; last_error: string | null }>(...chunk, retryBefore).catch(() => []);
     for (const fr of failedImgRows) {
+      if (fr.last_error === DEFERRED_IMAGE_ERROR) continue;
       if (fr.last_error && PERMANENT_IMAGE_ERROR_RE.test(fr.last_error)) continue;
       if (existing[fr.content_pk]) {
         existing[fr.content_pk].hasRetryableFailedImages = true;
@@ -274,9 +276,9 @@ ingestRoutes.post("/content", async c => {
   // 把下载任务写进 image_tasks 队列，网络下载交给 /ingest/image-batch 后台批量执行。
   // 改写结果与旧版「下载成功后的 HTML」逐字节一致，因此 content_hash 语义不变：
   // 旧内容（已带 /api/images/ 路径）不会被再次匹配，重同步也不会重复入队。
-  const prepared = htmlToStore && bucket
+  const prepared: PreparedContentImages = htmlToStore && bucket
     ? await prepareContentImages(htmlToStore)
-    : { html: htmlToStore, tasks: [] as PreparedImageTask[] };
+    : { html: htmlToStore, tasks: [] as PreparedImageTask[], referencedObjectKeys: [] as string[] };
   const storedHtml = prepared.html;
   // 修复损坏 blob 用：远端正文未变但本地 R2 对象丢失/为空时，必须强制重写正文，
   // 不能复用 offload 副本，也不能因 putIfAbsent 命中已有对象而跳过
@@ -368,7 +370,8 @@ ingestRoutes.post("/content", async c => {
   const prepareExtraBatchStatements = async () => {
     if (!bucket || (!prepared.tasks.length && !htmlToStore)) return [];
     const built = await buildImageTaskStatements(pk, prepared.tasks, {
-      supersedeMissingFailed: Boolean(htmlToStore)
+      supersedeMissingFailed: Boolean(htmlToStore),
+      referencedObjectKeys: prepared.referencedObjectKeys
     });
     shouldDrainImages = built.queueStmtCount > 0 || built.hasPending;
     return built.stmts;

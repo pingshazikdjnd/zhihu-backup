@@ -383,7 +383,11 @@ export async function getCollectionDetail(
   };
 }
 
-/** 网页端显式手动移出收藏夹条目（永不自动调用，仅响应用户确认后的主动操作） */
+/**
+ * 网页端显式手动移出收藏夹条目（永不自动调用，仅响应用户确认后的主动操作）。
+ * 注意：仅将本地 collection_items.is_removed 设为 1（不删正文备份）；
+ * 同步以知乎远端收藏夹为准，若知乎原收藏夹仍保留该条目，下次快照同步会自动恢复，属预期行为。
+ */
 export async function removeCollectionItemManual(
   collectionId: string,
   sourceType: string,

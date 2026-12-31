@@ -46,6 +46,7 @@ const PROCESSING_STALE_MS = 10 * 60 * 1000;
 // failed 任务的重试冷却拉长到 72 小时，防止永久 404 死图每 6 小时反复复活刷 D1 写配额。
 export const FAILED_RETRY_COOLDOWN_MS = 72 * 60 * 60 * 1000;
 export const PERMANENT_IMAGE_ERROR_RE = /\b(?:404|410)\b/;
+export const DEFERRED_IMAGE_ERROR = "deferred:window";
 
 export type ImageTaskStatus = "pending" | "processing" | "done" | "failed";
 
@@ -84,7 +85,7 @@ function warnTasks(message: string, err?: unknown): void {
 export async function buildImageTaskStatements(
   contentPk: string,
   tasks: PreparedImageTask[],
-  opts?: { supersedeMissingFailed?: boolean }
+  opts?: { supersedeMissingFailed?: boolean; referencedObjectKeys?: Iterable<string> }
 ): Promise<{ stmts: unknown[]; queueStmtCount: number; hasPending: boolean }> {
   const supersedeMissing = Boolean(opts?.supersedeMissingFailed);
   if (!tasks.length && !supersedeMissing) {
@@ -100,6 +101,9 @@ export async function buildImageTaskStatements(
   ).all<{ object_key: string; status: string; attempts: number; updated_at: string; last_error: string | null }>(contentPk);
   const known = new Map(existing.map(row => [row.object_key, row]));
   const taskKeySet = new Set(tasks.map(t => t.objectKey));
+  const referencedKeySet = opts?.referencedObjectKeys
+    ? new Set([...taskKeySet, ...opts.referencedObjectKeys])
+    : taskKeySet;
   const seenTaskKeys = new Set<string>();
 
   const stmts: unknown[] = [];
@@ -122,32 +126,37 @@ export async function buildImageTaskStatements(
       hasPending = true;
       continue;
     }
-    // 冷却期已过的 failed 行：仅对非永久 404/410 错误复活重排队
+    // 冷却期已过的 failed 行（或因 50 图窗口退出的 deferred:window 行重新进窗）：仅对非永久 404/410 错误复活重排队
     if (row.status === "failed") {
-      if (row.updated_at >= retryBefore) continue;
+      const isDeferred = row.last_error === DEFERRED_IMAGE_ERROR;
+      if (!isDeferred && row.updated_at >= retryBefore) continue;
       if (row.last_error && PERMANENT_IMAGE_ERROR_RE.test(row.last_error)) continue;
       stmts.push(db.prepare(`
         UPDATE image_tasks
-        SET status = 'pending', attempts = 0, image_url = ?, updated_at = ?
+        SET status = 'pending', attempts = 0, last_error = NULL, image_url = ?, updated_at = ?
         WHERE content_pk = ? AND object_key = ?
-          AND status = 'failed' AND updated_at < ?
-      `).raw(task.imageUrl, now, contentPk, task.objectKey, retryBefore));
+          AND status = 'failed' AND (last_error = ? OR updated_at < ?)
+      `).raw(task.imageUrl, now, contentPk, task.objectKey, DEFERRED_IMAGE_ERROR, retryBefore));
       queueStmtCount++;
     }
   }
 
-  // 完整正文已删除某张旧图时，将仍处于可重试态的旧 failed 任务标记为 superseded:410，
-  // 保留 image_url 供历史版本 302 兜底，同时彻底终止无意义重传循环。
+  // 完整正文已删除某张旧图时，将仍处于可重试态的旧 failed 任务标记为 superseded:410；
+  // 若图片仍在正文中但被挤出前 50 张窗口，则标记为 deferred:window，保留恢复重排队资格。
   if (supersedeMissing) {
     for (const row of existing) {
       if (taskKeySet.has(row.object_key)) continue;
       if (row.status !== "failed") continue;
       if (row.last_error && PERMANENT_IMAGE_ERROR_RE.test(row.last_error)) continue;
+      const nextLastError = referencedKeySet.has(row.object_key)
+        ? DEFERRED_IMAGE_ERROR
+        : "superseded:410";
+      if (row.last_error === nextLastError) continue;
       stmts.push(db.prepare(`
         UPDATE image_tasks
-        SET last_error = 'superseded:410', updated_at = ?
+        SET last_error = ?, updated_at = ?
         WHERE content_pk = ? AND object_key = ? AND status = 'failed'
-      `).raw(now, contentPk, row.object_key));
+      `).raw(nextLastError, now, contentPk, row.object_key));
     }
   }
 
@@ -157,7 +166,7 @@ export async function buildImageTaskStatements(
 export async function enqueueImageTasksDetailed(
   contentPk: string,
   tasks: PreparedImageTask[],
-  opts?: { supersedeMissingFailed?: boolean }
+  opts?: { supersedeMissingFailed?: boolean; referencedObjectKeys?: Iterable<string> }
 ): Promise<{ enqueued: number; hasPending: boolean }> {
   const { stmts, hasPending } = await buildImageTaskStatements(contentPk, tasks, opts);
   if (!stmts.length) return { enqueued: 0, hasPending };

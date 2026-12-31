@@ -8774,3 +8774,364 @@ test("PR #26 round-2 fixes: r2PutFailures, atomic image_tasks + superseded:410, 
     globalThis.fetch = origFetch;
   }
 });
+
+test("PR4 round-3 fixes: sort=latest tombstone cache + tail boundary + deferred image window", async () => {
+  const env = makeEnv();
+  const createTursoDb = () => {
+    const sqlite = new Database(":memory:");
+    sqlite.exec(`
+      CREATE TABLE comments (id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, parent_comment_id TEXT, author_name TEXT, author_avatar TEXT, be_replied TEXT, content_md TEXT, img_url TEXT, time_text TEXT, location TEXT, likes INTEGER NOT NULL DEFAULT 0, is_author INTEGER NOT NULL DEFAULT 0, is_top INTEGER NOT NULL DEFAULT 0, is_featured INTEGER NOT NULL DEFAULT 0, is_collapsed INTEGER NOT NULL DEFAULT 0, is_reviewing INTEGER NOT NULL DEFAULT 0, comment_hash TEXT NOT NULL, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, is_deleted INTEGER NOT NULL DEFAULT 0, deleted_at TEXT, child_count INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE comment_threads (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, r2_key TEXT NOT NULL, child_count INTEGER NOT NULL DEFAULT 0, is_complete INTEGER NOT NULL DEFAULT 0, thread_hash TEXT NOT NULL DEFAULT '', incoming_hash TEXT NOT NULL DEFAULT '', preview_json TEXT NOT NULL DEFAULT '[]', synced_at TEXT NOT NULL);
+    `);
+    return sqlite;
+  };
+  const actDb = createTursoDb();
+  const arcADb = createTursoDb();
+  const arcCDb = createTursoDb();
+
+  // Case 1 (L410-508): ArcA has old copy of '731900' (12-20) tombstoned in Act (12-25);
+  // expansion brings newer copy of '731900' (12-28, 'fresh-c') from ArcC -> must not be suppressed.
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "73001",
+      title: "sort=latest newer copy takeover",
+      sourceUrl: "https://www.zhihu.com/question/73000/answer/73001",
+      contentHtml: "<p>c1</p>",
+      voteupCount: 1,
+      commentCount: 10
+    })
+  );
+  for (const [id, md] of [["731900", "old-a"], ["731890", "dead-890"], ["731880", "dead-880"], ["731870", "live-870"], ["731860", "live-860"]]) {
+    arcADb.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+       VALUES (?, 'answer:73001', NULL, 'ArcA', ?, 0, 'h', '2026-01-01T00:00:00Z', '2026-12-20T00:00:00Z', 0, 0)`
+    ).run(id, md);
+  }
+  for (const [id, ts, md] of [
+    ["731950", "2026-12-20T00:00:00Z", "dead-950"],
+    ["731940", "2026-12-20T00:00:00Z", "dead-940"],
+    ["731930", "2026-12-20T00:00:00Z", "dead-930"],
+    ["731900", "2026-12-28T00:00:00Z", "fresh-c"]
+  ]) {
+    arcCDb.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+       VALUES (?, 'answer:73001', NULL, 'ArcC', ?, 0, 'h', '2026-01-01T00:00:00Z', ?, 0, 0)`
+    ).run(id, md, ts);
+  }
+  for (const id of ["731950", "731940", "731930", "731900", "731890", "731880"]) {
+    actDb.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, deleted_at, child_count)
+       VALUES (?, 'answer:73001', NULL, 'Act', 'dead', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-25T00:00:00Z', 1, '2026-12-25T00:00:00Z', 0)`
+    ).run(id);
+  }
+
+  // Case 2a (L511 boundary): Act already has 3 survivors ('732600','732500','732400'), but ArcA's initial 3 rows ('732999','732998','732997') are all tombstoned
+  // and ArcA still has live '732950' at row #4 -> must NOT stop before expanding ArcA past pageLast ('732500').
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "73002",
+      title: "sort=latest uncovered prefix",
+      sourceUrl: "https://www.zhihu.com/question/73000/answer/73002",
+      contentHtml: "<p>c2</p>",
+      voteupCount: 1,
+      commentCount: 10
+    })
+  );
+  for (const id of ["732600", "732500", "732400"]) {
+    actDb.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+       VALUES (?, 'answer:73002', NULL, 'Act', ?, 0, 'h', '2026-01-01T00:00:00Z', '2026-12-29T00:00:00Z', 0, 0)`
+    ).run(id, `live-${id}`);
+  }
+  for (const id of ["732999", "732998", "732997", "732950"]) {
+    arcADb.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+       VALUES (?, 'answer:73002', NULL, 'ArcA', ?, 0, 'h', '2026-01-01T00:00:00Z', '2026-12-20T00:00:00Z', 0, 0)`
+    ).run(id, id === "732950" ? "live-950" : "dead");
+  }
+  for (const id of ["732999", "732998", "732997"]) {
+    actDb.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, deleted_at, child_count)
+       VALUES (?, 'answer:73002', NULL, 'Act', 'dead', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-30T00:00:00Z', 1, '2026-12-30T00:00:00Z', 0)`
+    ).run(id);
+  }
+
+  // Case 2b (L551-564): Act has 3 survivors ('733600','733500','733400'), ArcA has 450 tombstoned rows (734550..734999) so after 2 expansions (fetchCount=400)
+  // ArcA tailRow ('734600') is STILL > pageLast ('733500') even though surviving.length === 3 > limit=2 -> must set degraded: true.
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "73003",
+      title: "sort=latest boundary degraded",
+      sourceUrl: "https://www.zhihu.com/question/73000/answer/73003",
+      contentHtml: "<p>c3</p>",
+      voteupCount: 1,
+      commentCount: 500
+    })
+  );
+  for (const id of ["733600", "733500", "733400"]) {
+    actDb.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+       VALUES (?, 'answer:73003', NULL, 'Act', ?, 0, 'h', '2026-01-01T00:00:00Z', '2026-12-29T00:00:00Z', 0, 0)`
+    ).run(id, `live-${id}`);
+  }
+  const insArc450 = arcADb.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+     VALUES (?, 'answer:73003', NULL, 'ArcA', 'dead', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-20T00:00:00Z', 0, 0)`
+  );
+  const insAct450 = actDb.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, deleted_at, child_count)
+     VALUES (?, 'answer:73003', NULL, 'Act', 'dead', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-30T00:00:00Z', 1, '2026-12-30T00:00:00Z', 0)`
+  );
+  arcADb.transaction(() => {
+    for (let id = 734550; id < 735000; id++) insArc450.run(String(id));
+  })();
+  actDb.transaction(() => {
+    for (let id = 734550; id < 735000; id++) insAct450.run(String(id));
+  })();
+
+  const runTursoPipeline = (sqliteDb, requests) =>
+    requests.map(r => {
+      if (r.type === "close") return { type: "ok", response: { type: "close" } };
+      const sql = r.stmt.sql;
+      const args = (r.stmt.args || []).map(a =>
+        a.type === "null" ? null : a.type === "integer" || a.type === "float" ? Number(a.value) : a.value
+      );
+      const stmt = sqliteDb.prepare(sql);
+      if (stmt.reader) {
+        const cols = stmt.columns().map(c => ({ name: c.name }));
+        const rows = stmt
+          .raw()
+          .all(...args)
+          .map(row =>
+            row.map(v =>
+              v == null
+                ? { type: "null" }
+                : typeof v === "number"
+                  ? { type: Number.isInteger(v) ? "integer" : "float", value: String(v) }
+                  : { type: "text", value: String(v) }
+            )
+          );
+        return { type: "ok", response: { type: "execute", result: { cols, rows } } };
+      }
+      const info = stmt.run(...args);
+      return { type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes } } };
+    });
+
+  let actListQueries = 0;
+  let imageMockStatus = 500;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://act-r3.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      for (const r of reqBody.requests) {
+        if (r.type === "execute" && /ORDER BY .*LIMIT \? OFFSET \?/s.test(r.stmt.sql)) {
+          actListQueries++;
+        }
+      }
+      return new Response(JSON.stringify({ results: runTursoPipeline(actDb, reqBody.requests) }), { status: 200 });
+    }
+    if (url.startsWith("https://arca-r3.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ results: runTursoPipeline(arcADb, reqBody.requests) }), { status: 200 });
+    }
+    if (url.startsWith("https://arcc-r3.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ results: runTursoPipeline(arcCDb, reqBody.requests) }), { status: 200 });
+    }
+    if (url.startsWith("https://pic1.zhimg.com/")) {
+      if (imageMockStatus === 200) {
+        return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+          status: 200,
+          headers: { "content-type": "image/jpeg" }
+        });
+      }
+      return new Response("upstream error", { status: imageMockStatus });
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    for (const cfg of [
+      { name: "Act-R3", endpointUrl: "https://act-r3.turso.io", authToken: "tok-act", storageRole: "offload", syncScopes: ["comments"] },
+      { name: "ArcA-R3", endpointUrl: "https://arca-r3.turso.io", authToken: "tok-arca", storageRole: "archive", syncScopes: ["comments"] },
+      { name: "ArcC-R3", endpointUrl: "https://arcc-r3.turso.io", authToken: "tok-arcc", storageRole: "archive", syncScopes: ["comments"] }
+    ]) {
+      assert.equal(
+        (await callWorker(env, "/api/auth/external-targets", authJson("test-secret", { provider: "turso", ...cfg }))).status,
+        200
+      );
+    }
+
+    const takeoverRes = await (
+      await callWorker(env, "/api/contents/answer:73001/root-comments?sort=latest&live_only=1&limit=2")
+    ).json();
+    assert.deepEqual(
+      takeoverRes.data.map(r => ({ id: r.id, content_md: r.content_md })),
+      [
+        { id: "731900", content_md: "fresh-c" },
+        { id: "731870", content_md: "live-870" }
+      ],
+      "Newer copy of 731900 discovered during expansion must overwrite tombstone-suppressed stale copy"
+    );
+    assert.equal(takeoverRes.hasMore, true);
+    assert.equal(takeoverRes.degraded, undefined);
+
+    actListQueries = 0;
+    const prefixRes = await (
+      await callWorker(env, "/api/contents/answer:73002/root-comments?sort=latest&live_only=1&limit=2")
+    ).json();
+    assert.deepEqual(
+      prefixRes.data.map(r => r.id),
+      ["732950", "732600"],
+      "Must expand unexhausted archive whose tailRow exceeds pageLast even when surviving >= targetSurvivors"
+    );
+    assert.equal(prefixRes.degraded, undefined);
+    assert.equal(actListQueries, 1, "Covered active source whose tailRow <= pageLast must NOT be re-queried on expansion");
+
+    const degradedRes = await (
+      await callWorker(env, "/api/contents/answer:73003/root-comments?sort=latest&live_only=1&limit=2")
+    ).json();
+    assert.deepEqual(degradedRes.data.map(r => r.id), ["733600", "733500"]);
+    assert.equal(degradedRes.hasMore, true);
+    assert.equal(degradedRes.degraded, true, "Must report degraded=true when unexhausted source tail still exceeds pageLast at cap");
+
+    // Case 3 (deferred:window vs superseded:410):
+    const imageTasksMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "image-tasks.ts"), workerOverrides));
+    const img0Url = "https://pic1.zhimg.com/v2-deferred000.jpg";
+    const { tasks: [img0Task] } = await imagesModTop.prepareContentImages(`<img src="${img0Url}">`);
+    assert.equal(
+      (await callWorker(env, "/ingest/content", authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "73004",
+        title: "deferred image window",
+        sourceUrl: "https://www.zhihu.com/question/73000/answer/73004",
+        contentHtml: `<img src="${img0Url}">`,
+        voteupCount: 1,
+        commentCount: 0
+      }))).status,
+      200
+    );
+    await flushWaitUntil();
+    const oldTs = new Date(Date.now() - 80 * 60 * 60 * 1000).toISOString();
+    env.DB.sqlite.prepare(
+      `UPDATE image_tasks SET status = 'failed', attempts = 3, last_error = 'HTTP 500', updated_at = ? WHERE content_pk = 'answer:73004' AND object_key = ?`
+    ).run(oldTs, img0Task.objectKey);
+
+    const checkBefore = await (
+      await callWorker(env, "/ingest/check-existing", authJson("test-secret", { pks: ["answer:73004"] }))
+    ).json();
+    assert.equal(checkBefore.existing["answer:73004"].hasRetryableFailedImages, true);
+
+    // Prepend 50 other images so img0 is pushed out as the 51st image
+    const front50Html = Array.from({ length: 50 }, (_, i) => `<img src="https://pic1.zhimg.com/v2-front${i}.jpg">`).join("");
+    assert.equal(
+      (await callWorker(env, "/ingest/content", authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "73004",
+        title: "deferred image window",
+        sourceUrl: "https://www.zhihu.com/question/73000/answer/73004",
+        contentHtml: `${front50Html}<img src="${img0Url}">`,
+        voteupCount: 1,
+        commentCount: 0
+      }))).status,
+      200
+    );
+    await flushWaitUntil();
+    const rowAfterDefer = env.DB.sqlite.prepare(
+      `SELECT status, last_error FROM image_tasks WHERE content_pk = 'answer:73004' AND object_key = ?`
+    ).get(img0Task.objectKey);
+    assert.equal(rowAfterDefer.status, "failed");
+    assert.equal(rowAfterDefer.last_error, "deferred:window", "51st image pushed out of top-50 window must be deferred:window, not superseded:410");
+
+    // Push updated_at back > 72h to verify /check-existing never treats deferred:window as retryable
+    env.DB.sqlite.prepare(
+      `UPDATE image_tasks SET updated_at = ? WHERE content_pk = 'answer:73004' AND object_key = ?`
+    ).run(oldTs, img0Task.objectKey);
+    const checkDeferred = await (
+      await callWorker(env, "/ingest/check-existing", authJson("test-secret", { pks: ["answer:73004"] }))
+    ).json();
+    assert.equal(checkDeferred.existing["answer:73004"].hasRetryableFailedImages, false, "deferred:window must not trigger infinite re-upload loop");
+
+    // Re-entering top-50 window with fresh updated_at within 72h cooldown: verify exact pending/attempts=0/last_error=null reset
+    const recentTs = new Date().toISOString();
+    env.DB.sqlite.prepare(
+      `UPDATE image_tasks SET updated_at = ? WHERE content_pk = 'answer:73004' AND object_key = ?`
+    ).run(recentTs, img0Task.objectKey);
+    const prepBackInWindow = await imagesModTop.prepareContentImages(`<img src="${img0Url}">`);
+    const enqRes = await dbMod.dbContext.run(env.DB, () =>
+      imageTasksMod.enqueueImageTasksDetailed("answer:73004", prepBackInWindow.tasks, {
+        supersedeMissingFailed: true,
+        referencedObjectKeys: prepBackInWindow.referencedObjectKeys
+      })
+    );
+    assert.equal(enqRes.enqueued, 1);
+    const rowRequeued = env.DB.sqlite.prepare(
+      `SELECT status, attempts, last_error FROM image_tasks WHERE content_pk = 'answer:73004' AND object_key = ?`
+    ).get(img0Task.objectKey);
+    assert.equal(rowRequeued.status, "pending");
+    assert.equal(rowRequeued.attempts, 0);
+    assert.equal(rowRequeued.last_error, null, "deferred:window image re-entering top-50 window must re-queue immediately");
+
+    // Also test full /ingest/content endpoint path from deferred:window -> drained done when upstream recovers
+    env.DB.sqlite.prepare(
+      `DELETE FROM image_tasks WHERE content_pk = 'answer:73004' AND object_key <> ?`
+    ).run(img0Task.objectKey);
+    env.DB.sqlite.prepare(
+      `UPDATE image_tasks SET status = 'failed', attempts = 3, last_error = 'deferred:window', updated_at = ? WHERE content_pk = 'answer:73004' AND object_key = ?`
+    ).run(recentTs, img0Task.objectKey);
+    imageMockStatus = 200;
+    assert.equal(
+      (await callWorker(env, "/ingest/content", authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "73004",
+        title: "deferred image window",
+        sourceUrl: "https://www.zhihu.com/question/73000/answer/73004",
+        contentHtml: `<img src="${img0Url}">`,
+        voteupCount: 1,
+        commentCount: 0
+      }))).status,
+      200
+    );
+    await flushWaitUntil();
+    const rowDrained = env.DB.sqlite.prepare(
+      `SELECT status, last_error FROM image_tasks WHERE content_pk = 'answer:73004' AND object_key = ?`
+    ).get(img0Task.objectKey);
+    assert.equal(rowDrained.status, "done");
+    assert.equal(rowDrained.last_error, null);
+
+    // Truly removing img0 after it fails again marks superseded:410
+    env.DB.sqlite.prepare(
+      `UPDATE image_tasks SET status = 'failed', attempts = 3, last_error = 'HTTP 500' WHERE content_pk = 'answer:73004' AND object_key = ?`
+    ).run(img0Task.objectKey);
+    assert.equal(
+      (await callWorker(env, "/ingest/content", authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "73004",
+        title: "deferred image window",
+        sourceUrl: "https://www.zhihu.com/question/73000/answer/73004",
+        contentHtml: `<p>all images removed</p>`,
+        voteupCount: 1,
+        commentCount: 0
+      }))).status,
+      200
+    );
+    await flushWaitUntil();
+    const rowSuperseded = env.DB.sqlite.prepare(
+      `SELECT status, last_error FROM image_tasks WHERE content_pk = 'answer:73004' AND object_key = ?`
+    ).get(img0Task.objectKey);
+    assert.equal(rowSuperseded.status, "failed");
+    assert.equal(rowSuperseded.last_error, "superseded:410");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

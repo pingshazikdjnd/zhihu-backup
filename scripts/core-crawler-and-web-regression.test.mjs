@@ -1114,6 +1114,8 @@ test("PR #26 round-2 fixes: r2PutFailures blocks ack, following non-fast stats r
 
     // Truncated detail failure fallback to safeContentHtml="" must still count toward consecutiveExisting stop
     let upPageCalls = 0;
+    let detailCalls = 0;
+    let sendContentCalls = 0;
     const upStatsB = engineMod.createInitialStats();
     await upvotesMod.runUpvotesScraper({
       transport: {
@@ -1140,6 +1142,7 @@ test("PR #26 round-2 fixes: r2PutFailures blocks ack, following non-fast stats r
               }
             };
           }
+          detailCalls++;
           throw new Error("HTTP 404");
         }
       },
@@ -1167,7 +1170,10 @@ test("PR #26 round-2 fixes: r2PutFailures blocks ack, following non-fast stats r
           ),
           upvotes: Object.fromEntries(pks.map(pk => [pk, "2026-12-01T00:00:00.000Z"]))
         }),
-        sendContent: async () => { throw new Error("Must not upload empty safeContentHtml"); },
+        sendContent: async () => {
+          sendContentCalls++;
+          return { ok: true };
+        },
         sendUpvote: async () => ({ created: false }),
         updateUpvotesCursor: async () => {}
       },
@@ -1187,7 +1193,10 @@ test("PR #26 round-2 fixes: r2PutFailures blocks ack, following non-fast stats r
       },
       sanitizeError: e => String(e)
     });
+    assert.equal(sendContentCalls, 0, "Must not upload empty safeContentHtml when detail fallback fails");
+    assert.equal(detailCalls, 3, "Must attempt detail backfill for the 3 hits before consecutiveExisting early stop");
     assert.equal(upPageCalls, 1, "3 consecutive failed truncation backfills must still stop before page 2");
+    assert.equal(upStatsB.skippedUnchanged, 3, "All 3 failed truncation backfills must count toward skippedUnchanged");
 
     // 4. CollectionDetailPage: unmounted remove does not overwrite store & paginated remove clears pendingSort
     const uiDir = path.join(tempDir, "collection-ui-harness");
@@ -1427,7 +1436,7 @@ export function api(path, init) { return handler(path, init); }`,
       assert.ok(voteBtnCleared && voteBtnCleared.props.disabled === false, "Remove cancelling sort must clear pendingSort immediately");
       // Late rejection from cancelled sort request must not trigger sortError or hang pendingSort
       rejectSort(new Error("late network error"));
-      await Promise.resolve();
+      await new Promise(resolve => setTimeout(resolve, 0));
       const treeAfterLateReject = renderRealDetail();
       assert.equal(
         findNodes(treeAfterLateReject, n => n.type === "button" && textOf(n) === "重试切换排序").length,

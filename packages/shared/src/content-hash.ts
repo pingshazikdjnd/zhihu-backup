@@ -22,8 +22,10 @@ export interface PreparedImageTask {
 export interface PreparedContentImages {
   /** 已把可本地化的 <img src> 换成站内路径的 HTML（其余标签原样保留） */
   html: string;
-  /** 需要异步下载的图片任务（按 objectKey 去重） */
+  /** 需要异步下载的图片任务（按 objectKey 去重，仅含前 MAX_IMAGES_PER_CONTENT 张） */
   tasks: PreparedImageTask[];
+  /** 正文中全部可抓取且具合法扩展名图片的 objectKey（含第 51 张及以后） */
+  referencedObjectKeys?: string[];
 }
 
 export function normalizeForHash(input: string): string {
@@ -167,32 +169,49 @@ export async function prepareContentImages(html: string): Promise<PreparedConten
     if (!sources.length) return { html, tasks: [] };
 
     const targets: Array<{ src: string; url: string }> = [];
+    const extraUrls: string[] = [];
     for (const src of sources) {
       const url = toFetchableUrl(src);
       if (url !== null) {
-        targets.push({ src, url });
-        if (targets.length >= MAX_IMAGES_PER_CONTENT) break;
+        if (targets.length < MAX_IMAGES_PER_CONTENT) {
+          targets.push({ src, url });
+        } else {
+          extraUrls.push(url);
+        }
       }
     }
     if (!targets.length) return { html, tasks: [] };
 
     const mapping = new Map<string, string>();
     const tasks = new Map<string, PreparedImageTask>();
+    const referencedKeySet = new Set<string>();
     for (const target of targets) {
       const urlExt = extensionFromUrl(target.url);
       if (!urlExt) continue;
       const hash = await sha256(imageIdentity(target.url));
       mapping.set(target.src, `${IMAGE_API_PREFIX}${hash}.${urlExt}`);
       const objectKey = `${IMAGE_KEY_PREFIX}${hash}.${urlExt}`;
+      referencedKeySet.add(objectKey);
       if (!tasks.has(objectKey)) {
         tasks.set(objectKey, { imageUrl: target.url, objectKey });
       }
     }
-    if (!mapping.size) return { html, tasks: [] };
+    for (const extraUrl of extraUrls) {
+      const urlExt = extensionFromUrl(extraUrl);
+      if (!urlExt) continue;
+      const hash = await sha256(imageIdentity(extraUrl));
+      referencedKeySet.add(`${IMAGE_KEY_PREFIX}${hash}.${urlExt}`);
+    }
+    if (!mapping.size) {
+      return referencedKeySet.size
+        ? { html, tasks: [], referencedObjectKeys: Array.from(referencedKeySet) }
+        : { html, tasks: [] };
+    }
 
     return {
       html: rewriteImgSources(html, mapping),
-      tasks: Array.from(tasks.values())
+      tasks: Array.from(tasks.values()),
+      referencedObjectKeys: Array.from(referencedKeySet)
     };
   } catch {
     return { html, tasks: [] };

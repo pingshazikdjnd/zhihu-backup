@@ -143,7 +143,7 @@ function CollectionDetail({ id }: { id: string }) {
     const resolved = resolveCollectionItemSource(item);
     if (!resolved) return;
     const confirmed = window.confirm(
-      `确定将「${item.title || item.content_pk}」移出该收藏夹？仅修改本地收藏记录，正文备份不会被删除。`
+      `确定将「${item.title || item.content_pk}」移出该收藏夹？仅修改本地收藏记录，正文备份不会被删除；若知乎原收藏夹中仍保留该条目，下次同步收藏夹时会自动恢复。`
     );
     if (!confirmed) return;
 
