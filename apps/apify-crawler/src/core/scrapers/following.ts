@@ -550,18 +550,49 @@ export async function runFollowingScraper(
               continue;
             }
 
-            const diff = await inspectContentDiff(existing, {
-              title: contentInput.title,
-              contentHtml: cleanedHtml,
-              excerpt: contentInput.excerpt,
-              commentCount: contentInput.commentCount,
-              explicitCommentCount: answerExplicitCommentCount,
-              isCollapsed: item.is_collapsed,
-              collapseReason: statusTags.collapseReason,
-              commentStatus: statusTags.commentStatus,
-              commentStatusText: statusTags.commentStatusText,
-              isLabeled: item.is_labeled
-            });
+            let diff = await inspectContentDiff(
+              existing,
+              {
+                title: contentInput.title,
+                contentHtml: cleanedHtml,
+                excerpt: contentInput.excerpt,
+                voteupCount: contentInput.voteupCount,
+                commentCount: contentInput.commentCount,
+                explicitCommentCount: answerExplicitCommentCount,
+                isCollapsed: item.is_collapsed,
+                collapseReason: statusTags.collapseReason,
+                commentStatus: statusTags.commentStatus,
+                commentStatusText: statusTags.commentStatusText,
+                isLabeled: item.is_labeled
+              },
+              { checkVoteupDelta: true }
+            );
+
+            let trueStatsFilled = false;
+            let finalExplicitCommentCount = answerExplicitCommentCount;
+            if (!ctx.isFast && !diff.needsUpload && existing && !ctx.stats.circuitBroken && !ctx.stats.riskExhausted) {
+              const trueCommentCount = await fillTrueAnswerStats(contentInput, itemIdStr);
+              trueStatsFilled = true;
+              if (trueCommentCount !== undefined) finalExplicitCommentCount = trueCommentCount;
+              diff = await inspectContentDiff(
+                existing,
+                {
+                  title: contentInput.title,
+                  contentHtml: cleanedHtml,
+                  excerpt: contentInput.excerpt,
+                  voteupCount: contentInput.voteupCount,
+                  visitCount: contentInput.visitCount,
+                  commentCount: contentInput.commentCount,
+                  explicitCommentCount: finalExplicitCommentCount,
+                  isCollapsed: item.is_collapsed,
+                  collapseReason: statusTags.collapseReason,
+                  commentStatus: statusTags.commentStatus,
+                  commentStatusText: statusTags.commentStatusText,
+                  isLabeled: item.is_labeled
+                },
+                { checkVoteupDelta: true, checkVisitDelta: true }
+              );
+            }
 
             if (!diff.needsUpload && existing) {
               ctx.stats.skippedUnchanged++;
@@ -573,7 +604,7 @@ export async function runFollowingScraper(
                   "answer",
                   itemIdStr,
                   contentInput.commentCount,
-                  answerExplicitCommentCount,
+                  finalExplicitCommentCount,
                   existing,
                   ctx.cfg.commentsFollowing,
                   ctx.isFast,
@@ -593,8 +624,8 @@ export async function runFollowingScraper(
             }
 
             try {
-              const trueCommentCount = await fillTrueAnswerStats(contentInput, itemIdStr);
-              const finalExplicitCommentCount = trueCommentCount ?? answerExplicitCommentCount;
+              const trueCommentCount = trueStatsFilled ? undefined : await fillTrueAnswerStats(contentInput, itemIdStr);
+              if (trueCommentCount !== undefined) finalExplicitCommentCount = trueCommentCount;
               await ctx.worker.sendContent(contentInput);
               ctx.runSeenContentPks.add(pk);
               ctx.runChangedContentPks?.add(pk);

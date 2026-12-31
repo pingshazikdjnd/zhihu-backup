@@ -110,6 +110,7 @@ const commentsReadMod = await import(await moduleUrlFor(path.join(workerSrc, "se
 const commentsSharedMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments", "shared.ts"), workerOverrides));
 const imagesModTop = await import(await moduleUrlFor(path.join(workerSrc, "services", "images.ts"), workerOverrides));
 const s3ClientMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "s3-client.ts"), workerOverrides));
+const collectionsSvcMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "collections.ts"), workerOverrides));
 
 function createMockD1() {
   const sqlite = new Database(":memory:");
@@ -8306,6 +8307,469 @@ test("PR #26 review fixes: check-existing image/visit/rootCount, serialized dele
     assert.equal(capPage.data.length, 10);
     assert.equal(capPage.hasMore, true, "Hitting 1000-row multi-source merge cap must keep hasMore=true");
     assert.equal(capPage.degraded, true, "Hitting 1000-row multi-source merge cap must set degraded=true");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("PR #26 round-2 fixes: r2PutFailures, atomic image_tasks + superseded:410, sort=latest batch/window, atomic collection remove, thread cap delete", async () => {
+  const env = makeEnv();
+
+  // 1. atomic image_tasks creation (rollback contents on batch failure) & unchanged resync error propagation & superseded:410
+  const origBatch = env.DB.batch.bind(env.DB);
+  let failImageInsertOnce = true;
+  env.DB.batch = async stmts => {
+    if (failImageInsertOnce && stmts.some(s => /INSERT OR IGNORE INTO image_tasks/i.test(s._sql))) {
+      failImageInsertOnce = false;
+      throw new Error("simulated image_tasks batch failure");
+    }
+    return origBatch(stmts);
+  };
+  const atomicFailRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "72001",
+      title: "原子图片入队回滚",
+      sourceUrl: "https://www.zhihu.com/question/72000/answer/72001",
+      contentHtml: `<p>hi</p><img src="https://pic1.zhimg.com/v2-atom1.png" />`,
+      voteupCount: 5,
+      commentCount: 0
+    })
+  );
+  assert.equal(atomicFailRes.status, 500, "Failed image_tasks inside create batch must fail the request");
+  assert.equal(
+    env.DB.sqlite.prepare(`SELECT COUNT(*) AS n FROM contents WHERE pk = 'answer:72001'`).get().n,
+    0,
+    "contents row must roll back atomically when image_tasks insert fails"
+  );
+
+  const okCreateRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "72001",
+      title: "原子图片入队成功",
+      sourceUrl: "https://www.zhihu.com/question/72000/answer/72001",
+      contentHtml: `<p>hi</p><img src="https://pic1.zhimg.com/v2-atom1.png" />`,
+      voteupCount: 5,
+      commentCount: 0
+    })
+  );
+  assert.equal(okCreateRes.status, 200);
+  assert.equal(
+    env.DB.sqlite.prepare(`SELECT COUNT(*) AS n FROM image_tasks WHERE content_pk = 'answer:72001'`).get().n,
+    1
+  );
+
+  // Unchanged resync with past-cooldown failed image: error must NOT be swallowed and row stays failed
+  const staleIso = new Date(Date.now() - 80 * 60 * 60 * 1000).toISOString();
+  env.DB.sqlite
+    .prepare(`UPDATE image_tasks SET status = 'failed', last_error = 'timeout', updated_at = ? WHERE content_pk = 'answer:72001'`)
+    .run(staleIso);
+  let failReviveOnce = true;
+  env.DB.batch = async stmts => {
+    if (failReviveOnce && stmts.some(s => /UPDATE image_tasks\s+SET status = 'pending'/i.test(s._sql))) {
+      failReviveOnce = false;
+      throw new Error("simulated revive batch failure");
+    }
+    return origBatch(stmts);
+  };
+  const reviveFailRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "72001",
+      title: "原子图片入队成功",
+      sourceUrl: "https://www.zhihu.com/question/72000/answer/72001",
+      contentHtml: `<p>hi</p><img src="https://pic1.zhimg.com/v2-atom1.png" />`,
+      voteupCount: 5,
+      commentCount: 0
+    })
+  );
+  assert.equal(reviveFailRes.status, 500, "Unchanged resync image_tasks batch error must NOT be swallowed");
+  assert.equal(
+    env.DB.sqlite.prepare(`SELECT status FROM image_tasks WHERE content_pk = 'answer:72001'`).get().status,
+    "failed",
+    "Failed image task must stay retryable after batch error"
+  );
+
+  // Full HTML removing the failed image supersedes it with superseded:410 while keeping image_url
+  const removeImgRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "72001",
+      title: "原子图片入队成功",
+      sourceUrl: "https://www.zhihu.com/question/72000/answer/72001",
+      contentHtml: `<p>image removed</p>`,
+      voteupCount: 5,
+      commentCount: 0
+    })
+  );
+  assert.equal(removeImgRes.status, 200);
+  const supersededRow = env.DB.sqlite
+    .prepare(`SELECT status, last_error, image_url FROM image_tasks WHERE content_pk = 'answer:72001'`)
+    .get();
+  assert.equal(supersededRow.status, "failed");
+  assert.equal(supersededRow.last_error, "superseded:410");
+  assert.equal(supersededRow.image_url, "https://pic1.zhimg.com/v2-atom1.png");
+  const chkSuperseded = await (
+    await callWorker(env, "/ingest/check-existing", authJson("test-secret", { pks: ["answer:72001"] }))
+  ).json();
+  assert.equal(chkSuperseded.existing["answer:72001"].hasRetryableFailedImages, false);
+
+  // 2. r2PutFailures reported when child R2 put fails, and omitted when R2 put succeeds
+  const origPut = env.BUCKET.put.bind(env.BUCKET);
+  env.BUCKET.put = async (key, body, opts) => {
+    if (String(key).startsWith("childcomments/r-fail-put.json")) {
+      throw new Error("R2 put error");
+    }
+    return origPut(key, body, opts);
+  };
+  const r2FailCommentRes = await (
+    await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:72001",
+        partial: false,
+        allRootIds: ["r-fail-put", "r-ok-put"],
+        roots: [
+          {
+            id: "r-fail-put",
+            author: "A",
+            content: "root fail",
+            likes: 1,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [{ id: "c-f1", parentId: "r-fail-put", author: "B", content: "child", likes: 0 }]
+          },
+          {
+            id: "r-ok-put",
+            author: "A",
+            content: "root ok",
+            likes: 1,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [{ id: "c-o1", parentId: "r-ok-put", author: "B", content: "child", likes: 0 }]
+          }
+        ]
+      })
+    )
+  ).json();
+  assert.equal(r2FailCommentRes.r2PutFailures, 1, "R2 put failure must surface r2PutFailures > 0");
+  env.BUCKET.put = origPut;
+  const r2OkCommentRes = await (
+    await callWorker(
+      env,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:72001",
+        partial: false,
+        allRootIds: ["r-fail-put", "r-ok-put"],
+        roots: [
+          {
+            id: "r-fail-put",
+            author: "A",
+            content: "root fail",
+            likes: 1,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [{ id: "c-f1", parentId: "r-fail-put", author: "B", content: "child", likes: 0 }]
+          },
+          {
+            id: "r-ok-put",
+            author: "A",
+            content: "root ok",
+            likes: 1,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [{ id: "c-o1", parentId: "r-ok-put", author: "B", content: "child", likes: 0 }]
+          }
+        ]
+      })
+    )
+  ).json();
+  assert.equal("r2PutFailures" in r2OkCommentRes, false, "r2PutFailures must be omitted when 0");
+
+  // 3. removeCollectionItemManual: single db.batch atomic event vs cross-isolate 0-change race
+  assert.equal(
+    (
+      await callWorker(
+        env,
+        "/ingest/collection-snapshot",
+        authJson("test-secret", {
+          collection: { id: "col-batch-1", title: "原子移出收藏夹" },
+          incremental: true,
+          items: [
+            {
+              sourceType: "answer",
+              sourceId: "72001",
+              title: "原子图片入队成功",
+              authorName: "A",
+              sourceUrl: "https://www.zhihu.com/question/72000/answer/72001"
+            }
+          ]
+        })
+      )
+    ).status,
+    200
+  );
+  // Simulate cross-isolate race: right before db.batch runs, another isolate sets is_removed = 1
+  env.DB.batch = async stmts => {
+    env.DB.sqlite
+      .prepare(`UPDATE collection_items SET is_removed = 1 WHERE collection_id = 'col-batch-1' AND source_id = '72001'`)
+      .run();
+    return origBatch(stmts);
+  };
+  const raceRemoved = await dbMod.dbContext.run(env.DB, () =>
+    collectionsSvcMod.removeCollectionItemManual("col-batch-1", "answer", "72001")
+  );
+  assert.equal(raceRemoved.removed, false, "Zero-row update in batch must return removed: false");
+  assert.equal(
+    env.DB.sqlite
+      .prepare(`SELECT COUNT(*) AS n FROM change_events WHERE event_type = 'collection.item_removed' AND entity_pk = 'col-batch-1:answer:72001'`)
+      .get().n,
+    0,
+    "Zero-row update in batch must NOT emit collection.item_removed event"
+  );
+  env.DB.batch = origBatch;
+  // Reset back to is_removed = 0 and perform real remove -> 1 row changed, 1 event emitted
+  env.DB.sqlite
+    .prepare(`UPDATE collection_items SET is_removed = 0, removed_at = NULL WHERE collection_id = 'col-batch-1' AND source_id = '72001'`)
+    .run();
+  const realRemoved = await dbMod.dbContext.run(env.DB, () =>
+    collectionsSvcMod.removeCollectionItemManual("col-batch-1", "answer", "72001")
+  );
+  assert.equal(realRemoved.removed, true);
+  assert.equal(
+    env.DB.sqlite
+      .prepare(`SELECT COUNT(*) AS n FROM change_events WHERE event_type = 'collection.item_removed' AND entity_pk = 'col-batch-1:answer:72001'`)
+      .get().n,
+    1
+  );
+
+  // 4. deleteContentByPk aborts with 409 tooManyThreads when > 20,000 comment_threads exist
+  assert.equal(
+    (
+      await callWorker(
+        env,
+        "/ingest/content",
+        authJson("test-secret", {
+          sourceType: "answer",
+          sourceId: "72002",
+          title: "超限线程保护",
+          sourceUrl: "https://www.zhihu.com/question/72000/answer/72002",
+          contentHtml: "<p>keep me safe</p>",
+          voteupCount: 1,
+          commentCount: 20001
+        })
+      )
+    ).status,
+    200
+  );
+  const content72002 = env.DB.sqlite.prepare(`SELECT content_hash FROM contents WHERE pk = 'answer:72002'`).get();
+  const insThread = env.DB.sqlite.prepare(
+    `INSERT INTO comment_threads (root_id, content_pk, r2_key, child_count, is_complete, synced_at)
+     VALUES (?, 'answer:72002', ?, 0, 1, '2026-12-30T00:00:00Z')`
+  );
+  const seedManyThreads = env.DB.sqlite.transaction(() => {
+    for (let i = 1; i <= 20001; i++) {
+      const id = String(i).padStart(5, "0");
+      insThread.run(`th-${id}`, `childcomments/th-${id}.json`);
+    }
+  });
+  seedManyThreads();
+  const tooManyDelRes = await callWorker(env, "/api/contents/answer:72002/delete", authJson("test-secret", {}));
+  assert.equal(tooManyDelRes.status, 409);
+  const tooManyDelJson = await tooManyDelRes.json();
+  assert.equal(tooManyDelJson.tooManyThreads, true);
+  assert.ok(env.DB.sqlite.prepare(`SELECT 1 FROM contents WHERE pk = 'answer:72002'`).get(), "contents row must remain intact");
+  assert.equal(
+    env.DB.sqlite.prepare(`SELECT COUNT(*) AS n FROM comment_threads WHERE content_pk = 'answer:72002'`).get().n,
+    20001,
+    "comment_threads must NOT be deleted when cap exceeded"
+  );
+  assert.ok(await env.BUCKET.head(`html/answer:72002/${content72002.content_hash}`), "R2 HTML must remain intact");
+
+  // 5. sort=latest L427 batch probe before exit & L489 expansion window
+  const createTursoDb = () => {
+    const sqlite = new Database(":memory:");
+    sqlite.exec(`
+      CREATE TABLE comments (id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, parent_comment_id TEXT, author_name TEXT, author_avatar TEXT, be_replied TEXT, content_md TEXT, img_url TEXT, time_text TEXT, location TEXT, likes INTEGER NOT NULL DEFAULT 0, is_author INTEGER NOT NULL DEFAULT 0, is_top INTEGER NOT NULL DEFAULT 0, is_featured INTEGER NOT NULL DEFAULT 0, is_collapsed INTEGER NOT NULL DEFAULT 0, is_reviewing INTEGER NOT NULL DEFAULT 0, comment_hash TEXT NOT NULL, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, is_deleted INTEGER NOT NULL DEFAULT 0, deleted_at TEXT, child_count INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE comment_threads (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, r2_key TEXT NOT NULL, child_count INTEGER NOT NULL DEFAULT 0, is_complete INTEGER NOT NULL DEFAULT 0, thread_hash TEXT NOT NULL DEFAULT '', incoming_hash TEXT NOT NULL DEFAULT '', preview_json TEXT NOT NULL DEFAULT '[]', synced_at TEXT NOT NULL);
+    `);
+    return sqlite;
+  };
+  const actDb = createTursoDb();
+  const arcDb = createTursoDb();
+
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "72003",
+      title: "sort=latest batch & window",
+      sourceUrl: "https://www.zhihu.com/question/72000/answer/72003",
+      contentHtml: "<p>c</p>",
+      voteupCount: 1,
+      commentCount: 10
+    })
+  );
+  // L427 case: '700' is archive live (ranked 1st), tombstoned in active; '650','640','630' are active live -> limit=2 must probe '700' and return ['650','640']
+  arcDb.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+     VALUES ('700', 'answer:72003', NULL, 'Arc', 'dead', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-20T00:00:00Z', 0, 0)`
+  ).run();
+  actDb.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, deleted_at, child_count)
+     VALUES ('700', 'answer:72003', NULL, 'Act', 'dead', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-30T00:00:00Z', 1, '2026-12-30T00:00:00Z', 0),
+            ('650', 'answer:72003', NULL, 'Act', 'live1', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-29T00:00:00Z', 0, NULL, 0),
+            ('640', 'answer:72003', NULL, 'Act', 'live2', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-29T00:00:00Z', 0, NULL, 0),
+            ('630', 'answer:72003', NULL, 'Act', 'live3', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-29T00:00:00Z', 0, NULL, 0)`
+  ).run();
+
+  // L489 window expansion case: answer:72004 has 8 items in archive (999..992); top 5 (999..995) are tombstoned in active -> limit=2 initial fetchCount=3 gets 0 survivors and expands to fetch ['994','993','992']
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "72004",
+      title: "sort=latest window expand",
+      sourceUrl: "https://www.zhihu.com/question/72000/answer/72004",
+      contentHtml: "<p>d</p>",
+      voteupCount: 1,
+      commentCount: 8
+    })
+  );
+  for (let id = 999; id >= 992; id--) {
+    arcDb.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+       VALUES (?, 'answer:72004', NULL, 'Arc', ?, 0, 'h', '2026-01-01T00:00:00Z', '2026-12-20T00:00:00Z', 0, 0)`
+    ).run(String(id), `item ${id}`);
+  }
+  for (let id = 999; id >= 995; id--) {
+    actDb.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, deleted_at, child_count)
+       VALUES (?, 'answer:72004', NULL, 'Act', 'dead', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-30T00:00:00Z', 1, '2026-12-30T00:00:00Z', 0)`
+    ).run(String(id));
+  }
+
+  // L489 budget/round-cap exhaustion case: answer:72005 has 500 archive items, first 400 all tombstoned -> must return hasMore: true, degraded: true
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "72005",
+      title: "sort=latest expand exhausted",
+      sourceUrl: "https://www.zhihu.com/question/72000/answer/72005",
+      contentHtml: "<p>e</p>",
+      voteupCount: 1,
+      commentCount: 500
+    })
+  );
+  const insArc500 = arcDb.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+     VALUES (?, 'answer:72005', NULL, 'Arc', 'old', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-20T00:00:00Z', 0, 0)`
+  );
+  const insAct400 = actDb.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, deleted_at, child_count)
+     VALUES (?, 'answer:72005', NULL, 'Act', 'dead', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-30T00:00:00Z', 1, '2026-12-30T00:00:00Z', 0)`
+  );
+  arcDb.transaction(() => {
+    for (let i = 1; i <= 500; i++) insArc500.run(String(2000 + i));
+  })();
+  actDb.transaction(() => {
+    for (let i = 101; i <= 500; i++) insAct400.run(String(2000 + i));
+  })();
+
+  const runTursoPipeline = (sqliteDb, requests) =>
+    requests.map(r => {
+      if (r.type === "close") return { type: "ok", response: { type: "close" } };
+      const sql = r.stmt.sql;
+      const args = (r.stmt.args || []).map(a =>
+        a.type === "null" ? null : a.type === "integer" || a.type === "float" ? Number(a.value) : a.value
+      );
+      const stmt = sqliteDb.prepare(sql);
+      if (stmt.reader) {
+        const cols = stmt.columns().map(c => ({ name: c.name }));
+        const rows = stmt
+          .raw()
+          .all(...args)
+          .map(row =>
+            row.map(v =>
+              v == null
+                ? { type: "null" }
+                : typeof v === "number"
+                  ? { type: Number.isInteger(v) ? "integer" : "float", value: String(v) }
+                  : { type: "text", value: String(v) }
+            )
+          );
+        return { type: "ok", response: { type: "execute", result: { cols, rows } } };
+      }
+      const info = stmt.run(...args);
+      return { type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes } } };
+    });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://act-r2.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ results: runTursoPipeline(actDb, reqBody.requests) }), { status: 200 });
+    }
+    if (url.startsWith("https://arc-r2.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ results: runTursoPipeline(arcDb, reqBody.requests) }), { status: 200 });
+    }
+    return origFetch(input, init);
+  };
+  try {
+    for (const cfg of [
+      { name: "Act-R2", endpointUrl: "https://act-r2.turso.io", authToken: "tok-act", storageRole: "offload", syncScopes: ["comments"] },
+      { name: "Arc-R2", endpointUrl: "https://arc-r2.turso.io", authToken: "tok-arc", storageRole: "archive", syncScopes: ["comments"] }
+    ]) {
+      assert.equal(
+        (await callWorker(env, "/api/auth/external-targets", authJson("test-secret", { provider: "turso", ...cfg }))).status,
+        200
+      );
+    }
+
+    const batchProbeRes = await (
+      await callWorker(env, "/api/contents/answer:72003/root-comments?sort=latest&live_only=1&limit=2")
+    ).json();
+    assert.deepEqual(
+      batchProbeRes.data.map(r => r.id),
+      ["650", "640"],
+      "L427 batch must be tombstone-probed before exiting even when confirmedLiveCount reached targetSurvivors"
+    );
+    assert.equal(batchProbeRes.hasMore, true);
+
+    const expandRes = await (
+      await callWorker(env, "/api/contents/answer:72004/root-comments?sort=latest&live_only=1&limit=2")
+    ).json();
+    assert.deepEqual(
+      expandRes.data.map(r => r.id),
+      ["994", "993"],
+      "L489 must expand fetch window past 5 tombstones to recover live rows 994, 993"
+    );
+    assert.equal(expandRes.hasMore, true);
+    assert.equal(expandRes.degraded, undefined);
+
+    const capExhaustedRes = await (
+      await callWorker(env, "/api/contents/answer:72005/root-comments?sort=latest&live_only=1&limit=20")
+    ).json();
+    assert.deepEqual(capExhaustedRes.data, []);
+    assert.equal(capExhaustedRes.hasMore, true, "Unexhausted capped source wiped by tombstones must keep hasMore=true");
+    assert.equal(capExhaustedRes.degraded, true, "Unexhausted capped source wiped by tombstones must set degraded=true");
   } finally {
     globalThis.fetch = origFetch;
   }

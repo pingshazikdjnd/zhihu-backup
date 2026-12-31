@@ -140,30 +140,47 @@ export async function runUpvotesScraper(ctx: UpvotesScraperContext): Promise<voi
       const withinRecheckWindow =
         windowDays > 0 && upvoteTimeMs > 0 && upvoteTimeMs >= windowCutoffMs;
 
+      const existing = checkRes.existing[pk];
+      const cleanedTargetHtml = cleanHtml(target.content);
+      const canBackfillMissingBody = Boolean(existing && existing.hasBody === false && cleanedTargetHtml);
+
+      const applyExistingStopOrContinue = (): "break" | "continue" => {
+        skippedCount++;
+        ctx.stats.skippedUnchanged++;
+        if (alreadyUpvoted && !resuming && !withinRecheckWindow && (ctx.isFast || Boolean(safeUpvotesCursor))) {
+          consecutiveExisting++;
+          if (consecutiveExisting >= CONSECUTIVE_EXISTING_STOP) {
+            if (safeUpvotesCursor) {
+              console.log(`🔁 赞同追新完成（连续 ${CONSECUTIVE_EXISTING_STOP} 条已入库），跳至历史断点继续补历史`);
+              wantResume = true;
+              consecutiveExisting = 0;
+            } else {
+              console.log(`🛑 连续 ${CONSECUTIVE_EXISTING_STOP} 条赞同已入库，本轮追新完成。`);
+              isEnd = true;
+            }
+            return "break";
+          }
+        }
+        return "continue";
+      };
+
       // 在追新阶段（非 resuming）：已赞同且不在复查窗口内 → 累加连续命中：
       // - 有历史断点游标时（无论 fast/全量）连撞 3 条立刻跳至断点继续补旧历史；
       // - 无历史断点且 fast 模式时连撞 3 条立即停止！
-      if (alreadyUpvoted && !resuming && !withinRecheckWindow && (ctx.isFast || Boolean(safeUpvotesCursor))) {
-        consecutiveExisting++;
-        skippedCount++;
-        ctx.stats.skippedUnchanged++;
-        if (consecutiveExisting >= CONSECUTIVE_EXISTING_STOP) {
-          if (safeUpvotesCursor) {
-            console.log(`🔁 赞同追新完成（连续 ${CONSECUTIVE_EXISTING_STOP} 条已入库），跳至历史断点继续补历史`);
-            wantResume = true;
-            consecutiveExisting = 0;
-          } else {
-            console.log(`🛑 连续 ${CONSECUTIVE_EXISTING_STOP} 条赞同已入库，本轮追新完成。`);
-            isEnd = true;
-          }
-          break;
-        }
+      // 例外：库里已存在但正文缺失（hasBody === false）且本条自带可用正文时，放行至补全流程。
+      if (
+        alreadyUpvoted &&
+        !canBackfillMissingBody &&
+        !resuming &&
+        !withinRecheckWindow &&
+        (ctx.isFast || Boolean(safeUpvotesCursor))
+      ) {
+        if (applyExistingStopOrContinue() === "break") break;
         continue;
       }
 
-      const existing = checkRes.existing[pk];
       // 断点续爬或非复查窗口内命中已赞同且已有正文备份的旧条目：直接跳过，避免重复回源或拿截断正文覆盖全文
-      if (alreadyUpvoted && existing && !withinRecheckWindow && (resuming || ctx.isFast)) {
+      if (alreadyUpvoted && existing && !canBackfillMissingBody && !withinRecheckWindow && (resuming || ctx.isFast)) {
         skippedCount++;
         ctx.stats.skippedUnchanged++;
         continue;
@@ -183,7 +200,7 @@ export async function runUpvotesScraper(ctx: UpvotesScraperContext): Promise<voi
       }
 
       const alreadySyncedInRun = ctx.runSeenContentPks.has(pk);
-      let contentHtml = cleanHtml(target.content);
+      let contentHtml = cleanedTargetHtml;
       let effectiveExcerpt = target.excerpt || "";
       let voteupCount = Number(target.voteup_count || 0) || 0;
       let explicitCount = explicitCommentCount(target.comment_count);
@@ -216,6 +233,11 @@ export async function runUpvotesScraper(ctx: UpvotesScraperContext): Promise<voi
       }
       // 防御兜底：若长正文被截断且详情回源失败，且库里已有完整备份，绝不用截断 HTML 覆盖原有正文
       const safeContentHtml = truncatedUnresolved && existing ? "" : contentHtml;
+      // 补正文特例下若回源失败导致仍无可用正文（safeContentHtml === ""），按原早停/跳过规则计数
+      if (canBackfillMissingBody && !safeContentHtml && alreadyUpvoted && !withinRecheckWindow && (resuming || ctx.isFast || Boolean(safeUpvotesCursor))) {
+        if (applyExistingStopOrContinue() === "break") break;
+        continue;
+      }
 
       const diff = alreadySyncedInRun
         ? { needsUpload: false, bodyOrStatusChanged: false, commentCountIncreased: false, commentCountDecreased: false, localHash: "" }
@@ -267,6 +289,7 @@ export async function runUpvotesScraper(ctx: UpvotesScraperContext): Promise<voi
           });
           uploadedCount++;
           ctx.runChangedContentPks?.add(pk);
+          if (alreadyUpvoted) consecutiveExisting = 0;
         } else if (!alreadySyncedInRun) {
           skippedCount++;
           ctx.stats.skippedUnchanged++;

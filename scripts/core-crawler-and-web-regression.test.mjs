@@ -870,3 +870,575 @@ test("Crawler runtime behavior: WorkerClient 409 lock fencing vs 404 fallback, p
     globalThis.fetch = origFetch;
   }
 });
+
+test("PR #26 round-2 fixes: r2PutFailures blocks ack, following non-fast stats refresh, upvotes empty-body backfill, CollectionDetailPage cache & pendingSort", async () => {
+  const workerClientMod = await importCrawlerCore("worker-client.js");
+  const commentsMod = await importCrawlerCore("comments.js");
+  const refreshMod = await importCrawlerCore("scrapers/refresh-queue.js");
+  const followingMod = await importCrawlerCore("scrapers/following.js");
+  const upvotesMod = await importCrawlerCore("scrapers/upvotes.js");
+  const engineMod = await importCrawlerCore("engine.js");
+  const contentHashMod = await importCrawlerCore("content-hash.js");
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. WorkerClient.postCommentsByRoot aggregates r2PutFailures -> syncCommentsForContent fails -> refresh-queue does NOT ack
+    const wcStats = engineMod.createInitialStats();
+    globalThis.fetch = async url => {
+      if (String(url).endsWith("/ingest/comments-by-root")) {
+        return new Response(
+          JSON.stringify({ added: 1, updated: 0, deleted: 0, r2Puts: 0, r2PutFailures: 1, threadUpserts: 1 }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+    const wc = new workerClientMod.WorkerClient({
+      apiUrl: "https://worker.example",
+      apiSecret: "sec",
+      syncOwnerId: "owner-1",
+      maxDailyEstimatedWrites: 100_000,
+      unlimitedLocalWrites: true,
+      stats: wcStats,
+      hooks: {
+        getAbortSignal: () => new AbortController().signal,
+        isAbortRequested: () => false,
+        onSyncLockLost: () => {},
+        onUncertainWrite: () => {},
+        trackInFlightWrite: () => () => {},
+        untrackInFlightWrite: () => {},
+        sanitizeError: e => String(e)
+      }
+    });
+    const postRes = await wc.postCommentsByRoot("answer:801", [
+      { id: "r1", author: "A", content: "hi", likes: 0, childCount: 1, children: [], isChildrenComplete: true }
+    ]);
+    assert.equal(postRes.r2PutFailures, 1);
+
+    let ackCalled = false;
+    const rqStats = engineMod.createInitialStats();
+    const rqSummary = await refreshMod.runRefreshQueueScraper(
+      {
+        worker: {
+          ...wc,
+          postCommentsByRoot: async () => postRes,
+          ackRefreshQueue: async () => {
+            ackCalled = true;
+            return { ok: true };
+          }
+        },
+        stats: rqStats,
+        commentCtx: {
+          transport: {
+            getJson: async () => ({
+              status: 200,
+              json: {
+                paging: { is_end: true },
+                data: [{ id: "r1", author: { member: { name: "A" } }, content: "hi", like_count: 0, child_comment_count: 1, child_comments: [] }]
+              }
+            })
+          },
+          worker: {
+            postCommentsByRoot: async () => postRes
+          },
+          stats: rqStats,
+          sanitizeError: e => String(e),
+          commentSyncIncomplete: new Set(),
+          commentSyncConverged: new Set()
+        },
+        sanitizeError: e => String(e)
+      },
+      ["answer:801"]
+    );
+    assert.equal(rqSummary.failed, 1);
+    assert.equal(rqSummary.ok, 0);
+    assert.equal(ackCalled, false, "refresh-queue must NOT ackRefreshQueue when r2PutFailures > 0");
+
+    // 2. following.ts: non-fast mode calls fetchAnswerTrueStats once to detect stats delta and uploads once; fast skips extra detail call
+    const baseBodyHtml = "<p>关注答主正文</p>";
+    const baseHash = await contentHashMod.computeIngestContentHash("", baseBodyHtml, "摘要");
+    const runFollowingCheck = async isFastMode => {
+      let statsDetailCalls = 0;
+      const uploadedPayloads = [];
+      const fStats = engineMod.createInitialStats();
+      await followingMod.runFollowingScraper(
+        {
+          transport: {
+            getJson: async url => {
+              if (url.includes("/answers?")) {
+                return {
+                  status: 200,
+                  json: {
+                    paging: { is_end: true },
+                    data: [{ id: "802", question: { id: 80, title: "Q80" }, content: baseBodyHtml, excerpt: "摘要", comment_count: 2, is_collapsed: true }]
+                  }
+                };
+              }
+              if (url.includes("/v4/answers/802")) {
+                statsDetailCalls++;
+                return { status: 200, json: { voteup_count: 1200, visit_count: 5000, comment_count: 2 } };
+              }
+              return { status: 200, json: { paging: { is_end: true }, data: [] } };
+            }
+          },
+          worker: {
+            checkExisting: async () => ({
+              existing: {
+                "answer:802": {
+                  contentHash: baseHash,
+                  title: "Q80",
+                  commentCount: 2,
+                  archivedCommentCount: 2,
+                  voteupCount: 100,
+                  visitCount: 500,
+                  updatedTime: null,
+                  isCollapsed: true,
+                  collapseReason: null,
+                  commentStatus: null,
+                  commentStatusText: null,
+                  isLabeled: false,
+                  hasBody: true,
+                  hasMainComments: true
+                }
+              },
+              commentOffloadActive: false
+            }),
+            sendContent: async payload => { uploadedPayloads.push(payload); return { ok: true }; },
+            fetchStoredCommentState: async () => null,
+            reportFollowedUserProgress: async () => {}
+          },
+          stats: fStats,
+          cfg: engineMod.normalizeSyncConfig({ commentsFollowing: "none" }),
+          zhihuUsername: "tester",
+          isFast: isFastMode,
+          unlimitedLocalWrites: false,
+          fullModeSet: new Set(),
+          followedProgMap: { auth1: { resumeOffset: 0, historyDone: true, syncMode: "default", lastCheckedAnswerId: "" } },
+          runSeenContentPks: new Set(),
+          runChangedContentPks: new Set(),
+          commentCtx: {
+            transport: { getJson: async () => ({ status: 200, json: { paging: { is_end: true }, data: [] } }) },
+            worker: { postCommentsByRoot: async () => ({ batches: 1, roots: 0, children: 0, aborted: false }) },
+            stats: fStats,
+            sanitizeError: e => String(e),
+            commentSyncIncomplete: new Set(),
+            commentSyncConverged: new Set()
+          },
+          cachedFollowedUsersRef: {
+            users: [{ urlToken: "auth1", userId: "u1", name: "Author 1", avatarUrl: "", headline: "", answerCount: 1, articlesCount: 0, followerCount: 10 }]
+          },
+          aiEvalState: { calls: 0 },
+          sanitizeError: e => String(e)
+        },
+        false
+      );
+      return { statsDetailCalls, uploadedPayloads };
+    };
+    const fastFollow = await runFollowingCheck(true);
+    assert.equal(fastFollow.statsDetailCalls, 0, "--fast must skip extra answer detail stats fetch for unchanged existing answer");
+    assert.equal(fastFollow.uploadedPayloads.length, 0);
+    const fullFollow = await runFollowingCheck(false);
+    assert.equal(fullFollow.statsDetailCalls, 1, "Non-fast mode must fetch true answer stats exactly once");
+    assert.equal(fullFollow.uploadedPayloads.length, 1);
+    assert.equal(fullFollow.uploadedPayloads[0].voteupCount, 1200);
+    assert.equal(fullFollow.uploadedPayloads[0].visitCount, 5000);
+
+    // 3. upvotes.ts: missing-body backfill in isFast=true + early-stop preserved when truncation detail fetch yields empty safeContentHtml
+    const backfillUploaded = [];
+    const upStatsA = engineMod.createInitialStats();
+    await upvotesMod.runUpvotesScraper({
+      transport: {
+        getJson: async () => ({
+          status: 200,
+          json: {
+            paging: { is_end: true },
+            data: [
+              {
+                action_text: "赞同了回答",
+                created_time: Math.floor(Date.now() / 1000) - 60,
+                target: {
+                  type: "answer",
+                  id: 803,
+                  question: { id: 83, title: "Q803" },
+                  content: `<p>完整补传正文超过五十字符以确保不会被当成截断正文${"正文".repeat(30)}</p>`,
+                  voteup_count: 10,
+                  comment_count: 0
+                }
+              }
+            ]
+          }
+        })
+      },
+      worker: {
+        checkExisting: async () => ({
+          existing: {
+            "answer:803": {
+              contentHash: "old-hash",
+              title: "Q803",
+              commentCount: 0,
+              archivedCommentCount: 0,
+              voteupCount: 10,
+              updatedTime: null,
+              isCollapsed: false,
+              collapseReason: null,
+              commentStatus: null,
+              commentStatusText: null,
+              isLabeled: false,
+              hasBody: false,
+              hasMainComments: true
+            }
+          },
+          upvotes: { "answer:803": "2026-12-01T00:00:00.000Z" }
+        }),
+        sendContent: async payload => { backfillUploaded.push(payload.sourceId); return { ok: true }; },
+        sendUpvote: async () => ({ created: false }),
+        updateUpvotesCursor: async () => {}
+      },
+      stats: upStatsA,
+      cfg: engineMod.normalizeSyncConfig({ upvotesIncrementalDays: 0, commentsUpvotes: "none" }),
+      zhihuUsername: "tester",
+      isFast: true,
+      runSeenContentPks: new Set(),
+      runChangedContentPks: new Set(),
+      commentCtx: {
+        transport: { getJson: async () => ({ status: 200, json: {} }) },
+        worker: {},
+        stats: upStatsA,
+        sanitizeError: e => String(e),
+        commentSyncIncomplete: new Set(),
+        commentSyncConverged: new Set()
+      },
+      sanitizeError: e => String(e)
+    });
+    assert.deepEqual(backfillUploaded, ["803"], "hasBody=false item with valid body must backfill in isFast=true even if alreadyUpvoted");
+
+    // Truncated detail failure fallback to safeContentHtml="" must still count toward consecutiveExisting stop
+    let upPageCalls = 0;
+    const upStatsB = engineMod.createInitialStats();
+    await upvotesMod.runUpvotesScraper({
+      transport: {
+        getJson: async url => {
+          if (url.includes("/activities?")) {
+            upPageCalls++;
+            return {
+              status: 200,
+              json: {
+                paging: { is_end: false, next: "https://www.zhihu.com/api/v4/members/tester/activities?offset=20" },
+                data: [1, 2, 3, 4].map(n => ({
+                  action_text: "赞同了回答",
+                  created_time: Math.floor(Date.now() / 1000) - n * 60,
+                  target: {
+                    type: "answer",
+                    id: 810 + n,
+                    question: { id: 84, title: `QT${n}` },
+                    content: "<p>被截断的片段...</p>",
+                    content_need_truncated: true,
+                    voteup_count: 5,
+                    comment_count: 0
+                  }
+                }))
+              }
+            };
+          }
+          throw new Error("HTTP 404");
+        }
+      },
+      worker: {
+        checkExisting: async pks => ({
+          existing: Object.fromEntries(
+            pks.map(pk => [
+              pk,
+              {
+                contentHash: "h",
+                title: "QT",
+                commentCount: 0,
+                archivedCommentCount: 0,
+                voteupCount: 5,
+                updatedTime: null,
+                isCollapsed: false,
+                collapseReason: null,
+                commentStatus: null,
+                commentStatusText: null,
+                isLabeled: false,
+                hasBody: false,
+                hasMainComments: true
+              }
+            ])
+          ),
+          upvotes: Object.fromEntries(pks.map(pk => [pk, "2026-12-01T00:00:00.000Z"]))
+        }),
+        sendContent: async () => { throw new Error("Must not upload empty safeContentHtml"); },
+        sendUpvote: async () => ({ created: false }),
+        updateUpvotesCursor: async () => {}
+      },
+      stats: upStatsB,
+      cfg: engineMod.normalizeSyncConfig({ upvotesIncrementalDays: 0, commentsUpvotes: "none" }),
+      zhihuUsername: "tester",
+      isFast: true,
+      runSeenContentPks: new Set(),
+      runChangedContentPks: new Set(),
+      commentCtx: {
+        transport: { getJson: async () => ({ status: 200, json: {} }) },
+        worker: {},
+        stats: upStatsB,
+        sanitizeError: e => String(e),
+        commentSyncIncomplete: new Set(),
+        commentSyncConverged: new Set()
+      },
+      sanitizeError: e => String(e)
+    });
+    assert.equal(upPageCalls, 1, "3 consecutive failed truncation backfills must still stop before page 2");
+
+    // 4. CollectionDetailPage: unmounted remove does not overwrite store & paginated remove clears pendingSort
+    const uiDir = path.join(tempDir, "collection-ui-harness");
+    mkdirSync(path.join(uiDir, "components"), { recursive: true });
+    mkdirSync(path.join(uiDir, "lib"), { recursive: true });
+    mkdirSync(path.join(uiDir, "pages"), { recursive: true });
+    writeFileSync(path.join(uiDir, "package.json"), JSON.stringify({ type: "module" }), "utf8");
+
+    const reactStubCode = `
+let hookStates = [];
+let hookIdx = 0;
+let effectCleanups = [];
+let activeComponent = null;
+let lastTree = null;
+export function __mount(comp, props) {
+  hookStates = [];
+  hookIdx = 0;
+  effectCleanups = [];
+  activeComponent = () => comp(props);
+  return __rerender();
+}
+export function __rerender() {
+  hookIdx = 0;
+  lastTree = activeComponent();
+  return lastTree;
+}
+export function __unmount() {
+  for (const fn of effectCleanups) {
+    if (typeof fn === "function") fn();
+  }
+  effectCleanups = [];
+}
+export function useState(init) {
+  const idx = hookIdx++;
+  if (!(idx in hookStates)) hookStates[idx] = typeof init === "function" ? init() : init;
+  const setState = val => {
+    hookStates[idx] = typeof val === "function" ? val(hookStates[idx]) : val;
+  };
+  return [hookStates[idx], setState];
+}
+export function useRef(init) {
+  const idx = hookIdx++;
+  if (!(idx in hookStates)) hookStates[idx] = { current: init };
+  return hookStates[idx];
+}
+export function useMemo(fn) { return fn(); }
+export function useCallback(fn) { return fn; }
+export function useEffect(fn) {
+  const idx = hookIdx++;
+  if (!(idx in hookStates)) {
+    hookStates[idx] = true;
+    const cleanup = fn();
+    if (typeof cleanup === "function") effectCleanups.push(cleanup);
+  }
+}
+`;
+    writeFileSync(path.join(uiDir, "react-stub.mjs"), reactStubCode, "utf8");
+    writeFileSync(
+      path.join(uiDir, "jsx-runtime-stub.mjs"),
+      `export const Fragment = Symbol("Fragment");
+export function jsx(type, props) { return { type, props }; }
+export const jsxs = jsx;`,
+      "utf8"
+    );
+    writeFileSync(
+      path.join(uiDir, "router-stub.mjs"),
+      `export let currentParams = { id: "col-ui-1" };
+export function useParams() { return currentParams; }
+export function Link(props) { return { type: "a", props }; }`,
+      "utf8"
+    );
+    writeFileSync(
+      path.join(uiDir, "lib", "api.js"),
+      `let handler = async () => ({});
+export function __setApiHandler(fn) { handler = fn; }
+export function api(path, init) { return handler(path, init); }`,
+      "utf8"
+    );
+    writeFileSync(path.join(uiDir, "lib", "navigation.js"), `export function useSafeBack() { return () => {}; }`, "utf8");
+    writeFileSync(path.join(uiDir, "components", "ReadAuthNotice.js"), `export default function ReadAuthNotice() { return null; }`, "utf8");
+    writeFileSync(path.join(uiDir, "components", "Skeleton.js"), `export function DetailSkeleton() { return null; }`, "utf8");
+    writeFileSync(
+      path.join(uiDir, "components", "VirtualList.js"),
+      `export default function VirtualList({ items, renderItem }) { return { type: "div", props: { children: items.map(renderItem) } }; }`,
+      "utf8"
+    );
+
+    const transpileWebTs = (srcRel, outRel, extraRewrite = s => s) => {
+      let out = ts.transpileModule(readFileSync(path.join(repoRoot, srcRel), "utf8"), {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX }
+      }).outputText;
+      out = extraRewrite(out);
+      writeFileSync(path.join(uiDir, outRel), out, "utf8");
+    };
+    transpileWebTs("apps/web/src/lib/format.ts", path.join("lib", "format.js"));
+    transpileWebTs("apps/web/src/lib/store.ts", path.join("lib", "store.js"));
+    transpileWebTs("apps/web/src/pages/CollectionDetailPage.tsx", path.join("pages", "CollectionDetailPage.mjs"), code =>
+      code
+        .replace(/from\s+"react"/g, `from "../react-stub.mjs"`)
+        .replace(/from\s+"react\/jsx-runtime"/g, `from "../jsx-runtime-stub.mjs"`)
+        .replace(/from\s+"react-router-dom"/g, `from "../router-stub.mjs"`)
+    );
+
+    const prevWindow = globalThis.window;
+    globalThis.window = {
+      scrollY: 0,
+      innerHeight: 800,
+      scrollTo: () => {},
+      confirm: () => true,
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    };
+    try {
+      const reactStub = await import(pathToFileURL(path.join(uiDir, "react-stub.mjs")).href);
+      const apiStub = await import(pathToFileURL(path.join(uiDir, "lib", "api.js")).href);
+      const storeStub = await import(pathToFileURL(path.join(uiDir, "lib", "store.js")).href);
+      const pageMod = await import(pathToFileURL(path.join(uiDir, "pages", "CollectionDetailPage.mjs")).href);
+      const CollectionDetailPage = pageMod.default;
+      const findNodes = (node, pred, out = []) => {
+        if (!node || typeof node !== "object") return out;
+        if (Array.isArray(node)) {
+          for (const child of node) findNodes(child, pred, out);
+          return out;
+        }
+        if (typeof node.type === "function") {
+          findNodes(node.type(node.props || {}), pred, out);
+          return out;
+        }
+        if (pred(node)) out.push(node);
+        if (node.props?.children) findNodes(node.props.children, pred, out);
+        return out;
+      };
+      const textOf = node => {
+        if (node == null || typeof node === "boolean") return "";
+        if (typeof node === "string" || typeof node === "number") return String(node);
+        if (Array.isArray(node)) return node.map(textOf).join("");
+        return textOf(node.props?.children);
+      };
+      const renderRealDetail = () => {
+        const wrapper = reactStub.__rerender();
+        if (typeof wrapper?.type === "function") return wrapper.type(wrapper.props);
+        return wrapper;
+      };
+
+      // Case 1: unmounted remove does NOT overwrite collectionsStore[id] with stale detailRef
+      const staleDetail = {
+        collection: { id: "col-ui-1", title: "测试收藏" },
+        items: [{ id: 1, content_pk: "answer:111", title: "A", source_type: "answer", source_id: "111", is_removed: 0 }],
+        snapshots: [],
+        activeCount: 1,
+        removedCount: 0,
+        hasMore: false,
+        page: 1
+      };
+      storeStub.collectionsStore["col-ui-1"] = {
+        data: staleDetail,
+        scrollPosition: 0,
+        visibleCount: 50,
+        sortBy: "time",
+        fetchedAt: Date.now()
+      };
+      let resolveRemoveA;
+      apiStub.__setApiHandler(reqPath => {
+        if (reqPath.includes("/items/remove")) {
+          return new Promise(res => { resolveRemoveA = res; });
+        }
+        return Promise.resolve(staleDetail);
+      });
+      const rootVNode = reactStub.__mount(() => {
+        const outer = CollectionDetailPage();
+        return outer.type(outer.props);
+      });
+      const removeBtnA = findNodes(rootVNode, n => n.type === "button" && textOf(n).includes("移出收藏"))[0];
+      assert.ok(removeBtnA, "Remove button must render");
+      const removePromiseA = removeBtnA.props.onClick();
+      // Simulate unmount while remove request is in flight, and newer store data placed for same id
+      reactStub.__unmount();
+      storeStub.collectionsStore["col-ui-1"] = {
+        data: { ...staleDetail, collection: { id: "col-ui-1", title: "NEWER_MOUNT" } },
+        scrollPosition: 0,
+        visibleCount: 50,
+        sortBy: "time",
+        fetchedAt: Date.now()
+      };
+      resolveRemoveA({ ok: true, removed: true });
+      await removePromiseA;
+      assert.equal(
+        storeStub.collectionsStore["col-ui-1"],
+        undefined,
+        "Unmounted remove completion must invalidate cache rather than writing back stale detailRef"
+      );
+
+      // Case 2: paginated collection remove cancels in-flight sort and clears pendingSort immediately
+      const pagedDetail = {
+        collection: { id: "col-ui-1", title: "分页收藏" },
+        items: [{ id: 2, content_pk: "answer:222", title: "B", source_type: "answer", source_id: "222", is_removed: 0 }],
+        snapshots: [],
+        activeCount: 1,
+        removedCount: 0,
+        hasMore: true,
+        page: 1,
+        total: 1200
+      };
+      storeStub.collectionsStore["col-ui-1"] = {
+        data: pagedDetail,
+        scrollPosition: 0,
+        visibleCount: 50,
+        sortBy: "time",
+        fetchedAt: Date.now()
+      };
+      let rejectSort;
+      let resolveRemoveB;
+      apiStub.__setApiHandler(reqPath => {
+        if (reqPath.includes("sort=vote")) {
+          return new Promise((_res, rej) => { rejectSort = rej; });
+        }
+        if (reqPath.includes("/items/remove")) {
+          return new Promise(res => { resolveRemoveB = res; });
+        }
+        return Promise.resolve(pagedDetail);
+      });
+      const tree1 = reactStub.__mount(() => {
+        const outer = CollectionDetailPage();
+        return outer.type(outer.props);
+      });
+      const voteBtn = findNodes(tree1, n => n.type === "button" && textOf(n) === "赞数最多")[0];
+      voteBtn.props.onClick();
+      const treePending = renderRealDetail();
+      const votePendingBtn = findNodes(treePending, n => n.type === "button" && textOf(n).includes("切换中"))[0];
+      assert.ok(votePendingBtn && votePendingBtn.props.disabled === true, "Pending sort must disable sort button");
+      const removeBtnB = findNodes(treePending, n => n.type === "button" && textOf(n).includes("移出收藏"))[0];
+      const removePromiseB = removeBtnB.props.onClick();
+      resolveRemoveB({ ok: true, removed: true });
+      await removePromiseB;
+      const treeAfterRemove = renderRealDetail();
+      const voteBtnCleared = findNodes(treeAfterRemove, n => n.type === "button" && textOf(n) === "赞数最多")[0];
+      assert.ok(voteBtnCleared && voteBtnCleared.props.disabled === false, "Remove cancelling sort must clear pendingSort immediately");
+      // Late rejection from cancelled sort request must not trigger sortError or hang pendingSort
+      rejectSort(new Error("late network error"));
+      await Promise.resolve();
+      const treeAfterLateReject = renderRealDetail();
+      assert.equal(
+        findNodes(treeAfterLateReject, n => n.type === "button" && textOf(n) === "重试切换排序").length,
+        0,
+        "Cancelled sort rejection must not render stale sortError"
+      );
+    } finally {
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

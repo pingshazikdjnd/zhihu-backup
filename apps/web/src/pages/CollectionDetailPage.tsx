@@ -160,9 +160,13 @@ function CollectionDetail({ id }: { id: string }) {
         }
       );
       if (gen !== getStoreGeneration()) return;
-      // 无论组件是否仍挂载，只要同一 store 代次且删除成功就更新/失效缓存，防切回旧视图
       allCollectionsStore.itemsFetchedAt = 0;
       allCollectionsStore.fetchedAt = 0;
+      // 组件已卸载时只失效缓存，绝不用旧实例的 detailRef 写回共享缓存
+      if (!aliveRef.current) {
+        delete collectionsStore[id];
+        return;
+      }
       const prev = detailRef.current;
       if (prev) {
         const wasActive = prev.items.some(it => it.id === item.id && !it.is_removed);
@@ -189,9 +193,11 @@ function CollectionDetail({ id }: { id: string }) {
         detailVersionRef.current++;
         refreshingRef.current = false;
         loadingMoreRef.current = false;
-        if (!aliveRef.current) return;
+        pendingSortRef.current = null;
         setRefreshing(false);
         setLoadingMore(false);
+        setPendingSort(null);
+        setSortError(null);
         if (needsPagedReload) {
           setRetryKey(k => k + 1);
         } else {
@@ -199,7 +205,6 @@ function CollectionDetail({ id }: { id: string }) {
         }
       } else {
         delete collectionsStore[id];
-        if (!aliveRef.current) return;
       }
     } catch (err: any) {
       if (!aliveRef.current || gen !== getStoreGeneration()) return;

@@ -415,26 +415,32 @@ export async function removeCollectionItemManual(
     const col = await db.prepare(`SELECT title FROM collections WHERE id = ?`).get<{ title: string }>(collectionId);
     const colTitle = col?.title || collectionId;
 
-    // 跨 isolate 并发安全：先执行条件 UPDATE 并检查 changes，只有本次真正由 0→1 时才写入审计事件
-    const updateRes = await db.prepare(`
-      UPDATE collection_items
-      SET is_removed = 1, removed_at = ?, last_seen_at = ?
-      WHERE collection_id = ? AND source_type = ? AND source_id = ? AND is_removed = 0
-    `).run(now, now, collectionId, sourceType, sourceId);
-    const changedRows = Number((updateRes as any)?.meta?.changes ?? (updateRes as any)?.changes ?? 0);
-    if (changedRows === 0) {
-      return { removed: false };
-    }
-
-    await buildChangeStatement({
-      eventType: "collection.item_removed",
-      entityType: "collection_item",
-      entityPk: `${collectionId}:${key}`,
-      contentPk: key,
-      summary: `${colTitle} - ${activeRow.title || key}（手动移出）`,
-      payload: { collectionId, sourceType, sourceId, manual: true }
-    }).run();
-
-    return { removed: true };
+    // 单 db.batch() 原子提交：仅当本次真正将 is_removed 由 0→1（changes() > 0）时才写入审计事件，兼顾跨 isolate 幂等
+    const payloadJson = JSON.stringify({ collectionId, sourceType, sourceId, manual: true });
+    const batchResults = await db.batch([
+      db.prepare(`
+        UPDATE collection_items
+        SET is_removed = 1, removed_at = ?, last_seen_at = ?
+        WHERE collection_id = ? AND source_type = ? AND source_id = ? AND is_removed = 0
+      `).raw(now, now, collectionId, sourceType, sourceId),
+      db.prepare(`
+        INSERT INTO change_events (
+          event_type, entity_type, entity_pk, content_pk, summary, payload_json, created_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?
+        WHERE changes() > 0
+      `).raw(
+        "collection.item_removed",
+        "collection_item",
+        `${collectionId}:${key}`,
+        key,
+        `${colTitle} - ${activeRow.title || key}（手动移出）`,
+        payloadJson,
+        now
+      )
+    ]);
+    const firstRes = Array.isArray(batchResults) ? batchResults[0] : null;
+    const changedRows = Number((firstRes as any)?.meta?.changes ?? (firstRes as any)?.changes ?? 0);
+    return { removed: changedRows > 0 };
   });
 }

@@ -377,19 +377,20 @@ export class WorkerClient {
       commentStatus?: "open" | "closed" | "restricted";
       commentStatusText?: string;
     } = {}
-  ): Promise<{ batches: number; roots: number; children: number; aborted: boolean }> {
+  ): Promise<{ batches: number; roots: number; children: number; aborted: boolean; r2PutFailures?: number }> {
     const BATCH = 20;
     const partial = opts.partial ?? true;
     let batches = 0;
     let roots = 0;
     let children = 0;
     let aborted = false;
+    let r2PutFailures = 0;
 
     if (rootComments.length === 0) {
       if (!partial || opts.commentStatus) {
         if (this.stats.circuitBroken || this.hooks.isAbortRequested()) {
           this.stats.circuitBroken = true;
-          return { batches, roots, children, aborted: true };
+          return { batches, roots, children, aborted: true, r2PutFailures };
         }
         const payload = {
           contentPk,
@@ -399,10 +400,11 @@ export class WorkerClient {
           ...(opts.commentStatus ? { commentStatus: opts.commentStatus } : {}),
           ...(opts.commentStatusText !== undefined ? { commentStatusText: opts.commentStatusText } : {})
         };
-        await this.post("/ingest/comments-by-root", payload);
+        const res = await this.post("/ingest/comments-by-root", payload);
+        r2PutFailures += Math.max(0, Number(res?.r2PutFailures) || 0);
         batches = 1;
       }
-      return { batches, roots, children, aborted };
+      return { batches, roots, children, aborted, r2PutFailures };
     }
 
     for (let i = 0; i < rootComments.length; i += BATCH) {
@@ -422,13 +424,14 @@ export class WorkerClient {
         ...(isLast && opts.commentStatus ? { commentStatus: opts.commentStatus } : {}),
         ...(isLast && opts.commentStatusText !== undefined ? { commentStatusText: opts.commentStatusText } : {})
       };
-      await this.post("/ingest/comments-by-root", payload);
+      const res = await this.post("/ingest/comments-by-root", payload);
+      r2PutFailures += Math.max(0, Number(res?.r2PutFailures) || 0);
       batches++;
       roots += chunk.length;
       for (const r of chunk) children += r.children.length;
     }
 
-    return { batches, roots, children, aborted };
+    return { batches, roots, children, aborted, r2PutFailures };
   }
 
   /**

@@ -360,6 +360,7 @@ async function replaceCommentsByRootInner(
   let deleted = 0;
   let refreshed = 0;
   let r2Puts = 0;
+  let r2PutFailures = 0;
 
   // 1) 根评论 upsert + 根级删除对账
   const rootStmts: any[] = [];
@@ -815,6 +816,7 @@ async function replaceCommentsByRootInner(
       const stored = await readStoredChildThread(env.BUCKET, root.id, { bypassCache: true });
       if (stored.status === "error" || legacyChildrenReadFailed || (isTransitionRoot && otherExternalHistory.failed)) {
         // 读取失败时状态未知：绝不盲写覆盖可能仍可读的旧对象，下面保留重试状态。
+        r2PutFailures++;
         console.warn(`[comments] skip archive empty put for ${key}: previous object unreadable`);
       } else {
         const legacyItemTs = legacyChildTsByRoot.get(root.id);
@@ -857,6 +859,7 @@ async function replaceCommentsByRootInner(
             await purgeR2EdgeCache(key, { cacheOrigins: env.cacheOrigins });
             r2Ready = true;
           } catch (err) {
+            r2PutFailures++;
             console.warn(`[comments] R2 put failed for ${key}:`, err);
           }
         }
@@ -1089,6 +1092,7 @@ async function replaceCommentsByRootInner(
     let putFailed = false;
     if (readFailed) {
       // 旧对象读取失败：跳过 PUT，保护 R2 里既有的完整楼中楼；若重开抓全或涨评则解除冻结状态 2。
+      r2PutFailures++;
       console.warn(`[comments] skip R2 put for ${key}: previous object unreadable`);
       isComplete = complete ? 0 : (existingThread?.is_complete === 2 && !childCountGrew ? 2 : 0);
       storedThreadHash = existingThread?.thread_hash ?? "";
@@ -1116,6 +1120,7 @@ async function replaceCommentsByRootInner(
         // R2 与 D1 无法同一事务：PUT 失败不回滚已写的根评论，只把线程标记为不完整。
         // 重开并抓全（complete=true）时 R2 落盘失败必须置 0 可重试，不可沿用闭评冻结态 2。
         console.warn(`[comments] R2 put failed for ${key}:`, err);
+        r2PutFailures++;
         putFailed = true;
         isComplete = complete ? 0 : (existingThread?.is_complete === 2 && !childCountGrew ? 2 : 0);
         storedThreadHash = existingThread?.thread_hash ?? "";
@@ -1259,5 +1264,7 @@ async function replaceCommentsByRootInner(
 
   await runBatchedStatements(database, threadStmts, ROOT_BATCH_SIZE);
 
-  return { added, updated, deleted, refreshed, statusUpdated, r2Puts, threadUpserts: threadStmts.length };
+  return r2PutFailures > 0
+    ? { added, updated, deleted, refreshed, statusUpdated, r2Puts, r2PutFailures, threadUpserts: threadStmts.length }
+    : { added, updated, deleted, refreshed, statusUpdated, r2Puts, threadUpserts: threadStmts.length };
 }

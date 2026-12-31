@@ -12,7 +12,7 @@ import { upsertCollectionSnapshot } from "../services/collections.js";
 import { upsertUpvote } from "../services/upvotes.js";
 import { prepareContentImages, type PreparedImageTask } from "../services/images.js";
 import {
-  enqueueImageTasksDetailed,
+  buildImageTaskStatements,
   FAILED_RETRY_COOLDOWN_MS,
   kickImageDrain,
   PERMANENT_IMAGE_ERROR_RE,
@@ -362,29 +362,27 @@ ingestRoutes.post("/content", async c => {
     }
   };
 
-  // 存储写入成功后，在同一锁内原子更新 D1 元数据、版本快照与变更事件
+  // 图片任务语句在锁内并入 upsertContent 同一 db.batch 原子提交：
+  // 杜绝首次入队失败吞错留空、正文删图后旧失败任务无限重传，以及未变更内容静默吞错。
+  let shouldDrainImages = false;
+  const prepareExtraBatchStatements = async () => {
+    if (!bucket || (!prepared.tasks.length && !htmlToStore)) return [];
+    const built = await buildImageTaskStatements(pk, prepared.tasks, {
+      supersedeMissingFailed: Boolean(htmlToStore)
+    });
+    shouldDrainImages = built.queueStmtCount > 0 || built.hasPending;
+    return built.stmts;
+  };
+
+  // 存储写入成功后，在同一锁内原子更新 D1 元数据、版本快照、变更事件与图片任务队列
   const result = await upsertContent(
     storedHtml === htmlToStore ? parsed.data : { ...parsed.data, contentHtml: storedHtml },
     bucket,
-    bucket && (storedHtml || mdToStore) ? { beforeWrite } : undefined
+    bucket && (storedHtml || mdToStore) ? { beforeWrite, prepareExtraBatchStatements } : undefined
   );
 
-  // 图片任务入队：即使正文未变更也需检查缺失或已过 72h 冷却的非永久失败任务，
-  // 防止首次入队遇瞬时异常被吞后图片永久无任务行且无法兜底回源；
-  // enqueueImageTasksDetailed 内部已对 done / 冷却期 failed / 永久 404/410 零写入跳过。
-  if (bucket && prepared.tasks.length) {
-    let enqueued = 0;
-    let hasPending = false;
-    try {
-      const queued = await enqueueImageTasksDetailed(pk, prepared.tasks);
-      enqueued = queued.enqueued;
-      hasPending = queued.hasPending;
-    } catch (err) {
-      console.warn("[ingest] enqueue image tasks failed:", err instanceof Error ? err.message : err);
-    }
-    if (enqueued > 0 || hasPending) {
-      triggerImageDrain(c);
-    }
+  if (bucket && shouldDrainImages) {
+    triggerImageDrain(c);
   }
 
   // 外部镜像仅在新建、正文/非计数资料或状态元数据实质变更或本次实际补写了存储对象（如弱载荷首次补全）时触发；

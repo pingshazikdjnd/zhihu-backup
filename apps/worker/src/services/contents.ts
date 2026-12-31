@@ -51,7 +51,10 @@ export type ExistingContentBeforeWrite = {
 export function upsertContent(
   input: IngestContentInput,
   bucket?: R2Bucket,
-  opts?: { beforeWrite?: (existing: ExistingContentBeforeWrite | null) => Promise<void> }
+  opts?: {
+    beforeWrite?: (existing: ExistingContentBeforeWrite | null) => Promise<void>;
+    prepareExtraBatchStatements?: (existing: ExistingContentBeforeWrite | null) => Promise<unknown[]>;
+  }
 ) {
   // 同 pk 写串行化：消除读-比-写的并发覆盖窗口（详见 lock.ts）
   return withKeyLock(`${input.sourceType}:${input.sourceId}`, () => upsertContentInner(input, bucket, opts));
@@ -60,7 +63,10 @@ export function upsertContent(
 async function upsertContentInner(
   input: IngestContentInput,
   bucket?: R2Bucket,
-  opts?: { beforeWrite?: (existing: ExistingContentBeforeWrite | null) => Promise<void> }
+  opts?: {
+    beforeWrite?: (existing: ExistingContentBeforeWrite | null) => Promise<void>;
+    prepareExtraBatchStatements?: (existing: ExistingContentBeforeWrite | null) => Promise<unknown[]>;
+  }
 ) {
   const now = new Date().toISOString();
   const pk = `${input.sourceType}:${input.sourceId}`;
@@ -105,17 +111,19 @@ async function upsertContentInner(
   `).get(pk) as any;
 
   // 在同 pk 的单层锁内先执行存储前写回调（确保与 deleteContentByPk 严格串行，杜绝锁外 TOCTOU）
+  const existingSnapshot: ExistingContentBeforeWrite | null = existing
+    ? {
+        content_hash: existing.content_hash ?? null,
+        content_md: existing.content_md ?? null,
+        has_body: Number(existing.has_body ?? 0) === 1
+      }
+    : null;
   if (opts?.beforeWrite) {
-    await opts.beforeWrite(
-      existing
-        ? {
-            content_hash: existing.content_hash ?? null,
-            content_md: existing.content_md ?? null,
-            has_body: Number(existing.has_body ?? 0) === 1
-          }
-        : null
-    );
+    await opts.beforeWrite(existingSnapshot);
   }
+  const extraStmts = opts?.prepareExtraBatchStatements
+    ? await opts.prepareExtraBatchStatements(existingSnapshot)
+    : [];
 
   if (!existing) {
     // D1 没有交互式事务：正文行、版本快照与 content.created 事件必须在同一个
@@ -198,6 +206,7 @@ async function upsertContentInner(
       summary: input.title || pk,
       payload: { pk, sourceUrl: input.sourceUrl }
     }));
+    if (extraStmts.length > 0) createStmts.push(...extraStmts);
 
     await db.batch(createStmts);
 
@@ -502,6 +511,7 @@ async function upsertContentInner(
       summary: `[数据更新] ${safeTitle || pk} - ${changes.join(", ")}`,
       payload: { pk, sourceUrl: safeSourceUrl }
     }));
+    if (extraStmts.length > 0) stmts.push(...extraStmts);
 
     await db.batch(stmts);
 
@@ -510,14 +520,15 @@ async function upsertContentInner(
   } else if (profileChanges.length > 0 && counterChanges.length === 0) {
     // 仅作者资料/元数据变化：轻量更新，不写版本、不发事件、
     // changed 保持 false，让爬虫的早停判定正常工作
-    await db.prepare(`
+    const profileUpdateSql = `
       UPDATE contents
       SET author_name = ?, author_url_token = ?, author_avatar = ?, author_headline = ?,
           source_url = ?, question_id = ?, question_title = ?,
           collapse_reason = ?, comment_status = ?, comment_status_text = ?, label_info = ?,
           excerpt = ?, content_md = ?, created_time = ?, updated_time = ?, last_seen_at = ?
       WHERE pk = ?
-    `).run(
+    `;
+    const profileParams = [
       safeAuthorName,
       safeUrlToken ?? null,
       safeAuthorAvatar,
@@ -535,7 +546,12 @@ async function upsertContentInner(
       safeUpdatedTime ?? null,
       now,
       pk
-    );
+    ];
+    if (extraStmts.length > 0) {
+      await db.batch([db.prepare(profileUpdateSql).raw(...profileParams), ...extraStmts]);
+    } else {
+      await db.prepare(profileUpdateSql).run(...profileParams);
+    }
 
     return {
       pk,
@@ -551,7 +567,7 @@ async function upsertContentInner(
     // 只更新计数字段：单条 UPDATE（4 个数字 + last_seen_at），不写版本、不发事件、
     // changed 保持 false，让爬虫的早停判定生效。
     // 若同时有 profileChanges，在同一句里顺带写作者与元数据列，避免资料或修复字段不落库
-    await db.prepare(`
+    const counterUpdateSql = `
       UPDATE contents
       SET voteup_count = ?, comment_count = ?, archived_comment_count = MAX(COALESCE(archived_comment_count, 0), comment_count, ?), favorite_count = ?, visit_count = ?,
           author_name = ?, author_url_token = ?, author_avatar = ?, author_headline = ?,
@@ -559,7 +575,8 @@ async function upsertContentInner(
           collapse_reason = ?, comment_status = ?, comment_status_text = ?, label_info = ?,
           excerpt = ?, content_md = ?, created_time = ?, updated_time = ?, last_seen_at = ?
       WHERE pk = ?
-    `).run(
+    `;
+    const counterParams = [
       safeVoteupCount,
       safeCommentCount,
       nextArchivedCommentCount,
@@ -582,7 +599,12 @@ async function upsertContentInner(
       safeUpdatedTime ?? null,
       now,
       pk
-    );
+    ];
+    if (extraStmts.length > 0) {
+      await db.batch([db.prepare(counterUpdateSql).raw(...counterParams), ...extraStmts]);
+    } else {
+      await db.prepare(counterUpdateSql).run(...counterParams);
+    }
 
     return {
       pk,
@@ -594,6 +616,10 @@ async function upsertContentInner(
       prevCommentCount: await resolvePrevCommentCount(),
       hash: contentHash
     };
+  }
+
+  if (extraStmts.length > 0) {
+    await db.batch(extraStmts);
   }
 
   // 什么都没变：不执行任何 UPDATE（无谓的 last_seen_at 写入同样是每日额度黑洞）
@@ -696,8 +722,8 @@ export async function deleteContentByPk(
   pk: string,
   bucket?: R2Bucket,
   cacheOrigins?: string[]
-): Promise<{ deleted: boolean; notFound?: boolean; partialCleanup?: boolean }> {
-  return withKeyLock(pk, async () => {
+): Promise<{ deleted: boolean; notFound?: boolean; partialCleanup?: boolean; tooManyThreads?: boolean }> {
+  return withKeyLock(pk, () => withKeyLock(`comments:${pk}`, async () => {
     const existing = await db.prepare(`SELECT pk, title, content_hash FROM contents WHERE pk = ?`)
       .get<{ pk: string; title: string | null; content_hash: string | null }>(pk);
     if (!existing) return { deleted: false, notFound: true };
@@ -708,20 +734,32 @@ export async function deleteContentByPk(
 
     const threadR2Keys: string[] = [];
     let lastRootId = "";
-    const THREAD_PAGE_SIZE = 900;
-    const THREAD_SAFETY_CAP = 30_000;
-    while (threadR2Keys.length < THREAD_SAFETY_CAP) {
+    let scannedThreads = 0;
+    let lastBatchSize = 0;
+    const THREAD_PAGE_SIZE = 2000;
+    const THREAD_SAFETY_CAP = 20_000;
+    while (scannedThreads < THREAD_SAFETY_CAP) {
       const batchRows = await db.prepare(
         lastRootId
           ? `SELECT root_id, r2_key FROM comment_threads WHERE content_pk = ? AND root_id > ? ORDER BY root_id ASC LIMIT ?`
           : `SELECT root_id, r2_key FROM comment_threads WHERE content_pk = ? ORDER BY root_id ASC LIMIT ?`
       ).all<{ root_id: string; r2_key: string }>(...(lastRootId ? [pk, lastRootId, THREAD_PAGE_SIZE] : [pk, THREAD_PAGE_SIZE]));
+      lastBatchSize = batchRows.length;
       if (batchRows.length === 0) break;
+      scannedThreads += batchRows.length;
       for (const t of batchRows) {
         if (t.r2_key) threadR2Keys.push(t.r2_key);
       }
       lastRootId = batchRows[batchRows.length - 1].root_id;
       if (batchRows.length < THREAD_PAGE_SIZE) break;
+    }
+    if (scannedThreads >= THREAD_SAFETY_CAP && lastBatchSize === THREAD_PAGE_SIZE && lastRootId) {
+      const overflowRow = await db.prepare(
+        `SELECT 1 AS has_more FROM comment_threads WHERE content_pk = ? AND root_id > ? LIMIT 1`
+      ).get<{ has_more: number }>(pk, lastRootId);
+      if (overflowRow) {
+        return { deleted: false, tooManyThreads: true };
+      }
     }
 
     const hashes = new Set<string>();
@@ -835,5 +873,5 @@ export async function deleteContentByPk(
     }
 
     return partialCleanup ? { deleted: true, partialCleanup: true } : { deleted: true };
-  });
+  }));
 }

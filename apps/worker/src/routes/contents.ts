@@ -231,6 +231,15 @@ contentRoutes.post("/:pk/delete", async c => {
   try {
     const res = await deleteContentByPk(pk, c.env.BUCKET, cacheOrigins);
     if (res.notFound) return c.json({ error: "内容不存在" }, 404);
+    if (res.tooManyThreads) {
+      return c.json(
+        {
+          error: "该内容关联的楼中楼对象过多（超过单次安全清理上限），请先分批清理后再重试",
+          tooManyThreads: true
+        },
+        409
+      );
+    }
     return c.json({
       ok: true,
       pk,

@@ -79,18 +79,17 @@ function warnTasks(message: string, err?: unknown): void {
 }
 
 /**
- * 把一篇正文的图片任务写进队列。
- *
- * 重同步同一篇正文时只补插新对象名：已 done 的不再下载；failed 且已过冷却期
- * （updated_at 早于 6 小时前）的重新排队，attempts 归零并刷新为本次的新签名 URL。
- * 重排队用条件 UPDATE 按数据库当前 status='failed' 做 CAS，防止读取后状态被
- * 其他消费者改掉时误复活；done/pending/processing 行完全不动。
+ * 构造一篇正文的图片队列与淘汰语句（供 upsertContent 同批原子提交或独立入队复用）。
  */
-export async function enqueueImageTasksDetailed(
+export async function buildImageTaskStatements(
   contentPk: string,
-  tasks: PreparedImageTask[]
-): Promise<{ enqueued: number; hasPending: boolean }> {
-  if (!tasks.length) return { enqueued: 0, hasPending: false };
+  tasks: PreparedImageTask[],
+  opts?: { supersedeMissingFailed?: boolean }
+): Promise<{ stmts: unknown[]; queueStmtCount: number; hasPending: boolean }> {
+  const supersedeMissing = Boolean(opts?.supersedeMissingFailed);
+  if (!tasks.length && !supersedeMissing) {
+    return { stmts: [], queueStmtCount: 0, hasPending: false };
+  }
 
   const nowMs = Date.now();
   const now = new Date(nowMs).toISOString();
@@ -100,10 +99,15 @@ export async function enqueueImageTasksDetailed(
     `SELECT object_key, status, attempts, updated_at, last_error FROM image_tasks WHERE content_pk = ?`
   ).all<{ object_key: string; status: string; attempts: number; updated_at: string; last_error: string | null }>(contentPk);
   const known = new Map(existing.map(row => [row.object_key, row]));
+  const taskKeySet = new Set(tasks.map(t => t.objectKey));
+  const seenTaskKeys = new Set<string>();
 
   const stmts: unknown[] = [];
+  let queueStmtCount = 0;
   let hasPending = false;
   for (const task of tasks) {
+    if (seenTaskKeys.has(task.objectKey)) continue;
+    seenTaskKeys.add(task.objectKey);
     const row = known.get(task.objectKey);
     if (!row) {
       stmts.push(db.prepare(`
@@ -111,6 +115,7 @@ export async function enqueueImageTasksDetailed(
           (content_pk, image_url, object_key, status, attempts, created_at, updated_at)
         VALUES (?, ?, ?, 'pending', 0, ?, ?)
       `).raw(contentPk, task.imageUrl, task.objectKey, now, now));
+      queueStmtCount++;
       continue;
     }
     if (row.status === "pending" || (row.status === "processing" && row.updated_at < staleBefore)) {
@@ -127,9 +132,34 @@ export async function enqueueImageTasksDetailed(
         WHERE content_pk = ? AND object_key = ?
           AND status = 'failed' AND updated_at < ?
       `).raw(task.imageUrl, now, contentPk, task.objectKey, retryBefore));
+      queueStmtCount++;
     }
   }
 
+  // 完整正文已删除某张旧图时，将仍处于可重试态的旧 failed 任务标记为 superseded:410，
+  // 保留 image_url 供历史版本 302 兜底，同时彻底终止无意义重传循环。
+  if (supersedeMissing) {
+    for (const row of existing) {
+      if (taskKeySet.has(row.object_key)) continue;
+      if (row.status !== "failed") continue;
+      if (row.last_error && PERMANENT_IMAGE_ERROR_RE.test(row.last_error)) continue;
+      stmts.push(db.prepare(`
+        UPDATE image_tasks
+        SET last_error = 'superseded:410', updated_at = ?
+        WHERE content_pk = ? AND object_key = ? AND status = 'failed'
+      `).raw(now, contentPk, row.object_key));
+    }
+  }
+
+  return { stmts, queueStmtCount, hasPending };
+}
+
+export async function enqueueImageTasksDetailed(
+  contentPk: string,
+  tasks: PreparedImageTask[],
+  opts?: { supersedeMissingFailed?: boolean }
+): Promise<{ enqueued: number; hasPending: boolean }> {
+  const { stmts, hasPending } = await buildImageTaskStatements(contentPk, tasks, opts);
   if (!stmts.length) return { enqueued: 0, hasPending };
   const batchResults = await db.batch(stmts);
   if (!Array.isArray(batchResults)) return { enqueued: stmts.length, hasPending };

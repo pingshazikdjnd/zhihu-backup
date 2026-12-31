@@ -276,7 +276,7 @@ export async function syncCommentsForContent(
           ? { commentStatus: detectedCommentStatus, commentStatusText: detectedCommentStatusText }
           : {})
       });
-      if (res.aborted) {
+      if (res.aborted || (res.r2PutFailures ?? 0) > 0) {
         cIncomplete = true;
         cFailed = true;
       } else if (includeStatus) {
@@ -420,7 +420,7 @@ export async function syncCommentsForContent(
                 ? { commentStatus: detectedCommentStatus, commentStatusText: detectedCommentStatusText }
                 : {})
             });
-            if (res.aborted) {
+            if (res.aborted || (res.r2PutFailures ?? 0) > 0) {
               cIncomplete = true;
               cFailed = true;
             } else if (detectedCommentStatus) {
@@ -630,7 +630,7 @@ export async function syncCommentsForContent(
           ? { commentStatus: detectedCommentStatus, commentStatusText: detectedCommentStatusText }
           : {})
       });
-      if (res.aborted) {
+      if (res.aborted || (res.r2PutFailures ?? 0) > 0) {
         cIncomplete = true;
         cFailed = true;
       } else if (detectedCommentStatus) {
