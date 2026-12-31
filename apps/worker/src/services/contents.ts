@@ -827,12 +827,9 @@ export async function deleteContentByPk(
     if (bucket) {
       const urgentHtmlKeys = [`html/${pk}`];
       for (const h of hashes) urgentHtmlKeys.push(`html/${pk}/${h}`);
-      if (cacheOrigins && cacheOrigins.length > 0) {
-        usedSubrequests += urgentHtmlKeys.length * cacheOrigins.length;
-        await Promise.allSettled(urgentHtmlKeys.map(k => purgeR2EdgeCache(k, { cacheOrigins })));
-      }
 
-      // 覆盖全部可读外部存储目标（SQL + S3/R2 对象存储，含 archive 归档库），严格检查配置发现状态
+      // 覆盖全部可读外部存储目标（SQL + S3/R2 对象存储，含 archive 归档库），严格检查配置发现状态。
+      // 注：storageRole="mirror"（含 Webhook）按设计作为单向只增灾备镜像，不随主库删除自动撤回，前端删除确认文案已明确告知用户。
       usedSubrequests += 2;
       const [commentDiscovery, contentDiscovery] = await Promise.all([
         listReadableCommentOffloadTargetsWithStatus(bucket, policy),
@@ -977,6 +974,23 @@ export async function deleteContentByPk(
             );
           }
         });
+      }
+
+      // 优先保障外部持久存储清理后，再用剩余子请求预算清理 R2 边缘缓存；预算不足时截断并标记 partialCleanup
+      if (cacheOrigins && cacheOrigins.length > 0 && urgentHtmlKeys.length > 0) {
+        const perKeyCost = cacheOrigins.length;
+        const allowedKeys = Math.min(urgentHtmlKeys.length, Math.floor(remainingBudget / perKeyCost));
+        if (allowedKeys > 0) {
+          remainingBudget -= allowedKeys * perKeyCost;
+          const keysToPurge = urgentHtmlKeys.slice(0, allowedKeys);
+          await Promise.allSettled(keysToPurge.map(k => purgeR2EdgeCache(k, { cacheOrigins })));
+        }
+        if (allowedKeys < urgentHtmlKeys.length) {
+          partialCleanup = true;
+          console.warn(
+            `[deleteContentByPk] skipped ${urgentHtmlKeys.length - allowedKeys}/${urgentHtmlKeys.length} edge cache purge(s) for ${pk}: subrequest budget exceeded`
+          );
+        }
       }
     }
 

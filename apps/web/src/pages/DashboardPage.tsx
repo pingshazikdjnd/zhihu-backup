@@ -4,7 +4,7 @@ import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { FeedCardSkeleton, StatGridSkeleton, TimelineSkeleton } from "../components/Skeleton.js";
 import { api, isReadAuthError } from "../lib/api.js";
 import { formatDateTimeZh, formatSourceType, stripHtmlToText } from "../lib/format.js";
-import { dashboardStore, getStoreGeneration, isStoreFresh } from "../lib/store.js";
+import { dashboardStore, getCollectionMutationGeneration, getStoreGeneration, isStoreFresh } from "../lib/store.js";
 
 function fmtStatNum(val: unknown): { display: string; full: string } {
   const n = Number(val) || 0;
@@ -67,9 +67,10 @@ export default function DashboardPage() {
   const [updatedAt, setUpdatedAt] = useState(dashboardStore.fetchedAt);
   const reqSeqRef = useRef(0);
 
-  const loadAll = useCallback((forceFresh = false) => {
+  const loadAll = useCallback((forceFresh = false, retryOnMutated = true) => {
     const seq = ++reqSeqRef.current;
     const gen = getStoreGeneration();
+    const mutGen = getCollectionMutationGeneration();
     if (forceFresh) {
       setRefreshing(true);
     } else {
@@ -83,11 +84,20 @@ export default function DashboardPage() {
 
     let pending = 3;
     let successCount = 0;
+    let retried = false;
+    const checkMutatedOrRetry = () => {
+      if (mutGen === getCollectionMutationGeneration()) return false;
+      if (!retried && retryOnMutated && reqSeqRef.current === seq) {
+        retried = true;
+        loadAll(true, false);
+      }
+      return true;
+    };
     const doneOne = () => {
       pending -= 1;
       if (pending <= 0 && reqSeqRef.current === seq) {
         setRefreshing(false);
-        if (successCount === 3 && gen === getStoreGeneration()) {
+        if (successCount === 3 && gen === getStoreGeneration() && mutGen === getCollectionMutationGeneration()) {
           const ts = Date.now();
           dashboardStore.fetchedAt = ts;
           setUpdatedAt(ts);
@@ -98,6 +108,7 @@ export default function DashboardPage() {
     api<any>(forceFresh ? "/api/stats?fresh=1" : "/api/stats")
       .then(res => {
         if (reqSeqRef.current !== seq || gen !== getStoreGeneration()) return;
+        if (checkMutatedOrRetry()) return;
         successCount += 1;
         dashboardStore.stats = res;
         setStats(res);
@@ -113,6 +124,7 @@ export default function DashboardPage() {
     api<{ data: any[] }>("/api/changes?limit=24&exclude_comments=true")
       .then(res => {
         if (reqSeqRef.current !== seq || gen !== getStoreGeneration()) return;
+        if (checkMutatedOrRetry()) return;
         successCount += 1;
         const rows = Array.isArray(res?.data) ? res.data : [];
         dashboardStore.changes = rows;
@@ -129,6 +141,7 @@ export default function DashboardPage() {
     api<{ data: any[] }>("/api/contents?limit=8&page=1")
       .then(res => {
         if (reqSeqRef.current !== seq || gen !== getStoreGeneration()) return;
+        if (checkMutatedOrRetry()) return;
         successCount += 1;
         const rows = (Array.isArray(res?.data) ? res.data : []).slice(0, 8);
         dashboardStore.recent = rows;

@@ -2,7 +2,7 @@ import { useEffect, useState, useRef, useCallback } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { formatDateZh, formatSourceType, isDuplicateExcerpt, stripHtmlToText } from "../lib/format.js";
-import { allCollectionsStore, appendUniqueByKey, getStoreGeneration, isStoreFresh } from "../lib/store.js";
+import { allCollectionsStore, appendUniqueByKey, getCollectionMutationGeneration, getStoreGeneration, isStoreFresh } from "../lib/store.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { FeedCardSkeleton } from "../components/Skeleton.js";
 import VirtualList from "../components/VirtualList.js";
@@ -73,14 +73,19 @@ export default function CollectionsPage() {
     allCollectionsStore.sortBy = sortBy;
   }, [sortBy]);
 
-  const loadCollections = () => {
+  const loadCollections = (retryOnMutated = true) => {
     const seq = ++collectionsSeqRef.current;
     const gen = getStoreGeneration();
+    const mutGen = getCollectionMutationGeneration();
     setCollectionsLoading(true);
     setError("");
     api<{ data: any[] }>("/api/collections")
       .then(res => {
         if (!aliveRef.current || seq !== collectionsSeqRef.current || gen !== getStoreGeneration()) return;
+        if (mutGen !== getCollectionMutationGeneration()) {
+          if (retryOnMutated) loadCollections(false);
+          return;
+        }
         const rows = Array.isArray(res?.data) ? res.data : [];
         setCollections(rows);
         allCollectionsStore.collections = rows;
@@ -103,16 +108,21 @@ export default function CollectionsPage() {
     }
   }, []);
 
-  const fetchItems = async (page: number, sort: "time" | "vote" = sortBy) => {
+  const fetchItems = async (page: number, sort: "time" | "vote" = sortBy, retryOnMutated = true) => {
     const reqKey = `items:${page}:${sort}`;
     const seq = ++itemsSeqRef.current;
     const gen = getStoreGeneration();
+    const mutGen = getCollectionMutationGeneration();
     inFlightRef.current = reqKey;
     setIsLoading(true);
     setError("");
     try {
       const res = await api<{ data: any[] }>(`/api/collections/items?page=${page}&sort=${sort}`);
       if (!aliveRef.current || seq !== itemsSeqRef.current || gen !== getStoreGeneration()) return;
+      if (mutGen !== getCollectionMutationGeneration()) {
+        if (retryOnMutated) void fetchItems(page, sort, false);
+        return;
+      }
       const incoming = Array.isArray(res?.data) ? res.data : [];
 
       if (incoming.length < 50) {

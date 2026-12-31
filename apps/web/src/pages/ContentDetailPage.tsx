@@ -99,7 +99,7 @@ export default function ContentDetailPage() {
   const handleDeleteContent = async () => {
     if (!pk || deleting) return;
     const confirmed = window.confirm(
-      "确定永久删除这篇本地备份（含正文快照与关联评论）？此操作不可撤销，知乎原站内容不受影响。"
+      "确定永久删除这篇本地备份（含正文快照与关联评论）？此操作不可撤销，知乎原站内容不受影响；如配置了单向外部镜像/Webhook 副本，镜像历史副本不会自动撤回。"
     );
     if (!confirmed) return;
     const reqId = requestIdRef.current;
@@ -107,10 +107,16 @@ export default function ContentDetailPage() {
     setDeleteErr("");
     setDeleteNeedAuth(false);
     try {
-      await api(`/api/contents/${encodeURIComponent(pk)}/delete`, { method: "POST" });
+      const res = await api<{ deleted?: boolean; partialCleanup?: boolean }>(
+        `/api/contents/${encodeURIComponent(pk)}/delete`,
+        { method: "POST" }
+      );
       clearAllStores();
       markApiDataMutated();
       if (requestIdRef.current !== reqId) return;
+      if (res?.partialCleanup) {
+        window.alert("主库备份已删除，部分外部副本未能清理，请检查外部存储");
+      }
       handleBack();
     } catch (e: unknown) {
       if (requestIdRef.current !== reqId) return;

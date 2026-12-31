@@ -60,6 +60,7 @@ let inFlightTargetsRead: {
     r2UpdatedMs: number;
     d1ReadErr?: unknown;
     r2ReadErr?: unknown;
+    r2Corrupt: boolean;
     configVersion: string;
   }>;
 } | null = null;
@@ -205,6 +206,7 @@ export async function readExternalTargetsWithVersion(
   r2UpdatedMs: number;
   d1ReadErr?: unknown;
   r2ReadErr?: unknown;
+  r2Corrupt: boolean;
   configVersion: string;
 }> {
   if (cachedExternalTargets && Date.now() - cachedExternalTargets.at < EXTERNAL_TARGETS_CACHE_TTL_MS) {
@@ -215,6 +217,7 @@ export async function readExternalTargetsWithVersion(
       r2UpdatedMs: cachedExternalTargets.r2UpdatedMs,
       d1ReadErr: null,
       r2ReadErr: null,
+      r2Corrupt: false,
       configVersion: cachedExternalTargets.configVersion
     };
   }
@@ -350,6 +353,7 @@ export async function readExternalTargetsWithVersion(
       r2UpdatedMs,
       d1ReadErr,
       r2ReadErr,
+      r2Corrupt,
       configVersion
     };
   })();
@@ -789,7 +793,7 @@ export async function listReadableCommentOffloadTargetsWithStatus(
     return {
       targets: filterReadableCommentOffloadTargets(result.targets, policy),
       failed: false,
-      partialFailure: anyReadFailed
+      partialFailure: anyReadFailed || Boolean(result.r2Corrupt)
     };
   } catch {
     return { targets: [], failed: true, partialFailure: true };
@@ -834,7 +838,7 @@ export async function listReadableContentOffloadTargetsWithStatus(
     return {
       targets: filterReadableContentOffloadTargets(result.targets, policy),
       failed: false,
-      partialFailure: anyReadFailed
+      partialFailure: anyReadFailed || Boolean(result.r2Corrupt)
     };
   } catch {
     return { targets: [], failed: true, partialFailure: true };
@@ -872,7 +876,7 @@ export async function listReadableImageOffloadTargetsWithStatus(
         )
       ),
       failed: false,
-      partialFailure: anyReadFailed
+      partialFailure: anyReadFailed || Boolean(result.r2Corrupt)
     };
   } catch {
     return { targets: [], failed: true, partialFailure: true };

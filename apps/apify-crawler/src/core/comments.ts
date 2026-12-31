@@ -137,7 +137,7 @@ export async function planCommentSync(
       if (hasLiveMainRoots) {
         return { action: "full" };
       }
-      if (opts.commentOffloadActive && existing.archivedCommentCount > 0) {
+      if (existing.archivedCommentCount > 0) {
         const stored = await loadStoredState(5);
         if (!stored || stored.degraded || stored.storedRoots > 0) {
           return { action: "full" };

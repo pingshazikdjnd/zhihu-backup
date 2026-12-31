@@ -2262,6 +2262,220 @@ test("PR #26 deep-audit fixes: archivedCommentCount non-loop, cross-stage preExi
         else globalThis.window = prevWindow;
       }
     }
+
+    // 7. Round-4 minor fixes: #1 zero-count archive probe, #3 reopened commentStatus across stages, #5 collectionMutationGeneration
+    {
+      // #1: incomingCount=0 with commentOffloadActive=false & archivedCommentCount>0 still probes archive
+      const zeroArchiveBase = {
+        contentHash: "h-z",
+        title: "归零归档探测",
+        commentCount: 0,
+        archivedCommentCount: 5,
+        voteupCount: 1,
+        updatedTime: null,
+        isCollapsed: false,
+        collapseReason: null,
+        commentStatus: null,
+        commentStatusText: null,
+        isLabeled: false,
+        hasBody: true,
+        hasMainComments: false,
+        mainRootCount: 0
+      };
+      const zeroWithLiveArchive = await commentsMod.planCommentSync(
+        {
+          transport: { getJson: async () => ({ status: 200, json: {} }) },
+          worker: {
+            fetchStoredCommentState: async () => ({
+              storedRoots: 5,
+              hasIncompleteRoot: false,
+              degraded: false,
+              knownRootIds: new Set(["1", "2", "3", "4", "5"]),
+              knownRootChildCounts: new Map(),
+              newestRootId: "5"
+            })
+          },
+          stats: engineMod.createInitialStats(),
+          sanitizeError: e => String(e),
+          commentSyncIncomplete: new Set(),
+          commentSyncConverged: new Set()
+        },
+        "answer:960",
+        0,
+        zeroArchiveBase,
+        "full",
+        { isFast: false, commentOffloadActive: false }
+      );
+      assert.equal(zeroWithLiveArchive.action, "full", "Zero incomingCount must probe archive even when commentOffloadActive=false");
+
+      const zeroWithEmptyArchive = await commentsMod.planCommentSync(
+        {
+          transport: { getJson: async () => ({ status: 200, json: {} }) },
+          worker: {
+            fetchStoredCommentState: async () => ({
+              storedRoots: 0,
+              hasIncompleteRoot: false,
+              degraded: false,
+              knownRootIds: new Set(),
+              knownRootChildCounts: new Map(),
+              newestRootId: null
+            })
+          },
+          stats: engineMod.createInitialStats(),
+          sanitizeError: e => String(e),
+          commentSyncIncomplete: new Set(),
+          commentSyncConverged: new Set()
+        },
+        "answer:961",
+        0,
+        zeroArchiveBase,
+        "full",
+        { isFast: false, commentOffloadActive: false }
+      );
+      assert.equal(zeroWithEmptyArchive.action, "skip", "Zero incomingCount with 0 live roots in archive must skip");
+
+      // #3: cross-stage commentStatus reopened from closed -> open must not be masked by stale preExisting
+      const runSeen = new Set(["answer:962"]);
+      const runPreExistingMap = new Map([
+        [
+          "answer:962",
+          {
+            contentHash: "h-reopen",
+            title: "重开评论",
+            commentCount: 10,
+            archivedCommentCount: 10,
+            voteupCount: 1,
+            updatedTime: null,
+            isCollapsed: false,
+            collapseReason: null,
+            commentStatus: "closed",
+            commentStatusText: "已关闭",
+            isLabeled: false,
+            hasBody: true,
+            hasMainComments: false
+          }
+        ]
+      ]);
+      let fetchedCommentRoots = 0;
+      const colStats = engineMod.createInitialStats();
+      await collectionsMod.runCollectionsScraper({
+        transport: {
+          getJson: async url => {
+            if (url.includes("/favlists")) {
+              return { status: 200, json: { paging: { is_end: true }, data: [{ id: "C962", title: "C962", item_count: 1 }] } };
+            }
+            if (url.includes("/collections/C962/items")) {
+              return {
+                status: 200,
+                json: {
+                  paging: { is_end: true },
+                  data: [
+                    {
+                      content: {
+                        type: "answer",
+                        id: 962,
+                        question: { id: 1, title: "重开评论" },
+                        content: "<p>body</p>",
+                        comment_count: 10,
+                        can_comment: { status: true }
+                      }
+                    }
+                  ]
+                }
+              };
+            }
+            if (url.includes("comment_v5")) {
+              fetchedCommentRoots++;
+              return { status: 200, json: { paging: { is_end: true }, data: [] } };
+            }
+            return { status: 200, json: {} };
+          }
+        },
+        worker: {
+          checkExisting: async () => ({
+            existing: {
+              "answer:962": {
+                contentHash: "h-reopen",
+                title: "重开评论",
+                commentCount: 10,
+                archivedCommentCount: 10,
+                voteupCount: 1,
+                updatedTime: null,
+                isCollapsed: false,
+                collapseReason: null,
+                commentStatus: "open",
+                commentStatusText: null,
+                isLabeled: false,
+                hasBody: true,
+                hasMainComments: false
+              }
+            },
+            commentOffloadActive: false
+          }),
+          sendContent: async () => ({ ok: true }),
+          sendCollectionSnapshot: async () => ({ ok: true }),
+          fetchStoredCommentState: async () => ({
+            storedRoots: 0,
+            hasIncompleteRoot: false,
+            degraded: false,
+            knownRootIds: new Set(),
+            knownRootChildCounts: new Map(),
+            newestRootId: null
+          }),
+          postCommentsByRoot: async () => ({ batches: 0, roots: 0, children: 0, aborted: false })
+        },
+        commentCtx: {
+          transport: {
+            getJson: async url => {
+              if (url.includes("comment_v5")) fetchedCommentRoots++;
+              return { status: 200, json: { paging: { is_end: true }, data: [] } };
+            }
+          },
+          worker: {
+            fetchStoredCommentState: async () => ({
+              storedRoots: 0,
+              hasIncompleteRoot: false,
+              degraded: false,
+              knownRootIds: new Set(),
+              knownRootChildCounts: new Map(),
+              newestRootId: null
+            }),
+            postCommentsByRoot: async () => ({ batches: 0, roots: 0, children: 0, aborted: false })
+          },
+          stats: colStats,
+          sanitizeError: e => String(e),
+          commentSyncIncomplete: new Set(),
+          commentSyncConverged: new Set(),
+          runSyncedCommentLevel: new Map()
+        },
+        stats: colStats,
+        cfg: engineMod.normalizeSyncConfig({ commentsCollections: "full" }),
+        zhihuUsername: "tester",
+        isFast: true,
+        runSeenContentPks: runSeen,
+        runPreExistingMap,
+        runChangedContentPks: new Set(),
+        sanitizeError: e => String(e)
+      });
+      assert.ok(fetchedCommentRoots >= 1, "Reopened commentStatus from latest checkExisting must override stale closed status in runPreExistingMap");
+
+      // #5: store.ts collectionMutationGeneration increments on invalidateCollectionMutationStores without bumping storeGeneration
+      const storeOut = ts.transpileModule(
+        readFileSync(path.join(repoRoot, "apps/web/src/lib/store.ts"), "utf8"),
+        { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+      ).outputText;
+      const storeFile = path.join(tempDir, "web-store-mutgen.mjs");
+      writeFileSync(storeFile, storeOut, "utf8");
+      const storeMod = await import(pathToFileURL(storeFile).href);
+      const gen0 = storeMod.getStoreGeneration();
+      const mut0 = storeMod.getCollectionMutationGeneration();
+      storeMod.invalidateCollectionMutationStores();
+      assert.equal(storeMod.getStoreGeneration(), gen0, "invalidateCollectionMutationStores must not bump global storeGeneration");
+      assert.equal(storeMod.getCollectionMutationGeneration(), mut0 + 1, "invalidateCollectionMutationStores must bump collectionMutationGeneration");
+      storeMod.clearAllStores();
+      assert.equal(storeMod.getStoreGeneration(), gen0 + 1);
+      assert.equal(storeMod.getCollectionMutationGeneration(), mut0 + 2);
+    }
   } finally {
     globalThis.fetch = origFetch;
   }

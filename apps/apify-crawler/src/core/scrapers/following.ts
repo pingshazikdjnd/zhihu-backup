@@ -535,9 +535,17 @@ export async function runFollowingScraper(
                 !ctx.stats.circuitBroken &&
                 !ctx.stats.riskExhausted
               ) {
-                const effectiveExisting = ctx.runPreExistingMap?.has(pk)
+                const preExisting = ctx.runPreExistingMap?.has(pk)
                   ? ctx.runPreExistingMap.get(pk)
                   : existing;
+                const effectiveExisting =
+                  preExisting && existing
+                    ? {
+                        ...preExisting,
+                        commentStatus: existing.commentStatus,
+                        commentStatusText: existing.commentStatusText
+                      }
+                    : preExisting;
                 const upgradeHotToFull =
                   ctx.cfg.commentsFollowing === "full" &&
                   ctx.commentCtx.runSyncedCommentLevel?.get(pk) === "hot";
@@ -898,9 +906,17 @@ export async function runFollowingScraper(
               !ctx.stats.circuitBroken &&
               !ctx.stats.riskExhausted
             ) {
-              const effectiveExisting = ctx.runPreExistingMap?.has(pk)
+              const preExisting = ctx.runPreExistingMap?.has(pk)
                 ? ctx.runPreExistingMap.get(pk)
                 : existing;
+              const effectiveExisting =
+                preExisting && existing
+                  ? {
+                      ...preExisting,
+                      commentStatus: existing.commentStatus,
+                      commentStatusText: existing.commentStatusText
+                    }
+                  : preExisting;
               const upgradeHotToFull =
                 ctx.cfg.commentsFollowing === "full" &&
                 ctx.commentCtx.runSyncedCommentLevel?.get(pk) === "hot";

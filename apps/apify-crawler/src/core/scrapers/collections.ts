@@ -177,9 +177,17 @@ export async function runCollectionsScraper(ctx: CollectionsScraperContext): Pro
             !ctx.stats.circuitBroken &&
             !ctx.stats.riskExhausted
           ) {
-            const effectiveExisting = ctx.runPreExistingMap?.has(itemPk)
+            const preExisting = ctx.runPreExistingMap?.has(itemPk)
               ? ctx.runPreExistingMap.get(itemPk)
               : existing;
+            const effectiveExisting =
+              preExisting && existing
+                ? {
+                    ...preExisting,
+                    commentStatus: existing.commentStatus,
+                    commentStatusText: existing.commentStatusText
+                  }
+                : preExisting;
             const upgradeHotToFull =
               ctx.cfg.commentsCollections === "full" &&
               ctx.commentCtx.runSyncedCommentLevel?.get(itemPk) === "hot";

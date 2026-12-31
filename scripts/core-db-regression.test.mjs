@@ -9415,6 +9415,75 @@ test("PR #26 deep-audit worker fixes: legacy external D1 delete, discovery degra
       })
     )).json();
     assert.equal(offRes.r2PutFailures, 1, "write-offload must report r2PutFailures when prior child blob is unreadable");
+
+    // #9: Corrupted R2 targets JSON with no D1 targets must surface partialCleanup: true on delete
+    const envCorrupt = makeEnv();
+    assert.equal(
+      (await callWorker(envCorrupt, "/ingest/content", authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "74005",
+        title: "R2 corrupt config delete test",
+        sourceUrl: "https://www.zhihu.com/question/74000/answer/74005",
+        contentHtml: "<p>corrupt config body</p>",
+        voteupCount: 1,
+        commentCount: 0
+      }))).status,
+      200
+    );
+    await envCorrupt.BUCKET.put("meta/external_storage_targets.json", "{not-valid-json");
+    authMod.invalidateExternalTargetsCache();
+    const delCorrupt = await (
+      await callWorker(envCorrupt, "/api/contents/answer%3A74005/delete", authJson("test-secret", {}))
+    ).json();
+    authMod.invalidateExternalTargetsCache();
+    assert.equal(delCorrupt.deleted, true);
+    assert.equal(delCorrupt.partialCleanup, true, "Corrupted R2 external targets JSON must set partialCleanup: true");
+
+    // #7: Edge cache purge respects remaining subrequest budget and sets partialCleanup when truncated
+    const envBudget = makeEnv();
+    assert.equal(
+      (await callWorker(envBudget, "/ingest/content", authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "74006",
+        title: "Budget cache purge test",
+        sourceUrl: "https://www.zhihu.com/question/74000/answer/74006",
+        contentHtml: "<p>v0</p>",
+        voteupCount: 1,
+        commentCount: 0
+      }))).status,
+      200
+    );
+    // Insert 50 distinct version hashes so (50 + 2) * cacheOrigins.length > remaining subrequest budget
+    for (let v = 1; v <= 50; v++) {
+      envBudget.DB.sqlite.prepare(`
+        INSERT INTO content_versions (content_pk, version_hash, title, content_html, content_md, excerpt, voteup_count, comment_count, snapshot_at)
+        VALUES (?, ?, ?, '', '', '', 1, 0, ?)
+      `).run("answer:74006", `hash-budget-${v}`, "Budget cache purge test", "2026-12-31T00:00:00.000Z");
+    }
+    const prevCaches = globalThis.caches;
+    let cacheDeletes = 0;
+    globalThis.caches = {
+      default: {
+        match: async () => undefined,
+        put: async () => {},
+        delete: async () => {
+          cacheDeletes++;
+          return true;
+        }
+      }
+    };
+    try {
+      authMod.invalidateExternalTargetsCache();
+      const delBudget = await (
+        await callWorker(envBudget, "/api/contents/answer%3A74006/delete", authJson("test-secret", {}))
+      ).json();
+      assert.equal(delBudget.deleted, true);
+      assert.equal(delBudget.partialCleanup, true, "Truncated edge cache purge must report partialCleanup: true");
+      assert.ok(cacheDeletes > 0 && cacheDeletes <= 44, `Edge cache deletes (${cacheDeletes}) must be capped within safe subrequest budget`);
+    } finally {
+      if (prevCaches === undefined) delete globalThis.caches;
+      else globalThis.caches = prevCaches;
+    }
   } finally {
     globalThis.fetch = origFetch;
   }

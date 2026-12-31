@@ -5,8 +5,16 @@ export const MAX_STORE_CACHE_ENTRIES = 50;
 // 否则用户清除口令后，旧响应会立刻把数据重新灌回 store。
 let storeGeneration = 0;
 
+// 每次收藏变更（如移出条目）自增：供收藏列表/仪表盘/问题页识别在途旧响应并重拉，
+// 避免递增全局 storeGeneration 打断当前详情页的后续状态流转。
+let collectionMutationGeneration = 0;
+
 export function getStoreGeneration(): number {
   return storeGeneration;
+}
+
+export function getCollectionMutationGeneration(): number {
+  return collectionMutationGeneration;
 }
 
 export function isStoreFresh(fetchedAt: number): boolean {
@@ -213,6 +221,7 @@ export const recommendStore = {
 };
 
 export function invalidateCollectionMutationStores(): void {
+  collectionMutationGeneration += 1;
   allCollectionsStore.itemsFetchedAt = 0;
   allCollectionsStore.collectionsFetchedAt = 0;
   allCollectionsStore.fetchedAt = 0;
@@ -224,6 +233,7 @@ export function invalidateCollectionMutationStores(): void {
 export function clearAllStores(): void {
   // 代次自增：让所有在途请求的写回失效
   storeGeneration += 1;
+  collectionMutationGeneration += 1;
 
   dashboardStore.stats = null;
   dashboardStore.changes = [];
