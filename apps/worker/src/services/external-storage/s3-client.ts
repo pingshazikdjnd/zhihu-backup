@@ -475,6 +475,51 @@ export async function putExternalObject(
   }
 }
 
+/** 幂等删除外部 S3/R2/B2/Tigris 对象（404 视为已清理成功） */
+export async function deleteExternalObject(
+  target: ExternalStorageTarget,
+  objectKey: string,
+  opts: {
+    policy?: ExternalTargetUrlPolicy;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  } = {}
+): Promise<void> {
+  if (!isObjectStorageProvider(target.provider)) {
+    throw new Error(`外部存储类型 ${target.provider} 不支持对象存储删除`);
+  }
+  const url = buildS3Url(target, objectKey);
+  if (!url) throw new Error("对象存储需要填写有效的 Endpoint 与 Bucket 名称");
+  const urlErr = validateOutboundUrl(url, {
+    allowLocalLoopback: resolveEffectiveAllowLocalLoopback(opts.policy),
+    allowHttpPublic: false
+  });
+  if (urlErr) throw new Error(`外部对象存储地址不安全，已拦截：${urlErr}`);
+
+  const timeoutMs =
+    typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : S3_REQUEST_TIMEOUT_MS;
+  const { signal, cleanup } = createScopedTimeout(timeoutMs, opts.signal);
+  try {
+    const headers = await buildS3AuthHeaders(target, "DELETE", url);
+    const res = await fetch(url, {
+      method: "DELETE",
+      redirect: "manual",
+      headers,
+      signal
+    });
+    if (!res.ok && res.status !== 404) {
+      const errText = await readRemoteResponseBody(res, signal, () => res.text()).catch(() => "");
+      const safeErr = redactSecret(redactSecret(errText.slice(0, 140), target.authToken), target.accessKeyId);
+      throw new Error(`对象存储 DELETE 失败 HTTP ${res.status}${safeErr ? `: ${safeErr}` : ""}`);
+    }
+    await cancelResponseBodyQuietly(res);
+  } finally {
+    cleanup();
+  }
+}
+
 /** 真实校验 Bucket 是否可访问与凭据是否有效（S3 ListObjectsV2 max-keys=1） */
 export async function probeExternalObjectBucket(
   target: ExternalStorageTarget,

@@ -212,6 +212,15 @@ export const recommendStore = {
   }
 };
 
+export function invalidateCollectionMutationStores(): void {
+  allCollectionsStore.itemsFetchedAt = 0;
+  allCollectionsStore.collectionsFetchedAt = 0;
+  allCollectionsStore.fetchedAt = 0;
+  dashboardStore.fetchedAt = 0;
+  questionsStore.fetchedAt = 0;
+  clearRecord(questionsStore.detailCache);
+}
+
 export function clearAllStores(): void {
   // 代次自增：让所有在途请求的写回失效
   storeGeneration += 1;

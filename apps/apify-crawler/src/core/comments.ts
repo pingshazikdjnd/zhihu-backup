@@ -116,10 +116,33 @@ export async function planCommentSync(
     return { action: "skip" };
   }
 
-  // 评论数归零：仅非 fast 全量模式执行清零对账
+  let cachedStoredState: StoredCommentState | null | undefined;
+  let cachedStoredLimit = 0;
+  const loadStoredState = async (limit: number) => {
+    if (cachedStoredState !== undefined && cachedStoredLimit >= limit) return cachedStoredState;
+    cachedStoredLimit = limit;
+    cachedStoredState = await ctx.worker.fetchStoredCommentState(contentPk, { sort: "latest", limit });
+    return cachedStoredState;
+  };
+
+  // 评论数归零：仅非 fast 全量模式且确实存在未清零的存活根时执行清零对账
+  // （不可仅凭单调递增的 archivedCommentCount 永久反复触发）
   if (incomingCount <= 0) {
-    if (!opts.isFast && (existing.commentCount > 0 || existing.archivedCommentCount > 0) && mode === "full") {
-      return { action: "full" };
+    if (!opts.isFast && mode === "full") {
+      if (existing.commentCount > 0) {
+        return { action: "full" };
+      }
+      const hasLiveMainRoots =
+        typeof existing.mainRootCount === "number" ? existing.mainRootCount > 0 : existing.hasMainComments;
+      if (hasLiveMainRoots) {
+        return { action: "full" };
+      }
+      if (opts.commentOffloadActive && existing.archivedCommentCount > 0) {
+        const stored = await loadStoredState(5);
+        if (!stored || stored.degraded || stored.storedRoots > 0) {
+          return { action: "full" };
+        }
+      }
     }
     return { action: "skip" };
   }
@@ -135,15 +158,6 @@ export async function planCommentSync(
     return { action: "watermark", stored };
   }
 
-  let cachedStoredState: StoredCommentState | null | undefined;
-  let cachedStoredLimit = 0;
-  const loadStoredState = async (limit: number) => {
-    if (cachedStoredState !== undefined && cachedStoredLimit >= limit) return cachedStoredState;
-    cachedStoredLimit = limit;
-    cachedStoredState = await ctx.worker.fetchStoredCommentState(contentPk, { sort: "latest", limit });
-    return cachedStoredState;
-  };
-
   // 主库存在未完成楼中楼线程（is_complete = 0）时，二次确认合并后的存活根状态；
   // 避免已软删根或外部分流切库残留的旧主库标记在 --fast 下反复触发全量抓（查询失败/降级保留重试）
   if (mode === "full" && existing.hasIncompleteMainComments) {
@@ -153,11 +167,14 @@ export async function planCommentSync(
     }
   }
 
-  // 非 fast 全量模式：稀疏根覆盖缺口与此前 --fast 跳过的掉评删除对账
+  // 非 fast 全量模式：新掉评删除对账、已入库存活根多于知乎当前评论数时的补对账，以及稀疏根覆盖缺口
+  // 注意：archivedCommentCount 是只增不减的高水位，绝不可直接用 incomingCount < archivedCommentCount 触发，否则掉评后会永久死循环重抓
   if (!opts.isFast && mode === "full") {
     if (
       incomingCount < existing.commentCount ||
-      incomingCount < existing.archivedCommentCount
+      (!opts.commentOffloadActive &&
+        typeof existing.mainRootCount === "number" &&
+        existing.mainRootCount > incomingCount)
     ) {
       return { action: "full" };
     }
@@ -313,7 +330,6 @@ export async function syncCommentsForContent(
           console.log(`ℹ️ ${sourceType} ${sourceId} order_by=ts 首页空页（is_end=false），回退改用 order_by=score`);
           await jitterSleep(400, 750);
           fellBackToScore = true;
-          cIncomplete = true;
           currentOrderBy = "score";
           // score 排序下新 0 赞评论位于尾部，放宽页数上限确保能翻到 is_end 不漏新评
           maxPages = MAX_COMMENT_PAGES;
@@ -677,30 +693,26 @@ export async function syncCommentsForContent(
     return "closed";
   }
   if (isWatermarkIncremental) {
-    // 水位模式撞 30 页上限未到达水位、或楼中楼超页上限、或中途降级不完整时绝不标记收敛
-    if (cIncomplete || childPageLimited || (!cIsEnd && !fellBackToScore)) {
+    // 水位模式撞 30 页上限未到达水位、或楼中楼超页上限、或中途降级不完整时绝不标记收敛；
+    // 若因 order_by=ts 首页空页回退到 order_by=score 且 score 完整跑完（cIsEnd && !cIncomplete && !childPageLimited），视为本轮成功
+    if (cIncomplete || childPageLimited || !cIsEnd) {
       ctx.commentSyncIncomplete.add(contentPk);
       return "failed";
     }
     ctx.commentSyncIncomplete.delete(contentPk);
-    if (cIsEnd && !watermarkStoppedEarly && typeof expectedCommentCount === "number") {
+    if (cIsEnd && !watermarkStoppedEarly && !fellBackToScore && typeof expectedCommentCount === "number") {
       ctx.commentSyncConverged.add(`${contentPk}:${expectedCommentCount}`);
     }
     markCommentsSyncedThisRun(ctx, contentPk, mode, "ok");
     return "ok";
   }
-  if (mode === "full" && cIncomplete) {
-    if (fellBackToScore && cIsEnd && !cFailed && !childPageLimited && !opts?.requireReconcile) {
-      ctx.commentSyncIncomplete.delete(contentPk);
-      markCommentsSyncedThisRun(ctx, contentPk, mode, "ok");
-      return "ok";
-    }
+  if (mode === "full" && (cIncomplete || (fellBackToScore && opts?.requireReconcile))) {
     ctx.commentSyncIncomplete.add(contentPk);
     return "failed";
   }
   if (!cIncomplete) {
     ctx.commentSyncIncomplete.delete(contentPk);
-    if (mode === "full" && typeof expectedCommentCount === "number") {
+    if (mode === "full" && !fellBackToScore && typeof expectedCommentCount === "number") {
       ctx.commentSyncConverged.add(`${contentPk}:${expectedCommentCount}`);
     }
   }
@@ -718,12 +730,14 @@ export async function syncCommentsIfNeeded(
   existing: ExistingContentSummary | undefined,
   mode: CommentSyncMode,
   isFast: boolean,
-  commentOffloadActive?: boolean
+  commentOffloadActive?: boolean,
+  forceFull?: boolean
 ): Promise<boolean> {
   const pk = `${sourceType}:${sourceId}`;
   const plan = await planCommentSync(ctx, pk, incomingCount, existing, mode, {
     isFast,
-    commentOffloadActive
+    commentOffloadActive,
+    forceFull
   });
   if (plan.action === "skip") return false;
   if (plan.action === "watermark") {

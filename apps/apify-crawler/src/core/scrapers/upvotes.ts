@@ -9,7 +9,7 @@
 
 import type { CommentSyncContext } from "../comments.js";
 import { isCommentModeSatisfiedThisRun, syncCommentsIfNeeded } from "../comments.js";
-import type { CrawlerStats, NormalizedSyncConfig, ZhihuTransport } from "../types.js";
+import type { CrawlerStats, ExistingContentSummary, NormalizedSyncConfig, ZhihuTransport } from "../types.js";
 import type { WorkerClient } from "../worker-client.js";
 import {
   cleanHtml,
@@ -33,6 +33,7 @@ export interface UpvotesScraperContext {
   isFast: boolean;
   upvotesCursor?: string;
   runSeenContentPks: Set<string>;
+  runPreExistingMap?: Map<string, ExistingContentSummary | undefined>;
   runChangedContentPks?: Set<string>;
   commentCtx: CommentSyncContext;
   sanitizeError: (err: unknown) => string;
@@ -121,10 +122,17 @@ export async function runUpvotesScraper(ctx: UpvotesScraperContext): Promise<voi
       upvoteEntries.push({ item, target, sourceType, sourceId, pk: `${sourceType}:${sourceId}` });
     }
 
-    const checkRes = await ctx.worker.checkExisting(
-      upvoteEntries.map(e => e.pk),
-      { includeUpvotes: true }
-    );
+    let checkRes: Awaited<ReturnType<WorkerClient["checkExisting"]>>;
+    try {
+      checkRes = await ctx.worker.checkExisting(
+        upvoteEntries.map(e => e.pk),
+        { includeUpvotes: true }
+      );
+    } catch (e: unknown) {
+      if (!ctx.stats.circuitBroken) ctx.stats.failed++;
+      console.error(`❌ 赞同记录批量预检失败: ${ctx.sanitizeError(e)}`);
+      break;
+    }
     const existingUpvotes = checkRes.upvotes || {};
 
     let pageFailures = 0;
@@ -296,6 +304,9 @@ export async function runUpvotesScraper(ctx: UpvotesScraperContext): Promise<voi
         }
 
         if (!alreadySyncedInRun) {
+          if (ctx.runPreExistingMap && !ctx.runPreExistingMap.has(pk)) {
+            ctx.runPreExistingMap.set(pk, existing);
+          }
           ctx.runSeenContentPks.add(pk);
         }
         if (
@@ -304,16 +315,25 @@ export async function runUpvotesScraper(ctx: UpvotesScraperContext): Promise<voi
           !ctx.stats.riskExhausted &&
           (!alreadySyncedInRun || !isCommentModeSatisfiedThisRun(ctx.commentCtx, pk, ctx.cfg.commentsUpvotes))
         ) {
+          const effectiveExisting =
+            alreadySyncedInRun && ctx.runPreExistingMap?.has(pk)
+              ? ctx.runPreExistingMap.get(pk)
+              : existing;
+          const upgradeHotToFull =
+            alreadySyncedInRun &&
+            ctx.cfg.commentsUpvotes === "full" &&
+            ctx.commentCtx.runSyncedCommentLevel?.get(pk) === "hot";
           await syncCommentsIfNeeded(
             ctx.commentCtx,
             sourceType,
             sourceId,
             commentCount,
             explicitCount,
-            existing,
+            effectiveExisting,
             ctx.cfg.commentsUpvotes,
             ctx.isFast,
-            checkRes.commentOffloadActive
+            checkRes.commentOffloadActive,
+            upgradeHotToFull
           );
         }
 

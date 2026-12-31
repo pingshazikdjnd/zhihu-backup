@@ -333,7 +333,12 @@ export class WorkerClient {
   }
 
   updateUpvotesCursor(url: string | null) {
-    return this.post("/ingest/sync-state", { key: "upvotes_cursor", value: url }, { countStats: false }).catch(() => {});
+    // 写入预算熔断后仍需保存已完成的赞同断点（仍严格受 abortRequested 与 syncLockLost 约束）
+    return this.post(
+      "/ingest/sync-state",
+      { key: "upvotes_cursor", value: url },
+      { countStats: false, bypassBudgetCircuit: true }
+    ).catch(() => {});
   }
 
   sendFollowedUsers(users: CachedFollowedUser[], incremental: boolean) {
@@ -346,10 +351,11 @@ export class WorkerClient {
     historyDone: boolean,
     lastCheckedAnswerId?: string
   ) {
+    // 写入预算熔断后仍需保存已完成的答主翻页断点（仍严格受 abortRequested 与 syncLockLost 约束）
     return this.post(
       "/ingest/followed-user-progress",
       { urlToken, resumeOffset, historyDone, lastCheckedAnswerId },
-      { countStats: false }
+      { countStats: false, bypassBudgetCircuit: true }
     ).catch(() => {});
   }
 

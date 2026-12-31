@@ -8446,7 +8446,7 @@ test("PR #26 round-2 fixes: r2PutFailures, atomic image_tasks + superseded:410, 
     "Failed image task must stay retryable after batch error"
   );
 
-  // Full HTML removing the failed image supersedes it with superseded:410 while keeping image_url
+  // Full HTML removing the failed image supersedes it with superseded:removed while keeping image_url
   const removeImgRes = await callWorker(
     env,
     "/ingest/content",
@@ -8465,7 +8465,7 @@ test("PR #26 round-2 fixes: r2PutFailures, atomic image_tasks + superseded:410, 
     .prepare(`SELECT status, last_error, image_url FROM image_tasks WHERE content_pk = 'answer:72001'`)
     .get();
   assert.equal(supersededRow.status, "failed");
-  assert.equal(supersededRow.last_error, "superseded:410");
+  assert.equal(supersededRow.last_error, "superseded:removed");
   assert.equal(supersededRow.image_url, "https://pic1.zhimg.com/v2-atom1.png");
   const chkSuperseded = await (
     await callWorker(env, "/ingest/check-existing", authJson("test-secret", { pks: ["answer:72001"] }))
@@ -9158,7 +9158,7 @@ test("PR4 round-3 fixes: sort=latest tombstone cache + tail boundary + deferred 
     assert.equal(rowDrained.status, "done");
     assert.equal(rowDrained.last_error, null);
 
-    // Truly removing img0 after it fails again marks superseded:410
+    // Truly removing img0 after it fails again marks superseded:removed (not matching 404/410)
     env.DB.sqlite.prepare(
       `UPDATE image_tasks SET status = 'failed', attempts = 3, last_error = 'HTTP 500' WHERE content_pk = 'answer:73004' AND object_key = ?`
     ).run(img0Task.objectKey);
@@ -9179,7 +9179,230 @@ test("PR4 round-3 fixes: sort=latest tombstone cache + tail boundary + deferred 
       `SELECT status, last_error FROM image_tasks WHERE content_pk = 'answer:73004' AND object_key = ?`
     ).get(img0Task.objectKey);
     assert.equal(rowSuperseded.status, "failed");
-    assert.equal(rowSuperseded.last_error, "superseded:410");
+    assert.equal(rowSuperseded.last_error, "superseded:removed");
+
+    // Re-adding the previously removed image revives it immediately without waiting 72h
+    const prepReadded = await imagesModTop.prepareContentImages(`<img src="${img0Url}">`);
+    const reviveRes = await dbMod.dbContext.run(env.DB, () =>
+      imageTasksMod.enqueueImageTasksDetailed("answer:73004", prepReadded.tasks, {
+        supersedeMissingFailed: true,
+        referencedObjectKeys: prepReadded.referencedObjectKeys
+      })
+    );
+    assert.equal(reviveRes.enqueued, 1);
+    const rowRevived = env.DB.sqlite.prepare(
+      `SELECT status, attempts, last_error FROM image_tasks WHERE content_pk = 'answer:73004' AND object_key = ?`
+    ).get(img0Task.objectKey);
+    assert.equal(rowRevived.status, "pending");
+    assert.equal(rowRevived.attempts, 0);
+    assert.equal(rowRevived.last_error, null, "Re-adding a superseded:removed image must revive it immediately");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("PR #26 deep-audit worker fixes: legacy external D1 delete, discovery degraded flag, external S3 delete, write-offload r2PutFailures", async () => {
+  const env = makeEnv();
+  const origFetch = globalThis.fetch;
+
+  const executedD1Sql = [];
+  const deletedS3Urls = [];
+  let s3DeleteStatus = 204;
+
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    const method = (init.method || "GET").toUpperCase();
+    // Mock Cloudflare D1 REST API for legacy target lacking content_blob_versions
+    if (url.startsWith("https://api.cloudflare.com/client/v4/accounts/aaaaaaaaaaaaaaaa/d1/database/bbbbbbbbbbbbbbbb/query")) {
+      const parsed = JSON.parse(String(init.body));
+      const sql = String(parsed.sql || "");
+      executedD1Sql.push(sql);
+      if (sql.includes("content_blob_versions")) {
+        return new Response(
+          JSON.stringify({ success: false, errors: [{ message: "no such table: content_blob_versions" }] }),
+          { status: 400, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ success: true, result: [{ results: [], meta: { changes: 1 } }] }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    // Mock external S3/R2 object storage DELETE
+    if (url.startsWith("https://s3-del-test.example.com/my-bucket/") && method === "DELETE") {
+      deletedS3Urls.push(url);
+      return new Response(s3DeleteStatus === 204 ? null : "", { status: s3DeleteStatus });
+    }
+    // Mock Turso offload target for write-offload r2PutFailures test
+    if (url.startsWith("https://offload-fail.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      const results = reqBody.requests.map(r => {
+        if (r.type === "close") return { type: "ok", response: { type: "close" } };
+        const sql = String(r.stmt?.sql || "");
+        if (/SELECT\s+root_id,\s*payload_json/i.test(sql)) {
+          // Return malformed JSON so readFailed triggers on existing root
+          return {
+            type: "ok",
+            response: {
+              type: "execute",
+              result: {
+                cols: [{ name: "root_id" }, { name: "payload_json" }, { name: "updated_at" }],
+                rows: [[{ type: "text", value: "r-bad-1" }, { type: "text", value: "{corrupted-json" }, { type: "text", value: "2026-01-01T00:00:00Z" }]]
+              }
+            }
+          };
+        }
+        return { type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: 0 } } };
+      });
+      return new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    // Register legacy cloudflare_d1 (contents) + external R2 (contents)
+    assert.equal(
+      (await callWorker(env, "/api/auth/external-targets", authJson("test-secret", {
+        provider: "cloudflare_d1",
+        name: "Legacy D1",
+        endpointUrl: "https://api.cloudflare.com",
+        databaseId: "aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb",
+        authToken: "d1-token",
+        storageRole: "archive",
+        syncScopes: ["contents"]
+      }))).status,
+      200
+    );
+    assert.equal(
+      (await callWorker(env, "/api/auth/external-targets", authJson("test-secret", {
+        provider: "cloudflare_r2",
+        name: "Ext R2",
+        endpointUrl: "https://s3-del-test.example.com",
+        databaseId: "my-bucket",
+        accessKeyId: "ak-test",
+        authToken: "sk-test",
+        storageRole: "archive",
+        syncScopes: ["contents"]
+      }))).status,
+      200
+    );
+
+    // Seed content answer:74001 and delete it
+    assert.equal(
+      (await callWorker(env, "/ingest/content", authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "74001",
+        title: "External cleanup test",
+        sourceUrl: "https://www.zhihu.com/question/74000/answer/74001",
+        contentHtml: "<p>hello external cleanup</p>",
+        voteupCount: 1,
+        commentCount: 0
+      }))).status,
+      200
+    );
+
+    const delRes1 = await (await callWorker(env, "/api/contents/answer%3A74001/delete", authJson("test-secret", {}))).json();
+    assert.equal(delRes1.ok, true);
+    assert.equal(delRes1.deleted, true);
+    assert.equal(delRes1.partialCleanup, undefined, "Missing content_blob_versions on legacy D1 must not trigger partialCleanup");
+    assert.ok(
+      executedD1Sql.some(s => s.includes("DELETE FROM content_blobs")),
+      "DELETE FROM content_blobs must run before optional content_blob_versions cleanup"
+    );
+    assert.ok(
+      deletedS3Urls.some(u => u.includes("html/answer%3A74001") || u.includes("html/answer:74001")),
+      "External S3/R2 offloaded HTML keys must be deleted"
+    );
+
+    // S3 delete 500 -> sets partialCleanup: true
+    assert.equal(
+      (await callWorker(env, "/ingest/content", authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "74002",
+        title: "External S3 fail test",
+        sourceUrl: "https://www.zhihu.com/question/74000/answer/74002",
+        contentHtml: "<p>hello s3 fail</p>",
+        voteupCount: 1,
+        commentCount: 0
+      }))).status,
+      200
+    );
+    s3DeleteStatus = 500;
+    const delRes2 = await (await callWorker(env, "/api/contents/answer%3A74002/delete", authJson("test-secret", {}))).json();
+    assert.equal(delRes2.deleted, true);
+    assert.equal(delRes2.partialCleanup, true, "Failed external S3 delete must report partialCleanup: true");
+    s3DeleteStatus = 204;
+
+    // Target discovery failure (both R2 and D1 target config reads throw) -> sets partialCleanup: true
+    assert.equal(
+      (await callWorker(env, "/ingest/content", authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "74003",
+        title: "Discovery fail test",
+        sourceUrl: "https://www.zhihu.com/question/74000/answer/74003",
+        contentHtml: "<p>hello discovery fail</p>",
+        voteupCount: 1,
+        commentCount: 0
+      }))).status,
+      200
+    );
+    authMod.invalidateExternalTargetsCache();
+    const origBucketGet = env.BUCKET.get.bind(env.BUCKET);
+    env.BUCKET.get = async key => {
+      if (String(key) === "meta/external_storage_targets.json") throw new Error("R2 config unavailable");
+      return origBucketGet(key);
+    };
+    const delRes3 = await (await callWorker(env, "/api/contents/answer%3A74003/delete", authJson("test-secret", {}))).json();
+    env.BUCKET.get = origBucketGet;
+    authMod.invalidateExternalTargetsCache();
+    assert.equal(delRes3.deleted, true);
+    assert.equal(delRes3.partialCleanup, true, "Degraded external target discovery must report partialCleanup: true");
+
+    // write-offload.ts reports r2PutFailures when prior child blob is corrupted/unreadable
+    const envOff = makeEnv();
+    assert.equal(
+      (await callWorker(envOff, "/api/auth/external-targets", authJson("test-secret", {
+        provider: "turso",
+        name: "Offload Fail",
+        endpointUrl: "https://offload-fail.turso.io",
+        authToken: "tok-off",
+        storageRole: "offload",
+        syncScopes: ["comments"]
+      }))).status,
+      200
+    );
+    assert.equal(
+      (await callWorker(envOff, "/ingest/content", authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "74004",
+        title: "Offload r2PutFailures test",
+        sourceUrl: "https://www.zhihu.com/question/74000/answer/74004",
+        contentHtml: "<p>body</p>",
+        voteupCount: 1,
+        commentCount: 2
+      }))).status,
+      200
+    );
+    const offRes = await (await callWorker(
+      envOff,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:74004",
+        partial: true,
+        roots: [
+          {
+            id: "r-bad-1",
+            author: "A",
+            content: "root",
+            likes: 1,
+            childCount: 1,
+            isChildrenComplete: false,
+            children: [{ id: "ch-1", parentId: "r-bad-1", author: "B", content: "reply", likes: 0 }]
+          }
+        ]
+      })
+    )).json();
+    assert.equal(offRes.r2PutFailures, 1, "write-offload must report r2PutFailures when prior child blob is unreadable");
   } finally {
     globalThis.fetch = origFetch;
   }

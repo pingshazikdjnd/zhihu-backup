@@ -10,7 +10,7 @@
 
 import type { CommentSyncContext } from "../comments.js";
 import { isCommentModeSatisfiedThisRun, syncCommentsIfNeeded } from "../comments.js";
-import type { CrawlerStats, NormalizedSyncConfig, ZhihuTransport } from "../types.js";
+import type { CrawlerStats, ExistingContentSummary, NormalizedSyncConfig, ZhihuTransport } from "../types.js";
 import type { WorkerClient } from "../worker-client.js";
 import {
   KNOWN_CONTENT_TYPES,
@@ -31,6 +31,7 @@ export interface CollectionsScraperContext {
   zhihuUsername: string;
   isFast: boolean;
   runSeenContentPks: Set<string>;
+  runPreExistingMap?: Map<string, ExistingContentSummary | undefined>;
   runChangedContentPks?: Set<string>;
   commentCtx: CommentSyncContext;
   sanitizeError: (err: unknown) => string;
@@ -114,7 +115,14 @@ export async function runCollectionsScraper(ctx: CollectionsScraperContext): Pro
           return true;
         });
       const pks = validItems.map(item => `${item.type}:${item.id}`);
-      const checkRes = await ctx.worker.checkExisting(pks);
+      let checkRes: Awaited<ReturnType<WorkerClient["checkExisting"]>>;
+      try {
+        checkRes = await ctx.worker.checkExisting(pks);
+      } catch (e: unknown) {
+        if (!ctx.stats.circuitBroken) ctx.stats.failed++;
+        console.error(`❌ 收藏夹 [${coll.title}] 批量预检失败: ${ctx.sanitizeError(e)}`);
+        break;
+      }
 
       for (const item of validItems) {
         if (ctx.stats.circuitBroken || ctx.stats.riskExhausted) break;
@@ -169,16 +177,23 @@ export async function runCollectionsScraper(ctx: CollectionsScraperContext): Pro
             !ctx.stats.circuitBroken &&
             !ctx.stats.riskExhausted
           ) {
+            const effectiveExisting = ctx.runPreExistingMap?.has(itemPk)
+              ? ctx.runPreExistingMap.get(itemPk)
+              : existing;
+            const upgradeHotToFull =
+              ctx.cfg.commentsCollections === "full" &&
+              ctx.commentCtx.runSyncedCommentLevel?.get(itemPk) === "hot";
             syncedComments = await syncCommentsIfNeeded(
               ctx.commentCtx,
               sourceType,
               sourceId,
               commentCount,
               explicitCount,
-              existing,
+              effectiveExisting,
               ctx.cfg.commentsCollections,
               ctx.isFast,
-              checkRes.commentOffloadActive
+              checkRes.commentOffloadActive,
+              upgradeHotToFull
             );
             if (syncedComments) await jitterSleep(600, 1200);
           }
@@ -247,6 +262,9 @@ export async function runCollectionsScraper(ctx: CollectionsScraperContext): Pro
           }
 
           if (contentReady) {
+            if (ctx.runPreExistingMap && !ctx.runPreExistingMap.has(itemPk)) {
+              ctx.runPreExistingMap.set(itemPk, existing);
+            }
             ctx.runSeenContentPks.add(itemPk);
             if (!ctx.stats.circuitBroken && !ctx.stats.riskExhausted) {
               const syncedComments = await syncCommentsIfNeeded(

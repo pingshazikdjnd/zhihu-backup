@@ -14,6 +14,7 @@ import { isCommentModeSatisfiedThisRun, syncCommentsIfNeeded } from "../comments
 import type {
   CachedFollowedUser,
   CrawlerStats,
+  ExistingContentSummary,
   FollowedUserProgress,
   FollowingAiCandidate,
   NormalizedSyncConfig,
@@ -63,6 +64,7 @@ export interface FollowingScraperContext {
   fullModeSet: Set<string>;
   followedProgMap: Record<string, FollowedUserProgress>;
   runSeenContentPks: Set<string>;
+  runPreExistingMap?: Map<string, ExistingContentSummary | undefined>;
   runChangedContentPks?: Set<string>;
   commentCtx: CommentSyncContext;
   cachedFollowedUsersRef: { users: CachedFollowedUser[] | null };
@@ -431,7 +433,15 @@ export async function runFollowingScraper(
             return true;
           });
 
-          const checkRes = await ctx.worker.checkExisting(batchItems.map(item => `answer:${item.id}`));
+          let checkRes: Awaited<ReturnType<WorkerClient["checkExisting"]>>;
+          try {
+            checkRes = await ctx.worker.checkExisting(batchItems.map(item => `answer:${item.id}`));
+          } catch (e: unknown) {
+            if (!ctx.stats.circuitBroken) ctx.stats.failed++;
+            completedAllPlans = false;
+            console.error(`❌ [${u.name}] 回答批量预检失败: ${ctx.sanitizeError(e)}`);
+            break;
+          }
           if (checkRes.commentOffloadActive !== undefined) {
             lastCommentOffloadActive = checkRes.commentOffloadActive;
           }
@@ -525,16 +535,23 @@ export async function runFollowingScraper(
                 !ctx.stats.circuitBroken &&
                 !ctx.stats.riskExhausted
               ) {
+                const effectiveExisting = ctx.runPreExistingMap?.has(pk)
+                  ? ctx.runPreExistingMap.get(pk)
+                  : existing;
+                const upgradeHotToFull =
+                  ctx.cfg.commentsFollowing === "full" &&
+                  ctx.commentCtx.runSyncedCommentLevel?.get(pk) === "hot";
                 syncedComments = await syncCommentsIfNeeded(
                   ctx.commentCtx,
                   "answer",
                   itemIdStr,
                   contentInput.commentCount,
                   answerExplicitCommentCount,
-                  existing,
+                  effectiveExisting,
                   ctx.cfg.commentsFollowing,
                   ctx.isFast,
-                  checkRes.commentOffloadActive
+                  checkRes.commentOffloadActive,
+                  upgradeHotToFull
                 );
               }
               if (syncedComments || !existing || ctx.runChangedContentPks?.has(pk)) {
@@ -596,6 +613,9 @@ export async function runFollowingScraper(
 
             if (!diff.needsUpload && existing) {
               ctx.stats.skippedUnchanged++;
+              if (ctx.runPreExistingMap && !ctx.runPreExistingMap.has(pk)) {
+                ctx.runPreExistingMap.set(pk, existing);
+              }
               ctx.runSeenContentPks.add(pk);
               let syncedComments = false;
               if (!ctx.stats.circuitBroken && !ctx.stats.riskExhausted) {
@@ -627,6 +647,9 @@ export async function runFollowingScraper(
               const trueCommentCount = trueStatsFilled ? undefined : await fillTrueAnswerStats(contentInput, itemIdStr);
               if (trueCommentCount !== undefined) finalExplicitCommentCount = trueCommentCount;
               await ctx.worker.sendContent(contentInput);
+              if (ctx.runPreExistingMap && !ctx.runPreExistingMap.has(pk)) {
+                ctx.runPreExistingMap.set(pk, existing);
+              }
               ctx.runSeenContentPks.add(pk);
               ctx.runChangedContentPks?.add(pk);
               unchanged = 0;
@@ -698,20 +721,31 @@ export async function runFollowingScraper(
               const trueCommentCount = await fillTrueAnswerStats(cand.contentInput, cand.sourceId);
               finalExplicit = trueCommentCount ?? cand.explicitCommentCount;
               await ctx.worker.sendContent(cand.contentInput);
+              if (ctx.runPreExistingMap && !ctx.runPreExistingMap.has(pk)) {
+                ctx.runPreExistingMap.set(pk, undefined);
+              }
               ctx.runSeenContentPks.add(pk);
               ctx.runChangedContentPks?.add(pk);
             }
             if (!ctx.stats.circuitBroken && !ctx.stats.riskExhausted) {
+              const effectiveExisting = alreadySynced && ctx.runPreExistingMap?.has(pk)
+                ? ctx.runPreExistingMap.get(pk)
+                : undefined;
+              const upgradeHotToFull =
+                alreadySynced &&
+                ctx.cfg.commentsFollowing === "full" &&
+                ctx.commentCtx.runSyncedCommentLevel?.get(pk) === "hot";
               await syncCommentsIfNeeded(
                 ctx.commentCtx,
                 "answer",
                 cand.sourceId,
                 Number(cand.contentInput.commentCount ?? cand.commentCount) || 0,
                 finalExplicit,
-                undefined,
+                effectiveExisting,
                 ctx.cfg.commentsFollowing,
                 ctx.isFast,
-                lastCommentOffloadActive
+                lastCommentOffloadActive,
+                upgradeHotToFull
               );
             }
           } catch (err: unknown) {
@@ -765,7 +799,15 @@ export async function runFollowingScraper(
           return true;
         });
 
-        const checkRes = await ctx.worker.checkExisting(batchItems.map(item => `article:${item.id}`));
+        let checkRes: Awaited<ReturnType<WorkerClient["checkExisting"]>>;
+        try {
+          checkRes = await ctx.worker.checkExisting(batchItems.map(item => `article:${item.id}`));
+        } catch (e: unknown) {
+          if (!ctx.stats.circuitBroken) ctx.stats.failed++;
+          completedAllPlans = false;
+          console.error(`❌ [${u.name}] 文章批量预检失败: ${ctx.sanitizeError(e)}`);
+          break;
+        }
         if (checkRes.commentOffloadActive !== undefined) {
           lastCommentOffloadActive = checkRes.commentOffloadActive;
         }
@@ -846,16 +888,23 @@ export async function runFollowingScraper(
               !ctx.stats.circuitBroken &&
               !ctx.stats.riskExhausted
             ) {
+              const effectiveExisting = ctx.runPreExistingMap?.has(pk)
+                ? ctx.runPreExistingMap.get(pk)
+                : existing;
+              const upgradeHotToFull =
+                ctx.cfg.commentsFollowing === "full" &&
+                ctx.commentCtx.runSyncedCommentLevel?.get(pk) === "hot";
               syncedComments = await syncCommentsIfNeeded(
                 ctx.commentCtx,
                 "article",
                 articleIdStr,
                 contentInput.commentCount,
                 articleExplicitCommentCount,
-                existing,
+                effectiveExisting,
                 ctx.cfg.commentsFollowing,
                 ctx.isFast,
-                checkRes.commentOffloadActive
+                checkRes.commentOffloadActive,
+                upgradeHotToFull
               );
             }
             if (syncedComments || !existing || ctx.runChangedContentPks?.has(pk)) {
@@ -891,6 +940,9 @@ export async function runFollowingScraper(
 
           if (!diff.needsUpload && existing) {
             ctx.stats.skippedUnchanged++;
+            if (ctx.runPreExistingMap && !ctx.runPreExistingMap.has(pk)) {
+              ctx.runPreExistingMap.set(pk, existing);
+            }
             ctx.runSeenContentPks.add(pk);
             let syncedComments = false;
             if (!ctx.stats.circuitBroken && !ctx.stats.riskExhausted) {
@@ -920,6 +972,9 @@ export async function runFollowingScraper(
 
           try {
             await ctx.worker.sendContent(contentInput);
+            if (ctx.runPreExistingMap && !ctx.runPreExistingMap.has(pk)) {
+              ctx.runPreExistingMap.set(pk, existing);
+            }
             ctx.runSeenContentPks.add(pk);
             ctx.runChangedContentPks?.add(pk);
             unchanged = 0;
@@ -965,20 +1020,31 @@ export async function runFollowingScraper(
           try {
             if (!alreadySynced) {
               await ctx.worker.sendContent(cand.contentInput);
+              if (ctx.runPreExistingMap && !ctx.runPreExistingMap.has(pk)) {
+                ctx.runPreExistingMap.set(pk, undefined);
+              }
               ctx.runSeenContentPks.add(pk);
               ctx.runChangedContentPks?.add(pk);
             }
             if (!ctx.stats.circuitBroken && !ctx.stats.riskExhausted) {
+              const effectiveExisting = alreadySynced && ctx.runPreExistingMap?.has(pk)
+                ? ctx.runPreExistingMap.get(pk)
+                : undefined;
+              const upgradeHotToFull =
+                alreadySynced &&
+                ctx.cfg.commentsFollowing === "full" &&
+                ctx.commentCtx.runSyncedCommentLevel?.get(pk) === "hot";
               await syncCommentsIfNeeded(
                 ctx.commentCtx,
                 "article",
                 cand.sourceId,
                 Number(cand.contentInput.commentCount ?? cand.commentCount) || 0,
                 cand.explicitCommentCount,
-                undefined,
+                effectiveExisting,
                 ctx.cfg.commentsFollowing,
                 ctx.isFast,
-                lastCommentOffloadActive
+                lastCommentOffloadActive,
+                upgradeHotToFull
               );
             }
           } catch (err: unknown) {

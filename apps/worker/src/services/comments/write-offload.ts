@@ -903,6 +903,7 @@ export async function replaceCommentsByRootOffloaded(
   const threadUpsertRows: unknown[][] = [];
   const threadCountOnlyKeepRows: unknown[][] = [];
   const threadCountOnlyClosedRows: unknown[][] = [];
+  let threadArchiveFailures = 0;
 
   // 0 活回复归档/迁移失败：不写空快照，但必须留下待重试线程索引行（is_complete=0, incoming_hash=""），
   // 供 listRootComments 的 needs_thread_retry 与爬虫重抓消费；child_count 保留既有历史水位。
@@ -910,6 +911,7 @@ export async function replaceCommentsByRootOffloaded(
     rootId: string,
     existingThread: ExistingThreadRow | undefined
   ): void => {
+    threadArchiveFailures++;
     const existingRootChildCount = Number(existingMap.get(rootId)?.child_count ?? 0);
     const mainLegacyList = mainLegacyChildrenByRoot.get(rootId) ?? [];
     const remoteLegacyList = remoteLegacyChildrenByRoot.get(rootId) ?? [];
@@ -1301,6 +1303,7 @@ export async function replaceCommentsByRootOffloaded(
     let storedThreadHash: string;
     let storedIncomingHash = incomingHash;
     if (readFailed) {
+      threadArchiveFailures++;
       console.warn(`[comments] 跳过外部库楼中楼写入 (${root.id}): 旧 JSON 不可读`);
       isComplete = complete ? 0 : (existingThread?.is_complete === 2 && !childCountGrew ? 2 : 0);
       storedThreadHash = existingThread?.thread_hash ?? "";
@@ -1970,6 +1973,7 @@ export async function replaceCommentsByRootOffloaded(
     refreshed: 0,
     statusUpdated,
     r2Puts: 0,
+    ...(threadArchiveFailures > 0 ? { r2PutFailures: threadArchiveFailures } : {}),
     threadUpserts: 0,
     offloadedTo: target.name,
     offloadedCounts: {

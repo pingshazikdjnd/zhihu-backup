@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, fetchRootComments } from "../lib/api.js";
+import { api, fetchRootComments, markApiDataMutated } from "../lib/api.js";
 import { formatDateTimeZh, formatSourceType } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
 import { sanitizeHtml } from "../lib/sanitize.js";
@@ -109,6 +109,7 @@ export default function ContentDetailPage() {
     try {
       await api(`/api/contents/${encodeURIComponent(pk)}/delete`, { method: "POST" });
       clearAllStores();
+      markApiDataMutated();
       if (requestIdRef.current !== reqId) return;
       handleBack();
     } catch (e: unknown) {

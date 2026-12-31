@@ -27,6 +27,29 @@ function resolveApiBase(): string {
 const API_BASE = resolveApiBase();
 
 const REQUEST_TIMEOUT_MS = 30_000;
+// 手动删除备份 / 移出收藏后的浏览器 HTTP 缓存与服务端 SWR 绕过窗口（覆盖全站最长 30s + 300s SWR）
+const POST_MUTATION_CACHE_BYPASS_MS = 360_000;
+let httpCacheBypassUntil = 0;
+
+export function markApiDataMutated(windowMs = POST_MUTATION_CACHE_BYPASS_MS): void {
+  const duration = Number.isFinite(windowMs) ? Math.max(0, windowMs) : POST_MUTATION_CACHE_BYPASS_MS;
+  httpCacheBypassUntil = Math.max(httpCacheBypassUntil, Date.now() + duration);
+}
+
+export function resetApiDataMutatedForTest(): void {
+  httpCacheBypassUntil = 0;
+}
+
+function appendFreshParamIfSwrEndpoint(path: string): string {
+  const qIndex = path.indexOf("?");
+  const pathname = qIndex >= 0 ? path.slice(0, qIndex) : path;
+  if (pathname !== "/api/stats" && pathname !== "/api/questions") return path;
+  const query = qIndex >= 0 ? path.slice(qIndex + 1) : "";
+  const params = new URLSearchParams(query);
+  if (params.has("fresh")) return path;
+  params.set("fresh", "1");
+  return `${pathname}?${params.toString()}`;
+}
 
 // 部分老浏览器没有 AbortSignal.timeout / AbortSignal.any，统一通过这个带可选方法的类型访问，
 // 避免直接调用不存在的方法导致整个 api() 抛 TypeError。
@@ -169,10 +192,15 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
     if (token) headers.set("authorization", `Bearer ${token}`);
   }
 
+  const method = (options?.method || "GET").toUpperCase();
+  const bypassHttpCache = method === "GET" && Date.now() < httpCacheBypassUntil;
+  const effectivePath = bypassHttpCache ? appendFreshParamIfSwrEndpoint(path) : path;
+
   const abort = createRequestAbort(options?.signal);
   try {
-    const res = await fetch(resolveRequestUrl(path, API_BASE, requestOrigin), {
+    const res = await fetch(resolveRequestUrl(effectivePath, API_BASE, requestOrigin), {
       ...options,
+      ...(bypassHttpCache && options?.cache === undefined ? { cache: "no-cache" as RequestCache } : {}),
       headers,
       // 调用方 signal 与 30 秒超时信号都要生效，任一触发都会中止请求
       signal: abort.signal

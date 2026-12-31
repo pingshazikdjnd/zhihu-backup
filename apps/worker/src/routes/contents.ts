@@ -229,7 +229,9 @@ contentRoutes.post("/:pk/delete", async c => {
   const pk = c.req.param("pk");
   const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
   try {
-    const res = await deleteContentByPk(pk, c.env.BUCKET, cacheOrigins);
+    const res = await deleteContentByPk(pk, c.env.BUCKET, cacheOrigins, {
+      allowLocalLoopback: isLocalDevRequest(c)
+    });
     if (res.notFound) return c.json({ error: "内容不存在" }, 404);
     if (res.tooManyThreads) {
       return c.json(

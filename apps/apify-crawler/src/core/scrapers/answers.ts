@@ -11,7 +11,7 @@
 
 import type { CommentSyncContext } from "../comments.js";
 import { syncCommentsIfNeeded } from "../comments.js";
-import type { CrawlerStats, NormalizedSyncConfig, ZhihuTransport } from "../types.js";
+import type { CrawlerStats, ExistingContentSummary, NormalizedSyncConfig, ZhihuTransport } from "../types.js";
 import type { WorkerClient } from "../worker-client.js";
 import {
   cleanHtml,
@@ -33,6 +33,7 @@ export interface AnswersScraperContext {
   zhihuUsername: string;
   isFast: boolean;
   runSeenContentPks: Set<string>;
+  runPreExistingMap?: Map<string, ExistingContentSummary | undefined>;
   runChangedContentPks?: Set<string>;
   commentCtx: CommentSyncContext;
   sanitizeError: (err: unknown) => string;
@@ -79,7 +80,14 @@ export async function runMyAnswersScraper(ctx: AnswersScraperContext): Promise<v
     });
 
     const pks = batchItems.map(item => `answer:${item.id}`);
-    const checkRes = await ctx.worker.checkExisting(pks);
+    let checkRes: Awaited<ReturnType<WorkerClient["checkExisting"]>>;
+    try {
+      checkRes = await ctx.worker.checkExisting(pks);
+    } catch (e: unknown) {
+      if (!ctx.stats.circuitBroken) ctx.stats.failed++;
+      console.error(`❌ 我的回答批量预检失败: ${ctx.sanitizeError(e)}`);
+      break;
+    }
     const isRecentPage = pageIndex < RECENT_STATS_REFRESH_PAGES;
 
     for (const item of batchItems) {
@@ -192,6 +200,9 @@ export async function runMyAnswersScraper(ctx: AnswersScraperContext): Promise<v
       }
 
       if (contentReady) {
+        if (ctx.runPreExistingMap && !ctx.runPreExistingMap.has(pk)) {
+          ctx.runPreExistingMap.set(pk, existing);
+        }
         ctx.runSeenContentPks.add(pk);
         if (!ctx.stats.circuitBroken && !ctx.stats.riskExhausted) {
           await syncCommentsIfNeeded(
@@ -260,7 +271,14 @@ export async function runMyArticlesScraper(ctx: AnswersScraperContext): Promise<
     });
 
     const pks = batchItems.map(item => `article:${item.id}`);
-    const checkRes = await ctx.worker.checkExisting(pks);
+    let checkRes: Awaited<ReturnType<WorkerClient["checkExisting"]>>;
+    try {
+      checkRes = await ctx.worker.checkExisting(pks);
+    } catch (e: unknown) {
+      if (!ctx.stats.circuitBroken) ctx.stats.failed++;
+      console.error(`❌ 我的文章批量预检失败: ${ctx.sanitizeError(e)}`);
+      break;
+    }
 
     for (const item of batchItems) {
       if (ctx.stats.circuitBroken || ctx.stats.riskExhausted) break;
@@ -337,6 +355,9 @@ export async function runMyArticlesScraper(ctx: AnswersScraperContext): Promise<
       }
 
       if (contentReady) {
+        if (ctx.runPreExistingMap && !ctx.runPreExistingMap.has(pk)) {
+          ctx.runPreExistingMap.set(pk, existing);
+        }
         ctx.runSeenContentPks.add(pk);
         if (!ctx.stats.circuitBroken && !ctx.stats.riskExhausted) {
           await syncCommentsIfNeeded(

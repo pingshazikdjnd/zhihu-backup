@@ -17,6 +17,7 @@ import {
   FAILED_RETRY_COOLDOWN_MS,
   kickImageDrain,
   PERMANENT_IMAGE_ERROR_RE,
+  SUPERSEDED_IMAGE_ERROR,
   processImageBatch,
   IMAGE_TASK_BATCH_DEFAULT_LIMIT,
   IMAGE_TASK_INGEST_KICK_LIMIT
@@ -230,7 +231,7 @@ ingestRoutes.post("/check-existing", async c => {
       WHERE content_pk IN (${placeholders}) AND status = 'failed' AND updated_at < ?
     `).all<{ content_pk: string; last_error: string | null }>(...chunk, retryBefore).catch(() => []);
     for (const fr of failedImgRows) {
-      if (fr.last_error === DEFERRED_IMAGE_ERROR) continue;
+      if (fr.last_error === DEFERRED_IMAGE_ERROR || fr.last_error === SUPERSEDED_IMAGE_ERROR) continue;
       if (fr.last_error && PERMANENT_IMAGE_ERROR_RE.test(fr.last_error)) continue;
       if (existing[fr.content_pk]) {
         existing[fr.content_pk].hasRetryableFailedImages = true;

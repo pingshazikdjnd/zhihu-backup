@@ -47,6 +47,7 @@ const PROCESSING_STALE_MS = 10 * 60 * 1000;
 export const FAILED_RETRY_COOLDOWN_MS = 72 * 60 * 60 * 1000;
 export const PERMANENT_IMAGE_ERROR_RE = /\b(?:404|410)\b/;
 export const DEFERRED_IMAGE_ERROR = "deferred:window";
+export const SUPERSEDED_IMAGE_ERROR = "superseded:removed";
 
 export type ImageTaskStatus = "pending" | "processing" | "done" | "failed";
 
@@ -126,22 +127,23 @@ export async function buildImageTaskStatements(
       hasPending = true;
       continue;
     }
-    // 冷却期已过的 failed 行（或因 50 图窗口退出的 deferred:window 行重新进窗）：仅对非永久 404/410 错误复活重排队
+    // 冷却期已过的 failed 行（或因 50 图窗口退出的 deferred:window、删图后重新加回的 superseded:removed）：仅对非永久 404/410 错误复活重排队
     if (row.status === "failed") {
-      const isDeferred = row.last_error === DEFERRED_IMAGE_ERROR;
-      if (!isDeferred && row.updated_at >= retryBefore) continue;
+      const isDeferredOrSuperseded =
+        row.last_error === DEFERRED_IMAGE_ERROR || row.last_error === SUPERSEDED_IMAGE_ERROR;
+      if (!isDeferredOrSuperseded && row.updated_at >= retryBefore) continue;
       if (row.last_error && PERMANENT_IMAGE_ERROR_RE.test(row.last_error)) continue;
       stmts.push(db.prepare(`
         UPDATE image_tasks
         SET status = 'pending', attempts = 0, last_error = NULL, image_url = ?, updated_at = ?
         WHERE content_pk = ? AND object_key = ?
-          AND status = 'failed' AND (last_error = ? OR updated_at < ?)
-      `).raw(task.imageUrl, now, contentPk, task.objectKey, DEFERRED_IMAGE_ERROR, retryBefore));
+          AND status = 'failed' AND (last_error IN (?, ?) OR updated_at < ?)
+      `).raw(task.imageUrl, now, contentPk, task.objectKey, DEFERRED_IMAGE_ERROR, SUPERSEDED_IMAGE_ERROR, retryBefore));
       queueStmtCount++;
     }
   }
 
-  // 完整正文已删除某张旧图时，将仍处于可重试态的旧 failed 任务标记为 superseded:410；
+  // 完整正文已删除某张旧图时，将仍处于可重试态的旧 failed 任务标记为 superseded:removed（不命中 404/410，日后重新加回可立即复活）；
   // 若图片仍在正文中但被挤出前 50 张窗口，则标记为 deferred:window，保留恢复重排队资格。
   if (supersedeMissing) {
     for (const row of existing) {
@@ -150,7 +152,7 @@ export async function buildImageTaskStatements(
       if (row.last_error && PERMANENT_IMAGE_ERROR_RE.test(row.last_error)) continue;
       const nextLastError = referencedKeySet.has(row.object_key)
         ? DEFERRED_IMAGE_ERROR
-        : "superseded:410";
+        : SUPERSEDED_IMAGE_ERROR;
       if (row.last_error === nextLastError) continue;
       stmts.push(db.prepare(`
         UPDATE image_tasks

@@ -1371,7 +1371,10 @@ export function Link(props) { return { type: "a", props }; }`,
     writeFileSync(
       path.join(uiDir, "lib", "api.js"),
       `let handler = async () => ({});
+export let mutatedCalls = 0;
 export function __setApiHandler(fn) { handler = fn; }
+export function __resetMutatedCalls() { mutatedCalls = 0; }
+export function markApiDataMutated() { mutatedCalls++; }
 export function api(path, init) { return handler(path, init); }`,
       "utf8"
     );
@@ -1481,6 +1484,11 @@ export function api(path, init) { return handler(path, init); }`,
         sortBy: "time",
         fetchedAt: Date.now()
       };
+      storeStub.dashboardStore.fetchedAt = Date.now();
+      storeStub.questionsStore.fetchedAt = Date.now();
+      storeStub.questionsStore.detailCache["q-1"] = { data: { answers: [] }, scrollPosition: 10 };
+      storeStub.allCollectionsStore.collectionsFetchedAt = Date.now();
+      apiStub.__resetMutatedCalls();
       resolveRemoveA({ ok: true, removed: true });
       await removePromiseA;
       assert.equal(
@@ -1488,6 +1496,11 @@ export function api(path, init) { return handler(path, init); }`,
         undefined,
         "Unmounted remove completion must invalidate cache rather than writing back stale detailRef"
       );
+      assert.equal(storeStub.dashboardStore.fetchedAt, 0, "Remove must invalidate dashboardStore");
+      assert.equal(storeStub.questionsStore.fetchedAt, 0, "Remove must invalidate questionsStore");
+      assert.equal(storeStub.questionsStore.detailCache["q-1"], undefined, "Remove must clear questionsStore.detailCache");
+      assert.equal(storeStub.allCollectionsStore.collectionsFetchedAt, 0, "Remove must invalidate allCollectionsStore.collectionsFetchedAt");
+      assert.equal(apiStub.mutatedCalls, 1, "Remove must arm post-mutation HTTP cache bypass");
 
       // Case 2: paginated collection remove cancels in-flight sort and clears pendingSort immediately
       const pagedDetail = {
@@ -1546,6 +1559,510 @@ export function api(path, init) { return handler(path, init); }`,
     } finally {
       if (prevWindow === undefined) delete globalThis.window;
       else globalThis.window = prevWindow;
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("PR #26 deep-audit fixes: archivedCommentCount non-loop, cross-stage preExisting & hot->full, checkExisting catch, checkpoint bypass, watermark score fallback, web api cache bypass", async () => {
+  const workerClientMod = await importCrawlerCore("worker-client.js");
+  const commentsMod = await importCrawlerCore("comments.js");
+  const answersMod = await importCrawlerCore("scrapers/answers.js");
+  const collectionsMod = await importCrawlerCore("scrapers/collections.js");
+  const upvotesMod = await importCrawlerCore("scrapers/upvotes.js");
+  const engineMod = await importCrawlerCore("engine.js");
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. planCommentSync must NOT infinite-loop on monotonic archivedCommentCount after comments drop
+    {
+      const stats = engineMod.createInitialStats();
+      const ctx = {
+        transport: { getJson: async () => ({ status: 200, json: {} }) },
+        worker: {
+          fetchStoredCommentState: async () => ({
+            storedRoots: 0,
+            hasIncompleteRoot: false,
+            degraded: false,
+            hasMore: false,
+            knownRootIds: new Set(),
+            knownRootChildCounts: new Map(),
+            newestRootId: null
+          })
+        },
+        stats,
+        sanitizeError: e => String(e),
+        commentSyncIncomplete: new Set(),
+        commentSyncConverged: new Set(),
+        refreshedThisRun: new Set()
+      };
+      const base = {
+        contentHash: "h",
+        title: "t",
+        commentCount: 99,
+        archivedCommentCount: 100,
+        voteupCount: 1,
+        updatedTime: null,
+        isCollapsed: false,
+        collapseReason: null,
+        commentStatus: null,
+        commentStatusText: null,
+        isLabeled: false,
+        hasBody: true,
+        hasMainComments: true,
+        mainRootCount: 60
+      };
+      // Already reconciled 100 -> 99: must skip on subsequent non-fast runs
+      const pReconciled = await commentsMod.planCommentSync(ctx, "answer:901", 99, base, "full", { isFast: false });
+      assert.equal(pReconciled.action, "skip", "Monotonic archivedCommentCount > commentCount must not loop full sync");
+
+      // Fresh drop 99 -> 98: still triggers full reconcile
+      const pFreshDrop = await commentsMod.planCommentSync(ctx, "answer:901", 98, base, "full", { isFast: false });
+      assert.equal(pFreshDrop.action, "full", "Fresh drop incomingCount < commentCount must trigger full reconcile");
+
+      // Zeroed & already reconciled (mainRootCount === 0): must skip instead of looping empty reconcile
+      const pZeroDone = await commentsMod.planCommentSync(
+        ctx,
+        "answer:902",
+        0,
+        { ...base, commentCount: 0, archivedCommentCount: 50, mainRootCount: 0, hasMainComments: false },
+        "full",
+        { isFast: false }
+      );
+      assert.equal(pZeroDone.action, "skip", "Already-reconciled zero-comment item must not loop");
+
+      // Zeroed during prior --fast (commentCount=0 but live mainRootCount=5 still in D1): must reconcile once
+      const pZeroPending = await commentsMod.planCommentSync(
+        ctx,
+        "answer:903",
+        0,
+        { ...base, commentCount: 0, archivedCommentCount: 50, mainRootCount: 5, hasMainComments: true },
+        "full",
+        { isFast: false }
+      );
+      assert.equal(pZeroPending.action, "full", "Unreconciled live main roots with incomingCount=0 must reconcile");
+    }
+
+    // 2. Cross-stage runPreExistingMap preserves pre-Stage-1 commentCount & upgrades hot -> full
+    {
+      const stats = engineMod.createInitialStats();
+      const runSeenContentPks = new Set();
+      const runPreExistingMap = new Map();
+      const runChangedContentPks = new Set();
+      const runSyncedCommentLevel = new Map();
+      const commentUrls = [];
+      let d1Count = 10;
+      const transport = {
+        getJson: async url => {
+          if (url.includes("/members/me/answers")) {
+            return {
+              status: 200,
+              json: {
+                data: [
+                  {
+                    id: "910",
+                    content: "<p>body</p>",
+                    excerpt: "body",
+                    comment_count: 15,
+                    voteup_count: 1,
+                    question: { id: "900", title: "Q" }
+                  }
+                ],
+                paging: { is_end: true }
+              }
+            };
+          }
+          if (url.includes("/api/v4/answers/910")) {
+            return { status: 200, json: { voteup_count: 1, visit_count: 1, comment_count: 15 } };
+          }
+          if (url.includes("/members/me/favlists")) {
+            return { status: 200, json: { data: [{ id: "col1", title: "C1" }], paging: { is_end: true } } };
+          }
+          if (url.includes("/collections/col1/items")) {
+            return {
+              status: 200,
+              json: {
+                data: [
+                  {
+                    content: {
+                      type: "answer",
+                      id: "910",
+                      content: "<p>body</p>",
+                      excerpt: "body",
+                      comment_count: 15,
+                      voteup_count: 1,
+                      question: { id: "900", title: "Q" }
+                    }
+                  }
+                ],
+                paging: { is_end: true }
+              }
+            };
+          }
+          if (url.includes("/comment_v5/answers/910/root_comment")) {
+            commentUrls.push(url);
+            return {
+              status: 200,
+              json: {
+                data: [{ id: "c1", content: "hi", author: { member: { name: "u" } }, like_count: 1, child_comment_count: 0 }],
+                paging: { is_end: true }
+              }
+            };
+          }
+          return { status: 200, json: { data: [], paging: { is_end: true } } };
+        }
+      };
+      const worker = {
+        checkExisting: async () => ({
+          existing: {
+            "answer:910": {
+              contentHash: "old",
+              title: "Q",
+              commentCount: d1Count,
+              archivedCommentCount: d1Count,
+              voteupCount: 1,
+              updatedTime: null,
+              isCollapsed: false,
+              collapseReason: null,
+              commentStatus: null,
+              commentStatusText: null,
+              isLabeled: false,
+              hasBody: true,
+              hasMainComments: true,
+              mainRootCount: 10
+            }
+          },
+          commentOffloadActive: false
+        }),
+        sendContent: async body => {
+          d1Count = body.commentCount;
+          return { ok: true };
+        },
+        sendCollectionSnapshot: async () => ({ ok: true }),
+        postCommentsByRoot: async () => ({ batches: 1, roots: 1, children: 0, aborted: false }),
+        fetchStoredCommentState: async () => ({
+          storedRoots: 1,
+          hasIncompleteRoot: false,
+          degraded: false,
+          hasMore: false,
+          knownRootIds: new Set(["c0"]),
+          knownRootChildCounts: new Map([["c0", 0]]),
+          newestRootId: "c0"
+        })
+      };
+      const commentCtx = {
+        transport,
+        worker,
+        stats,
+        sanitizeError: e => String(e),
+        commentSyncIncomplete: new Set(),
+        commentSyncConverged: new Set(),
+        refreshedThisRun: new Set(),
+        runSyncedCommentLevel
+      };
+      // Stage 1: commentsMyAnswers = "none" updates D1 comment_count 10 -> 15 and skips comments
+      await answersMod.runMyAnswersScraper({
+        transport,
+        worker,
+        stats,
+        cfg: engineMod.normalizeSyncConfig({ commentsMyAnswers: "none", commentsCollections: "full" }),
+        zhihuUsername: "me",
+        isFast: true,
+        runSeenContentPks,
+        runPreExistingMap,
+        runChangedContentPks,
+        commentCtx,
+        sanitizeError: e => String(e)
+      });
+      assert.equal(d1Count, 15);
+      assert.equal(commentUrls.length, 0);
+      // Stage 2: commentsCollections = "full" sees D1 commentCount=15 via checkExisting, but runPreExistingMap preserves 10 -> syncs!
+      await collectionsMod.runCollectionsScraper({
+        transport,
+        worker,
+        stats,
+        cfg: engineMod.normalizeSyncConfig({ commentsMyAnswers: "none", commentsCollections: "full" }),
+        zhihuUsername: "me",
+        isFast: true,
+        runSeenContentPks,
+        runPreExistingMap,
+        runChangedContentPks,
+        commentCtx,
+        sanitizeError: e => String(e)
+      });
+      assert.equal(commentUrls.length, 1, "Stage 2 must detect pre-Stage-1 comment growth and sync comments");
+
+      // Also verify hot -> full upgrade across stages in --fast mode
+      commentUrls.length = 0;
+      runSeenContentPks.clear();
+      runPreExistingMap.clear();
+      runSyncedCommentLevel.clear();
+      commentCtx.commentSyncConverged.clear();
+      commentCtx.commentSyncIncomplete.clear();
+      d1Count = 10;
+      await answersMod.runMyAnswersScraper({
+        transport,
+        worker,
+        stats,
+        cfg: engineMod.normalizeSyncConfig({ commentsMyAnswers: "hot", commentsCollections: "full" }),
+        zhihuUsername: "me",
+        isFast: true,
+        runSeenContentPks,
+        runPreExistingMap,
+        runChangedContentPks,
+        commentCtx,
+        sanitizeError: e => String(e)
+      });
+      assert.equal(runSyncedCommentLevel.get("answer:910"), "hot");
+      assert.equal(commentUrls.length, 1);
+      await collectionsMod.runCollectionsScraper({
+        transport,
+        worker,
+        stats,
+        cfg: engineMod.normalizeSyncConfig({ commentsMyAnswers: "hot", commentsCollections: "full" }),
+        zhihuUsername: "me",
+        isFast: true,
+        runSeenContentPks,
+        runPreExistingMap,
+        runChangedContentPks,
+        commentCtx,
+        sanitizeError: e => String(e)
+      });
+      assert.equal(commentUrls.length, 2, "Stage 2 must upgrade hot -> full in --fast mode");
+      assert.equal(runSyncedCommentLevel.get("answer:910"), "full");
+    }
+
+    // 3. Uncaught checkExisting errors are caught and buffered checkpoints/snapshots still flush
+    {
+      const stats = engineMod.createInitialStats();
+      const savedCursors = [];
+      let pageNum = 0;
+      await upvotesMod.runUpvotesScraper({
+        transport: {
+          getJson: async () => {
+            pageNum++;
+            return {
+              status: 200,
+              json: {
+                data: [
+                  {
+                    action_text: "赞同了回答",
+                    created_time: 1700000000,
+                    target: { type: "answer", id: String(920 + pageNum), content: "<p>ok</p>", comment_count: 0, question: { id: "9", title: "T" } }
+                  }
+                ],
+                paging: { is_end: false, next: `https://www.zhihu.com/api/v3/moments/me/activities?offset=${pageNum * 20}` }
+              }
+            };
+          }
+        },
+        worker: {
+          checkExisting: async () => {
+            if (pageNum === 2) throw new Error("502 Bad Gateway");
+            return { existing: {}, upvotes: {} };
+          },
+          sendContent: async () => ({ ok: true }),
+          sendUpvote: async () => ({ created: true }),
+          updateUpvotesCursor: async url => { savedCursors.push(url); }
+        },
+        stats,
+        cfg: engineMod.normalizeSyncConfig({ commentsUpvotes: "none" }),
+        zhihuUsername: "me",
+        isFast: false,
+        runSeenContentPks: new Set(),
+        commentCtx: {
+          transport: { getJson: async () => ({ status: 200, json: {} }) },
+          worker: {},
+          stats,
+          sanitizeError: e => String(e),
+          commentSyncIncomplete: new Set(),
+          commentSyncConverged: new Set()
+        },
+        sanitizeError: e => String(e)
+      });
+      assert.equal(stats.failed, 1, "checkExisting failure must increment stats.failed without crashing");
+      assert.deepEqual(
+        savedCursors,
+        ["https://www.zhihu.com/api/v3/moments/me/activities?offset=20"],
+        "Page-1 pendingCursorUrl must still flush when page-2 checkExisting fails"
+      );
+
+      // Collections snapshot from page 1 must also flush when page 2 checkExisting fails
+      const colStats = engineMod.createInitialStats();
+      const snapshotsSent = [];
+      let colPage = 0;
+      await collectionsMod.runCollectionsScraper({
+        transport: {
+          getJson: async url => {
+            if (url.includes("/favlists")) {
+              return { status: 200, json: { data: [{ id: "c99", title: "Col99" }], paging: { is_end: true } } };
+            }
+            colPage++;
+            return {
+              status: 200,
+              json: {
+                data: [{ content: { type: "answer", id: String(930 + colPage), content: "<p>c</p>", comment_count: 0, question: { id: "9", title: "T" } } }],
+                paging: { is_end: false }
+              }
+            };
+          }
+        },
+        worker: {
+          checkExisting: async () => {
+            if (colPage === 2) throw new Error("503 Unavailable");
+            return { existing: {} };
+          },
+          sendContent: async () => ({ ok: true }),
+          sendCollectionSnapshot: async body => { snapshotsSent.push(body); }
+        },
+        stats: colStats,
+        cfg: engineMod.normalizeSyncConfig({ commentsCollections: "none" }),
+        zhihuUsername: "me",
+        isFast: true,
+        runSeenContentPks: new Set(),
+        commentCtx: {
+          transport: { getJson: async () => ({ status: 200, json: {} }) },
+          worker: {},
+          stats: colStats,
+          sanitizeError: e => String(e),
+          commentSyncIncomplete: new Set(),
+          commentSyncConverged: new Set()
+        },
+        sanitizeError: e => String(e)
+      });
+      assert.equal(colStats.failed, 1);
+      assert.equal(snapshotsSent.length, 1, "Page-1 snapshotItems must flush when page-2 checkExisting fails");
+      assert.equal(snapshotsSent[0].items.length, 1);
+    }
+
+    // 4. WorkerClient checkpoint posts bypass daily budget circuitBroken (while abort/lock-lost still block)
+    {
+      const postedPaths = [];
+      globalThis.fetch = async url => {
+        postedPaths.push(new URL(String(url)).pathname);
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+      };
+      const stats = engineMod.createInitialStats();
+      stats.circuitBroken = true;
+      const wc = new workerClientMod.WorkerClient({
+        apiUrl: "https://worker.example",
+        apiSecret: "sec",
+        syncOwnerId: "o1",
+        stats
+      });
+      await wc.updateUpvotesCursor("https://www.zhihu.com/next");
+      await wc.reportFollowedUserProgress("author-1", 40, false);
+      assert.deepEqual(
+        postedPaths,
+        ["/ingest/sync-state", "/ingest/followed-user-progress"],
+        "Checkpoints must bypass budget circuitBroken so final 1-4 pages are not lost"
+      );
+    }
+
+    // 5. Watermark mode order_by=ts -> order_by=score fallback returns "ok" when score completes cleanly
+    {
+      const stats = engineMod.createInitialStats();
+      const commentSyncIncomplete = new Set();
+      const runSyncedCommentLevel = new Map();
+      const transport = {
+        getJson: async url => {
+          if (url.includes("order_by=ts")) {
+            return { status: 200, json: { data: [], paging: { is_end: false } } };
+          }
+          return {
+            status: 200,
+            json: {
+              data: [
+                { id: "r2", content: "new", author: { member: { name: "u" } }, like_count: 1, child_comment_count: 0 }
+              ],
+              paging: { is_end: true }
+            }
+          };
+        }
+      };
+      const res = await commentsMod.syncCommentsForContent(
+        {
+          transport,
+          worker: {
+            postCommentsByRoot: async () => ({ batches: 1, roots: 1, children: 0, aborted: false })
+          },
+          stats,
+          sanitizeError: e => String(e),
+          commentSyncIncomplete,
+          commentSyncConverged: new Set(),
+          runSyncedCommentLevel
+        },
+        "answer",
+        "940",
+        "full",
+        2,
+        {
+          watermarkState: {
+            storedRoots: 1,
+            hasIncompleteRoot: false,
+            degraded: false,
+            knownRootIds: new Set(["r1"]),
+            knownRootChildCounts: new Map([["r1", 0]]),
+            newestRootId: "r1"
+          },
+          expectedDelta: 1
+        }
+      );
+      assert.equal(res, "ok", "Clean order_by=score fallback in watermark mode must return ok");
+      assert.equal(commentSyncIncomplete.has("answer:940"), false);
+      assert.equal(runSyncedCommentLevel.get("answer:940"), "full");
+    }
+
+    // 6. Real web api.ts markApiDataMutated forces cache: "no-cache" and ?fresh=1 on SWR endpoints
+    {
+      const apiHarnessDir = path.join(tempDir, "web-api-cache-harness");
+      mkdirSync(apiHarnessDir, { recursive: true });
+      const pagerOut = ts.transpileModule(
+        readFileSync(path.join(repoRoot, "apps/web/src/lib/root-comment-pager.ts"), "utf8"),
+        { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+      ).outputText;
+      writeFileSync(path.join(apiHarnessDir, "root-comment-pager.js"), pagerOut, "utf8");
+      const apiOut = ts.transpileModule(
+        readFileSync(path.join(repoRoot, "apps/web/src/lib/api.ts"), "utf8"),
+        { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+      ).outputText.replace(/import\.meta\.env/g, "({ DEV: false, PROD: true, VITE_API_BASE: '' })");
+      writeFileSync(path.join(apiHarnessDir, "api.mjs"), apiOut, "utf8");
+
+      const prevWindow = globalThis.window;
+      const calls = [];
+      globalThis.window = {
+        location: { origin: "https://backup.example" },
+        localStorage: { getItem: () => "" }
+      };
+      globalThis.fetch = async (url, init) => {
+        calls.push({ url: String(url), cache: init?.cache, method: init?.method || "GET" });
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+      };
+      try {
+        const webApiMod = await import(pathToFileURL(path.join(apiHarnessDir, "api.mjs")).href);
+        webApiMod.resetApiDataMutatedForTest();
+        await webApiMod.api("/api/contents");
+        assert.equal(calls[0].cache, undefined, "Before mutation, GET uses default browser cache");
+
+        webApiMod.markApiDataMutated(60_000);
+        await webApiMod.api("/api/contents");
+        await webApiMod.api("/api/stats");
+        await webApiMod.api("/api/questions?page=1");
+        await webApiMod.api("/api/contents/answer%3A1/delete", { method: "POST" });
+
+        assert.equal(calls[1].cache, "no-cache", "Post-mutation GET /api/contents must bypass browser HTTP cache");
+        assert.equal(calls[2].url, "https://backup.example/api/stats?fresh=1");
+        assert.equal(calls[2].cache, "no-cache");
+        assert.equal(calls[3].url, "https://backup.example/api/questions?page=1&fresh=1");
+        assert.equal(calls[3].cache, "no-cache");
+        assert.equal(calls[4].url, "https://backup.example/api/contents/answer%3A1/delete");
+        assert.equal(calls[4].cache, undefined, "POST mutation must not force cache=no-cache or fresh=1");
+        webApiMod.resetApiDataMutatedForTest();
+      } finally {
+        if (prevWindow === undefined) delete globalThis.window;
+        else globalThis.window = prevWindow;
+      }
     }
   } finally {
     globalThis.fetch = origFetch;

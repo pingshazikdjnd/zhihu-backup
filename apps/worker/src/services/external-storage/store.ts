@@ -804,11 +804,10 @@ export async function listReadableCommentOffloadTargets(
   return targets;
 }
 
-export async function listReadableContentOffloadTargets(
-  bucket: any,
+function filterReadableContentOffloadTargets(
+  targets: ExternalStorageTarget[],
   policy?: ExternalTargetUrlPolicy
-): Promise<ExternalStorageTarget[]> {
-  const targets = await getExternalTargetsRaw(bucket).catch(() => [] as ExternalStorageTarget[]);
+): ExternalStorageTarget[] {
   return sortReadableTargets(
     targets.filter(t =>
       t.enabled &&
@@ -819,6 +818,35 @@ export async function listReadableContentOffloadTargets(
       !validateExternalTargetEndpoint(t, policy)
     )
   );
+}
+
+export async function listReadableContentOffloadTargetsWithStatus(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<{ targets: ExternalStorageTarget[]; failed: boolean; partialFailure: boolean }> {
+  try {
+    const result = await readExternalTargetsWithVersion(bucket);
+    const allReadsFailed = Boolean(result.d1ReadErr) && (!bucket || Boolean(result.r2ReadErr));
+    const anyReadFailed = Boolean(result.d1ReadErr) || Boolean(result.r2ReadErr);
+    if (allReadsFailed) {
+      return { targets: [], failed: true, partialFailure: true };
+    }
+    return {
+      targets: filterReadableContentOffloadTargets(result.targets, policy),
+      failed: false,
+      partialFailure: anyReadFailed
+    };
+  } catch {
+    return { targets: [], failed: true, partialFailure: true };
+  }
+}
+
+export async function listReadableContentOffloadTargets(
+  bucket: any,
+  policy?: ExternalTargetUrlPolicy
+): Promise<ExternalStorageTarget[]> {
+  const { targets } = await listReadableContentOffloadTargetsWithStatus(bucket, policy);
+  return targets;
 }
 
 /** 列出所有可读的外部对象存储图片目标及发现状态（供 /api/images/* 决定是否可安全写入 404 负缓存） */

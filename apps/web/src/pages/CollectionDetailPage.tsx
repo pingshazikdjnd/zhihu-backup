@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, Link } from "react-router-dom";
-import { api } from "../lib/api.js";
+import { api, markApiDataMutated } from "../lib/api.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { DetailSkeleton } from "../components/Skeleton.js";
 import VirtualList from "../components/VirtualList.js";
 import { formatDateTimeZh, formatSourceType, isDuplicateExcerpt, stripHtmlToText } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
-import { allCollectionsStore, collectionsStore, getStoreGeneration, isStoreFresh } from "../lib/store.js";
+import { collectionsStore, getStoreGeneration, invalidateCollectionMutationStores, isStoreFresh } from "../lib/store.js";
 
 function resolveCollectionItemSource(item: CollectionItem): { sourceType: string; sourceId: string } | null {
   let sourceType = (item.source_type || "").trim();
@@ -160,8 +160,8 @@ function CollectionDetail({ id }: { id: string }) {
         }
       );
       if (gen !== getStoreGeneration()) return;
-      allCollectionsStore.itemsFetchedAt = 0;
-      allCollectionsStore.fetchedAt = 0;
+      invalidateCollectionMutationStores();
+      markApiDataMutated();
       // 组件已卸载时只失效缓存，绝不用旧实例的 detailRef 写回共享缓存
       if (!aliveRef.current) {
         delete collectionsStore[id];
