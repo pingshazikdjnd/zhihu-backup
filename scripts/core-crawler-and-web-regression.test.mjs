@@ -652,6 +652,51 @@ test("Crawler runtime behavior: WorkerClient 409 lock fencing vs 404 fallback, p
       );
       assert.equal(sparsePlan.action, "full");
 
+      // --fast mode with unchanged commentCount must still retry incomplete child threads in full mode
+      const fastIncompleteCtx = { ...sparseCtx, worker: ctx.worker };
+      const fastBeforeCalls = fetchStateCalls;
+      const fastIncompleteMainPlan = await commentsMod.planCommentSync(
+        fastIncompleteCtx,
+        "answer:304",
+        10,
+        { ...baseExisting, commentCount: 10, hasIncompleteMainComments: true },
+        "full",
+        { isFast: true, commentOffloadActive: false }
+      );
+      assert.equal(fastIncompleteMainPlan.action, "full");
+      assert.equal(fetchStateCalls, fastBeforeCalls, "hasIncompleteMainComments should trigger full without extra state probe");
+
+      const fastClosedIncompletePlan = await commentsMod.planCommentSync(
+        fastIncompleteCtx,
+        "answer:305",
+        10,
+        { ...baseExisting, commentCount: 10, commentStatus: "closed", hasIncompleteMainComments: true },
+        "full",
+        { isFast: true, commentOffloadActive: false }
+      );
+      assert.equal(fastClosedIncompletePlan.action, "skip");
+
+      const fastHotIncompletePlan = await commentsMod.planCommentSync(
+        fastIncompleteCtx,
+        "answer:306",
+        10,
+        { ...baseExisting, commentCount: 10, hasIncompleteMainComments: true },
+        "hot",
+        { isFast: true, commentOffloadActive: false }
+      );
+      assert.equal(fastHotIncompletePlan.action, "skip");
+
+      const fastProbedIncompletePlan = await commentsMod.planCommentSync(
+        fastIncompleteCtx,
+        "answer:307",
+        10,
+        { ...baseExisting, commentCount: 10, hasMainComments: false, hasIncompleteMainComments: false },
+        "full",
+        { isFast: true, commentOffloadActive: false }
+      );
+      assert.equal(fastProbedIncompletePlan.action, "full");
+      assert.equal(fetchStateCalls, fastBeforeCalls + 1);
+
       // watermark expectedDelta=1 must continue past 3 settled known roots to catch new child reply on 4th root
       const postedIds = [];
       const wmOutcome = await commentsMod.syncCommentsForContent(

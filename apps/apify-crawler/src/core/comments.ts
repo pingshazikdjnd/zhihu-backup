@@ -135,6 +135,11 @@ export async function planCommentSync(
     return { action: "watermark", stored };
   }
 
+  // 主库存在未完成楼中楼线程（is_complete = 0）时，即使 --fast 且评论数未变也要补抓；已闭评会在上方提前跳过
+  if (mode === "full" && existing.hasIncompleteMainComments) {
+    return { action: "full" };
+  }
+
   let cachedStoredState: StoredCommentState | null | undefined;
   const loadStoredState = async (limit: number) => {
     if (cachedStoredState !== undefined) return cachedStoredState;
@@ -142,10 +147,9 @@ export async function planCommentSync(
     return cachedStoredState;
   };
 
-  // 非 fast 全量模式：自动修复主库未完成线程、稀疏根覆盖缺口，以及此前 --fast 跳过的掉评删除对账
+  // 非 fast 全量模式：稀疏根覆盖缺口与此前 --fast 跳过的掉评删除对账
   if (!opts.isFast && mode === "full") {
     if (
-      existing.hasIncompleteMainComments ||
       incomingCount < existing.commentCount ||
       incomingCount < existing.archivedCommentCount
     ) {
@@ -182,8 +186,8 @@ export async function planCommentSync(
     if (stored && !stored.degraded && stored.storedRoots === 0) {
       return { action: mode === "hot" ? "hot" : "full" };
     }
-    if (!opts.isFast && stored?.hasIncompleteRoot) {
-      return { action: mode === "hot" ? "hot" : "full" };
+    if (mode === "full" && stored?.hasIncompleteRoot) {
+      return { action: "full" };
     }
   }
 
