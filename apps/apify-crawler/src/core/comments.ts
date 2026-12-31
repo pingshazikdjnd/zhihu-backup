@@ -167,14 +167,16 @@ export async function planCommentSync(
     }
   }
 
-  // 非 fast 全量模式：新掉评删除对账、已入库存活根多于知乎当前评论数时的补对账，以及稀疏根覆盖缺口
+  // 评论数减少的掉评删除对账与已入库存活根多于知乎当前评论数时的补对账仅在非 fast 全量模式执行；
+  // 稀疏根覆盖检查在 fast 模式同样执行，避免首次全量抓评中途中断遗留的旧根在定时 --fast 中永远无法补齐。
   // 注意：archivedCommentCount 是只增不减的高水位，绝不可直接用 incomingCount < archivedCommentCount 触发，否则掉评后会永久死循环重抓
-  if (!opts.isFast && mode === "full") {
+  if (mode === "full") {
     if (
-      incomingCount < existing.commentCount ||
-      (!opts.commentOffloadActive &&
-        typeof existing.mainRootCount === "number" &&
-        existing.mainRootCount > incomingCount)
+      !opts.isFast &&
+      (incomingCount < existing.commentCount ||
+        (!opts.commentOffloadActive &&
+          typeof existing.mainRootCount === "number" &&
+          existing.mainRootCount > incomingCount))
     ) {
       return { action: "full" };
     }

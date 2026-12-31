@@ -138,7 +138,12 @@ ingestRoutes.post("/check-existing", async c => {
       commentCount: number;
       archivedCommentCount: number;
       voteupCount: number;
+      favoriteCount: number;
       visitCount: number;
+      authorName: string;
+      authorUrlToken: string | null;
+      authorHeadline: string | null;
+      authorAvatar: string | null;
       updatedTime: string | null;
       isCollapsed: boolean;
       collapseReason: string | null;
@@ -168,7 +173,8 @@ ingestRoutes.post("/check-existing", async c => {
     const placeholders = chunk.map(() => "?").join(", ");
     // EXISTS 必须带 cm.parent_comment_id IS NULL 才能精确命中 idx_comments_root_rank，避免扫 280 万行全表
     const rows = await db.prepare(`
-      SELECT pk, content_hash, title, comment_count, archived_comment_count, voteup_count, visit_count,
+      SELECT pk, content_hash, title, comment_count, archived_comment_count, voteup_count, favorite_count, visit_count,
+             author_name, author_url_token, author_headline, author_avatar,
              updated_time, is_collapsed, collapse_reason, comment_status, comment_status_text,
              is_labeled, is_deleted,
              CASE WHEN (content_md IS NOT NULL AND content_md != '') OR EXISTS(SELECT 1 FROM content_versions cv WHERE cv.content_pk = contents.pk AND cv.version_hash = contents.content_hash) THEN 1 ELSE 0 END AS has_body,
@@ -188,7 +194,12 @@ ingestRoutes.post("/check-existing", async c => {
       comment_count: number | null;
       archived_comment_count: number | null;
       voteup_count: number | null;
+      favorite_count: number | null;
       visit_count: number | null;
+      author_name: string | null;
+      author_url_token: string | null;
+      author_headline: string | null;
+      author_avatar: string | null;
       updated_time: string | null;
       is_collapsed: number | null;
       collapse_reason: string | null;
@@ -209,7 +220,12 @@ ingestRoutes.post("/check-existing", async c => {
         commentCount: Number(r.comment_count ?? 0) || 0,
         archivedCommentCount: Number(r.archived_comment_count ?? 0) || 0,
         voteupCount: Number(r.voteup_count ?? 0) || 0,
+        favoriteCount: Number(r.favorite_count ?? 0) || 0,
         visitCount: Number(r.visit_count ?? 0) || 0,
+        authorName: r.author_name || "",
+        authorUrlToken: r.author_url_token || null,
+        authorHeadline: r.author_headline || null,
+        authorAvatar: r.author_avatar || null,
         updatedTime: r.updated_time || null,
         isCollapsed: Number(r.is_collapsed ?? 0) === 1,
         collapseReason: r.collapse_reason || null,

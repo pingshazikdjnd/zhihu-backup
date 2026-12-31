@@ -7780,8 +7780,15 @@ test("Incremental check-existing, sort=latest comment watermark, refresh-queue l
       sourceId: "70001",
       sourceUrl: "https://www.zhihu.com/question/70001/answer/70001",
       title: "增量测试回答",
+      author: {
+        name: "原答主",
+        urlToken: "orig-author",
+        headline: "原简介",
+        avatarUrl: "https://pic1.zhimg.com/v2-avatar-a_l.jpg?sig=1"
+      },
       contentHtml: htmlWithImg,
       voteupCount: 120,
+      favoriteCount: 88,
       commentCount: 2
     })
   );
@@ -7840,6 +7847,11 @@ test("Incremental check-existing, sort=latest comment watermark, refresh-queue l
   assert.equal(checkRes.status, 200);
   const checkBody = await checkRes.json();
   assert.equal(checkBody.existing["answer:70001"].contentHash, ingest1Body.hash);
+  assert.equal(checkBody.existing["answer:70001"].favoriteCount, 88);
+  assert.equal(checkBody.existing["answer:70001"].authorName, "原答主");
+  assert.equal(checkBody.existing["answer:70001"].authorUrlToken, "orig-author");
+  assert.equal(checkBody.existing["answer:70001"].authorHeadline, "原简介");
+  assert.equal(checkBody.existing["answer:70001"].authorAvatar, "https://pic1.zhimg.com/v2-avatar-a_l.jpg?sig=1");
   assert.equal(checkBody.existing["answer:70001"].hasMainComments, true);
   assert.equal(checkBody.existing["answer:70001"].hasBody, true);
   assert.equal(checkBody.existing["answer:70001"].isDeleted, false);

@@ -104,12 +104,23 @@ export async function runMyAnswersScraper(ctx: AnswersScraperContext): Promise<v
       const statusTags = extractContentStatusTags(item);
       const existing = checkRes.existing[pk];
 
+      const favoriteCount = Number(item.favorite_count ?? item.reaction?.statistics?.favorites ?? 0) || 0;
+      const authorName = item.author?.name || ctx.zhihuUsername;
+      const authorUrlToken = item.author?.url_token || ctx.zhihuUsername;
+      const authorAvatar = item.author?.avatar_url || "";
+      const authorHeadline = item.author?.headline || "";
+
       const diff = await inspectContentDiff(existing, {
         title,
         contentHtml: cleanedHtml,
         excerpt: item.excerpt || "",
+        favoriteCount,
         commentCount,
         explicitCommentCount: explicitCount,
+        authorName,
+        authorUrlToken,
+        authorAvatar,
+        authorHeadline,
         isCollapsed: item.is_collapsed,
         collapseReason: statusTags.collapseReason,
         commentStatus: statusTags.commentStatus,
@@ -140,9 +151,14 @@ export async function runMyAnswersScraper(ctx: AnswersScraperContext): Promise<v
                 contentHtml: cleanedHtml,
                 excerpt: item.excerpt || "",
                 voteupCount,
+                favoriteCount,
                 visitCount,
                 commentCount,
                 explicitCommentCount: explicitCount,
+                authorName,
+                authorUrlToken,
+                authorAvatar,
+                authorHeadline,
                 isCollapsed: item.is_collapsed,
                 collapseReason: statusTags.collapseReason,
                 commentStatus: statusTags.commentStatus,
@@ -292,6 +308,11 @@ export async function runMyArticlesScraper(ctx: AnswersScraperContext): Promise<
       const explicitCount = explicitCommentCount(item.comment_count);
       const commentCount = explicitCount ?? 0;
       const voteupCount = Number(item.voteup_count ?? 0) || 0;
+      const favoriteCount = Number(item.favorite_count ?? item.reaction?.statistics?.favorites ?? 0) || 0;
+      const authorName = item.author?.name || ctx.zhihuUsername;
+      const authorUrlToken = item.author?.url_token || ctx.zhihuUsername;
+      const authorAvatar = item.author?.avatar_url || "";
+      const authorHeadline = item.author?.headline || "";
       const statusTags = extractContentStatusTags(item);
       const existing = checkRes.existing[pk];
 
@@ -302,8 +323,13 @@ export async function runMyArticlesScraper(ctx: AnswersScraperContext): Promise<
           contentHtml: cleanedHtml,
           excerpt,
           voteupCount,
+          favoriteCount,
           commentCount,
           explicitCommentCount: explicitCount,
+          authorName,
+          authorUrlToken,
+          authorAvatar,
+          authorHeadline,
           isCollapsed: typeof item.is_collapsed === "boolean" ? item.is_collapsed : undefined,
           collapseReason: statusTags.collapseReason,
           commentStatus: statusTags.commentStatus,

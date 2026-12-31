@@ -652,6 +652,53 @@ test("Crawler runtime behavior: WorkerClient 409 lock fencing vs 404 fallback, p
       );
       assert.equal(sparsePlan.action, "full");
 
+      // sparse mainRootCount detection must also run in --fast mode when coverage is insufficient
+      const fastSparsePlan = await commentsMod.planCommentSync(
+        sparseCtx,
+        "answer:302b",
+        20,
+        { ...baseExisting, commentCount: 20, archivedCommentCount: 20, mainRootCount: 2 },
+        "full",
+        { isFast: true, commentOffloadActive: false }
+      );
+      assert.equal(fastSparsePlan.action, "full", "--fast mode must backfill sparse missing roots");
+
+      // --fast sparse check skips when stored roots + child comments already cover incomingCount
+      const coveredSparseCtx = {
+        ...sparseCtx,
+        worker: {
+          fetchStoredCommentState: async () => ({
+            storedRoots: 2,
+            hasIncompleteRoot: false,
+            degraded: false,
+            hasMore: false,
+            knownRootIds: new Set(["1", "2"]),
+            knownRootChildCounts: new Map([["1", 9], ["2", 9]]),
+            newestRootId: "2"
+          })
+        }
+      };
+      const fastCoveredPlan = await commentsMod.planCommentSync(
+        coveredSparseCtx,
+        "answer:302c",
+        20,
+        { ...baseExisting, commentCount: 20, archivedCommentCount: 20, mainRootCount: 2 },
+        "full",
+        { isFast: true, commentOffloadActive: false }
+      );
+      assert.equal(fastCoveredPlan.action, "skip", "--fast sparse check must skip when covered >= incomingCount");
+
+      // comment-drop deletion reconcile remains non-fast only
+      const fastDropPlan = await commentsMod.planCommentSync(
+        sparseCtx,
+        "answer:302d",
+        18,
+        { ...baseExisting, commentCount: 20, archivedCommentCount: 20, mainRootCount: 18 },
+        "full",
+        { isFast: true, commentOffloadActive: false }
+      );
+      assert.equal(fastDropPlan.action, "skip", "comment-drop reconcile must stay disabled in --fast mode");
+
       // --fast mode with unchanged commentCount confirms live merged state before retrying incomplete child threads
       const fastIncompleteCtx = { ...sparseCtx, worker: ctx.worker };
       const fastBeforeCalls = fetchStateCalls;
@@ -842,6 +889,157 @@ test("Crawler runtime behavior: WorkerClient 409 lock fencing vs 404 fallback, p
       );
       assert.equal(imgRetryDiff.needsUpload, true);
       assert.equal(imgRetryDiff.bodyOrStatusChanged, false);
+
+      // favoriteCount & author profile fields (name / urlToken / headline / normalized avatar)
+      const richSummary = {
+        ...baseSummary,
+        favoriteCount: 100,
+        authorName: "原答主",
+        authorUrlToken: "orig-token",
+        authorHeadline: "原简介",
+        authorAvatar: "https://pic1.zhimg.com/v2-avatar-same_l.jpg?sig=aaa"
+      };
+      const sameProfileDiff = await zhihuApiMod.inspectContentDiff(richSummary, {
+        title: "标题",
+        contentHtml: "<p>same</p>",
+        excerpt: "same",
+        explicitCommentCount: 5,
+        favoriteCount: 105, // below significant delta threshold (max(10, floor(100*0.1)) = 10)
+        authorName: "匿名", // anonymous must not overwrite real name
+        authorUrlToken: "orig-token",
+        authorHeadline: "原简介",
+        authorAvatar: "https://picx.zhimg.com/v2-avatar-same_l.jpg?sig=bbb" // CDN mirror/query jitter only
+      });
+      assert.equal(sameProfileDiff.needsUpload, false, "Minor favorite jitter, anonymous fallback, and CDN avatar jitter must not trigger upload");
+
+      const favDeltaDiff = await zhihuApiMod.inspectContentDiff(richSummary, {
+        title: "标题",
+        contentHtml: "<p>same</p>",
+        excerpt: "same",
+        explicitCommentCount: 5,
+        favoriteCount: 1000
+      });
+      assert.equal(favDeltaDiff.needsUpload, true);
+      assert.equal(favDeltaDiff.bodyOrStatusChanged, false);
+
+      const authorNameDiff = await zhihuApiMod.inspectContentDiff(richSummary, {
+        title: "标题",
+        contentHtml: "<p>same</p>",
+        excerpt: "same",
+        explicitCommentCount: 5,
+        authorName: "改名答主"
+      });
+      assert.equal(authorNameDiff.needsUpload, true);
+      assert.equal(authorNameDiff.bodyOrStatusChanged, false);
+
+      const authorTokenDiff = await zhihuApiMod.inspectContentDiff(richSummary, {
+        title: "标题",
+        contentHtml: "<p>same</p>",
+        excerpt: "same",
+        explicitCommentCount: 5,
+        authorUrlToken: "new-token"
+      });
+      assert.equal(authorTokenDiff.needsUpload, true);
+
+      const authorHeadlineDiff = await zhihuApiMod.inspectContentDiff(richSummary, {
+        title: "标题",
+        contentHtml: "<p>same</p>",
+        excerpt: "same",
+        explicitCommentCount: 5,
+        authorHeadline: "新简介"
+      });
+      assert.equal(authorHeadlineDiff.needsUpload, true);
+
+      const authorAvatarDiff = await zhihuApiMod.inspectContentDiff(richSummary, {
+        title: "标题",
+        contentHtml: "<p>same</p>",
+        excerpt: "same",
+        explicitCommentCount: 5,
+        authorAvatar: "https://pic2.zhimg.com/v2-avatar-new_l.jpg?sig=ccc"
+      });
+      assert.equal(authorAvatarDiff.needsUpload, true);
+
+      // End-to-end answers scraper check: favoriteCount jump & author rename trigger sendContent even when body/counters unchanged
+      const answersMod = await importCrawlerCore("scrapers/answers.js");
+      const ansSameHash = await contentHashMod.computeIngestContentHash("", "<p>unchanged body</p>", "unchanged");
+      const uploadedAnswers = [];
+      await answersMod.runMyAnswersScraper({
+        transport: {
+          getJson: async url => {
+            if (url.includes("/members/tester/answers")) {
+              return {
+                status: 200,
+                json: {
+                  paging: { is_end: true },
+                  data: [
+                    {
+                      id: 9501,
+                      question: { id: 100, title: "同题1" },
+                      content: "<p>unchanged body</p>",
+                      excerpt: "unchanged",
+                      voteup_count: 10,
+                      favorite_count: 1000,
+                      comment_count: 0,
+                      author: { name: "作者A", url_token: "tester", avatar_url: "https://pic1.zhimg.com/v2-a.jpg?s=1", headline: "旧签名" }
+                    },
+                    {
+                      id: 9502,
+                      question: { id: 101, title: "同题2" },
+                      content: "<p>unchanged body</p>",
+                      excerpt: "unchanged",
+                      voteup_count: 10,
+                      favorite_count: 100,
+                      comment_count: 0,
+                      author: { name: "作者B改名", url_token: "tester", avatar_url: "https://picx.zhimg.com/v2-a.jpg?s=2", headline: "旧签名" }
+                    },
+                    {
+                      id: 9503,
+                      question: { id: 102, title: "同题3" },
+                      content: "<p>unchanged body</p>",
+                      excerpt: "unchanged",
+                      voteup_count: 10,
+                      favorite_count: 105,
+                      comment_count: 0,
+                      author: { name: "作者C", url_token: "tester", avatar_url: "https://pica.zhimg.com/v2-a.jpg?s=9", headline: "旧签名" }
+                    }
+                  ]
+                }
+              };
+            }
+            return { status: 200, json: { voteup_count: 10, visit_count: 100, comment_count: 0 } };
+          }
+        },
+        worker: {
+          checkExisting: async () => ({
+            existing: {
+              "answer:9501": { ...richSummary, contentHash: ansSameHash, title: "同题1", commentCount: 0, archivedCommentCount: 0, authorName: "作者A", authorUrlToken: "tester", authorHeadline: "旧签名", authorAvatar: "https://pic1.zhimg.com/v2-a.jpg?s=1" },
+              "answer:9502": { ...richSummary, contentHash: ansSameHash, title: "同题2", commentCount: 0, archivedCommentCount: 0, authorName: "作者B", authorUrlToken: "tester", authorHeadline: "旧签名", authorAvatar: "https://pic1.zhimg.com/v2-a.jpg?s=1" },
+              "answer:9503": { ...richSummary, contentHash: ansSameHash, title: "同题3", commentCount: 0, archivedCommentCount: 0, authorName: "作者C", authorUrlToken: "tester", authorHeadline: "旧签名", authorAvatar: "https://pic1.zhimg.com/v2-a.jpg?s=1" }
+            },
+            commentOffloadActive: false
+          }),
+          sendContent: async payload => {
+            uploadedAnswers.push(`${payload.sourceType}:${payload.sourceId}`);
+            return { ok: true };
+          }
+        },
+        commentCtx: {
+          transport: { getJson: async () => ({ status: 200, json: {} }) },
+          worker: {},
+          stats: engineMod.createInitialStats(),
+          sanitizeError: e => String(e),
+          commentSyncIncomplete: new Set(),
+          commentSyncConverged: new Set()
+        },
+        stats: engineMod.createInitialStats(),
+        cfg: engineMod.normalizeSyncConfig({ commentsMyAnswers: "none" }),
+        zhihuUsername: "tester",
+        isFast: true,
+        runSeenContentPks: new Set(),
+        runChangedContentPks: new Set(),
+        sanitizeError: e => String(e)
+      });
+      assert.deepEqual(uploadedAnswers, ["answer:9501", "answer:9502"], "Only significant favoriteCount change and author rename should upload");
 
       // upvotes fallback 404 mode: 3 consecutive sendUpvote().created=false stops without sending page 2
       const upStats = engineMod.createInitialStats();

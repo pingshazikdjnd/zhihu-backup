@@ -108,7 +108,12 @@ export interface ExistingContentSummary {
   commentCount: number;
   archivedCommentCount: number;
   voteupCount: number;
+  favoriteCount?: number;
   visitCount?: number;
+  authorName?: string;
+  authorUrlToken?: string | null;
+  authorHeadline?: string | null;
+  authorAvatar?: string | null;
   updatedTime: string | null;
   isCollapsed: boolean;
   collapseReason: string | null;

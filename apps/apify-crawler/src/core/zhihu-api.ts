@@ -35,6 +35,40 @@ export function isSignificantCounterDelta(prevRaw: number | null | undefined, ne
   return delta >= threshold;
 }
 
+/**
+ * 归一化作者头像 URL，与 Worker apps/worker/src/utils/hash.ts 保持完全一致：
+ * 忽略 pic*.zhimg.com 子域轮换与签名 query，避免 CDN 参数抖动触发重复上传。
+ */
+export function normalizeAvatarUrlForCompare(url?: string | null): string {
+  const raw = (url || "").trim();
+  if (!raw) return "";
+  const candidate = raw.startsWith("//") ? `https:${raw}` : raw;
+  try {
+    const parsed = new URL(candidate);
+    const host = parsed.hostname.toLowerCase();
+    const isZhimgPic = /^pic[0-9a-z-]*\.zhimg\.com$/i.test(host) || host === "zhimg.com";
+    const canonicalProtocol = isZhimgPic ? "https:" : parsed.protocol.toLowerCase();
+    const canonicalHost = isZhimgPic ? "zhimg.com" : parsed.host.toLowerCase();
+    return `${canonicalProtocol}//${canonicalHost}${parsed.pathname}${isZhimgPic ? "" : parsed.search}`;
+  } catch {
+    if (/^https?:\/\/(?:pic[0-9a-z-]*\.)?zhimg\.com(?:[/:?#]|$)/i.test(candidate)) {
+      return candidate
+        .replace(/^https?:\/\/pic[0-9a-z-]*\.zhimg\.com/i, "https://zhimg.com")
+        .replace(/[?#].*$/, "");
+    }
+    return candidate;
+  }
+}
+
+/** 仅当入参非空且「原值为空或归一化路径确有变化」时返回 true（与 Worker 一致） */
+export function isAvatarUrlChanged(existing?: string | null, incoming?: string | null): boolean {
+  const next = (incoming || "").trim();
+  if (!next) return false;
+  const prev = (existing || "").trim();
+  if (!prev) return true;
+  return normalizeAvatarUrlForCompare(prev) !== normalizeAvatarUrlForCompare(next);
+}
+
 export function sanitizeReasonForLog(reason: unknown): string {
   return String(reason ?? "").replace(/[\r\n\t\x00-\x1f]/g, " ").slice(0, 120);
 }
@@ -235,9 +269,14 @@ export async function inspectContentDiff(
     contentMd?: string;
     excerpt?: string;
     voteupCount?: number;
+    favoriteCount?: number;
     visitCount?: number;
     commentCount?: number;
     explicitCommentCount?: number;
+    authorName?: string;
+    authorUrlToken?: string;
+    authorHeadline?: string;
+    authorAvatar?: string;
     isCollapsed?: boolean;
     collapseReason?: string;
     commentStatus?: "open" | "closed" | "restricted";
@@ -319,10 +358,50 @@ export async function inspectContentDiff(
     candidate.visitCount > 0 &&
     isSignificantCounterDelta(existing.visitCount ?? 0, candidate.visitCount);
 
+  const favoriteChanged =
+    existing.favoriteCount !== undefined &&
+    typeof candidate.favoriteCount === "number" &&
+    candidate.favoriteCount > 0 &&
+    isSignificantCounterDelta(existing.favoriteCount, candidate.favoriteCount);
+
+  const incomingAuthorName = candidate.authorName || "";
+  const safeIncomingAuthorName =
+    incomingAuthorName === "匿名" && existing.authorName && existing.authorName !== "匿名"
+      ? existing.authorName
+      : (incomingAuthorName || existing.authorName || "");
+  const authorNameChanged =
+    existing.authorName !== undefined &&
+    Boolean(incomingAuthorName) &&
+    (existing.authorName || "") !== safeIncomingAuthorName;
+
+  const authorUrlTokenChanged =
+    existing.authorUrlToken !== undefined &&
+    Boolean(candidate.authorUrlToken) &&
+    (existing.authorUrlToken || null) !== candidate.authorUrlToken;
+
+  const authorHeadlineChanged =
+    existing.authorHeadline !== undefined &&
+    Boolean(candidate.authorHeadline) &&
+    (existing.authorHeadline || null) !== candidate.authorHeadline;
+
+  const authorAvatarChanged =
+    existing.authorAvatar !== undefined &&
+    isAvatarUrlChanged(existing.authorAvatar, candidate.authorAvatar);
+
+  const authorProfileChanged =
+    authorNameChanged || authorUrlTokenChanged || authorHeadlineChanged || authorAvatarChanged;
+
   const retryableFailedImages = existing.hasRetryableFailedImages === true;
 
   return {
-    needsUpload: bodyOrStatusChanged || commentCountChanged || voteupChanged || visitChanged || retryableFailedImages,
+    needsUpload:
+      bodyOrStatusChanged ||
+      commentCountChanged ||
+      voteupChanged ||
+      visitChanged ||
+      favoriteChanged ||
+      authorProfileChanged ||
+      retryableFailedImages,
     bodyOrStatusChanged,
     commentCountIncreased,
     commentCountDecreased,
