@@ -8027,6 +8027,55 @@ test("PR #26 review fixes: check-existing image/visit/rootCount, serialized dele
   )).json();
   assert.equal(chk404.existing["answer:71001"].hasRetryableFailedImages, false);
 
+  // hasIncompleteMainComments must exclude soft-deleted roots whose comment_threads row still has is_complete=0
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "71998",
+      title: "Deleted Incomplete Root",
+      sourceUrl: "https://www.zhihu.com/question/1/answer/71998",
+      contentHtml: "<p>hello</p>",
+      voteupCount: 1,
+      commentCount: 1
+    })
+  );
+  await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:71998",
+      partial: false,
+      roots: [
+        { id: "719981", author: "A", content: "r1", likes: 1, childCount: 1, isChildrenComplete: false, children: [] }
+      ]
+    })
+  );
+  const chkIncLive = await (await callWorker(
+    env,
+    "/ingest/check-existing",
+    authJson("test-secret", { pks: ["answer:71998"] })
+  )).json();
+  assert.equal(chkIncLive.existing["answer:71998"].hasIncompleteMainComments, true);
+  // Full reconcile deletes root 719981 while preserving comment_threads(is_complete=0)
+  await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:71998",
+      partial: false,
+      roots: [],
+      allRootIds: []
+    })
+  );
+  const chkIncDeleted = await (await callWorker(
+    env,
+    "/ingest/check-existing",
+    authJson("test-secret", { pks: ["answer:71998"] })
+  )).json();
+  assert.equal(chkIncDeleted.existing["answer:71998"].hasIncompleteMainComments, false);
+
   // 2. refresh-comments 拒收 pin:* 且满 100 条队列返回 409 不挤掉最早项
   assert.equal(
     (await callWorker(

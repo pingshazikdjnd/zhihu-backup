@@ -135,17 +135,23 @@ export async function planCommentSync(
     return { action: "watermark", stored };
   }
 
-  // 主库存在未完成楼中楼线程（is_complete = 0）时，即使 --fast 且评论数未变也要补抓；已闭评会在上方提前跳过
-  if (mode === "full" && existing.hasIncompleteMainComments) {
-    return { action: "full" };
-  }
-
   let cachedStoredState: StoredCommentState | null | undefined;
+  let cachedStoredLimit = 0;
   const loadStoredState = async (limit: number) => {
-    if (cachedStoredState !== undefined) return cachedStoredState;
+    if (cachedStoredState !== undefined && cachedStoredLimit >= limit) return cachedStoredState;
+    cachedStoredLimit = limit;
     cachedStoredState = await ctx.worker.fetchStoredCommentState(contentPk, { sort: "latest", limit });
     return cachedStoredState;
   };
+
+  // 主库存在未完成楼中楼线程（is_complete = 0）时，二次确认合并后的存活根状态；
+  // 避免已软删根或外部分流切库残留的旧主库标记在 --fast 下反复触发全量抓（查询失败/降级保留重试）
+  if (mode === "full" && existing.hasIncompleteMainComments) {
+    const stored = await loadStoredState(5);
+    if (!stored || stored.degraded || stored.hasIncompleteRoot) {
+      return { action: "full" };
+    }
+  }
 
   // 非 fast 全量模式：稀疏根覆盖缺口与此前 --fast 跳过的掉评删除对账
   if (!opts.isFast && mode === "full") {

@@ -173,7 +173,11 @@ ingestRoutes.post("/check-existing", async c => {
              CASE WHEN (content_md IS NOT NULL AND content_md != '') OR EXISTS(SELECT 1 FROM content_versions cv WHERE cv.content_pk = contents.pk AND cv.version_hash = contents.content_hash) THEN 1 ELSE 0 END AS has_body,
              EXISTS(SELECT 1 FROM comments cm WHERE cm.content_pk = contents.pk AND cm.parent_comment_id IS NULL) AS has_main_comments,
              (SELECT COUNT(*) FROM (SELECT 1 FROM comments cm WHERE cm.content_pk = contents.pk AND cm.parent_comment_id IS NULL AND cm.is_deleted = 0 LIMIT 50)) AS main_root_count,
-             EXISTS(SELECT 1 FROM comment_threads ct WHERE ct.content_pk = contents.pk AND ct.is_complete = 0) AS has_incomplete_main_comments
+             EXISTS(
+               SELECT 1 FROM comment_threads ct
+               JOIN comments cm ON cm.id = ct.root_id
+               WHERE ct.content_pk = contents.pk AND ct.is_complete = 0 AND cm.is_deleted = 0
+             ) AS has_incomplete_main_comments
       FROM contents
       WHERE pk IN (${placeholders})
     `).all<{

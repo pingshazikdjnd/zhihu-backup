@@ -652,7 +652,7 @@ test("Crawler runtime behavior: WorkerClient 409 lock fencing vs 404 fallback, p
       );
       assert.equal(sparsePlan.action, "full");
 
-      // --fast mode with unchanged commentCount must still retry incomplete child threads in full mode
+      // --fast mode with unchanged commentCount confirms live merged state before retrying incomplete child threads
       const fastIncompleteCtx = { ...sparseCtx, worker: ctx.worker };
       const fastBeforeCalls = fetchStateCalls;
       const fastIncompleteMainPlan = await commentsMod.planCommentSync(
@@ -664,7 +664,62 @@ test("Crawler runtime behavior: WorkerClient 409 lock fencing vs 404 fallback, p
         { isFast: true, commentOffloadActive: false }
       );
       assert.equal(fastIncompleteMainPlan.action, "full");
-      assert.equal(fetchStateCalls, fastBeforeCalls, "hasIncompleteMainComments should trigger full without extra state probe");
+      assert.equal(fetchStateCalls, fastBeforeCalls + 1, "hasIncompleteMainComments should confirm via stored state");
+
+      // Stale main-D1 incomplete flag resolved by soft-delete or active offload must skip in --fast mode
+      const fastStaleResolvedPlan = await commentsMod.planCommentSync(
+        sparseCtx,
+        "answer:304b",
+        10,
+        { ...baseExisting, commentCount: 10, hasIncompleteMainComments: true },
+        "full",
+        { isFast: true, commentOffloadActive: true }
+      );
+      assert.equal(fastStaleResolvedPlan.action, "skip");
+
+      // Probe failure or degraded state must conservatively keep retry
+      const fastProbeFailedPlan = await commentsMod.planCommentSync(
+        {
+          ...sparseCtx,
+          worker: { fetchStoredCommentState: async () => null }
+        },
+        "answer:304c",
+        10,
+        { ...baseExisting, commentCount: 10, hasIncompleteMainComments: true },
+        "full",
+        { isFast: true, commentOffloadActive: true }
+      );
+      assert.equal(fastProbeFailedPlan.action, "full");
+
+      // Non-fast sparse check after hasIncompleteMainComments confirmation must not reuse limit=5 probe
+      const probedLimits = [];
+      const nonFastSparseCtx = {
+        ...sparseCtx,
+        worker: {
+          fetchStoredCommentState: async (_pk, opts) => {
+            probedLimits.push(opts?.limit ?? 0);
+            return {
+              storedRoots: opts?.limit === 5 ? 5 : 50,
+              hasIncompleteRoot: false,
+              degraded: false,
+              hasMore: true,
+              knownRootIds: new Set(["1", "2"]),
+              knownRootChildCounts: new Map([["1", 1], ["2", 1]]),
+              newestRootId: "2"
+            };
+          }
+        }
+      };
+      const nonFastSparsePlan = await commentsMod.planCommentSync(
+        nonFastSparseCtx,
+        "answer:304d",
+        100,
+        { ...baseExisting, commentCount: 100, archivedCommentCount: 100, mainRootCount: 10, hasIncompleteMainComments: true },
+        "full",
+        { isFast: false, commentOffloadActive: false }
+      );
+      assert.equal(nonFastSparsePlan.action, "skip");
+      assert.deepEqual(probedLimits, [5, 50]);
 
       const fastClosedIncompletePlan = await commentsMod.planCommentSync(
         fastIncompleteCtx,
@@ -695,7 +750,7 @@ test("Crawler runtime behavior: WorkerClient 409 lock fencing vs 404 fallback, p
         { isFast: true, commentOffloadActive: false }
       );
       assert.equal(fastProbedIncompletePlan.action, "full");
-      assert.equal(fetchStateCalls, fastBeforeCalls + 1);
+      assert.equal(fetchStateCalls, fastBeforeCalls + 2);
 
       // watermark expectedDelta=1 must continue past 3 settled known roots to catch new child reply on 4th root
       const postedIds = [];
