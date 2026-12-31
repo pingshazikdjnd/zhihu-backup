@@ -7965,3 +7965,348 @@ test("Incremental check-existing, sort=latest comment watermark, refresh-queue l
   ).json();
   assert.equal(syncStateAfterDelete.commentRefreshQueue.includes("answer:70001"), false);
 });
+
+test("PR #26 review fixes: check-existing image/visit/rootCount, serialized delete vs ingest, archive delete, sort=latest multi-source, queue bounds, concurrent remove", async () => {
+  const env = makeEnv();
+
+  // 1. check-existing: pure-<img> hasBody=true, visitCount, mainRootCount, hasRetryableFailedImages
+  const imgOnlyRes = await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "71001",
+      title: "纯图回答",
+      sourceUrl: "https://www.zhihu.com/question/71000/answer/71001",
+      contentHtml: `<img src="https://pic1.zhimg.com/v2-pureonly.png" />`,
+      voteupCount: 10,
+      commentCount: 2,
+      visitCount: 888
+    })
+  );
+  assert.equal(imgOnlyRes.status, 200);
+  // 预留老于 72h 的非 404 failed 图片任务应触发 hasRetryableFailedImages=true
+  const staleIso = new Date(Date.now() - 80 * 60 * 60 * 1000).toISOString();
+  env.DB.sqlite
+    .prepare(`UPDATE image_tasks SET status = 'failed', last_error = 'timeout', updated_at = ? WHERE content_pk = 'answer:71001'`)
+    .run(staleIso);
+
+  const cmAdd = await callWorker(
+    env,
+    "/ingest/comments-by-root",
+    authJson("test-secret", {
+      contentPk: "answer:71001",
+      partial: false,
+      roots: [
+        { id: "711", author: "A", content: "r1", likes: 1, childCount: 0, isChildrenComplete: true, children: [] },
+        { id: "712", author: "B", content: "r2", likes: 2, childCount: 0, isChildrenComplete: true, children: [] }
+      ]
+    })
+  );
+  assert.equal(cmAdd.status, 200);
+
+  const chk1 = await (await callWorker(
+    env,
+    "/ingest/check-existing",
+    authJson("test-secret", { pks: ["answer:71001"] })
+  )).json();
+  assert.equal(chk1.existing["answer:71001"].hasBody, true, "pure-<img> content with content_versions must report hasBody=true");
+  assert.equal(chk1.existing["answer:71001"].visitCount, 888);
+  assert.equal(chk1.existing["answer:71001"].mainRootCount, 2);
+  assert.equal(chk1.existing["answer:71001"].hasRetryableFailedImages, true);
+
+  // 404 永久错误或未过冷却期的 failed 不得触发 hasRetryableFailedImages
+  env.DB.sqlite
+    .prepare(`UPDATE image_tasks SET last_error = 'HTTP 404' WHERE content_pk = 'answer:71001'`)
+    .run();
+  const chk404 = await (await callWorker(
+    env,
+    "/ingest/check-existing",
+    authJson("test-secret", { pks: ["answer:71001"] })
+  )).json();
+  assert.equal(chk404.existing["answer:71001"].hasRetryableFailedImages, false);
+
+  // 2. refresh-comments 拒收 pin:* 且满 100 条队列返回 409 不挤掉最早项
+  assert.equal(
+    (await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "pin",
+        sourceId: "71002",
+        title: "想法",
+        sourceUrl: "https://www.zhihu.com/pin/71002",
+        contentHtml: "<p>pin</p>",
+        voteupCount: 1,
+        commentCount: 0
+      })
+    )).status,
+    200
+  );
+  const pinRefresh = await callWorker(env, "/api/contents/pin:71002/refresh-comments", authJson("test-secret", {}));
+  assert.equal(pinRefresh.status, 400);
+
+  const fullQueue = Array.from({ length: 100 }, (_, i) => ({
+    pk: `answer:900${i}`,
+    requestedAt: "2026-12-30T00:00:00.000Z"
+  }));
+  env.DB.sqlite
+    .prepare(`INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('comment_refresh_queue', ?, ?)`)
+    .run(JSON.stringify(fullQueue), new Date().toISOString());
+  const overflowEnq = await callWorker(env, "/api/contents/answer:71001/refresh-comments", authJson("test-secret", {}));
+  assert.equal(overflowEnq.status, 409);
+  const storedQueue = JSON.parse(
+    env.DB.sqlite.prepare(`SELECT value FROM app_settings WHERE key = 'comment_refresh_queue'`).get().value
+  );
+  assert.equal(storedQueue.length, 100);
+  assert.equal(storedQueue[0].pk, "answer:9000", "Oldest queued item must not be evicted when full");
+
+  // 3. 并发移出收藏夹不重复写 collection.item_removed 审计事件
+  assert.equal(
+    (await callWorker(
+      env,
+      "/ingest/collection-snapshot",
+      authJson("test-secret", {
+        collection: { id: "col-conc-1", title: "并发移出测试" },
+        incremental: true,
+        items: [{ sourceType: "answer", sourceId: "71001", title: "纯图回答", authorName: "A", sourceUrl: "https://www.zhihu.com/question/71000/answer/71001" }]
+      })
+    )).status,
+    200
+  );
+  const [remA, remB] = await Promise.all([
+    callWorker(env, "/api/collections/col-conc-1/items/remove", authJson("test-secret", { sourceType: "answer", sourceId: "71001" })),
+    callWorker(env, "/api/collections/col-conc-1/items/remove", authJson("test-secret", { sourceType: "answer", sourceId: "71001" }))
+  ]);
+  const remARes = await remA.json();
+  const remBRes = await remB.json();
+  assert.equal((remARes.removed ? 1 : 0) + (remBRes.removed ? 1 : 0), 1);
+  const removedEvents = env.DB.sqlite
+    .prepare(`SELECT COUNT(*) AS n FROM change_events WHERE event_type = 'collection.item_removed' AND entity_pk = 'col-conc-1:answer:71001'`)
+    .get();
+  assert.equal(removedEvents.n, 1, "Concurrent remove must emit only 1 collection.item_removed event");
+
+  // 4. deleteContentByPk 与 /ingest/content 同 pk 锁内串行、>1000 thread 分批删、R2 失败保留 D1 返 503、覆盖归档库并阻断删后回源
+  assert.equal(
+    (await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "71003",
+        title: "删后重建",
+        sourceUrl: "https://www.zhihu.com/question/71000/answer/71003",
+        contentHtml: "<p>important body</p>",
+        voteupCount: 10,
+        commentCount: 0
+      })
+    )).status,
+    200
+  );
+  // 模拟正在检查/删除瞬间同 pk 交错入库：并发 delete 与相同 payload ingest，若 delete 先执行则 ingest 必重建 HTML 对象；若 ingest 先执行则 delete 必全清
+  const [concDel, concIngest] = await Promise.all([
+    callWorker(env, "/api/contents/answer:71003/delete", authJson("test-secret", {})),
+    callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "71003",
+        title: "删后重建",
+        sourceUrl: "https://www.zhihu.com/question/71000/answer/71003",
+        contentHtml: "<p>important body</p>",
+        voteupCount: 10,
+        commentCount: 0
+      })
+    )
+  ]);
+  assert.equal(concDel.status, 200);
+  assert.equal(concIngest.status, 200);
+  const row71003 = env.DB.sqlite.prepare(`SELECT content_hash FROM contents WHERE pk = 'answer:71003'`).get();
+  if (row71003) {
+    assert.ok(
+      await env.BUCKET.head(`html/answer:71003/${row71003.content_hash}`),
+      "Serialized lock must guarantee R2 HTML exists whenever contents row exists"
+    );
+  }
+
+  // >1000 thread R2 objects batch delete & R2 failure retryability
+  for (let i = 0; i < 1005; i++) {
+    env.DB.sqlite
+      .prepare(`INSERT INTO comment_threads (root_id, content_pk, r2_key, child_count, is_complete, synced_at) VALUES (?, 'answer:71001', ?, 0, 1, '2026-12-30T00:00:00Z')`)
+      .run(`rt-${i}`, `childcomments/rt-${i}.json`);
+    await env.BUCKET.put(`childcomments/rt-${i}.json`, "{}");
+  }
+  const origDel = env.BUCKET.delete.bind(env.BUCKET);
+  let failDelOnce = true;
+  env.BUCKET.delete = async keys => {
+    if (failDelOnce) {
+      failDelOnce = false;
+      throw new Error("R2 transient failure");
+    }
+    return origDel(keys);
+  };
+  const delFailRes = await callWorker(env, "/api/contents/answer:71001/delete", authJson("test-secret", {}));
+  assert.equal(delFailRes.status, 503);
+  assert.ok(env.DB.sqlite.prepare(`SELECT 1 FROM contents WHERE pk = 'answer:71001'`).get(), "D1 row must remain when R2 delete fails");
+
+  // Setup an archive Turso shard holding stale comments for answer:71001 & active/legacy schema shards for sort=latest tests
+  const createTursoSqlite = () => {
+    const sqlite = new Database(":memory:");
+    sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, parent_comment_id TEXT, author_name TEXT, author_avatar TEXT, be_replied TEXT, content_md TEXT, img_url TEXT, time_text TEXT, location TEXT, likes INTEGER NOT NULL DEFAULT 0, is_author INTEGER NOT NULL DEFAULT 0, is_top INTEGER NOT NULL DEFAULT 0, is_featured INTEGER NOT NULL DEFAULT 0, comment_hash TEXT NOT NULL, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, is_deleted INTEGER NOT NULL DEFAULT 0, is_collapsed INTEGER NOT NULL DEFAULT 0, is_reviewing INTEGER NOT NULL DEFAULT 0, deleted_at TEXT, child_count INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS comment_threads (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, r2_key TEXT NOT NULL, child_count INTEGER NOT NULL DEFAULT 0, is_complete INTEGER NOT NULL DEFAULT 0, thread_hash TEXT NOT NULL DEFAULT '', incoming_hash TEXT NOT NULL DEFAULT '', preview_json TEXT NOT NULL DEFAULT '[]', synced_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS child_comment_blobs (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, payload_json TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS content_blobs (pk TEXT PRIMARY KEY, content_hash TEXT NOT NULL, content_html TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS content_blob_versions (pk TEXT NOT NULL, content_hash TEXT NOT NULL, content_html TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (pk, content_hash));
+    `);
+    return sqlite;
+  };
+  const archiveDb = createTursoSqlite();
+  archiveDb.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+     VALUES ('arch-r1', 'answer:71001', NULL, 'ArchUser', 'Archive old', 5, 'h-a', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 0)`
+  ).run();
+  const activeDb = createTursoSqlite();
+  const legacyNoColsDb = new Database(":memory:");
+  legacyNoColsDb.exec(`
+    CREATE TABLE comments (id TEXT PRIMARY KEY, content_pk TEXT, parent_comment_id TEXT, author_name TEXT, author_avatar TEXT, be_replied TEXT, content_md TEXT, img_url TEXT, time_text TEXT, location TEXT, likes INTEGER, is_author INTEGER, is_top INTEGER, is_featured INTEGER, comment_hash TEXT, first_seen_at TEXT, last_seen_at TEXT, is_deleted INTEGER DEFAULT 0, deleted_at TEXT, child_count INTEGER DEFAULT 0);
+    CREATE TABLE comment_threads (root_id TEXT PRIMARY KEY, content_pk TEXT, r2_key TEXT, child_count INTEGER, is_complete INTEGER, preview_json TEXT, synced_at TEXT);
+  `);
+  // Seed answer:71005 for sort=latest multi-source tests (legacy missing columns + active tombstone)
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "71005",
+      title: "sort=latest 多源",
+      sourceUrl: "https://www.zhihu.com/question/71000/answer/71005",
+      contentHtml: "<p>body</p>",
+      voteupCount: 1,
+      commentCount: 2
+    })
+  );
+  // Active shard holds newer tombstone for id '500' and live id '400'; legacy archive shard holds live '500' & '600'
+  activeDb.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, deleted_at, child_count)
+     VALUES ('500', 'answer:71005', NULL, 'U', 'deleted newer', 1, 'h1', '2026-01-01T00:00:00Z', '2026-12-30T00:00:00Z', 1, '2026-12-30T00:00:00Z', 0),
+            ('400', 'answer:71005', NULL, 'U', 'active live', 1, 'h2', '2026-01-01T00:00:00Z', '2026-12-29T00:00:00Z', 0, NULL, 0)`
+  ).run();
+  legacyNoColsDb.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+     VALUES ('600', 'answer:71005', NULL, 'Legacy', 'legacy live 600', 1, 'h3', '2026-01-01T00:00:00Z', '2026-12-28T00:00:00Z', 0, 0),
+            ('500', 'answer:71005', NULL, 'Legacy', 'legacy stale 500', 1, 'h4', '2026-01-01T00:00:00Z', '2026-12-28T00:00:00Z', 0, 0)`
+  ).run();
+
+  const runTursoSql = (sqliteDb, requests) => requests.map(r => {
+    if (r.type === "close") return { type: "ok", response: { type: "close" } };
+    const sql = r.stmt.sql;
+    const args = (r.stmt.args || []).map(a => (a.type === "null" ? null : a.type === "integer" || a.type === "float" ? Number(a.value) : a.value));
+    const stmt = sqliteDb.prepare(sql);
+    if (stmt.reader) {
+      const cols = stmt.columns().map(c => ({ name: c.name }));
+      const rows = stmt.raw().all(...args).map(row => row.map(v => (v == null ? { type: "null" } : typeof v === "number" ? { type: Number.isInteger(v) ? "integer" : "float", value: String(v) } : { type: "text", value: String(v) })));
+      return { type: "ok", response: { type: "execute", result: { cols, rows } } };
+    }
+    const info = stmt.run(...args);
+    return { type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes } } };
+  });
+
+  let blockArchiveDelete = true;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://arch-del.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      if (blockArchiveDelete && (reqBody.requests || []).some(r => r.type === "execute" && /^\s*DELETE\b/i.test(r.stmt.sql))) {
+        return new Response("archive readonly", { status: 500 });
+      }
+      return new Response(JSON.stringify({ results: runTursoSql(archiveDb, reqBody.requests) }), { status: 200 });
+    }
+    if (url.startsWith("https://act-lat.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ results: runTursoSql(activeDb, reqBody.requests) }), { status: 200 });
+    }
+    if (url.startsWith("https://leg-lat.turso.io/v2/pipeline")) {
+      const reqBody = JSON.parse(String(init.body));
+      try {
+        return new Response(JSON.stringify({ results: runTursoSql(legacyNoColsDb, reqBody.requests) }), { status: 200 });
+      } catch (err) {
+        return new Response(JSON.stringify({ error: err.message }), { status: 400 });
+      }
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    for (const cfgTarget of [
+      { name: "Active-Shard", endpointUrl: "https://act-lat.turso.io", authToken: "tok-act", storageRole: "offload", syncScopes: ["comments"] },
+      { name: "Archive-Del", endpointUrl: "https://arch-del.turso.io", authToken: "tok-ad", storageRole: "archive", syncScopes: ["comments"] },
+      { name: "Legacy-Arch", endpointUrl: "https://leg-lat.turso.io", authToken: "tok-leg", storageRole: "archive", syncScopes: ["comments"] }
+    ]) {
+      const res = await callWorker(env, "/api/auth/external-targets", authJson("test-secret", { provider: "turso", ...cfgTarget }));
+      assert.equal(res.status, 200);
+    }
+
+    // Retry delete after transient R2 error: >1000 keys cleared, partialCleanup=true since Archive-Del failed DELETE
+    const delRetryRes = await callWorker(env, "/api/contents/answer:71001/delete", authJson("test-secret", {}));
+    assert.equal(delRetryRes.status, 200);
+    const delRetryBody = await delRetryRes.json();
+    assert.equal(delRetryBody.deleted, true);
+    assert.equal(delRetryBody.partialCleanup, true);
+    assert.equal(await env.BUCKET.head("childcomments/rt-1004.json"), null, "Keys beyond 1000 must also be deleted");
+
+    // Deleted content must NOT leak stale comments from Archive-Del on /root-comments or /comments
+    const blockedRoot = await (await callWorker(env, "/api/contents/answer:71001/root-comments")).json();
+    assert.deepEqual(blockedRoot.data, [], "Deleted content must not expose read-only archive root comments");
+    const blockedComments = await (await callWorker(env, "/api/contents/answer:71001/comments")).json();
+    assert.deepEqual(blockedComments.data, [], "Deleted content must not expose read-only archive comments");
+
+    // sort=latest > 1000 window rejected with 400
+    const overWindow = await callWorker(env, "/api/contents/answer:71005/root-comments?sort=latest&offset=980&limit=30");
+    assert.equal(overWindow.status, 400);
+
+    // sort=latest multi-source: legacy schema fallback works, active tombstone hides '500', survives ['600', '400']
+    const latestMulti = await (
+      await callWorker(env, "/api/contents/answer:71005/root-comments?sort=latest&live_only=1&limit=2")
+    ).json();
+    assert.deepEqual(
+      (latestMulti.data || []).map(r => r.id),
+      ["600", "400"],
+      "sort=latest must preserve legacy shard row '600', suppress tombstoned '500', and keep '400'"
+    );
+    assert.equal(latestMulti.hasMore, false);
+
+    // sort=latest hitting 1000-row merge cap at offset=990, limit=10 must report hasMore=true and degraded=true
+    await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "71006",
+        title: "sort=latest 1000 cap",
+        sourceUrl: "https://www.zhihu.com/question/71000/answer/71006",
+        contentHtml: "<p>body</p>",
+        voteupCount: 1,
+        commentCount: 1005
+      })
+    );
+    const insCap = activeDb.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+       VALUES (?, 'answer:71006', NULL, 'U', 'c', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-30T00:00:00Z', 0, 0)`
+    );
+    const insMany = activeDb.transaction(() => {
+      for (let i = 1; i <= 1005; i++) insCap.run(String(10_000 + i));
+    });
+    insMany();
+    const capPage = await (
+      await callWorker(env, "/api/contents/answer:71006/root-comments?sort=latest&live_only=1&offset=990&limit=10")
+    ).json();
+    assert.equal(capPage.data.length, 10);
+    assert.equal(capPage.hasMore, true, "Hitting 1000-row multi-source merge cap must keep hasMore=true");
+    assert.equal(capPage.degraded, true, "Hitting 1000-row multi-source merge cap must set degraded=true");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

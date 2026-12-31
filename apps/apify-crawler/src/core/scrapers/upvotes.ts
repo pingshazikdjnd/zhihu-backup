@@ -33,6 +33,7 @@ export interface UpvotesScraperContext {
   isFast: boolean;
   upvotesCursor?: string;
   runSeenContentPks: Set<string>;
+  runChangedContentPks?: Set<string>;
   commentCtx: CommentSyncContext;
   sanitizeError: (err: unknown) => string;
 }
@@ -160,10 +161,6 @@ export async function runUpvotesScraper(ctx: UpvotesScraperContext): Promise<voi
         continue;
       }
 
-      if (!alreadyUpvoted) {
-        consecutiveExisting = 0;
-      }
-
       const existing = checkRes.existing[pk];
       // 断点续爬或非复查窗口内命中已赞同且已有正文备份的旧条目：直接跳过，避免重复回源或拿截断正文覆盖全文
       if (alreadyUpvoted && existing && !withinRecheckWindow && (resuming || ctx.isFast)) {
@@ -269,6 +266,7 @@ export async function runUpvotesScraper(ctx: UpvotesScraperContext): Promise<voi
             updatedTime: toIsoOrNull(target.updated ?? target.updated_time)
           });
           uploadedCount++;
+          ctx.runChangedContentPks?.add(pk);
         } else if (!alreadySyncedInRun) {
           skippedCount++;
           ctx.stats.skippedUnchanged++;
@@ -314,6 +312,8 @@ export async function runUpvotesScraper(ctx: UpvotesScraperContext): Promise<voi
           } else if (upRes?.created === true) {
             consecutiveExisting = 0;
           }
+        } else if (!alreadyUpvoted && !upvoteTime) {
+          consecutiveExisting = 0;
         }
         consecutiveFailures = 0;
       } catch (err: unknown) {

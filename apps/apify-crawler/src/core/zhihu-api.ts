@@ -313,8 +313,16 @@ export async function inspectContentDiff(
     candidate.voteupCount > 0 &&
     isSignificantCounterDelta(existing.voteupCount, candidate.voteupCount);
 
+  const visitChanged =
+    Boolean(opts?.checkVisitDelta) &&
+    typeof candidate.visitCount === "number" &&
+    candidate.visitCount > 0 &&
+    isSignificantCounterDelta(existing.visitCount ?? 0, candidate.visitCount);
+
+  const retryableFailedImages = existing.hasRetryableFailedImages === true;
+
   return {
-    needsUpload: bodyOrStatusChanged || commentCountChanged || voteupChanged,
+    needsUpload: bodyOrStatusChanged || commentCountChanged || voteupChanged || visitChanged || retryableFailedImages,
     bodyOrStatusChanged,
     commentCountIncreased,
     commentCountDecreased,

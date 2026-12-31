@@ -345,33 +345,37 @@ export default function ContentDetailPage() {
           {c.comment_status === "restricted" && (
             <span className="detail-tag orange" style={{ marginRight: 0 }}>{formatCommentStatusTag("restricted", c.comment_status_text)}</span>
           )}
-          <button
-            type="button"
-            className="btn-ghost btn-compact"
-            onClick={enqueueRefreshComments}
-            disabled={queueingRefresh || refreshQueued || deleting}
-          >
-            {queueingRefresh ? "提交中…" : refreshQueued ? "已排队待同步" : "刷新评论"}
-          </button>
-          {syncMsg && (
-            <span
-              style={{
-                fontSize: 13,
-                color: syncMsgIsError ? "var(--zhihu-red)" : "var(--zhihu-meta)",
-                fontWeight: 400
-              }}
-              aria-live="polite"
-            >
-              {syncMsg}
-              {syncMsgNeedAuth && (
-                <>
-                  {" "}
-                  <Link to="/settings" style={{ color: "var(--zhihu-blue)", fontWeight: 600 }}>
-                    前往设置页 →
-                  </Link>
-                </>
+          {(c.source_type === "answer" || c.source_type === "article") && (
+            <>
+              <button
+                type="button"
+                className="btn-ghost btn-compact"
+                onClick={enqueueRefreshComments}
+                disabled={queueingRefresh || refreshQueued || deleting}
+              >
+                {queueingRefresh ? "提交中…" : refreshQueued ? "已排队待同步" : "刷新评论"}
+              </button>
+              {syncMsg && (
+                <span
+                  style={{
+                    fontSize: 13,
+                    color: syncMsgIsError ? "var(--zhihu-red)" : "var(--zhihu-meta)",
+                    fontWeight: 400
+                  }}
+                  aria-live="polite"
+                >
+                  {syncMsg}
+                  {syncMsgNeedAuth && (
+                    <>
+                      {" "}
+                      <Link to="/settings" style={{ color: "var(--zhihu-blue)", fontWeight: 600 }}>
+                        前往设置页 →
+                      </Link>
+                    </>
+                  )}
+                </span>
               )}
-            </span>
+            </>
           )}
         </div>
         {commentError && (

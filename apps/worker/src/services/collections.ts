@@ -415,21 +415,25 @@ export async function removeCollectionItemManual(
     const col = await db.prepare(`SELECT title FROM collections WHERE id = ?`).get<{ title: string }>(collectionId);
     const colTitle = col?.title || collectionId;
 
-    await db.batch([
-      db.prepare(`
-        UPDATE collection_items
-        SET is_removed = 1, removed_at = ?, last_seen_at = ?
-        WHERE collection_id = ? AND source_type = ? AND source_id = ? AND is_removed = 0
-      `).raw(now, now, collectionId, sourceType, sourceId),
-      buildChangeStatement({
-        eventType: "collection.item_removed",
-        entityType: "collection_item",
-        entityPk: `${collectionId}:${key}`,
-        contentPk: key,
-        summary: `${colTitle} - ${activeRow.title || key}（手动移出）`,
-        payload: { collectionId, sourceType, sourceId, manual: true }
-      })
-    ]);
+    // 跨 isolate 并发安全：先执行条件 UPDATE 并检查 changes，只有本次真正由 0→1 时才写入审计事件
+    const updateRes = await db.prepare(`
+      UPDATE collection_items
+      SET is_removed = 1, removed_at = ?, last_seen_at = ?
+      WHERE collection_id = ? AND source_type = ? AND source_id = ? AND is_removed = 0
+    `).run(now, now, collectionId, sourceType, sourceId);
+    const changedRows = Number((updateRes as any)?.meta?.changes ?? (updateRes as any)?.changes ?? 0);
+    if (changedRows === 0) {
+      return { removed: false };
+    }
+
+    await buildChangeStatement({
+      eventType: "collection.item_removed",
+      entityType: "collection_item",
+      entityPk: `${collectionId}:${key}`,
+      contentPk: key,
+      summary: `${colTitle} - ${activeRow.title || key}（手动移出）`,
+      payload: { collectionId, sourceType, sourceId, manual: true }
+    }).run();
 
     return { removed: true };
   });

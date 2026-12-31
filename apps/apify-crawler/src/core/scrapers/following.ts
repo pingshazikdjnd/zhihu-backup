@@ -63,6 +63,7 @@ export interface FollowingScraperContext {
   fullModeSet: Set<string>;
   followedProgMap: Record<string, FollowedUserProgress>;
   runSeenContentPks: Set<string>;
+  runChangedContentPks?: Set<string>;
   commentCtx: CommentSyncContext;
   cachedFollowedUsersRef: { users: CachedFollowedUser[] | null };
   aiEvalState: { calls: number };
@@ -322,6 +323,7 @@ export async function runFollowingScraper(
     let newestSeenAnswerId = "";
     const answerAiCandidates: FollowingAiCandidate[] = [];
     const articleAiCandidates: FollowingAiCandidate[] = [];
+    let lastCommentOffloadActive: boolean | undefined;
     const seenAnswerIds = new Set<string>();
     const seenArticleIds = new Set<string>();
 
@@ -430,6 +432,9 @@ export async function runFollowingScraper(
           });
 
           const checkRes = await ctx.worker.checkExisting(batchItems.map(item => `answer:${item.id}`));
+          if (checkRes.commentOffloadActive !== undefined) {
+            lastCommentOffloadActive = checkRes.commentOffloadActive;
+          }
 
           let pageFailed = false;
           for (const item of batchItems) {
@@ -528,10 +533,13 @@ export async function runFollowingScraper(
                   answerExplicitCommentCount,
                   existing,
                   ctx.cfg.commentsFollowing,
-                  ctx.isFast
+                  ctx.isFast,
+                  checkRes.commentOffloadActive
                 );
               }
-              if (!syncedComments) {
+              if (syncedComments || !existing || ctx.runChangedContentPks?.has(pk)) {
+                unchanged = 0;
+              } else {
                 unchanged++;
                 ctx.stats.skippedUnchanged++;
                 if (unchanged >= plan.earlyStop) {
@@ -568,7 +576,8 @@ export async function runFollowingScraper(
                   answerExplicitCommentCount,
                   existing,
                   ctx.cfg.commentsFollowing,
-                  ctx.isFast
+                  ctx.isFast,
+                  checkRes.commentOffloadActive
                 );
               }
               if (!syncedComments) {
@@ -588,6 +597,7 @@ export async function runFollowingScraper(
               const finalExplicitCommentCount = trueCommentCount ?? answerExplicitCommentCount;
               await ctx.worker.sendContent(contentInput);
               ctx.runSeenContentPks.add(pk);
+              ctx.runChangedContentPks?.add(pk);
               unchanged = 0;
               if (!ctx.stats.circuitBroken && !ctx.stats.riskExhausted) {
                 await syncCommentsIfNeeded(
@@ -598,7 +608,8 @@ export async function runFollowingScraper(
                   finalExplicitCommentCount,
                   existing,
                   ctx.cfg.commentsFollowing,
-                  ctx.isFast
+                  ctx.isFast,
+                  checkRes.commentOffloadActive
                 );
               }
             } catch (err: unknown) {
@@ -657,6 +668,7 @@ export async function runFollowingScraper(
               finalExplicit = trueCommentCount ?? cand.explicitCommentCount;
               await ctx.worker.sendContent(cand.contentInput);
               ctx.runSeenContentPks.add(pk);
+              ctx.runChangedContentPks?.add(pk);
             }
             if (!ctx.stats.circuitBroken && !ctx.stats.riskExhausted) {
               await syncCommentsIfNeeded(
@@ -667,7 +679,8 @@ export async function runFollowingScraper(
                 finalExplicit,
                 undefined,
                 ctx.cfg.commentsFollowing,
-                ctx.isFast
+                ctx.isFast,
+                lastCommentOffloadActive
               );
             }
           } catch (err: unknown) {
@@ -722,6 +735,9 @@ export async function runFollowingScraper(
         });
 
         const checkRes = await ctx.worker.checkExisting(batchItems.map(item => `article:${item.id}`));
+        if (checkRes.commentOffloadActive !== undefined) {
+          lastCommentOffloadActive = checkRes.commentOffloadActive;
+        }
 
         let pageFailed = false;
         for (const item of batchItems) {
@@ -807,10 +823,13 @@ export async function runFollowingScraper(
                 articleExplicitCommentCount,
                 existing,
                 ctx.cfg.commentsFollowing,
-                ctx.isFast
+                ctx.isFast,
+                checkRes.commentOffloadActive
               );
             }
-            if (!syncedComments) {
+            if (syncedComments || !existing || ctx.runChangedContentPks?.has(pk)) {
+              unchanged = 0;
+            } else {
               unchanged++;
               ctx.stats.skippedUnchanged++;
               if (unchanged >= artEarlyStop) {
@@ -852,7 +871,8 @@ export async function runFollowingScraper(
                 articleExplicitCommentCount,
                 existing,
                 ctx.cfg.commentsFollowing,
-                ctx.isFast
+                ctx.isFast,
+                checkRes.commentOffloadActive
               );
             }
             if (!syncedComments) {
@@ -870,6 +890,7 @@ export async function runFollowingScraper(
           try {
             await ctx.worker.sendContent(contentInput);
             ctx.runSeenContentPks.add(pk);
+            ctx.runChangedContentPks?.add(pk);
             unchanged = 0;
             if (!ctx.stats.circuitBroken && !ctx.stats.riskExhausted) {
               await syncCommentsIfNeeded(
@@ -880,7 +901,8 @@ export async function runFollowingScraper(
                 articleExplicitCommentCount,
                 existing,
                 ctx.cfg.commentsFollowing,
-                ctx.isFast
+                ctx.isFast,
+                checkRes.commentOffloadActive
               );
             }
           } catch (err: unknown) {
@@ -913,6 +935,7 @@ export async function runFollowingScraper(
             if (!alreadySynced) {
               await ctx.worker.sendContent(cand.contentInput);
               ctx.runSeenContentPks.add(pk);
+              ctx.runChangedContentPks?.add(pk);
             }
             if (!ctx.stats.circuitBroken && !ctx.stats.riskExhausted) {
               await syncCommentsIfNeeded(
@@ -923,7 +946,8 @@ export async function runFollowingScraper(
                 cand.explicitCommentCount,
                 undefined,
                 ctx.cfg.commentsFollowing,
-                ctx.isFast
+                ctx.isFast,
+                lastCommentOffloadActive
               );
             }
           } catch (err: unknown) {

@@ -31,6 +31,7 @@ export interface CollectionsScraperContext {
   zhihuUsername: string;
   isFast: boolean;
   runSeenContentPks: Set<string>;
+  runChangedContentPks?: Set<string>;
   commentCtx: CommentSyncContext;
   sanitizeError: (err: unknown) => string;
 }
@@ -233,6 +234,7 @@ export async function runCollectionsScraper(ctx: CollectionsScraperContext): Pro
                 updatedTime: toIsoOrNull(item.updated ?? item.updated_time)
               });
               totalUploaded++;
+              ctx.runChangedContentPks?.add(itemPk);
               contentReady = true;
             } catch (e: unknown) {
               console.error(`❌ 收藏条目入库失败 (${itemPk}): ${ctx.sanitizeError(e)}`);

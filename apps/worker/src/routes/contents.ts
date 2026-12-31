@@ -6,6 +6,7 @@ import {
   listComments,
   listRootCommentsPage,
   MAX_LIST_COMMENTS_LIMIT,
+  MAX_MULTI_SOURCE_MERGE_ROWS,
   MAX_ROOT_COMMENT_OFFSET
 } from "../services/comments.js";
 import { enqueueCommentRefresh, isCommentRefreshQueued } from "../services/refresh-queue.js";
@@ -209,9 +210,15 @@ contentRoutes.post("/:pk/refresh-comments", async c => {
   const authRes = await authorizeWrite(c);
   if (!authRes.ok) return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
   const pk = c.req.param("pk");
-  const exists = await db.prepare(`SELECT 1 FROM contents WHERE pk = ?`).get(pk);
-  if (!exists) return c.json({ error: "内容不存在" }, 404);
+  const row = await db.prepare(`SELECT source_type FROM contents WHERE pk = ?`).get<{ source_type: string | null }>(pk);
+  if (!row) return c.json({ error: "内容不存在" }, 404);
+  if (row.source_type !== "answer" && row.source_type !== "article") {
+    return c.json({ error: "仅支持刷新回答与文章的评论" }, 400);
+  }
   const queued = await enqueueCommentRefresh(pk);
+  if (queued.full) {
+    return c.json({ ok: false, error: `刷新队列已满（最多 ${queued.count} 条），请先执行一次同步消费队列`, pk, ...queued }, 409);
+  }
   return c.json({ ok: true, pk, ...queued });
 });
 
@@ -221,13 +228,28 @@ contentRoutes.post("/:pk/delete", async c => {
   if (!authRes.ok) return denyWrite(c, "操作密码错误或未填写，请先在设置页输入操作密码", authRes);
   const pk = c.req.param("pk");
   const cacheOrigins = resolveEdgeCacheOrigins(c.req.url, c.env.ALLOWED_ORIGIN);
-  const res = await deleteContentByPk(pk, c.env.BUCKET, cacheOrigins);
-  if (res.notFound) return c.json({ error: "内容不存在" }, 404);
-  return c.json({ ok: true, pk, deleted: res.deleted });
+  try {
+    const res = await deleteContentByPk(pk, c.env.BUCKET, cacheOrigins);
+    if (res.notFound) return c.json({ error: "内容不存在" }, 404);
+    return c.json({
+      ok: true,
+      pk,
+      deleted: res.deleted,
+      ...(res.partialCleanup ? { partialCleanup: true } : {})
+    });
+  } catch (err) {
+    console.warn(`[contents] deleteContentByPk failed (${pk}):`, err);
+    return c.json({ error: "删除备份存储对象失败，请稍后重试" }, 503);
+  }
 });
 
 contentRoutes.get("/:pk/comments", async c => {
   const pk = c.req.param("pk");
+  const contentExists = await db.prepare(`SELECT 1 FROM contents WHERE pk = ?`).get(pk);
+  if (!contentExists) {
+    const hasMain = await db.prepare(`SELECT 1 FROM comments WHERE content_pk = ? LIMIT 1`).get(pk);
+    if (!hasMain) return c.json({ data: [] });
+  }
   const limit = parseInt(c.req.query("limit") || String(MAX_LIST_COMMENTS_LIMIT), 10);
   const offset = parseInt(c.req.query("offset") || "0", 10);
   return c.json({ data: await listComments(pk, { limit, offset }) });
@@ -240,23 +262,40 @@ contentRoutes.get("/:pk/root-comments", async c => {
     const pk = c.req.param("pk");
     const limit = parseInt(c.req.query("limit") || "20", 10);
     const offset = parseInt(c.req.query("offset") || "0", 10);
+    const normalizedLimit = Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 50) : 20;
+    const normalizedOffset = Number.isFinite(offset)
+      ? Math.min(Math.max(Math.trunc(offset), 0), MAX_ROOT_COMMENT_OFFSET)
+      : 0;
     const liveOnlyParam = (c.req.query("live_only") || "").trim().toLowerCase();
     const liveOnly = liveOnlyParam === "1" || liveOnlyParam === "true";
     const sortParam = (c.req.query("sort") || "").trim().toLowerCase();
     const sort: "hot" | "latest" = sortParam === "latest" ? "latest" : "hot";
+    if (sort === "latest" && normalizedOffset + normalizedLimit > MAX_MULTI_SOURCE_MERGE_ROWS) {
+      return c.json(
+        { error: `sort=latest offset + limit exceeds max window (${MAX_MULTI_SOURCE_MERGE_ROWS})` },
+        400
+      );
+    }
+    const contentExists = await db.prepare(`SELECT 1 FROM contents WHERE pk = ?`).get(pk);
+    if (!contentExists) {
+      const hasMain = await db.prepare(`SELECT 1 FROM comments WHERE content_pk = ? LIMIT 1`).get(pk);
+      if (!hasMain) {
+        return c.json({ data: [], hasMore: false, limit: normalizedLimit, offset: normalizedOffset });
+      }
+    }
     // 续扫游标（可选）：扫描护栏中途截断时，调用方带上它才能真正推进到深页。
     const cursor = (c.req.query("cursor") || "").trim() || undefined;
     const { data, hasMore, degraded, nextCursor } = await listRootCommentsPage(
       c.env.DB,
       pk,
-      { limit, offset, liveOnly, cursor, sort },
+      { limit: normalizedLimit, offset: normalizedOffset, liveOnly, cursor, sort },
       c.env.BUCKET
     );
     const body: Record<string, unknown> = {
       data,
       hasMore,
-      limit: Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 50) : 20,
-      offset: Number.isFinite(offset) ? Math.min(Math.max(Math.trunc(offset), 0), MAX_ROOT_COMMENT_OFFSET) : 0
+      limit: normalizedLimit,
+      offset: normalizedOffset
     };
     // 正常未降级、无续扫需求时不污染旧字段
     if (degraded) body.degraded = true;

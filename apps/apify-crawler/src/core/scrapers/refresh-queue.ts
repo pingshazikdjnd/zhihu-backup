@@ -21,7 +21,7 @@ export interface RefreshQueueScraperContext {
 async function runCommentTargetsBatch(
   ctx: RefreshQueueScraperContext,
   rawTargets: string[],
-  opts: { label: string; ackOnDone: boolean }
+  opts: { label: string; ackOnDone: boolean; logMode: "repair" | "refresh-queue" }
 ): Promise<RepairCommentSummary> {
   const uniqueTargets: string[] = [];
   const seenPk = new Set<string>();
@@ -60,27 +60,37 @@ async function runCommentTargetsBatch(
     const failureBefore = ctx.stats.authRejected + ctx.stats.riskEmpty + ctx.stats.zhihuRejected + ctx.stats.failed;
     let syncOutcome: "ok" | "closed" | "failed" = "ok";
     try {
-      syncOutcome = await syncCommentsForContent(ctx.commentCtx, sourceType, sourceId, "full");
+      syncOutcome = await syncCommentsForContent(ctx.commentCtx, sourceType, sourceId, "full", undefined, {
+        requireReconcile: opts.ackOnDone
+      });
     } catch (e: unknown) {
       console.warn(`⚠️ ${opts.label}异常 (${pk}): ${ctx.sanitizeError(e)}`);
       syncOutcome = "failed";
     }
     const failureAfter = ctx.stats.authRejected + ctx.stats.riskEmpty + ctx.stats.zhihuRejected + ctx.stats.failed;
 
+    let itemStatus: "ok" | "closed" | "failed";
     if (failureAfter > failureBefore || syncOutcome === "failed") {
       failed++;
+      itemStatus = "failed";
     } else if (syncOutcome === "closed") {
       skipped++;
+      itemStatus = "closed";
       ctx.commentCtx.refreshedThisRun?.add(pk);
       // 逐条及时出队：即使后续条目触发熔断/中断，已完成的条目也不会在下轮重复重爬
       if (opts.ackOnDone) await ctx.worker.ackRefreshQueue([pk]);
     } else {
       ok++;
+      itemStatus = "ok";
       ctx.commentCtx.refreshedThisRun?.add(pk);
       if (opts.ackOnDone) await ctx.worker.ackRefreshQueue([pk]);
     }
 
-    console.log(`🔄 ${opts.label}进度 ${ok + skipped + failed}/${uniqueTargets.length}（${pk}）`);
+    if (opts.logMode === "repair") {
+      console.log(`🩹 评论补采进度 ${ok + skipped + failed}/${uniqueTargets.length}（${pk}）[status=${itemStatus}]`);
+    } else {
+      console.log(`🔄 ${opts.label}进度 ${ok + skipped + failed}/${uniqueTargets.length}（${pk}）`);
+    }
     await jitterSleep(650, 1150);
   }
 
@@ -104,7 +114,8 @@ export function runRefreshQueueScraper(
 ): Promise<RepairCommentSummary> {
   return runCommentTargetsBatch(ctx, queuedPks, {
     label: "网页端排队评论全量刷新",
-    ackOnDone: true
+    ackOnDone: true,
+    logMode: "refresh-queue"
   });
 }
 
@@ -114,6 +125,7 @@ export function runCommentRepairScraper(
 ): Promise<RepairCommentSummary> {
   return runCommentTargetsBatch(ctx, repairTargets, {
     label: "存量评论补采",
-    ackOnDone: false
+    ackOnDone: false,
+    logMode: "repair"
   });
 }

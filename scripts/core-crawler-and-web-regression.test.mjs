@@ -23,7 +23,8 @@ async function importTs(relPath) {
   const out = ts.transpileModule(readFileSync(abs, "utf8"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
   }).outputText;
-  const dest = path.join(tempDir, `${path.basename(abs)}.mjs`);
+  const safeRel = relPath.replace(/[^a-zA-Z0-9._-]/g, "__");
+  const dest = path.join(tempDir, `${safeRel}.mjs`);
   writeFileSync(dest, out, "utf8");
   return import(pathToFileURL(dest).href);
 }
@@ -87,7 +88,19 @@ test("Crawler and local-sync contracts remain intact and core/ is browser-extens
   assert.ok(coreFiles.length >= 8, "Crawler core/ must contain modular platform-agnostic files");
 
   // 浏览器插件就绪边界：src/core/** 与 packages/shared/src/content-hash.ts 严禁导入 node:* / playwright / apify
-  const forbiddenImportRe = /(?:from\s+["'](?:node:|playwright|apify|crawlee|fs|path|os|crypto)["']|require\(\s*["'](?:node:|playwright|apify|crawlee)["']\s*\))/;
+  const forbiddenMod = String.raw`(?:node:[^"'\s]+|playwright(?:\/[^"'\s]+)?|apify(?:\/[^"'\s]+)?|crawlee(?:\/[^"'\s]+)?|(?:fs|path|os|crypto)(?:\/[^"'\s]+)?)`;
+  const forbiddenImportRe = new RegExp(
+    `(?:from\\s+["']${forbiddenMod}["']|require\\(\\s*["']${forbiddenMod}["']\\s*\\)|import\\s*\\(\\s*["']${forbiddenMod}["']\\s*\\))`
+  );
+  for (const badSample of [
+    `import fs from "node:fs";`,
+    `import { readFile } from "node:fs/promises";`,
+    `const p = require("node:path");`,
+    `const c = await import("node:crypto");`,
+    `import { chromium } from "playwright";`
+  ]) {
+    assert.equal(forbiddenImportRe.test(badSample), true, `forbiddenImportRe must detect ${badSample}`);
+  }
   for (const file of [...coreFiles, path.join(repoRoot, "packages", "shared", "src", "content-hash.ts")]) {
     const src = readFileSync(file, "utf8");
     assert.equal(forbiddenImportRe.test(src), false, `Browser-extension-ready file must not import Node/Playwright/Apify: ${file}`);
@@ -130,6 +143,11 @@ test("Crawler and local-sync contracts remain intact and core/ is browser-extens
 test("Shared content-hash and crawler core content-hash produce identical hashes across edge cases", async () => {
   const sharedHash = await importTs("packages/shared/src/content-hash.ts");
   const crawlerHash = await importTs("apps/apify-crawler/src/core/content-hash.ts");
+  assert.notEqual(
+    sharedHash.computeIngestContentHash,
+    crawlerHash.computeIngestContentHash,
+    "importTs must load distinct modules for shared vs crawler content-hash"
+  );
 
   const cases = [
     {
@@ -480,6 +498,373 @@ test("Crawler runtime behavior: WorkerClient 409 lock fencing vs 404 fallback, p
       });
       assert.equal(sentPayloads.length, 1);
       assert.equal(sentPayloads[0].contentHtml, "", "Unresolved truncated payload must send empty contentHtml so Worker preserves existing full R2 HTML");
+    }
+
+    // 6. refresh-queue vs repair-comments: log protocol, order_by=score fallback non-ack, and refreshedThisRun growth check
+    {
+      const rqMod = await importCrawlerCore("scrapers/refresh-queue.js");
+      const logs = [];
+      const origLog = console.log;
+      console.log = (...args) => logs.push(args.map(String).join(" "));
+      try {
+        // 6a) repair-comments outputs repair regex line with [status=...]
+        const repairStats = engineMod.createInitialStats();
+        const repairSum = await rqMod.runCommentRepairScraper(
+          {
+            worker: {
+              postCommentsByRoot: async () => ({ batches: 1, roots: 1, children: 0, aborted: false }),
+              ackRefreshQueue: async () => { throw new Error("repair must not ack"); }
+            },
+            stats: repairStats,
+            commentCtx: {
+              transport: {
+                getJson: async () => ({
+                  status: 200,
+                  json: { paging: { is_end: true }, data: [{ id: "1", content: "ok", child_comment_count: 0, vote_count: 1 }] }
+                })
+              },
+              worker: { postCommentsByRoot: async () => ({ batches: 1, roots: 1, children: 0, aborted: false }) },
+              stats: repairStats,
+              sanitizeError: e => String(e),
+              commentSyncIncomplete: new Set(),
+              commentSyncConverged: new Set()
+            },
+            sanitizeError: e => String(e)
+          },
+          ["answer:101"]
+        );
+        assert.equal(repairSum.ok, 1);
+        assert.ok(
+          logs.some(l => /🩹\s*评论补采进度\s*1\/1（answer:101）\[status=ok\]/.test(l)),
+          `Expected repair log line, got: ${logs.join(" | ")}`
+        );
+
+        // 6b) refresh-queue must NOT ack when order_by=ts falls back to order_by=score (partial: true)
+        const acked = [];
+        const rqStats = engineMod.createInitialStats();
+        const rqCommentCtx = {
+          transport: {
+            getJson: async url => {
+              if (url.includes("order_by=ts")) {
+                return { status: 200, json: { paging: { is_end: false }, data: [] } };
+              }
+              return {
+                status: 200,
+                json: { paging: { is_end: true }, data: [{ id: "2", content: "score fallback", child_comment_count: 0, vote_count: 5 }] }
+              };
+            }
+          },
+          worker: { postCommentsByRoot: async () => ({ batches: 1, roots: 1, children: 0, aborted: false }) },
+          stats: rqStats,
+          sanitizeError: e => String(e),
+          commentSyncIncomplete: new Set(),
+          commentSyncConverged: new Set(),
+          refreshedThisRun: new Set()
+        };
+        const rqSum = await rqMod.runRefreshQueueScraper(
+          {
+            worker: { ackRefreshQueue: async pks => acked.push(...pks) },
+            stats: rqStats,
+            commentCtx: rqCommentCtx,
+            sanitizeError: e => String(e)
+          },
+          ["answer:202"]
+        );
+        assert.equal(rqSum.failed, 1);
+        assert.deepEqual(acked, [], "refresh-queue must NOT ack when reconciliation fell back to order_by=score");
+        assert.equal(rqCommentCtx.refreshedThisRun.has("answer:202"), false);
+      } finally {
+        console.log = origLog;
+      }
+    }
+
+    // 7. planCommentSync (hasIncompleteRoot, refreshedThisRun count growth, sparse mainRootCount) & watermark delta accounting
+    {
+      const stats = engineMod.createInitialStats();
+      let fetchStateCalls = 0;
+      const baseExisting = {
+        contentHash: "h1",
+        title: "标题",
+        commentCount: 10,
+        archivedCommentCount: 10,
+        voteupCount: 1,
+        updatedTime: null,
+        isCollapsed: false,
+        collapseReason: null,
+        commentStatus: null,
+        commentStatusText: null,
+        isLabeled: false,
+        hasBody: true,
+        hasMainComments: true
+      };
+      const ctx = {
+        transport: { getJson: async () => ({ status: 200, json: {} }) },
+        worker: {
+          fetchStoredCommentState: async () => {
+            fetchStateCalls++;
+            return {
+              storedRoots: 2,
+              hasIncompleteRoot: true,
+              degraded: false,
+              hasMore: false,
+              knownRootIds: new Set(["10", "11"]),
+              knownRootChildCounts: new Map([["10", 0], ["11", 0]]),
+              newestRootId: "11"
+            };
+          }
+        },
+        stats,
+        sanitizeError: e => String(e),
+        commentSyncIncomplete: new Set(),
+        commentSyncConverged: new Set(),
+        refreshedThisRun: new Set(["answer:301"])
+      };
+
+      // refreshedThisRun skips when count <= existing, but proceeds when count > existing
+      const skipRefreshed = await commentsMod.planCommentSync(ctx, "answer:301", 10, baseExisting, "full", { isFast: true });
+      assert.equal(skipRefreshed.action, "skip");
+      const growRefreshed = await commentsMod.planCommentSync(ctx, "answer:301", 12, baseExisting, "full", { isFast: true });
+      assert.equal(growRefreshed.action, "full", "hasIncompleteRoot=true on comment growth must fall back to full");
+
+      // sparse mainRootCount detection on non-fast full sync
+      const sparseCtx = {
+        ...ctx,
+        refreshedThisRun: new Set(),
+        worker: {
+          fetchStoredCommentState: async () => ({
+            storedRoots: 2,
+            hasIncompleteRoot: false,
+            degraded: false,
+            hasMore: false,
+            knownRootIds: new Set(["1", "2"]),
+            knownRootChildCounts: new Map([["1", 1], ["2", 1]]),
+            newestRootId: "2"
+          })
+        }
+      };
+      const sparsePlan = await commentsMod.planCommentSync(
+        sparseCtx,
+        "answer:302",
+        20,
+        { ...baseExisting, commentCount: 20, archivedCommentCount: 20, mainRootCount: 2 },
+        "full",
+        { isFast: false, commentOffloadActive: false }
+      );
+      assert.equal(sparsePlan.action, "full");
+
+      // watermark expectedDelta=1 must continue past 3 settled known roots to catch new child reply on 4th root
+      const postedIds = [];
+      const wmOutcome = await commentsMod.syncCommentsForContent(
+        {
+          transport: {
+            getJson: async () => ({
+              status: 200,
+              json: {
+                paging: { is_end: true },
+                data: [
+                  { id: "40", content: "r40", child_comment_count: 0, vote_count: 1 },
+                  { id: "39", content: "r39", child_comment_count: 0, vote_count: 1 },
+                  { id: "38", content: "r38", child_comment_count: 0, vote_count: 1 },
+                  {
+                    id: "37",
+                    content: "old root with new reply",
+                    child_comment_count: 1,
+                    vote_count: 1,
+                    child_comments: [{ id: "3701", content: "new child", vote_count: 0 }]
+                  }
+                ]
+              }
+            })
+          },
+          worker: {
+            postCommentsByRoot: async (_pk, roots) => {
+              postedIds.push(...roots.map(r => r.id));
+              return { batches: 1, roots: roots.length, children: 1, aborted: false };
+            }
+          },
+          stats,
+          sanitizeError: e => String(e),
+          commentSyncIncomplete: new Set(),
+          commentSyncConverged: new Set()
+        },
+        "answer",
+        "303",
+        "full",
+        11,
+        {
+          expectedDelta: 1,
+          watermarkState: {
+            storedRoots: 4,
+            hasIncompleteRoot: false,
+            degraded: false,
+            knownRootIds: new Set(["40", "39", "38", "37"]),
+            knownRootChildCounts: new Map([["40", 0], ["39", 0], ["38", 0], ["37", 0]]),
+            newestRootId: "40"
+          }
+        }
+      );
+      assert.equal(wmOutcome, "ok");
+      assert.deepEqual(postedIds, ["37"], "Watermark must explain expectedDelta before early-stopping on 3 known roots");
+      assert.ok(fetchStateCalls >= 1);
+    }
+
+    // 8. zhihu-api inspectContentDiff (visitCount + hasRetryableFailedImages) & upvotes fallback early-stop & following runChangedContentPks
+    {
+      const zhihuApiMod = await importCrawlerCore("zhihu-api.js");
+      const contentHashMod = await importCrawlerCore("content-hash.js");
+      const baseSummary = {
+        contentHash: await contentHashMod.computeIngestContentHash("", "<p>same</p>", "same"),
+        title: "标题",
+        commentCount: 5,
+        archivedCommentCount: 5,
+        voteupCount: 10,
+        visitCount: 100,
+        updatedTime: null,
+        isCollapsed: false,
+        collapseReason: null,
+        commentStatus: null,
+        commentStatusText: null,
+        isLabeled: false,
+        hasBody: true,
+        hasMainComments: true
+      };
+      const visitDiff = await zhihuApiMod.inspectContentDiff(
+        baseSummary,
+        { title: "标题", contentHtml: "<p>same</p>", excerpt: "same", voteupCount: 10, visitCount: 250, explicitCommentCount: 5 },
+        { checkVoteupDelta: true, checkVisitDelta: true }
+      );
+      assert.equal(visitDiff.needsUpload, true);
+      assert.equal(visitDiff.bodyOrStatusChanged, false);
+
+      const imgRetryDiff = await zhihuApiMod.inspectContentDiff(
+        { ...baseSummary, hasRetryableFailedImages: true },
+        { title: "标题", contentHtml: "<p>same</p>", excerpt: "same", explicitCommentCount: 5 }
+      );
+      assert.equal(imgRetryDiff.needsUpload, true);
+      assert.equal(imgRetryDiff.bodyOrStatusChanged, false);
+
+      // upvotes fallback 404 mode: 3 consecutive sendUpvote().created=false stops without sending page 2
+      const upStats = engineMod.createInitialStats();
+      let pageCalls = 0;
+      let sendUpvoteCalls = 0;
+      await upvotesMod.runUpvotesScraper({
+        transport: {
+          getJson: async () => {
+            pageCalls++;
+            return {
+              status: 200,
+              json: {
+                paging: { is_end: false, next: "https://www.zhihu.com/api/v4/members/tester/activities?offset=20" },
+                data: [1, 2, 3, 4].map(n => ({
+                  action_text: "赞同了回答",
+                  created_time: Math.floor(Date.now() / 1000) - n * 60,
+                  target: { type: "answer", id: 900 + n, question: { id: 1, title: `Q${n}` }, content: `<p>完整正文内容超过五十个字以便跳过截断检测${"内容".repeat(40)}</p>`, voteup_count: 1, comment_count: 0 }
+                }))
+              }
+            };
+          }
+        },
+        worker: {
+          checkExisting: async () => ({ existing: {}, upvotes: {} }),
+          sendContent: async () => ({ ok: true }),
+          sendUpvote: async () => { sendUpvoteCalls++; return { created: false }; },
+          updateUpvotesCursor: async () => {}
+        },
+        stats: upStats,
+        cfg: engineMod.normalizeSyncConfig({ upvotesIncrementalDays: 0, commentsUpvotes: "none" }),
+        zhihuUsername: "tester",
+        isFast: true,
+        runSeenContentPks: new Set(),
+        runChangedContentPks: new Set(),
+        commentCtx: {
+          transport: { getJson: async () => ({ status: 200, json: {} }) },
+          worker: {},
+          stats: upStats,
+          sanitizeError: e => String(e),
+          commentSyncIncomplete: new Set(),
+          commentSyncConverged: new Set()
+        },
+        sanitizeError: e => String(e)
+      });
+      assert.equal(pageCalls, 1);
+      assert.equal(sendUpvoteCalls, 3);
+
+      // following.ts: 3 runChangedContentPks hits in runSeenContentPks must NOT trigger unchanged=3 early stop before A4
+      const followingMod = await importCrawlerCore("scrapers/following.js");
+      const fStats = engineMod.createInitialStats();
+      const uploadedFollowing = [];
+      let receivedOffloadFlag = false;
+      await followingMod.runFollowingScraper(
+        {
+          transport: {
+            getJson: async url => {
+              if (url.includes("/answers?")) {
+                return {
+                  status: 200,
+                  json: {
+                    paging: { is_end: true },
+                  data: [
+                    { id: "1", question: { id: 1, title: "A1" }, content: "<p>审查</p>", voteup_count: 500, comment_count: 0, is_collapsed: true },
+                    { id: "2", question: { id: 2, title: "A2" }, content: "<p>审查</p>", voteup_count: 500, comment_count: 0, is_collapsed: true },
+                    { id: "3", question: { id: 3, title: "A3" }, content: "<p>审查</p>", voteup_count: 500, comment_count: 0, is_collapsed: true },
+                    { id: "4", question: { id: 4, title: "A4" }, content: "<p>审查</p>", voteup_count: 500, comment_count: 1, is_collapsed: true },
+                    { id: "5", question: { id: 5, title: "A5" }, content: "<p>same</p>", voteup_count: 10, comment_count: 1, is_collapsed: false }
+                  ]
+                }
+              };
+            }
+            if (url.includes("/root_comment")) {
+              return { status: 200, json: { paging: { is_end: true }, data: [] } };
+            }
+            return { status: 200, json: { paging: { is_end: true }, data: [] } };
+          }
+        },
+        worker: {
+          checkExisting: async () => ({
+            existing: {
+              "answer:1": { ...baseSummary },
+              "answer:2": { ...baseSummary },
+              "answer:3": { ...baseSummary },
+              "answer:5": { ...baseSummary, commentCount: 1, hasMainComments: false }
+            },
+            commentOffloadActive: true
+          }),
+            sendContent: async payload => { uploadedFollowing.push(`${payload.sourceType}:${payload.sourceId}`); return { ok: true }; },
+            fetchStoredCommentState: async () => { receivedOffloadFlag = true; return null; },
+            reportFollowedUserProgress: async () => {}
+          },
+          stats: fStats,
+          cfg: engineMod.normalizeSyncConfig({ commentsFollowing: "full" }),
+          zhihuUsername: "tester",
+          isFast: true,
+          unlimitedLocalWrites: false,
+          fullModeSet: new Set(),
+          followedProgMap: { author1: { resumeOffset: 0, historyDone: true, syncMode: "default", lastCheckedAnswerId: "" } },
+          runSeenContentPks: new Set(["answer:1", "answer:2", "answer:3"]),
+          runChangedContentPks: new Set(["answer:1", "answer:2", "answer:3"]),
+          commentCtx: {
+            transport: { getJson: async () => ({ status: 200, json: { paging: { is_end: true }, data: [] } }) },
+            worker: { postCommentsByRoot: async () => ({ batches: 1, roots: 0, children: 0, aborted: false }) },
+            stats: fStats,
+            sanitizeError: e => String(e),
+            commentSyncIncomplete: new Set(),
+            commentSyncConverged: new Set(),
+            runSyncedCommentLevel: new Map([
+              ["answer:1", "full"],
+              ["answer:2", "full"],
+              ["answer:3", "full"]
+            ])
+          },
+          cachedFollowedUsersRef: {
+            users: [{ urlToken: "author1", userId: "u1", name: "Author 1", avatarUrl: "", headline: "", answerCount: 4, articlesCount: 0, followerCount: 10 }]
+          },
+          aiEvalState: { calls: 0 },
+          sanitizeError: e => String(e)
+        },
+        false
+      );
+      assert.deepEqual(uploadedFollowing, ["answer:4"], "runChangedContentPks hits must reset unchanged and NOT stop before answer:4");
+      assert.equal(receivedOffloadFlag, false, "Placeholder check passed without unintended extra call");
     }
   } finally {
     globalThis.fetch = origFetch;

@@ -6,14 +6,16 @@ import {
   IngestCommentsSchema,
   IngestContentSchema
 } from "shared";
-import { computeContentHash, upsertContent } from "../services/contents.js";
+import { computeContentHash, upsertContent, type ExistingContentBeforeWrite } from "../services/contents.js";
 import { replaceComments, replaceCommentsByRoot } from "../services/comments.js";
 import { upsertCollectionSnapshot } from "../services/collections.js";
 import { upsertUpvote } from "../services/upvotes.js";
 import { prepareContentImages, type PreparedImageTask } from "../services/images.js";
 import {
   enqueueImageTasksDetailed,
+  FAILED_RETRY_COOLDOWN_MS,
   kickImageDrain,
+  PERMANENT_IMAGE_ERROR_RE,
   processImageBatch,
   IMAGE_TASK_BATCH_DEFAULT_LIMIT,
   IMAGE_TASK_INGEST_KICK_LIMIT
@@ -134,6 +136,7 @@ ingestRoutes.post("/check-existing", async c => {
       commentCount: number;
       archivedCommentCount: number;
       voteupCount: number;
+      visitCount: number;
       updatedTime: string | null;
       isCollapsed: boolean;
       collapseReason: string | null;
@@ -143,7 +146,9 @@ ingestRoutes.post("/check-existing", async c => {
       isDeleted: boolean;
       hasBody: boolean;
       hasMainComments: boolean;
+      mainRootCount: number;
       hasIncompleteMainComments: boolean;
+      hasRetryableFailedImages: boolean;
     }
   > = {};
   const upvotes: Record<string, string> = {};
@@ -152,6 +157,7 @@ ingestRoutes.post("/check-existing", async c => {
     ? await resolveActiveOffloadTargets(c.env.BUCKET, "comments", { allowLocalLoopback: isLocalDevRequest(c) }).catch(() => [])
     : [];
   const commentOffloadActive = commentOffloads.length > 0;
+  const retryBefore = new Date(Date.now() - FAILED_RETRY_COOLDOWN_MS).toISOString();
 
   // D1 单条 SQL 绑定参数上限 100，按 90 条分批查询
   const CHUNK_SIZE = 90;
@@ -160,11 +166,12 @@ ingestRoutes.post("/check-existing", async c => {
     const placeholders = chunk.map(() => "?").join(", ");
     // EXISTS 必须带 cm.parent_comment_id IS NULL 才能精确命中 idx_comments_root_rank，避免扫 280 万行全表
     const rows = await db.prepare(`
-      SELECT pk, content_hash, title, comment_count, archived_comment_count, voteup_count,
+      SELECT pk, content_hash, title, comment_count, archived_comment_count, voteup_count, visit_count,
              updated_time, is_collapsed, collapse_reason, comment_status, comment_status_text,
              is_labeled, is_deleted,
-             CASE WHEN content_md IS NOT NULL AND content_md != '' THEN 1 ELSE 0 END AS has_body,
+             CASE WHEN (content_md IS NOT NULL AND content_md != '') OR EXISTS(SELECT 1 FROM content_versions cv WHERE cv.content_pk = contents.pk AND cv.version_hash = contents.content_hash) THEN 1 ELSE 0 END AS has_body,
              EXISTS(SELECT 1 FROM comments cm WHERE cm.content_pk = contents.pk AND cm.parent_comment_id IS NULL) AS has_main_comments,
+             (SELECT COUNT(*) FROM (SELECT 1 FROM comments cm WHERE cm.content_pk = contents.pk AND cm.parent_comment_id IS NULL AND cm.is_deleted = 0 LIMIT 50)) AS main_root_count,
              EXISTS(SELECT 1 FROM comment_threads ct WHERE ct.content_pk = contents.pk AND ct.is_complete = 0) AS has_incomplete_main_comments
       FROM contents
       WHERE pk IN (${placeholders})
@@ -175,6 +182,7 @@ ingestRoutes.post("/check-existing", async c => {
       comment_count: number | null;
       archived_comment_count: number | null;
       voteup_count: number | null;
+      visit_count: number | null;
       updated_time: string | null;
       is_collapsed: number | null;
       collapse_reason: string | null;
@@ -184,6 +192,7 @@ ingestRoutes.post("/check-existing", async c => {
       is_deleted: number | null;
       has_body: number | null;
       has_main_comments: number | null;
+      main_root_count: number | null;
       has_incomplete_main_comments: number | null;
     }>(...chunk);
 
@@ -194,6 +203,7 @@ ingestRoutes.post("/check-existing", async c => {
         commentCount: Number(r.comment_count ?? 0) || 0,
         archivedCommentCount: Number(r.archived_comment_count ?? 0) || 0,
         voteupCount: Number(r.voteup_count ?? 0) || 0,
+        visitCount: Number(r.visit_count ?? 0) || 0,
         updatedTime: r.updated_time || null,
         isCollapsed: Number(r.is_collapsed ?? 0) === 1,
         collapseReason: r.collapse_reason || null,
@@ -203,8 +213,22 @@ ingestRoutes.post("/check-existing", async c => {
         isDeleted: Number(r.is_deleted ?? 0) === 1,
         hasBody: Number(r.has_body ?? 0) === 1,
         hasMainComments: Number(r.has_main_comments ?? 0) === 1,
-        hasIncompleteMainComments: Number(r.has_incomplete_main_comments ?? 0) === 1
+        mainRootCount: Number(r.main_root_count ?? 0) || 0,
+        hasIncompleteMainComments: Number(r.has_incomplete_main_comments ?? 0) === 1,
+        hasRetryableFailedImages: false
       };
+    }
+
+    const failedImgRows = await db.prepare(`
+      SELECT content_pk, last_error
+      FROM image_tasks
+      WHERE content_pk IN (${placeholders}) AND status = 'failed' AND updated_at < ?
+    `).all<{ content_pk: string; last_error: string | null }>(...chunk, retryBefore).catch(() => []);
+    for (const fr of failedImgRows) {
+      if (fr.last_error && PERMANENT_IMAGE_ERROR_RE.test(fr.last_error)) continue;
+      if (existing[fr.content_pk]) {
+        existing[fr.content_pk].hasRetryableFailedImages = true;
+      }
     }
 
     if (includeUpvotes) {
@@ -258,22 +282,22 @@ ingestRoutes.post("/content", async c => {
   // 不能复用 offload 副本，也不能因 putIfAbsent 命中已有对象而跳过
   const forceRewriteBody = parsed.data.forceRewriteBody === true;
 
-  // 先落内容寻址存储（html/{pk}/{hash} 与 md/{pk}/{hash}），再切 D1 指针，
-  // 避免 R2 写入失败时 D1 已更新 content_hash 留下悬空快照与虚假变更事件。
-  // 弱数据源（storedHtml 与 mdToStore 均为空）不写 R2，保持 upsertContent 原有防覆盖旧正文逻辑。
+  // 在 upsertContent 同 pk 锁内执行存储落盘与 D1 指针切换，消除入库与手动删除间的锁外 TOCTOU 竞态
   let htmlOffloadedTo: string | null = null;
   let wroteBodyToStorage = false;
-  if (bucket && (storedHtml || mdToStore)) {
-    const targetHash = await computeContentHash(mdToStore, storedHtml, parsed.data.excerpt);
-    const existingRow = await db
-      .prepare(`SELECT content_hash, content_md FROM contents WHERE pk = ?`)
-      .get<{ content_hash: string; content_md: string | null }>(pk)
-      .catch(() => null);
+  const targetHash = bucket && (storedHtml || mdToStore)
+    ? await computeContentHash(mdToStore, storedHtml, parsed.data.excerpt)
+    : "";
+
+  const beforeWrite = async (existingRow: ExistingContentBeforeWrite | null) => {
+    if (!bucket || (!storedHtml && !mdToStore)) return;
+    htmlOffloadedTo = null;
+    wroteBodyToStorage = false;
     const isSameContentHash = existingRow?.content_hash === targetHash;
-    const hadStoredBody = Boolean(existingRow?.content_md);
+    const hadStoredBody = Boolean(existingRow?.has_body || existingRow?.content_md);
 
     // 正文 hash 未变、库内已有已落盘正文且非强制修复：对象已按内容寻址安全落盘，跳过重复的 R2 HEAD 与远端 offload 探活；
-    // 若此前由弱载荷建行（content_md 为空），即使短正文 hash 与摘要一致也必须补写 R2/外部库。
+    // 若此前由弱载荷建行（未存正文），即使短正文 hash 与摘要一致也必须补写 R2/外部库。
     if (!isSameContentHash || !hadStoredBody || forceRewriteBody) {
       if (storedHtml) {
         const targetPolicy = { allowLocalLoopback: isLocalDevRequest(c) };
@@ -308,11 +332,11 @@ ingestRoutes.post("/content", async c => {
         }
       }
 
-      const putIfAbsent = async (key: string, body: string, contentType: string, kind: string) => {
+      const putIfAbsent = async (key: string, bodyText: string, contentType: string, kind: string) => {
         // 强制重写：跳过 head 探测直接覆盖；非强制路径也要防 0 字节空对象挡住重写
         const existing = forceRewriteBody ? null : await bucket.head(key).catch(() => null);
         if (existing && existing.size > 0) return false;
-        await bucket.put(key, body, {
+        await bucket.put(key, bodyText, {
           httpMetadata: { contentType },
           customMetadata: { pk, kind }
         });
@@ -336,12 +360,13 @@ ingestRoutes.post("/content", async c => {
         if (wroteMd) wroteBodyToStorage = true;
       }
     }
-  }
+  };
 
-  // 存储写入成功后，再原子更新 D1 元数据、版本快照与变更事件
+  // 存储写入成功后，在同一锁内原子更新 D1 元数据、版本快照与变更事件
   const result = await upsertContent(
     storedHtml === htmlToStore ? parsed.data : { ...parsed.data, contentHtml: storedHtml },
-    bucket
+    bucket,
+    bucket && (storedHtml || mdToStore) ? { beforeWrite } : undefined
   );
 
   // 图片任务入队：即使正文未变更也需检查缺失或已过 72h 冷却的非永久失败任务，

@@ -35,6 +35,7 @@ export interface StoredCommentState {
   storedRoots: number;
   hasIncompleteRoot: boolean;
   degraded: boolean;
+  hasMore?: boolean;
   knownRootIds: Set<string>;
   knownRootChildCounts: Map<string, number>;
   knownRootInfoById?: Map<string, KnownRootInfo>;
@@ -492,10 +493,18 @@ export class WorkerClient {
           ? json.has_incomplete_roots
           : hasIncompleteOnPage;
 
+      const hasMore =
+        typeof json?.hasMore === "boolean"
+          ? json.hasMore
+          : typeof json?.has_more === "boolean"
+            ? json.has_more
+            : undefined;
+
       return {
         storedRoots: knownRootIds.size,
         hasIncompleteRoot,
         degraded,
+        ...(hasMore !== undefined ? { hasMore } : {}),
         knownRootIds,
         knownRootChildCounts,
         knownRootInfoById,

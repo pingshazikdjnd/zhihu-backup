@@ -108,6 +108,7 @@ export interface ExistingContentSummary {
   commentCount: number;
   archivedCommentCount: number;
   voteupCount: number;
+  visitCount?: number;
   updatedTime: string | null;
   isCollapsed: boolean;
   collapseReason: string | null;
@@ -117,7 +118,9 @@ export interface ExistingContentSummary {
   isDeleted?: boolean;
   hasBody?: boolean;
   hasMainComments: boolean;
+  mainRootCount?: number;
   hasIncompleteMainComments?: boolean;
+  hasRetryableFailedImages?: boolean;
 }
 
 export interface CheckExistingResponse {

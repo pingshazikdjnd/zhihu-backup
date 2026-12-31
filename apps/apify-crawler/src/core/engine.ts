@@ -87,6 +87,7 @@ export async function runCrawlerEngine(opts: EngineRunOptions): Promise<EngineRu
   const followedProgMap =
     input.followedProgress && typeof input.followedProgress === "object" ? input.followedProgress : {};
   const runSeenContentPks = new Set<string>();
+  const runChangedContentPks = new Set<string>();
   const runSyncedCommentLevel = new Map<string, CommentSyncLevel>();
   const commentSyncIncomplete = new Set<string>();
   const commentSyncConverged = new Set<string>();
@@ -132,6 +133,7 @@ export async function runCrawlerEngine(opts: EngineRunOptions): Promise<EngineRu
     zhihuUsername: input.zhihuUsername,
     isFast: input.isFast,
     runSeenContentPks,
+    runChangedContentPks,
     commentCtx,
     sanitizeError
   };
@@ -147,6 +149,7 @@ export async function runCrawlerEngine(opts: EngineRunOptions): Promise<EngineRu
     fullModeSet,
     followedProgMap,
     runSeenContentPks,
+    runChangedContentPks,
     commentCtx,
     cachedFollowedUsersRef,
     aiEvalState,

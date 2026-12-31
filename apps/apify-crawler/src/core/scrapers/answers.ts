@@ -33,6 +33,7 @@ export interface AnswersScraperContext {
   zhihuUsername: string;
   isFast: boolean;
   runSeenContentPks: Set<string>;
+  runChangedContentPks?: Set<string>;
   commentCtx: CommentSyncContext;
   sanitizeError: (err: unknown) => string;
 }
@@ -131,6 +132,7 @@ export async function runMyAnswersScraper(ctx: AnswersScraperContext): Promise<v
                 contentHtml: cleanedHtml,
                 excerpt: item.excerpt || "",
                 voteupCount,
+                visitCount,
                 commentCount,
                 explicitCommentCount: explicitCount,
                 isCollapsed: item.is_collapsed,
@@ -139,7 +141,7 @@ export async function runMyAnswersScraper(ctx: AnswersScraperContext): Promise<v
                 commentStatusText: statusTags.commentStatusText,
                 isLabeled: item.is_labeled
               },
-              { checkVoteupDelta: true }
+              { checkVoteupDelta: true, checkVisitDelta: true }
             );
             shouldUpload = recheck.needsUpload;
           }
@@ -176,6 +178,7 @@ export async function runMyAnswersScraper(ctx: AnswersScraperContext): Promise<v
         };
         try {
           await ctx.worker.sendContent(contentInput);
+          ctx.runChangedContentPks?.add(pk);
           uploadedCount++;
           contentReady = true;
         } catch (err: unknown) {
@@ -320,6 +323,7 @@ export async function runMyArticlesScraper(ctx: AnswersScraperContext): Promise<
         };
         try {
           await ctx.worker.sendContent(contentInput);
+          ctx.runChangedContentPks?.add(pk);
           uploadedCount++;
           contentReady = true;
         } catch (err: unknown) {
@@ -353,9 +357,15 @@ export async function runMyArticlesScraper(ctx: AnswersScraperContext): Promise<
     isEnd = Boolean(json.paging?.is_end);
     const resolvedNext = resolveZhihuApiUrl(json.paging?.next);
     if (!isEnd && resolvedNext && resolvedNext !== nextUrl) {
+      let nextOffset = offset + (pageItems.length || 20);
+      try {
+        const parsed = Number(new URL(resolvedNext).searchParams.get("offset"));
+        if (Number.isFinite(parsed) && parsed > offset) nextOffset = parsed;
+      } catch { /* ignore */ }
+      offset = nextOffset;
       nextUrl = resolvedNext;
     } else if (!isEnd) {
-      offset += 20;
+      offset += pageItems.length || 20;
       nextUrl = `https://www.zhihu.com/api/v4/members/${encodeURIComponent(ctx.zhihuUsername)}/articles?include=${includeStr}&offset=${offset}&limit=20&sort_by=created`;
     }
     if (!isEnd) await jitterSleep(700, 1300);

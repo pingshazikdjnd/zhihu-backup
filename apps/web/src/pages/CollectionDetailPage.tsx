@@ -151,7 +151,7 @@ function CollectionDetail({ id }: { id: string }) {
     setRemovingItemId(item.id);
     setRemoveErr(null);
     try {
-      const res = await api<{ ok?: boolean; removed?: boolean }>(
+      await api<{ ok?: boolean; removed?: boolean }>(
         `/api/collections/${encodeURIComponent(id)}/items/remove`,
         {
           method: "POST",
@@ -159,17 +159,19 @@ function CollectionDetail({ id }: { id: string }) {
           body: JSON.stringify(resolved)
         }
       );
-      if (!aliveRef.current || gen !== getStoreGeneration()) return;
+      if (gen !== getStoreGeneration()) return;
+      // 无论组件是否仍挂载，只要同一 store 代次且删除成功就更新/失效缓存，防切回旧视图
+      allCollectionsStore.itemsFetchedAt = 0;
+      allCollectionsStore.fetchedAt = 0;
       const prev = detailRef.current;
       if (prev) {
         const wasActive = prev.items.some(it => it.id === item.id && !it.is_removed);
-        const actuallyRemoved = res?.removed !== false && wasActive;
         const nextItems = prev.items.map(it => (it.id === item.id ? { ...it, is_removed: 1 } : it));
         const nextActive = typeof prev.activeCount === "number"
-          ? Math.max(0, prev.activeCount - (actuallyRemoved ? 1 : 0))
+          ? Math.max(0, prev.activeCount - (wasActive ? 1 : 0))
           : undefined;
         const nextRemoved = typeof prev.removedCount === "number"
-          ? prev.removedCount + (actuallyRemoved ? 1 : 0)
+          ? prev.removedCount + (wasActive ? 1 : 0)
           : undefined;
         const nextDetail: CollectionDetailResponse = {
           ...prev,
@@ -177,13 +179,27 @@ function CollectionDetail({ id }: { id: string }) {
           ...(nextActive !== undefined ? { activeCount: nextActive } : {}),
           ...(nextRemoved !== undefined ? { removedCount: nextRemoved } : {})
         };
-        setDetail(nextDetail);
-        if (collectionsStore[id]) {
+        const needsPagedReload = Boolean(prev.hasMore || Number(prev.page ?? 1) > 1);
+        if (needsPagedReload) {
+          delete collectionsStore[id];
+        } else if (collectionsStore[id]) {
           collectionsStore[id] = { ...collectionsStore[id], data: nextDetail };
         }
-        // 使「全部收藏内容」跨页缓存失效，避免返回后仍看到已移出条目
-        allCollectionsStore.itemsFetchedAt = 0;
-        allCollectionsStore.fetchedAt = 0;
+        reqSeqRef.current++;
+        detailVersionRef.current++;
+        refreshingRef.current = false;
+        loadingMoreRef.current = false;
+        if (!aliveRef.current) return;
+        setRefreshing(false);
+        setLoadingMore(false);
+        if (needsPagedReload) {
+          setRetryKey(k => k + 1);
+        } else {
+          setDetail(nextDetail);
+        }
+      } else {
+        delete collectionsStore[id];
+        if (!aliveRef.current) return;
       }
     } catch (err: any) {
       if (!aliveRef.current || gen !== getStoreGeneration()) return;

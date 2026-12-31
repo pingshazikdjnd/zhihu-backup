@@ -246,8 +246,9 @@ function compareLatestRootComments(a: RootCommentRow, b: RootCommentRow): number
   return idB > idA ? 1 : -1;
 }
 
-function buildMainLatestRootSql(liveOnly: boolean): string {
+function buildMainLatestRootSql(liveOnly: boolean, includeStatusColumns = true): string {
   const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
+  const statusColsSql = includeStatusColumns ? " c.is_collapsed, c.is_reviewing," : "";
   const childCountSelectSql = liveOnly
     ? `CASE
          WHEN t.root_id IS NOT NULL THEN COALESCE(c.child_count, 0)
@@ -262,7 +263,7 @@ function buildMainLatestRootSql(liveOnly: boolean): string {
   return `
     SELECT c.id, c.content_pk, c.author_name, c.author_avatar, c.be_replied,
            c.content_md, c.img_url, c.time_text, c.location, c.likes,
-           c.is_author, c.is_top, c.is_featured, c.is_deleted, c.is_collapsed, c.is_reviewing, c.comment_hash,
+           c.is_author, c.is_top, c.is_featured, c.is_deleted,${statusColsSql} c.comment_hash,
            c.first_seen_at, c.last_seen_at,
            ${childCountSelectSql} AS child_count,
            COALESCE(t.is_complete, 0) AS is_complete,
@@ -308,7 +309,8 @@ export async function listRootCommentsPage(
 
   // 0) 最新时间序（sort=latest）：专供爬虫轻量时间水位探测，按数字 ID 降序跨源归并
   if (sortMode === "latest") {
-    const sql = buildMainLatestRootSql(liveOnly);
+    const sql = buildMainLatestRootSql(liveOnly, true);
+    const legacySql = buildMainLatestRootSql(liveOnly, false);
     const withinRange = offset + limit < MAX_ROOT_COMMENT_OFFSET;
     if (offloadTargets.length === 0) {
       const mainRes = await database
@@ -326,15 +328,39 @@ export async function listRootCommentsPage(
     const [mainRes, activeTargets, ...remoteResults] = await Promise.all([
       database.prepare(sql).bind(contentPk, fetchCount, 0).all<RootCommentRow>(),
       bucket ? resolveActiveOffloadTargets(bucket, "comments").catch(() => []) : Promise.resolve([]),
-      ...cappedTargets.map(target =>
-        executeRemoteSql(target, sql, [contentPk, fetchCount, 0], { timeoutMs: INACTIVE_REMOTE_PROBE_TIMEOUT_MS })
-          .then(value => ({ status: "fulfilled" as const, value }))
-          .catch(reason => ({ status: "rejected" as const, reason }))
-      )
+      ...cappedTargets.map(async target => {
+        try {
+          const val = await executeRemoteSql(target, sql, [contentPk, fetchCount, 0], {
+            timeoutMs: INACTIVE_REMOTE_PROBE_TIMEOUT_MS
+          });
+          return { status: "fulfilled" as const, rows: normalizeRemoteRootRows(val.rows), subrequestsUsed: 1 };
+        } catch (err) {
+          if (isMissingCommentStatusColumnError(err)) {
+            try {
+              const fb = await executeRemoteSql(target, legacySql, [contentPk, fetchCount, 0], {
+                timeoutMs: INACTIVE_REMOTE_PROBE_TIMEOUT_MS
+              });
+              return { status: "fulfilled" as const, rows: normalizeRemoteRootRows(fb.rows), subrequestsUsed: 2 };
+            } catch (fbErr) {
+              return { status: "rejected" as const, reason: fbErr, subrequestsUsed: 2 };
+            }
+          }
+          return { status: "rejected" as const, reason: err, subrequestsUsed: 1 };
+        }
+      })
     ]);
     const mainRows = mainRes.results ?? [];
     const activeTargetIds = new Set(activeTargets.map(t => t.id));
     let anyFailed = targetDiscoveryFailed || offloadTargets.length > cappedTargets.length;
+    const sources: Array<{
+      index: number;
+      isMain: boolean;
+      isActiveSource: boolean;
+      target?: ExternalStorageTarget;
+      failed: boolean;
+    }> = [
+      { index: 0, isMain: true, isActiveSource: activeTargets.length === 0, failed: false }
+    ];
     const bestById = new Map<string, RootMergeEntry>();
     const pushCandidate = (entry: RootMergeEntry) => {
       if (!entry.row?.id) return;
@@ -344,25 +370,129 @@ export async function listRootCommentsPage(
     for (const row of mainRows) {
       pushCandidate({ row, isMain: true, isActiveSource: activeTargets.length === 0, sourceIndex: 0 });
     }
+    let initialSubrequests = 0;
     remoteResults.forEach((res, i) => {
+      initialSubrequests += res.subrequestsUsed;
+      const target = cappedTargets[i];
       if (res.status === "fulfilled") {
-        const target = cappedTargets[i];
-        const rows = normalizeRemoteRootRows(res.value.rows);
-        for (const row of rows) {
+        sources.push({
+          index: i + 1,
+          isMain: false,
+          isActiveSource: activeTargetIds.has(target.id),
+          target,
+          failed: false
+        });
+        for (const row of res.rows) {
           pushCandidate({ row, isMain: false, isActiveSource: activeTargetIds.has(target.id), sourceIndex: i + 1 });
         }
       } else {
+        sources.push({
+          index: i + 1,
+          isMain: false,
+          isActiveSource: activeTargetIds.has(target.id),
+          target,
+          failed: true
+        });
         anyFailed = true;
       }
     });
+
     const sorted = Array.from(bestById.values()).sort((a, b) => compareLatestRootComments(a.row, b.row));
-    const pageEntries = sorted.slice(offset, offset + limit);
-    const hasMore = withinRange && (sorted.length > offset + limit || anyFailed);
+    let surviving = sorted;
+    let truncatedByProbeBudget = false;
+    const activeSources = sources.filter(s => s.isActiveSource && !s.failed);
+    if (liveOnly && activeSources.length > 0 && sorted.length > 0) {
+      const targetSurvivors = Math.min(offset + limit + 1, MAX_MULTI_SOURCE_MERGE_ROWS);
+      const suppressedIds = new Set<string>();
+      const checkedIds = new Set<string>();
+      let subrequestsUsed = initialSubrequests;
+      while (true) {
+        const currentActive = activeSources.filter(s => !s.failed);
+        if (currentActive.length === 0) break;
+        let confirmedLiveCount = 0;
+        const batch: RootMergeEntry[] = [];
+        const maxBatch = Math.min(Math.max(1, targetSurvivors), D1_MAX_SQL_PARAMS - 1);
+        for (const entry of sorted) {
+          if (suppressedIds.has(entry.row.id)) continue;
+          const needsProbe = currentActive.some(as => as.index !== entry.sourceIndex);
+          if (checkedIds.has(entry.row.id) || !needsProbe) {
+            checkedIds.add(entry.row.id);
+            confirmedLiveCount++;
+            if (confirmedLiveCount >= targetSurvivors) break;
+            continue;
+          }
+          batch.push(entry);
+          if (batch.length >= maxBatch) break;
+        }
+        if (confirmedLiveCount >= targetSurvivors || batch.length === 0) break;
+        const probeActiveTargets = currentActive.filter(as => batch.some(e => e.sourceIndex !== as.index));
+        if (probeActiveTargets.length === 0) {
+          for (const e of batch) checkedIds.add(e.row.id);
+          continue;
+        }
+        if (subrequestsUsed + probeActiveTargets.length > MULTI_SOURCE_MAX_SUBREQUESTS) {
+          anyFailed = true;
+          truncatedByProbeBudget = true;
+          break;
+        }
+        subrequestsUsed += probeActiveTargets.length;
+        await Promise.all(
+          probeActiveTargets.map(async activeSource => {
+            const otherEntries = batch.filter(
+              e => e.sourceIndex !== activeSource.index && !suppressedIds.has(e.row.id)
+            );
+            if (otherEntries.length === 0) return;
+            const otherById = new Map(otherEntries.map(e => [e.row.id, e]));
+            const otherIds = Array.from(otherById.keys());
+            const placeholders = otherIds.map(() => "?").join(", ");
+            const tombSql = `
+              SELECT id, deleted_at, last_seen_at
+              FROM comments
+              WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 1
+                AND id IN (${placeholders})
+            `;
+            try {
+              const rawRows = activeSource.isMain
+                ? (await database.prepare(tombSql).bind(contentPk, ...otherIds).all<Record<string, any>>()).results ?? []
+                : (await executeRemoteSql(activeSource.target as ExternalStorageTarget, tombSql, [contentPk, ...otherIds])).rows ?? [];
+              for (const raw of rawRows) {
+                const id = raw?.id == null ? "" : String(raw.id);
+                const entry = otherById.get(id);
+                if (!entry) continue;
+                const tombTs = maxTimestampMs(raw?.deleted_at ?? null, raw?.last_seen_at ?? null);
+                const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
+                if (tombTs !== null && (entryTs === null || tombTs >= entryTs)) {
+                  suppressedIds.add(id);
+                }
+              }
+            } catch {
+              activeSource.failed = true;
+              anyFailed = true;
+            }
+          })
+        );
+        for (const e of batch) checkedIds.add(e.row.id);
+      }
+      surviving = truncatedByProbeBudget
+        ? sorted.filter(e => checkedIds.has(e.row.id) && !suppressedIds.has(e.row.id))
+        : sorted.filter(e => !suppressedIds.has(e.row.id));
+    }
+
+    const hitMergeCap =
+      fetchCount >= MAX_MULTI_SOURCE_MERGE_ROWS &&
+      (mainRows.length >= fetchCount ||
+        remoteResults.some(r => r.status === "fulfilled" && r.rows.length >= fetchCount));
+    const truncatedAtCap = hitMergeCap && surviving.length <= offset + limit;
+    const pageEntries = surviving.slice(offset, offset + limit);
+    const hasMore =
+      withinRange &&
+      (surviving.length > offset + limit || anyFailed || truncatedByProbeBudget || hitMergeCap);
+    const isDegraded = anyFailed || truncatedByProbeBudget || truncatedAtCap;
     const mainInPage = pageEntries.filter(e => e.isMain).map(e => e.row);
     const hydratedMain = await hydrateMainRootPreviews(database, mainInPage);
     const hydratedById = new Map(hydratedMain.map(r => [r.id, r]));
     const data = pageEntries.map(e => (e.isMain ? (hydratedById.get(e.row.id) ?? e.row) : e.row));
-    return anyFailed ? { data, hasMore, degraded: true } : { data, hasMore };
+    return isDegraded ? { data, hasMore, degraded: true } : { data, hasMore };
   }
 
   // 1) 无外部扩容库：纯主 D1 原生 LIMIT/OFFSET，零额外开销。

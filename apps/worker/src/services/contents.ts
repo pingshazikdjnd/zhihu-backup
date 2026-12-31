@@ -2,7 +2,11 @@ import { db } from "../db.js";
 import { buildChangeStatement } from "./changes.js";
 import { hasOffloadedComments } from "./comments.js";
 import { ackCommentRefreshQueue } from "./refresh-queue.js";
-import { executeRemoteSqlBatch, resolveActiveOffloadTargets } from "./external-storage/index.js";
+import {
+  executeRemoteSqlBatch,
+  listReadableCommentOffloadTargets,
+  listReadableContentOffloadTargets
+} from "./external-storage/index.js";
 import { isAvatarUrlChanged, isSignificantCounterDelta } from "../utils/hash.js";
 import { withKeyLock } from "./lock.js";
 import { buildSearchText, computeContentHash, normalizeHtmlForHash, safeTruncate } from "shared";
@@ -38,12 +42,26 @@ function isCanonicalQuestionAnswerUrl(url: string): boolean {
   }
 }
 
-export function upsertContent(input: IngestContentInput, bucket?: R2Bucket) {
+export type ExistingContentBeforeWrite = {
+  content_hash: string | null;
+  content_md: string | null;
+  has_body: boolean;
+};
+
+export function upsertContent(
+  input: IngestContentInput,
+  bucket?: R2Bucket,
+  opts?: { beforeWrite?: (existing: ExistingContentBeforeWrite | null) => Promise<void> }
+) {
   // 同 pk 写串行化：消除读-比-写的并发覆盖窗口（详见 lock.ts）
-  return withKeyLock(`${input.sourceType}:${input.sourceId}`, () => upsertContentInner(input, bucket));
+  return withKeyLock(`${input.sourceType}:${input.sourceId}`, () => upsertContentInner(input, bucket, opts));
 }
 
-async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) {
+async function upsertContentInner(
+  input: IngestContentInput,
+  bucket?: R2Bucket,
+  opts?: { beforeWrite?: (existing: ExistingContentBeforeWrite | null) => Promise<void> }
+) {
   const now = new Date().toISOString();
   const pk = `${input.sourceType}:${input.sourceId}`;
   const isRealTime = (s?: string | null) => !!s && !s.startsWith("1970-01-01");
@@ -80,10 +98,24 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
            author_name, author_avatar, author_headline,
            content_html, content_md,
            is_collapsed, collapse_reason, comment_status, comment_status_text,
-           is_labeled, label_info, is_deleted
+           is_labeled, label_info, is_deleted,
+           CASE WHEN (content_md IS NOT NULL AND content_md != '') OR EXISTS(SELECT 1 FROM content_versions cv WHERE cv.content_pk = contents.pk AND cv.version_hash = contents.content_hash) THEN 1 ELSE 0 END AS has_body
     FROM contents
     WHERE pk = ?
   `).get(pk) as any;
+
+  // 在同 pk 的单层锁内先执行存储前写回调（确保与 deleteContentByPk 严格串行，杜绝锁外 TOCTOU）
+  if (opts?.beforeWrite) {
+    await opts.beforeWrite(
+      existing
+        ? {
+            content_hash: existing.content_hash ?? null,
+            content_md: existing.content_md ?? null,
+            has_body: Number(existing.has_body ?? 0) === 1
+          }
+        : null
+    );
+  }
 
   if (!existing) {
     // D1 没有交互式事务：正文行、版本快照与 content.created 事件必须在同一个
@@ -664,7 +696,7 @@ export async function deleteContentByPk(
   pk: string,
   bucket?: R2Bucket,
   cacheOrigins?: string[]
-): Promise<{ deleted: boolean; notFound?: boolean }> {
+): Promise<{ deleted: boolean; notFound?: boolean; partialCleanup?: boolean }> {
   return withKeyLock(pk, async () => {
     const existing = await db.prepare(`SELECT pk, title, content_hash FROM contents WHERE pk = ?`)
       .get<{ pk: string; title: string | null; content_hash: string | null }>(pk);
@@ -673,14 +705,45 @@ export async function deleteContentByPk(
     const versionRows = await db.prepare(
       `SELECT DISTINCT version_hash FROM content_versions WHERE content_pk = ?`
     ).all<{ version_hash: string }>(pk);
-    const threadRows = await db.prepare(
-      `SELECT root_id, r2_key FROM comment_threads WHERE content_pk = ? LIMIT 900`
-    ).all<{ root_id: string; r2_key: string }>(pk);
+
+    const threadR2Keys: string[] = [];
+    let lastRootId = "";
+    const THREAD_PAGE_SIZE = 900;
+    const THREAD_SAFETY_CAP = 30_000;
+    while (threadR2Keys.length < THREAD_SAFETY_CAP) {
+      const batchRows = await db.prepare(
+        lastRootId
+          ? `SELECT root_id, r2_key FROM comment_threads WHERE content_pk = ? AND root_id > ? ORDER BY root_id ASC LIMIT ?`
+          : `SELECT root_id, r2_key FROM comment_threads WHERE content_pk = ? ORDER BY root_id ASC LIMIT ?`
+      ).all<{ root_id: string; r2_key: string }>(...(lastRootId ? [pk, lastRootId, THREAD_PAGE_SIZE] : [pk, THREAD_PAGE_SIZE]));
+      if (batchRows.length === 0) break;
+      for (const t of batchRows) {
+        if (t.r2_key) threadR2Keys.push(t.r2_key);
+      }
+      lastRootId = batchRows[batchRows.length - 1].root_id;
+      if (batchRows.length < THREAD_PAGE_SIZE) break;
+    }
 
     const hashes = new Set<string>();
     if (existing.content_hash) hashes.add(existing.content_hash);
     for (const v of versionRows) {
       if (v.version_hash) hashes.add(v.version_hash);
+    }
+
+    // R2 delete 天然幂等：先删主 R2 再删 D1，若主 R2 失败直接抛错让用户重试，不留孤儿对象
+    if (bucket) {
+      const r2Keys: string[] = [`html/${pk}`, `md/${pk}`];
+      for (const h of hashes) {
+        r2Keys.push(`html/${pk}/${h}`, `md/${pk}/${h}`);
+      }
+      for (const k of threadR2Keys) {
+        r2Keys.push(k);
+      }
+      const uniqueR2Keys = Array.from(new Set(r2Keys));
+      for (let i = 0; i < uniqueR2Keys.length; i += 1000) {
+        const chunk = uniqueR2Keys.slice(i, i + 1000);
+        await bucket.delete(chunk);
+      }
     }
 
     // 显式删除所有外键子表并留存一条 content.deleted 审计事件；
@@ -706,39 +769,49 @@ export async function deleteContentByPk(
 
     await ackCommentRefreshQueue([pk]).catch(() => {});
 
+    let partialCleanup = false;
     if (bucket) {
-      // 优先清理当前正文与旧 key 的边缘缓存，避免 1 年 immutable 缓存继续返回已删正文
       if (cacheOrigins && cacheOrigins.length > 0) {
         const urgentHtmlKeys = [`html/${pk}`];
-        if (existing.content_hash) urgentHtmlKeys.push(`html/${pk}/${existing.content_hash}`);
+        for (const h of hashes) urgentHtmlKeys.push(`html/${pk}/${h}`);
         await Promise.allSettled(urgentHtmlKeys.map(k => purgeR2EdgeCache(k, { cacheOrigins })));
       }
 
-      const r2Keys: string[] = [`html/${pk}`, `md/${pk}`];
-      for (const h of hashes) {
-        r2Keys.push(`html/${pk}/${h}`, `md/${pk}/${h}`);
-      }
-      for (const t of threadRows) {
-        if (t.r2_key) r2Keys.push(t.r2_key);
-      }
-      // 使用 R2 原生批量 delete(string[])：单次子请求最多删除 1,000 个对象，绝不撞 Workers 50 子请求上限
-      const keysToDelete = Array.from(new Set(r2Keys)).slice(0, 1000);
-      if (keysToDelete.length > 0) {
-        await bucket.delete(keysToDelete).catch(() => {});
-      }
-
-      // 尽力清理活跃可写外部 SQL 扩容库里的正文与评论副本（受子请求预算约束，最多前 2 个活跃库）
-      const activeCommentTargets = await resolveActiveOffloadTargets(bucket, "comments").catch(() => []);
-      const activeContentTargets = await resolveActiveOffloadTargets(bucket, "contents").catch(() => []);
-      const sqlTargetsMap = new Map<string, (typeof activeCommentTargets)[number]>();
-      for (const t of [...activeCommentTargets, ...activeContentTargets]) {
+      // 覆盖全部可读外部 SQL 目标（含 archive 归档库）并在子请求预算内执行清理
+      const [commentTargetsRes, contentTargetsRes] = await Promise.all([
+        listReadableCommentOffloadTargets(bucket).catch(err => {
+          partialCleanup = true;
+          console.warn(`[deleteContentByPk] listReadableCommentOffloadTargets failed (${pk}):`, err);
+          return [];
+        }),
+        listReadableContentOffloadTargets(bucket).catch(err => {
+          partialCleanup = true;
+          console.warn(`[deleteContentByPk] listReadableContentOffloadTargets failed (${pk}):`, err);
+          return [];
+        })
+      ]);
+      const sqlTargetsMap = new Map<string, (typeof commentTargetsRes)[number]>();
+      for (const t of [...commentTargetsRes, ...contentTargetsRes]) {
         if (t.provider === "turso" || t.provider === "cloudflare_d1") {
           sqlTargetsMap.set(t.id, t);
         }
       }
-      const sqlTargets = Array.from(sqlTargetsMap.values()).slice(0, 2);
-      await Promise.allSettled(
-        sqlTargets.map(target =>
+      const allSqlTargets = Array.from(sqlTargetsMap.values());
+      const MAX_EXTERNAL_SQL_SUBREQUESTS = 24;
+      let usedBudget = 0;
+      const targetsToRun: typeof allSqlTargets = [];
+      for (const t of allSqlTargets) {
+        const cost = t.provider === "cloudflare_d1" ? 5 : 1;
+        if (usedBudget + cost > MAX_EXTERNAL_SQL_SUBREQUESTS) {
+          partialCleanup = true;
+          console.warn(`[deleteContentByPk] skipped external cleanup for ${t.name || t.id} (${pk}): subrequest budget exceeded`);
+          continue;
+        }
+        usedBudget += cost;
+        targetsToRun.push(t);
+      }
+      const results = await Promise.allSettled(
+        targetsToRun.map(target =>
           executeRemoteSqlBatch(
             target,
             [
@@ -752,8 +825,15 @@ export async function deleteContentByPk(
           )
         )
       );
+      results.forEach((res, idx) => {
+        if (res.status === "rejected") {
+          partialCleanup = true;
+          const target = targetsToRun[idx];
+          console.warn(`[deleteContentByPk] external SQL cleanup failed (${target?.name || target?.id}, ${pk}):`, res.reason);
+        }
+      });
     }
 
-    return { deleted: true };
+    return partialCleanup ? { deleted: true, partialCleanup: true } : { deleted: true };
   });
 }

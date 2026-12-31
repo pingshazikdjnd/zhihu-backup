@@ -93,10 +93,10 @@ export async function isCommentRefreshQueued(pk: string): Promise<boolean> {
 
 export async function enqueueCommentRefresh(
   pk: string
-): Promise<{ queued: boolean; alreadyQueued: boolean; count: number }> {
+): Promise<{ queued: boolean; alreadyQueued: boolean; full?: boolean; count: number }> {
   const normalizedPk = (pk || "").trim();
   if (!normalizedPk) return { queued: false, alreadyQueued: false, count: 0 };
-  return updateQueueWithCas<{ queued: boolean; alreadyQueued: boolean; count: number }>(current => {
+  return updateQueueWithCas<{ queued: boolean; alreadyQueued: boolean; full?: boolean; count: number }>(current => {
     if (current.some(item => item.pk === normalizedPk)) {
       return {
         next: current,
@@ -104,8 +104,15 @@ export async function enqueueCommentRefresh(
         result: { queued: true, alreadyQueued: true, count: current.length }
       };
     }
+    if (current.length >= MAX_REFRESH_QUEUE_ITEMS) {
+      return {
+        next: current,
+        changed: false,
+        result: { queued: false, alreadyQueued: false, full: true, count: current.length }
+      };
+    }
     const next: CommentRefreshQueueItem[] = [
-      ...current.slice(-(MAX_REFRESH_QUEUE_ITEMS - 1)),
+      ...current,
       { pk: normalizedPk, requestedAt: new Date().toISOString() }
     ];
     return {

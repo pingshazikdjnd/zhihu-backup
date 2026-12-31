@@ -93,8 +93,10 @@ export async function planCommentSync(
   if (ctx.stats.circuitBroken || ctx.stats.riskExhausted) return { action: "skip" };
   if (opts.forceFull) return { action: mode === "hot" ? "hot" : "full" };
 
-  // 本轮 refresh-queue 已全量刷过的内容不再重复抓评
-  if (ctx.refreshedThisRun?.has(contentPk)) return { action: "skip" };
+  // 本轮 refresh-queue 已全量刷过的内容不再重复抓评；若随后观测到更高评论数则允许继续补抓
+  if (ctx.refreshedThisRun?.has(contentPk) && existing && incomingCount <= existing.commentCount) {
+    return { action: "skip" };
+  }
 
   if (ctx.commentSyncIncomplete.has(contentPk)) {
     return { action: mode === "hot" ? "hot" : "full" };
@@ -127,27 +129,56 @@ export async function planCommentSync(
     if (mode === "hot") return { action: "hot" };
     if (!opts.isFast) return { action: "full" };
     const stored = await ctx.worker.fetchStoredCommentState(contentPk, { sort: "latest", limit: 50 });
-    if (!stored || stored.degraded || stored.storedRoots === 0) {
+    if (!stored || stored.degraded || stored.storedRoots === 0 || stored.hasIncompleteRoot) {
       return { action: "full" };
     }
     return { action: "watermark", stored };
   }
 
-  // 非 fast 全量模式：自动修复主库未完成线程，以及此前 --fast 跳过的掉评删除对账
+  let cachedStoredState: StoredCommentState | null | undefined;
+  const loadStoredState = async (limit: number) => {
+    if (cachedStoredState !== undefined) return cachedStoredState;
+    cachedStoredState = await ctx.worker.fetchStoredCommentState(contentPk, { sort: "latest", limit });
+    return cachedStoredState;
+  };
+
+  // 非 fast 全量模式：自动修复主库未完成线程、稀疏根覆盖缺口，以及此前 --fast 跳过的掉评删除对账
   if (!opts.isFast && mode === "full") {
     if (
       existing.hasIncompleteMainComments ||
       incomingCount < existing.commentCount ||
-      (existing.archivedCommentCount > incomingCount && incomingCount < existing.archivedCommentCount)
+      incomingCount < existing.archivedCommentCount
     ) {
       return { action: "full" };
+    }
+    if (
+      !opts.commentOffloadActive &&
+      incomingCount > 0 &&
+      typeof existing.mainRootCount === "number" &&
+      existing.mainRootCount < 50 &&
+      existing.mainRootCount * 3 < incomingCount
+    ) {
+      const stored = await loadStoredState(50);
+      if (stored && !stored.degraded) {
+        if (stored.hasIncompleteRoot || stored.storedRoots === 0) {
+          return { action: "full" };
+        }
+        let covered = 0;
+        for (const rootId of stored.knownRootIds) {
+          covered += 1 + (stored.knownRootChildCounts.get(rootId) ?? 0);
+        }
+        const noMoreRoots = stored.hasMore === false || stored.storedRoots < 50;
+        if (noMoreRoots && covered < incomingCount) {
+          return { action: "full" };
+        }
+      }
     }
   }
 
   // 评论数未增：主库无评论且未启用外部评论分流时探一次是否从未抓取过评论；
   // 若启用了外部评论分流且 --fast 模式已有 commentCount > 0，避免对每篇未变动内容发起外库 N+1 探测
   if (!existing.hasMainComments && !(opts.isFast && opts.commentOffloadActive && existing.commentCount > 0)) {
-    const stored = await ctx.worker.fetchStoredCommentState(contentPk, { sort: "latest", limit: 5 });
+    const stored = await loadStoredState(5);
     if (stored && !stored.degraded && stored.storedRoots === 0) {
       return { action: mode === "hot" ? "hot" : "full" };
     }
@@ -165,7 +196,7 @@ export async function syncCommentsForContent(
   sourceId: string,
   mode: CommentSyncMode,
   expectedCommentCount?: number,
-  opts?: { watermarkState?: StoredCommentState }
+  opts?: { watermarkState?: StoredCommentState; expectedDelta?: number; requireReconcile?: boolean }
 ): Promise<"ok" | "closed" | "failed"> {
   if (mode === "none") return "ok";
   if (sourceType !== "answer" && sourceType !== "article") return "closed";
@@ -223,6 +254,9 @@ export async function syncCommentsForContent(
     // 增量水位模式给安全上限 30 页（300 条最新根评论），防止水位全部被删时无界翻页
     let maxPages = mode === "full" ? (isWatermarkIncremental ? 30 : MAX_COMMENT_PAGES) : 1;
     let consecutiveKnownRoots = 0;
+    let explainedDelta = 0;
+    const expectedDelta = Math.max(0, Number(opts?.expectedDelta) || 0);
+    const relaxedKnownStop = Math.min(Math.max(10, knownRootIds.size), 60);
     let detectedCommentStatus: "open" | "closed" | undefined;
     let detectedCommentStatusText: string | undefined;
     let statusSubmitted = false;
@@ -431,6 +465,11 @@ export async function syncCommentsForContent(
           }
         }
         const effectiveKnownChildCount = knownInfo ? knownInfo.childCount : knownChildCount;
+        if (!isKnownRoot) {
+          explainedDelta += 1 + childCount;
+        } else {
+          explainedDelta += Math.max(0, childCount - effectiveKnownChildCount);
+        }
         const isSettledKnownRoot =
           isKnownRoot &&
           !rootFieldsChanged &&
@@ -442,10 +481,12 @@ export async function syncCommentsForContent(
             // 置顶评论会排在 order_by=ts 头部，绝不能计入连续已知根计数，否则会提前截断真正的新评论
             if (!isPinnedRoot) {
               consecutiveKnownRoots++;
-            }
-            if (!isPinnedRoot && consecutiveKnownRoots >= WATERMARK_CONSECUTIVE_KNOWN_STOP) {
-              watermarkStoppedEarly = true;
-              break;
+              const deltaExplained = expectedDelta === 0 || explainedDelta >= expectedDelta;
+              const stopThreshold = deltaExplained ? WATERMARK_CONSECUTIVE_KNOWN_STOP : relaxedKnownStop;
+              if (consecutiveKnownRoots >= stopThreshold) {
+                watermarkStoppedEarly = true;
+                break;
+              }
             }
             continue;
           } else if (!isPinnedRoot) {
@@ -639,7 +680,7 @@ export async function syncCommentsForContent(
     return "ok";
   }
   if (mode === "full" && cIncomplete) {
-    if (fellBackToScore && cIsEnd && !cFailed && !childPageLimited) {
+    if (fellBackToScore && cIsEnd && !cFailed && !childPageLimited && !opts?.requireReconcile) {
       ctx.commentSyncIncomplete.delete(contentPk);
       markCommentsSyncedThisRun(ctx, contentPk, mode, "ok");
       return "ok";
@@ -677,7 +718,8 @@ export async function syncCommentsIfNeeded(
   if (plan.action === "skip") return false;
   if (plan.action === "watermark") {
     await syncCommentsForContent(ctx, sourceType, sourceId, "full", explicitCount, {
-      watermarkState: plan.stored
+      watermarkState: plan.stored,
+      expectedDelta: existing ? Math.max(0, incomingCount - existing.commentCount) : 0
     });
     return true;
   }

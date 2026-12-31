@@ -206,8 +206,14 @@ export default function AuthPage() {
   };
 
   const saveConfig = async (section: CfgSection) => {
-    if (!cfgInitRef.current && !status) {
-      setCfgMsg({ section, type: "err", text: "正在加载当前服务器配置，请稍候再保存" });
+    if (!cfgInitRef.current) {
+      setCfgMsg({
+        section,
+        type: "err",
+        text: status?.readAuthRequired
+          ? "当前已开启私有读取保护，请先在页面顶部输入并验证操作密码以加载服务器配置"
+          : "正在加载当前服务器配置，请稍候再保存"
+      });
       return;
     }
     const reqToken = token.trim();
@@ -254,17 +260,24 @@ export default function AuthPage() {
         return;
       }
       persistTokenIfUnchanged(reqToken);
-      if (sectionRevRef.current[section] === startRev) {
+      const unchangedRev = sectionRevRef.current[section] === startRev;
+      if (unchangedRev) {
         dirtySectionsRef.current.delete(section);
-        if (res.syncConfig) {
-          setCfg(prev => mergeCleanSections(prev, res.syncConfig, [section]));
-        }
+      }
+      if (res.syncConfig) {
+        setCfg(prev => mergeCleanSections(prev, res.syncConfig, unchangedRev ? [section] : []));
       }
       if (section === "ai") {
         setFallbackKeyInput("");
         setClearFallbackKey(false);
       }
-      setCfgMsg({ section, type: "ok", text: "设置已保存生效！下次自动或手动同步将按新策略执行。" });
+      setCfgMsg({
+        section,
+        type: "ok",
+        text: unchangedRev
+          ? "设置已保存生效！下次自动或手动同步将按新策略执行。"
+          : "提交的设置已保存，当前修改尚未保存，请再次保存。"
+      });
       load(false);
     } catch (e: any) {
       if (!aliveRef.current || gen !== getStoreGeneration()) return;

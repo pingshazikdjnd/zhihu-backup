@@ -44,8 +44,8 @@ const IMAGE_TASK_KICK_TOTAL_LIMIT = 4;
 const MAX_IMAGE_TASK_ATTEMPTS = 3;
 const PROCESSING_STALE_MS = 10 * 60 * 1000;
 // failed 任务的重试冷却拉长到 72 小时，防止永久 404 死图每 6 小时反复复活刷 D1 写配额。
-const FAILED_RETRY_COOLDOWN_MS = 72 * 60 * 60 * 1000;
-const PERMANENT_IMAGE_ERROR_RE = /\b(?:404|410)\b/;
+export const FAILED_RETRY_COOLDOWN_MS = 72 * 60 * 60 * 1000;
+export const PERMANENT_IMAGE_ERROR_RE = /\b(?:404|410)\b/;
 
 export type ImageTaskStatus = "pending" | "processing" | "done" | "failed";
 
