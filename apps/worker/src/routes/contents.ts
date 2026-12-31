@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { deleteContentByPk, getContentDetail, listContents } from "../services/contents.js";
+import { DELETING_CONTENT_HASH_PREFIX, deleteContentByPk, getContentDetail, listContents } from "../services/contents.js";
 import {
   getChildCommentsDetailed,
   probeIncompleteLiveRoot,
@@ -136,7 +136,8 @@ contentRoutes.get("/:pk", async c => {
   const detail = await getContentDetail(pk);
   if (detail && detail.content) {
     // 新 key 带 content_hash（旧版本不会被覆盖）；读不到就回落旧 key，兼容历史数据
-    const hash = detail.content.content_hash as string | null | undefined;
+    const rawHash = detail.content.content_hash as string | null | undefined;
+    const hash = rawHash && !rawHash.startsWith(DELETING_CONTENT_HASH_PREFIX) ? rawHash : null;
     let htmlFound = false;
 
     const cacheOrigin = resolveEdgeCacheOrigin(c.req.url, c.env.ALLOWED_ORIGIN);

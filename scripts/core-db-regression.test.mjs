@@ -9484,6 +9484,81 @@ test("PR #26 deep-audit worker fixes: legacy external D1 delete, discovery degra
       if (prevCaches === undefined) delete globalThis.caches;
       else globalThis.caches = prevCaches;
     }
+
+    // Two-phase safe delete: if R2 body delete succeeds and D1 db.batch fails,
+    // (a) normal re-ingest without forceRewriteBody still detects missing body (hasBody=false) and restores R2 + D1 cleanly without duplicate versions;
+    // (b) retrying delete still reconstructs the original content_hash from __deleting__:<hash> and cleans up both R2 and D1.
+    const envTwoPhase = makeEnv();
+    const bodyHtml = "<p>two-phase safe delete body content</p>";
+    const ingestPayload = {
+      sourceType: "answer",
+      sourceId: "74007",
+      title: "Two-phase delete recovery",
+      sourceUrl: "https://www.zhihu.com/question/74000/answer/74007",
+      contentHtml: bodyHtml,
+      voteupCount: 12,
+      commentCount: 0
+    };
+    const initIngest = await (await callWorker(envTwoPhase, "/ingest/content", authJson("test-secret", ingestPayload))).json();
+    const origHash = initIngest.hash;
+    assert.ok(origHash && origHash.length > 8, "Initial ingest must produce a content_hash");
+    assert.ok(await envTwoPhase.BUCKET.get(`html/answer:74007/${origHash}`), "Initial R2 HTML object must exist");
+    assert.equal(
+      envTwoPhase.DB.sqlite.prepare(`SELECT COUNT(*) AS c FROM content_versions WHERE content_pk = ?`).get("answer:74007").c,
+      1
+    );
+
+    // Fault injection (a): fail D1 db.batch after R2 delete, then recover via normal ingest (no retry delete)
+    const origBatch = envTwoPhase.DB.batch.bind(envTwoPhase.DB);
+    let failNextBatch = true;
+    envTwoPhase.DB.batch = async stmts => {
+      if (failNextBatch) {
+        failNextBatch = false;
+        throw new Error("injected D1 batch failure during delete");
+      }
+      return origBatch(stmts);
+    };
+    const failedDelRes = await callWorker(envTwoPhase, "/api/contents/answer%3A74007/delete", authJson("test-secret", {}));
+    assert.ok(failedDelRes.status >= 500, `Failed D1 batch delete must return 5xx, got ${failedDelRes.status}`);
+    assert.equal(await envTwoPhase.BUCKET.get(`html/answer:74007/${origHash}`), null, "R2 body was deleted before D1 batch failed");
+
+    const checkAfterFail = await (
+      await callWorker(envTwoPhase, "/ingest/check-existing", authJson("test-secret", { pks: ["answer:74007"] }))
+    ).json();
+    assert.equal(checkAfterFail.existing["answer:74007"].hasBody, false, "Interrupted delete must mark hasBody=false so normal sync repairs body");
+    assert.equal(checkAfterFail.existing["answer:74007"].contentHash, `__deleting__:${origHash}`);
+
+    // Normal ingest with identical body (no forceRewriteBody) must rewrite R2 and restore D1 without duplicate version rows
+    const repairRes = await (await callWorker(envTwoPhase, "/ingest/content", authJson("test-secret", ingestPayload))).json();
+    assert.equal(repairRes.hash, origHash);
+    const repairedObj = await envTwoPhase.BUCKET.get(`html/answer:74007/${origHash}`);
+    assert.ok(repairedObj && (await repairedObj.text()).includes("two-phase safe delete body content"), "Normal ingest must rewrite deleted R2 body");
+    const checkAfterRepair = await (
+      await callWorker(envTwoPhase, "/ingest/check-existing", authJson("test-secret", { pks: ["answer:74007"] }))
+    ).json();
+    assert.equal(checkAfterRepair.existing["answer:74007"].hasBody, true, "Repaired content must restore hasBody=true");
+    assert.equal(checkAfterRepair.existing["answer:74007"].contentHash, origHash, "Repaired content must restore original contentHash");
+    assert.equal(
+      envTwoPhase.DB.sqlite.prepare(`SELECT COUNT(*) AS c FROM content_versions WHERE content_pk = ?`).get("answer:74007").c,
+      1,
+      "Recovering identical body hash must not insert duplicate content_versions rows"
+    );
+
+    // Fault injection (b): fail D1 batch again, simulate residual R2 object, then retry delete and verify full cleanup
+    failNextBatch = true;
+    const failedDelRes2 = await callWorker(envTwoPhase, "/api/contents/answer%3A74007/delete", authJson("test-secret", {}));
+    assert.ok(failedDelRes2.status >= 500);
+    await envTwoPhase.BUCKET.put(`html/answer:74007/${origHash}`, "<p>residual</p>");
+    const retryDelRes = await (
+      await callWorker(envTwoPhase, "/api/contents/answer%3A74007/delete", authJson("test-secret", {}))
+    ).json();
+    assert.equal(retryDelRes.deleted, true, "Retry delete after failed D1 batch must succeed");
+    assert.equal(await envTwoPhase.BUCKET.get(`html/answer:74007/${origHash}`), null, "Retry delete must still reconstruct origHash and delete residual R2 object");
+    assert.equal(
+      envTwoPhase.DB.sqlite.prepare(`SELECT COUNT(*) AS c FROM contents WHERE pk = ?`).get("answer:74007").c,
+      0,
+      "Retry delete must remove D1 content row"
+    );
   } finally {
     globalThis.fetch = origFetch;
   }

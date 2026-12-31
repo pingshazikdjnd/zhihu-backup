@@ -26,6 +26,14 @@ export { computeContentHash, normalizeHtmlForHash };
 const SEARCH_TEXT_LIMIT = 4000;
 
 /**
+ * 两阶段删除临时 hash 前缀：在删主 R2 对象之前先把 D1 的 content_hash 标记为
+ * `__deleting__:<原hash>` 并清空 `content_md`，确保：
+ * 1) 若后续 R2 或 D1 batch 失败且用户重试删除，仍可还原原 hash 完整清理所有对象；
+ * 2) 若用户不再重试删除，后续普通同步看到的 `has_body=0` 且 hash 不匹配，会自动补写 R2 正文并恢复。
+ */
+export const DELETING_CONTENT_HASH_PREFIX = "__deleting__:";
+
+/**
  * 占位 URL 识别：抓取端缺字段时会拼出 /question/undefined/、/answer/null 这类地址。
  * 只认整段恰为 undefined/null 的路径段，普通单词（如 nullable）不受影响。
  */
@@ -318,14 +326,25 @@ async function upsertContentInner(
   const profileChanges: string[] = [];
   const counterChanges: string[] = [];
   let isBodyChanged = false;
+  let isRecoveringDeletedBody = false;
 
   // title 参与变更检测：否则"仅改标题"的更新走零事件分支，标题根本不落库
   if (existing.title !== safeTitle) {
     bodyChanges.push(`标题(${existing.title || "无"} -> ${safeTitle || "无"})`);
   }
   if (existing.content_hash !== contentHash) {
-    bodyChanges.push("正文已更新");
-    isBodyChanged = true;
+    const rawDeletingHash =
+      typeof existing.content_hash === "string" && existing.content_hash.startsWith(DELETING_CONTENT_HASH_PREFIX)
+        ? existing.content_hash.slice(DELETING_CONTENT_HASH_PREFIX.length)
+        : null;
+    if (rawDeletingHash !== null && rawDeletingHash === contentHash) {
+      // 从中断的删除中恢复同一版正文：走 bodyChanges 更新写回 content_hash/content_md，但不记为正文改写
+      bodyChanges.push("正文已修复");
+      isRecoveringDeletedBody = true;
+    } else {
+      bodyChanges.push("正文已更新");
+      isBodyChanged = true;
+    }
   }
   if (isSignificantCounterDelta(existing.voteup_count, safeVoteupCount)) {
     counterChanges.push(`点赞数(${existing.voteup_count} -> ${safeVoteupCount})`);
@@ -488,7 +507,7 @@ async function upsertContentInner(
       pk
     ));
 
-    // 同样：无正文的更新不写版本，只更新计数
+    // 同样：无正文的更新不写版本，只更新计数；从删除中断恢复同一版正文时仅在缺失版本行时补齐（避免重复版本快照）
     if (isBodyChanged && (rawHtml || rawMd)) {
       stmts.push(db.prepare(`
         INSERT INTO content_versions (
@@ -505,6 +524,29 @@ async function upsertContentInner(
         safeVoteupCount,
         safeCommentCount,
         now
+      ));
+    } else if (isRecoveringDeletedBody && (rawHtml || rawMd)) {
+      stmts.push(db.prepare(`
+        INSERT INTO content_versions (
+          content_pk, version_hash, title, content_html, content_md, excerpt,
+          voteup_count, comment_count, snapshot_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM content_versions WHERE content_pk = ? AND version_hash = ?
+        )
+      `).raw(
+        pk,
+        contentHash,
+        safeTitle,
+        "",
+        "",
+        safeExcerpt,
+        safeVoteupCount,
+        safeCommentCount,
+        now,
+        pk,
+        contentHash
       ));
     }
 
@@ -735,8 +777,8 @@ export async function deleteContentByPk(
     // 动态估算已消耗的 Workers 子请求数（覆盖 authorizeWrite + 初始 2 次 D1 查询），
     // 为免费版 50 子请求上限预留安全余量，避免大帖删完主库后清理外部库撞 Too many subrequests
     let usedSubrequests = 3;
-    const existing = await db.prepare(`SELECT pk, title, content_hash FROM contents WHERE pk = ?`)
-      .get<{ pk: string; title: string | null; content_hash: string | null }>(pk);
+    const existing = await db.prepare(`SELECT pk, title, content_hash, content_md FROM contents WHERE pk = ?`)
+      .get<{ pk: string; title: string | null; content_hash: string | null; content_md: string | null }>(pk);
     if (!existing) return { deleted: false, notFound: true };
 
     const versionRows = await db.prepare(
@@ -775,14 +817,27 @@ export async function deleteContentByPk(
       }
     }
 
+    const rawExistingHash =
+      typeof existing.content_hash === "string" && existing.content_hash.startsWith(DELETING_CONTENT_HASH_PREFIX)
+        ? existing.content_hash.slice(DELETING_CONTENT_HASH_PREFIX.length)
+        : (existing.content_hash || "");
     const hashes = new Set<string>();
-    if (existing.content_hash) hashes.add(existing.content_hash);
+    if (rawExistingHash) hashes.add(rawExistingHash);
     for (const v of versionRows) {
       if (v.version_hash) hashes.add(v.version_hash);
     }
 
-    // R2 delete 天然幂等：先删主 R2 再删 D1，若主 R2 失败直接抛错让用户重试，不留孤儿对象
+    // 两阶段安全删除：在删除主 R2 对象之前，先以 O(1) 主键更新将 D1 的 content_md 置空并把
+    // content_hash 标记为 `__deleting__:<rawHash>`。
+    // - 若后续 R2 删除或 D1 batch 失败且用户重试删除：可从前缀还原原 hash，不丢失任何待清理对象；
+    // - 若用户放弃重试删除：后续普通同步看到的 `has_body=0` 且 hash 不匹配，会自动触发重新抓取与 R2 补写。
     if (bucket) {
+      const deletingHash = `${DELETING_CONTENT_HASH_PREFIX}${rawExistingHash}`;
+      if (existing.content_hash !== deletingHash || existing.content_md) {
+        usedSubrequests++;
+        await db.prepare(`UPDATE contents SET content_md = '', content_hash = ? WHERE pk = ?`).run(deletingHash, pk);
+      }
+
       const r2Keys: string[] = [`html/${pk}`, `md/${pk}`];
       for (const h of hashes) {
         r2Keys.push(`html/${pk}/${h}`, `md/${pk}/${h}`);

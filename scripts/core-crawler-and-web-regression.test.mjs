@@ -2475,6 +2475,238 @@ test("PR #26 deep-audit fixes: archivedCommentCount non-loop, cross-stage preExi
       storeMod.clearAllStores();
       assert.equal(storeMod.getStoreGeneration(), gen0 + 1);
       assert.equal(storeMod.getCollectionMutationGeneration(), mut0 + 2);
+
+      // Pagination mutation retry regression (#1 CollectionsPage + #2 QuestionsPage):
+      // when page > 1 is in flight and collectionMutationGeneration bumps, both pages must retry from page 1
+      // so offset shift from removing an earlier item does not drop boundary item 51.
+      const uiDir2 = path.join(tempDir, "web-pages-pagination-retry");
+      mkdirSync(path.join(uiDir2, "lib"), { recursive: true });
+      mkdirSync(path.join(uiDir2, "components"), { recursive: true });
+      mkdirSync(path.join(uiDir2, "pages"), { recursive: true });
+      writeFileSync(
+        path.join(uiDir2, "react-stub.mjs"),
+        `let hookStates = [];
+let hookIdx = 0;
+let activeComponent = null;
+let effectCleanups = [];
+export function __mount(comp) {
+  hookStates = [];
+  effectCleanups = [];
+  activeComponent = comp;
+  return __render();
+}
+export function __render() {
+  hookIdx = 0;
+  return activeComponent();
+}
+export function __unmount() {
+  for (const fn of effectCleanups) if (typeof fn === "function") fn();
+  effectCleanups = [];
+}
+export function useState(init) {
+  const idx = hookIdx++;
+  if (!(idx in hookStates)) hookStates[idx] = typeof init === "function" ? init() : init;
+  return [hookStates[idx], val => { hookStates[idx] = typeof val === "function" ? val(hookStates[idx]) : val; }];
+}
+export function useRef(init) {
+  const idx = hookIdx++;
+  if (!(idx in hookStates)) hookStates[idx] = { current: init };
+  return hookStates[idx];
+}
+export function useMemo(fn) { return fn(); }
+export function useCallback(fn) { return fn; }
+export function useEffect(fn) {
+  const idx = hookIdx++;
+  if (!(idx in hookStates)) {
+    hookStates[idx] = true;
+    const cleanup = fn();
+    if (typeof cleanup === "function") effectCleanups.push(cleanup);
+  }
+}
+`,
+        "utf8"
+      );
+      writeFileSync(
+        path.join(uiDir2, "jsx-runtime-stub.mjs"),
+        `export const Fragment = Symbol("Fragment");
+export function jsx(type, props) { return { type, props }; }
+export const jsxs = jsx;`,
+        "utf8"
+      );
+      writeFileSync(
+        path.join(uiDir2, "router-stub.mjs"),
+        `export function useParams() { return {}; }
+export function Link(props) { return { type: "a", props }; }`,
+        "utf8"
+      );
+      writeFileSync(
+        path.join(uiDir2, "lib", "api.js"),
+        `let handler = async () => ({});
+export function __setApiHandler(fn) { handler = fn; }
+export function api(p, init) { return handler(p, init); }`,
+        "utf8"
+      );
+      writeFileSync(path.join(uiDir2, "lib", "navigation.js"), `export function useSafeBack() { return () => {}; }`, "utf8");
+      writeFileSync(path.join(uiDir2, "components", "ReadAuthNotice.js"), `export default function ReadAuthNotice() { return null; }`, "utf8");
+      writeFileSync(
+        path.join(uiDir2, "components", "Skeleton.js"),
+        `export function DetailSkeleton() { return null; }
+export function FeedCardSkeleton() { return null; }`,
+        "utf8"
+      );
+      writeFileSync(
+        path.join(uiDir2, "components", "VirtualList.js"),
+        `export let lastEndSentinelRef = null;
+export default function VirtualList({ items, renderItem, endSentinelRef }) {
+  lastEndSentinelRef = endSentinelRef || null;
+  return { type: "div", props: { children: items.map(renderItem) } };
+}`,
+        "utf8"
+      );
+      const transpilePage = (srcRel, outRel, rewrite = s => s) => {
+        const out = rewrite(
+          ts.transpileModule(readFileSync(path.join(repoRoot, srcRel), "utf8"), {
+            compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX }
+          }).outputText
+        );
+        writeFileSync(path.join(uiDir2, outRel), out, "utf8");
+      };
+      const rewritePageImports = code =>
+        code
+          .replace(/from\s+"react"/g, `from "../react-stub.mjs"`)
+          .replace(/from\s+"react\/jsx-runtime"/g, `from "../jsx-runtime-stub.mjs"`)
+          .replace(/from\s+"react-router-dom"/g, `from "../router-stub.mjs"`);
+      transpilePage("apps/web/src/lib/format.ts", path.join("lib", "format.js"));
+      transpilePage("apps/web/src/lib/store.ts", path.join("lib", "store.js"));
+      transpilePage("apps/web/src/pages/CollectionsPage.tsx", path.join("pages", "CollectionsPage.mjs"), rewritePageImports);
+      transpilePage("apps/web/src/pages/QuestionsPage.tsx", path.join("pages", "QuestionsPage.mjs"), rewritePageImports);
+
+      const prevWin2 = globalThis.window;
+      const prevIO = globalThis.IntersectionObserver;
+      let ioCallback = null;
+      globalThis.window = {
+        scrollY: 0,
+        innerHeight: 800,
+        scrollTo: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {}
+      };
+      globalThis.IntersectionObserver = class {
+        constructor(cb) { ioCallback = cb; }
+        observe() {}
+        disconnect() {}
+      };
+      try {
+        const react2 = await import(pathToFileURL(path.join(uiDir2, "react-stub.mjs")).href);
+        const api2 = await import(pathToFileURL(path.join(uiDir2, "lib", "api.js")).href);
+        const store2 = await import(pathToFileURL(path.join(uiDir2, "lib", "store.js")).href);
+        const vl2 = await import(pathToFileURL(path.join(uiDir2, "components", "VirtualList.js")).href);
+        const CollectionsPage = (await import(pathToFileURL(path.join(uiDir2, "pages", "CollectionsPage.mjs")).href)).default;
+        const QuestionsPage = (await import(pathToFileURL(path.join(uiDir2, "pages", "QuestionsPage.mjs")).href)).default;
+
+        const findNodes2 = (node, pred, out = []) => {
+          if (!node || typeof node !== "object") return out;
+          if (Array.isArray(node)) { for (const c of node) findNodes2(c, pred, out); return out; }
+          if (typeof node.type === "function") { findNodes2(node.type(node.props || {}), pred, out); return out; }
+          if (pred(node)) out.push(node);
+          if (node.props?.children) findNodes2(node.props.children, pred, out);
+          return out;
+        };
+        const textOf2 = node => {
+          if (node == null || typeof node === "boolean") return "";
+          if (typeof node === "string" || typeof node === "number") return String(node);
+          if (Array.isArray(node)) return node.map(textOf2).join("");
+          return textOf2(node.props?.children);
+        };
+
+        // Case A: CollectionsPage page 2 mutated in flight must retry page 1 and keep boundary item 51
+        const mkItem = i => ({ id: i, content_pk: `answer:${i}`, title: `Item ${i}`, voteup_count: i, comment_count: 0, favorite_count: 0 });
+        store2.allCollectionsStore.activeTab = "items";
+        store2.allCollectionsStore.collections = [{ id: "col-1", title: "C1" }];
+        store2.allCollectionsStore.collectionsLoaded = true;
+        store2.allCollectionsStore.collectionsFetchedAt = Date.now();
+        store2.allCollectionsStore.items = Array.from({ length: 50 }, (_, idx) => mkItem(idx + 1));
+        store2.allCollectionsStore.itemsPage = 1;
+        store2.allCollectionsStore.itemsLoaded = true;
+        store2.allCollectionsStore.hasMoreItems = true;
+        store2.allCollectionsStore.itemsFetchedAt = Date.now();
+        const colReqs = [];
+        let resolveColPage2;
+        api2.__setApiHandler(reqPath => {
+          colReqs.push(reqPath);
+          if (reqPath.includes("page=2")) {
+            return new Promise(res => { resolveColPage2 = res; });
+          }
+          // After item 1 removed, page 1 contains items 2..51
+          return Promise.resolve({ data: Array.from({ length: 50 }, (_, idx) => mkItem(idx + 2)) });
+        });
+        const colTree = react2.__mount(() => CollectionsPage());
+        findNodes2(colTree, () => false); // traverse VirtualList to capture endSentinelRef
+        assert.equal(typeof vl2.lastEndSentinelRef, "function", "CollectionsPage must attach endSentinelRef");
+        vl2.lastEndSentinelRef({});
+        ioCallback([{ isIntersecting: true }]);
+        assert.deepEqual(colReqs, ["/api/collections/items?page=2&sort=time"]);
+        // Item 1 removed while page 2 is in flight
+        store2.invalidateCollectionMutationStores();
+        resolveColPage2({ data: Array.from({ length: 50 }, (_, idx) => mkItem(idx + 51)) });
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assert.deepEqual(
+          colReqs,
+          ["/api/collections/items?page=2&sort=time", "/api/collections/items?page=1&sort=time"],
+          "CollectionsPage must retry from page 1 after mutation instead of stale page 2"
+        );
+        const colIds = store2.allCollectionsStore.items.map(x => x.id);
+        assert.equal(colIds.length, 50);
+        assert.ok(!colIds.includes(1), "Removed item 1 must be cleared by page-1 replacement");
+        assert.ok(colIds.includes(51), "Boundary item 51 must not be skipped after offset shift");
+        assert.equal(store2.allCollectionsStore.itemsPage, 1);
+        assert.equal(store2.allCollectionsStore.hasMoreItems, true);
+        react2.__unmount();
+
+        // Case B: QuestionsPage page 2 mutated in flight must retry page 1 with committedQ and keep boundary q51
+        const mkQ = i => ({ question_id: `q${i}`, question_title: `Q ${i}`, answer_count: 1, upvoted_count: 0, faved_count: 1, latest_time: null });
+        store2.questionsStore.list = Array.from({ length: 50 }, (_, idx) => mkQ(idx + 1));
+        store2.questionsStore.page = 1;
+        store2.questionsStore.q = "topic";
+        store2.questionsStore.total = 100;
+        store2.questionsStore.hasMore = true;
+        store2.questionsStore.fetchedAt = Date.now();
+        const qReqs = [];
+        let resolveQPage2;
+        api2.__setApiHandler(reqPath => {
+          qReqs.push(reqPath);
+          if (reqPath.includes("page=2")) {
+            return new Promise(res => { resolveQPage2 = res; });
+          }
+          // After q1 removed, page 1 contains q2..q51, total=99
+          return Promise.resolve({ data: Array.from({ length: 50 }, (_, idx) => mkQ(idx + 2)), total: 99 });
+        });
+        const qTree = react2.__mount(() => QuestionsPage());
+        const loadMoreBtn = findNodes2(qTree, n => n.type === "button" && textOf2(n).includes("加载更多"))[0];
+        assert.ok(loadMoreBtn, "QuestionsPage must render load-more button");
+        loadMoreBtn.props.onClick();
+        assert.deepEqual(qReqs, ["/api/questions?page=2&q=topic"]);
+        store2.invalidateCollectionMutationStores();
+        resolveQPage2({ data: Array.from({ length: 50 }, (_, idx) => mkQ(idx + 51)), total: 100 });
+        await new Promise(resolve => setTimeout(resolve, 0));
+        assert.deepEqual(
+          qReqs,
+          ["/api/questions?page=2&q=topic", "/api/questions?page=1&q=topic&fresh=1"],
+          "QuestionsPage must retry from page 1 preserving search query after mutation"
+        );
+        const qIds = store2.questionsStore.list.map(x => x.question_id);
+        assert.equal(qIds.length, 50);
+        assert.ok(!qIds.includes("q1"), "Removed q1 must be cleared by page-1 replacement");
+        assert.ok(qIds.includes("q51"), "Boundary q51 must not be skipped after offset shift");
+        assert.equal(store2.questionsStore.page, 1);
+        assert.equal(store2.questionsStore.hasMore, true);
+        react2.__unmount();
+      } finally {
+        if (prevWin2 === undefined) delete globalThis.window;
+        else globalThis.window = prevWin2;
+        if (prevIO === undefined) delete globalThis.IntersectionObserver;
+        else globalThis.IntersectionObserver = prevIO;
+      }
     }
   } finally {
     globalThis.fetch = origFetch;

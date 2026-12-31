@@ -120,7 +120,7 @@ export default function CollectionsPage() {
       const res = await api<{ data: any[] }>(`/api/collections/items?page=${page}&sort=${sort}`);
       if (!aliveRef.current || seq !== itemsSeqRef.current || gen !== getStoreGeneration()) return;
       if (mutGen !== getCollectionMutationGeneration()) {
-        if (retryOnMutated) void fetchItems(page, sort, false);
+        if (retryOnMutated) void fetchItems(1, sort, false);
         return;
       }
       const incoming = Array.isArray(res?.data) ? res.data : [];

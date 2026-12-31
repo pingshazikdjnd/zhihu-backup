@@ -89,7 +89,7 @@ function QuestionList() {
       const res = await api<{ data: QuestionRow[]; total?: number }>(`/api/questions?${qs.toString()}`);
       if (!aliveRef.current || seq !== reqIdRef.current || gen !== getStoreGeneration()) return;
       if (mutGen !== getCollectionMutationGeneration()) {
-        if (retryOnMutated) void fetchPage(p, committedQ, true, false);
+        if (retryOnMutated) void fetchPage(1, committedQ, true, false);
         return;
       }
       const incoming = Array.isArray(res?.data) ? res.data : [];
