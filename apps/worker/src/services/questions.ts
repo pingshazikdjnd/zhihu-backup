@@ -1,4 +1,4 @@
-import { db, FAV_JOIN_SQL } from "../db.js";
+import { buildSubstringSearchClause, db, FAV_JOIN_SQL } from "../db.js";
 
 /**
  * 按知乎「问题」维度聚合用户赞同/收藏过的回答。
@@ -15,11 +15,9 @@ export async function listQuestions(params?: { page?: number; q?: string }) {
   const limit = 50;
   const offset = (page - 1) * limit;
 
-  const rawQ = (params?.q ?? "").trim().slice(0, 100);
-  const hasQ = rawQ.length > 0;
-  const escapedQ = hasQ ? `%${rawQ.replace(/[\\%_]/g, "\\$&")}%` : "";
-  const qClause = hasQ ? `AND (c.question_title LIKE ? ESCAPE '\\' OR c.title LIKE ? ESCAPE '\\')` : "";
-  const bindArgs = hasQ ? [escapedQ, escapedQ] : [];
+  const search = buildSubstringSearchClause(["c.question_title", "c.title"], params?.q ?? "", 100);
+  const qClause = search ? `AND ${search.clause}` : "";
+  const bindArgs = search ? search.params : [];
 
   // 仅按 c.question_id 分组：知乎问题改名会导致同一 question_id 下不同回答带有新旧标题，
   // 若按 (question_id, question_title) 分组会把同一问题拆成多行、拆碎计数并导致前端 React key 冲突。

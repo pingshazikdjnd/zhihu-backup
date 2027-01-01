@@ -1,4 +1,4 @@
-import { db } from "../db.js";
+import { buildSubstringSearchClause, db } from "../db.js";
 import { buildChangeStatement } from "./changes.js";
 import { hasOffloadedComments } from "./comments.js";
 import { ackCommentRefreshQueue } from "./refresh-queue.js";
@@ -690,13 +690,12 @@ export async function listContents(params: { type?: string; q?: string; author?:
   }
 
   if (params.q) {
-    // q 钳制：过长的关键词会让三字段 LIKE 撞 SQLite 的
-    // "LIKE or GLOB pattern too complex" 上限直接 500，截断到 100 字符
-    const q = params.q.slice(0, 100);
-    conditions.push(`(c.title LIKE ? ESCAPE '\\' OR c.question_title LIKE ? ESCAPE '\\' OR c.content_md LIKE ? ESCAPE '\\')`);
-    // 转义 LIKE 通配符：否则搜 "%" 会全表命中、"50%" 按 50* 通配匹配
-    const kw = `%${q.replace(/[\\%_]/g, m => "\\" + m)}%`;
-    values.push(kw, kw, kw);
+    // q 钳制并规避 D1 LIKE 模式字节上限（长中文/转义串自动切到 instr(lower(col), ?) > 0）
+    const search = buildSubstringSearchClause(["c.title", "c.question_title", "c.content_md"], params.q, 100);
+    if (search) {
+      conditions.push(search.clause);
+      values.push(...search.params);
+    }
   }
 
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -774,7 +773,6 @@ export async function deleteContentByPk(
   policy?: ExternalTargetUrlPolicy
 ): Promise<{
   deleted: boolean;
-  deletedMainComments?: number;
   notFound?: boolean;
   partialCleanup?: boolean;
   tooManyThreads?: boolean;
@@ -862,7 +860,7 @@ export async function deleteContentByPk(
     // 显式删除所有外键子表并留存一条 content.deleted 审计事件；
     // 不全表扫描无 content_pk 索引的 change_events 表（3.4GB 库保护）。
     usedSubrequests++;
-    const batchResults = await db.batch([
+    await db.batch([
       db.prepare(`DELETE FROM collection_items WHERE content_pk = ?`).raw(pk),
       db.prepare(`DELETE FROM upvotes WHERE content_pk = ?`).raw(pk),
       db.prepare(`DELETE FROM image_tasks WHERE content_pk = ?`).raw(pk),
@@ -880,7 +878,6 @@ export async function deleteContentByPk(
         payload: { pk, manual: true }
       })
     ]);
-    const deletedMainComments = Math.max(0, Number(batchResults?.[5]?.meta?.changes ?? 0) || 0);
 
     usedSubrequests += 2;
     await ackCommentRefreshQueue([pk]).catch(() => {});
@@ -1056,8 +1053,6 @@ export async function deleteContentByPk(
       }
     }
 
-    return partialCleanup
-      ? { deleted: true, deletedMainComments, partialCleanup: true }
-      : { deleted: true, deletedMainComments };
+    return partialCleanup ? { deleted: true, partialCleanup: true } : { deleted: true };
   }));
 }

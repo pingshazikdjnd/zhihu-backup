@@ -3266,6 +3266,66 @@ export const jsxs = jsx;`,
     renderVL(makeItems("a", 100));
     flushRafs();
     assert.deepEqual(scrollByCalls, [[0, 120]], "Infinite-scroll tail append must preserve above-viewport scroll anchor compensation");
+
+    // Case 5 [CodeRabbit #5116646623]: After a reorder + effect flush, a subsequent re-render with the SAME items
+    // (e.g. setRange) must NOT re-bump listEpochRef and drop a valid height measurement commit.
+    react.__reset();
+    winMock.scrollY = 800;
+    roInstances = [];
+    scrollByCalls.length = 0;
+    rafQueue.clear();
+    const orig5 = makeItems("a", 80);
+    renderVL(orig5);
+    flushRafs();
+    const swap5 = orig5.slice();
+    swap5[1] = orig5[2];
+    swap5[2] = orig5[1];
+    renderVL(swap5);
+    flushRafs();
+    const treeBefore5 = renderVL(swap5);
+    triggerAboveViewportDelta();
+    // Simulate a setRange re-render with same swap5 array before measurement rAF executes
+    renderVL(swap5);
+    flushRafs();
+    const treeAfter5 = renderVL(swap5);
+    assert.ok(
+      treeAfter5.props.children[0].props.style.paddingTop >= 0,
+      "Re-render after reorder must preserve valid height commit"
+    );
+    assert.deepEqual(scrollByCalls, [[0, 120]], "Same-list re-render must not falsely bump epoch and discard valid scroll/height commit");
+
+    // Case 6 [CodeRabbit #5116646624]: If ResizeObserver records a new height right after reorder
+    // and passive effect cancels the old scroll-compensation rAF, the recorded height MUST still commit (offsets updated).
+    react.__reset();
+    winMock.scrollY = 800;
+    roInstances = [];
+    scrollByCalls.length = 0;
+    rafQueue.clear();
+    const orig6 = makeItems("a", 80);
+    renderVL(orig6);
+    flushRafs();
+    const swap6 = orig6.slice();
+    swap6[1] = orig6[2];
+    swap6[2] = orig6[1];
+    // Render swap6 WITHOUT flushing effect yet, then trigger height change (+120 on a-2), then flush effect!
+    react.__beginRender();
+    VirtualList({
+      items: swap6,
+      getKey: item => item.id,
+      renderItem: item => ({ type: "div", props: { id: item.id } }),
+      estimateHeight: 100,
+      threshold: 40
+    });
+    const itemRO6 = roInstances[roInstances.length - 1];
+    itemRO6.cb([{ target: { dataset: { vkey: "a-2" }, offsetHeight: 220 }, borderBoxSize: [{ blockSize: 220 }] }]);
+    react.__flushEffects();
+    assert.deepEqual(scrollByCalls, [], "Stale scroll compensation from cancelled frame must NOT execute");
+    // Re-render to observe measureVer committed by the effect; totalHeight increases from 8000 to 8120!
+    // Check by rendering swap6 and verifying offsets via paddingTop / totalHeight delta:
+    // At index 1 (a-2 is now at index 1 in swap6), height=220 shifts start>=2 paddingTop by +120
+    const treeAfter6 = renderVL(swap6);
+    flushRafs();
+    assert.equal(treeAfter6.props.children[0].props.style.paddingTop, 320, "Cancelled compensation frame must still commit recorded height (200 + 120 = 320)");
   } finally {
     react.__unmount();
     if (prevWin === undefined) delete globalThis.window;

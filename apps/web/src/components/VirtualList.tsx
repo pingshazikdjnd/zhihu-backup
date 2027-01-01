@@ -63,6 +63,7 @@ export default function VirtualList<T>({
   const [measureVer, setMeasureVer] = useState(0);
   const rafMeasureRef = useRef(0);
   const pendingScrollDeltaRef = useRef(0);
+  const pendingHeightCommitRef = useRef(false);
   const listEpochRef = useRef(0);
   const prevKeysRef = useRef<string[]>([]);
   const getKeyRef = useRef(getKey);
@@ -79,21 +80,22 @@ export default function VirtualList<T>({
       const scheduledEpoch = listEpochRef.current;
       rafMeasureRef.current = window.requestAnimationFrame(() => {
         rafMeasureRef.current = 0;
-        // 即使 React 推迟了被动 effect，只要列表已被替换/重排/失活，立即丢弃旧测量补偿
-        if (!activeRef.current || scheduledEpoch !== listEpochRef.current) {
-          pendingScrollDeltaRef.current = 0;
-          return;
-        }
+        const shouldCommitHeights = pendingHeightCommitRef.current;
+        pendingHeightCommitRef.current = false;
         const deltaY = pendingScrollDeltaRef.current;
         pendingScrollDeltaRef.current = 0;
-        if (deltaY !== 0 && typeof window.scrollBy === "function" && window.scrollY > 0) {
+        if (!activeRef.current) return;
+        // 即使列表已被替换/重排，仍提交已记录的新高度；仅丢弃旧列表的滚动补偿
+        if (scheduledEpoch === listEpochRef.current && deltaY !== 0 && typeof window.scrollBy === "function" && window.scrollY > 0) {
           const root = rootRef.current;
           const containerTop = root ? root.getBoundingClientRect().top + window.scrollY : 0;
           if (window.scrollY > Math.max(0, containerTop)) {
             window.scrollBy(0, deltaY);
           }
         }
-        setMeasureVer(v => v + 1);
+        if (shouldCommitHeights || scheduledEpoch === listEpochRef.current) {
+          setMeasureVer(v => v + 1);
+        }
       });
     }
   }, []);
@@ -126,6 +128,7 @@ export default function VirtualList<T>({
       }
     }
     map.set(key, h);
+    pendingHeightCommitRef.current = true;
     scheduleMeasureCommit();
   }, [scheduleMeasureCommit]);
 
@@ -150,16 +153,22 @@ export default function VirtualList<T>({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, estimateHeight, measureVer]);
 
-  // 同步检测完整前缀变化：替换/重排/失活时立即推进 listEpochRef，防止被动 effect 延后期间旧 rAF 误推新列表
-  const isSameOrAppend = useMemo(() => {
-    const prev = prevKeysRef.current;
-    if (prev.length === 0) return true;
-    if (currentKeys.length < prev.length) return false;
-    for (let i = 0; i < prev.length; i++) {
-      if (currentKeys[i] !== prev[i]) return false;
+  // 同步检测完整前缀变化：替换/重排/失活时立即推进 listEpochRef，防止被动 effect 延后期间旧 rAF 误推新列表；
+  // 不可用 useMemo 缓存依赖可变 prevKeysRef.current 的结果，否则同一 currentKeys 重渲染会重复推进 epoch。
+  const prevKeys = prevKeysRef.current;
+  let isSameOrAppend = true;
+  if (prevKeys.length > 0) {
+    if (currentKeys.length < prevKeys.length) {
+      isSameOrAppend = false;
+    } else {
+      for (let i = 0; i < prevKeys.length; i++) {
+        if (currentKeys[i] !== prevKeys[i]) {
+          isSameOrAppend = false;
+          break;
+        }
+      }
     }
-    return true;
-  }, [currentKeys]);
+  }
   const prevWasActiveRef = useRef(active);
   if ((!active && prevWasActiveRef.current) || !isSameOrAppend) {
     listEpochRef.current += 1;
@@ -216,7 +225,7 @@ export default function VirtualList<T>({
     };
   }, [active, computeRange]);
 
-  // 列表变更或失活时取消待处理测量帧（同步 epoch 已阻断旧 rAF；effect 负责清理 rAF 句柄与重算视口）
+  // 列表变更或失活时取消旧滚动补偿帧；若仍有待提交的新测量高度则保留一次高度提交，避免被清理逻辑吞掉
   const handledEpochRef = useRef(listEpochRef.current);
   useEffect(() => {
     if (!active || handledEpochRef.current !== listEpochRef.current) {
@@ -225,6 +234,12 @@ export default function VirtualList<T>({
       if (rafMeasureRef.current) {
         window.cancelAnimationFrame(rafMeasureRef.current);
         rafMeasureRef.current = 0;
+      }
+      if (active && pendingHeightCommitRef.current) {
+        pendingHeightCommitRef.current = false;
+        setMeasureVer(v => v + 1);
+      } else if (!active) {
+        pendingHeightCommitRef.current = false;
       }
     }
     if (active) scheduleRangeUpdateRef.current();

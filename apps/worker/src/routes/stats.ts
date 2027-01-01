@@ -120,12 +120,14 @@ async function readStatsFromR2Detailed(
 /**
  * 写操作（删除备份 / 移出收藏夹）成功后失效统计缓存。
  * 绝不删除 R2 `meta/stats_cache.json`：stats.ts 与 external-storage/store.ts 均依赖其中的
- * comments_counted_at / total_comments 维持 6 小时节流；仅将顶层 at 归零，既强制下次重算
- * 内容/收藏计数，又避免触发 280 万行 comments 全表扫描；删除内容时顺便扣减已删主库评论数。
+ * comments_counted_at / total_comments 维持 6 小时近似节流；仅将顶层 at 归零，既强制下次重算
+ * 内容/收藏计数，又避免触发 280 万行 comments 全表扫描。
+ * 写入 R2 采用读取时 ETag CAS（冲突重读并合并最新 comments_counted_at 后重试），
+ * 防止较早的失效写入覆盖较新的评论计数元数据。
  */
 export async function invalidateStatsCache(
   env?: Bindings,
-  opts?: { preserveCommentMetaFrom?: Record<string, unknown>; deletedMainComments?: number }
+  opts?: { preserveCommentMetaFrom?: Record<string, unknown> }
 ): Promise<void> {
   if (!env) return;
   const st = getStatsState(env);
@@ -134,48 +136,55 @@ export async function invalidateStatsCache(
   st.bgRefreshBusyUntil = 0;
 
   try {
-    let r2Read: ReadStatsResult = { entry: null, failed: false };
-    if (env.BUCKET) {
-      r2Read = await readStatsFromR2Detailed(env.BUCKET);
-      if (r2Read.failed) {
-        r2Read = await readStatsFromR2Detailed(env.BUCKET);
-      }
-      if (r2Read.failed) {
-        console.warn("[stats] invalidateStatsCache R2 read failed after retry");
-      }
-    }
-
-    // 合并最新本机缓存、R2 现有快照与并发重算透传的评论元数据，防止覆盖较新的 comments_counted_at
-    const baseData = st.cached?.data ?? r2Read.entry?.data ?? null;
-    let dataToKeep = mergeNewestCommentMeta(
-      baseData,
-      r2Read.entry?.data,
-      st.cached?.data,
-      opts?.preserveCommentMetaFrom
-    );
-    const deletedMain = Math.max(0, Number(opts?.deletedMainComments ?? 0) || 0);
-    if (deletedMain > 0 && dataToKeep) {
-      const prevMain = Math.max(0, Number(dataToKeep.main_total_comments ?? dataToKeep.total_comments) || 0);
-      const prevTotal = Math.max(0, Number(dataToKeep.total_comments) || 0);
-      dataToKeep = {
-        ...dataToKeep,
-        main_total_comments: Math.max(0, prevMain - deletedMain),
-        total_comments: Math.max(0, prevTotal - deletedMain)
-      };
-    }
-    st.cached = dataToKeep ? { at: 0, data: dataToKeep, etag: r2Read.entry?.etag ?? st.cached?.etag ?? null } : null;
-
-    const genBeforeWrite = st.generation;
+    let dataToKeep: Record<string, unknown> | null = null;
     let writtenEtag: string | null | undefined = st.cached?.etag;
-    if (env.BUCKET && dataToKeep) {
-      const payload = JSON.stringify({ at: 0, data: dataToKeep });
-      const putOpts = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
+    const genBeforeLoop = st.generation;
+
+    if (!env.BUCKET) {
+      dataToKeep = mergeNewestCommentMeta(st.cached?.data ?? null, st.cached?.data, opts?.preserveCommentMetaFrom);
+      st.cached = dataToKeep ? { at: 0, data: dataToKeep, etag: null } : null;
+    } else {
       let putOk = false;
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < 2; attempt++) {
+        let r2Read = await readStatsFromR2Detailed(env.BUCKET);
+        if (r2Read.failed) {
+          r2Read = await readStatsFromR2Detailed(env.BUCKET);
+        }
+        if (r2Read.failed) {
+          console.warn("[stats] invalidateStatsCache R2 read failed after retry");
+        }
+        const baseData = r2Read.entry?.data ?? st.cached?.data ?? null;
+        dataToKeep = mergeNewestCommentMeta(
+          baseData,
+          r2Read.entry?.data,
+          st.cached?.data,
+          opts?.preserveCommentMetaFrom
+        );
+        st.cached = dataToKeep
+          ? { at: 0, data: dataToKeep, etag: r2Read.entry?.etag ?? st.cached?.etag ?? null }
+          : null;
+        if (!dataToKeep) {
+          putOk = true;
+          break;
+        }
+        if (r2Read.failed) {
+          break;
+        }
+        const payload = JSON.stringify({ at: 0, data: dataToKeep });
+        const onlyIf = r2Read.entry?.etag
+          ? { etagMatches: r2Read.entry.etag }
+          : { etagDoesNotMatch: "*" };
         try {
-          const putRes = await env.BUCKET.put(R2_STATS_CACHE_KEY, payload, putOpts);
-          if (putRes && typeof (putRes as any).etag === "string") {
+          const putRes = await env.BUCKET.put(R2_STATS_CACHE_KEY, payload, {
+            httpMetadata: { contentType: "application/json; charset=utf-8" },
+            onlyIf
+          });
+          if (putRes === null) {
+            // ETag 冲突：另一个并发失效/重算刚更新了 R2，重读最新快照合并较新的 comments_counted_at 后重试
+            continue;
+          }
+          if (typeof (putRes as any)?.etag === "string") {
             writtenEtag = (putRes as any).etag;
           }
           putOk = true;
@@ -184,11 +193,11 @@ export async function invalidateStatsCache(
           lastErr = err;
         }
       }
-      if (!putOk) {
+      if (!putOk && lastErr) {
         console.warn("[stats] invalidateStatsCache R2 put failed after retry:", lastErr);
       }
     }
-    if (st.generation === genBeforeWrite) {
+    if (st.generation === genBeforeLoop) {
       // R2 覆写等待期间若有并发读拿到旧快照，再次递增代次阻断旧快照回填内存
       st.generation += 1;
       st.cached = dataToKeep ? { at: 0, data: dataToKeep, etag: writtenEtag ?? null } : null;
@@ -370,7 +379,27 @@ async function computeAndStoreStatsInner(
       return data;
     }
   }
-  if (!casConflict && state.generation === startGen && state.invalidatingCount === 0) {
+  if (casConflict && env.BUCKET && state.generation === startGen && state.invalidatingCount === 0) {
+    // 条件写入冲突：仅废弃本次刷新使用的旧缓存版本（避免覆盖并发写入的新缓存），
+    // 并立即从 R2 拉取最新快照（若 R2 已是有效新快照则直接复用，不再重复用旧 ETag 刷新）
+    const isStillStaleEntry =
+      state.cached === prevEntry ||
+      (state.cached !== null && expectedEtag !== undefined && state.cached.etag === expectedEtag);
+    const latestR2 = await readStatsFromR2Detailed(env.BUCKET, state, startGen);
+    if (state.generation === startGen && state.invalidatingCount === 0 && isStillStaleEntry) {
+      if (latestR2.entry && latestR2.entry.at > 0) {
+        const latestAge = Date.now() - latestR2.entry.at;
+        if (latestAge >= -STATS_CLOCK_SKEW_MS && latestAge < STATS_STALE_MS) {
+          state.cached = latestR2.entry;
+          return latestR2.entry.data;
+        }
+      }
+      state.cached = latestR2.entry?.at === 0 ? latestR2.entry : null;
+      if (retriesLeft > 0) {
+        return computeAndStoreStatsInner(env, state, latestR2.entry ?? null, retriesLeft - 1);
+      }
+    }
+  } else if (!casConflict && state.generation === startGen && state.invalidatingCount === 0) {
     state.cached = { at: now, data, etag: publishedEtag ?? expectedEtag ?? null };
   }
 

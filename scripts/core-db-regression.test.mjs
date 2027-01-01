@@ -10302,7 +10302,7 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
            ('sd-c2', 'answer:88001', 'B', 'c2', 'h2', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
   `).run();
 
-  // Delete content -> invalidates stats without deleting R2 snapshot or recounting comments, AND decrements deletedMainComments
+  // Delete content -> invalidates stats without deleting R2 snapshot or recounting comments (6h approximate throttle preserved)
   const delRes = await callWorker(
     envDel,
     "/api/contents/answer%3A88001/delete",
@@ -10312,8 +10312,7 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   assert.equal(delStatsDeletes, 0, "Content delete must NEVER delete meta/stats_cache.json");
   const afterDelStats = await (await callWorker(envDel, "/api/stats")).json();
   assert.equal(afterDelStats.total_contents, 0, "Stats after content delete must immediately reflect 0 contents");
-  assert.equal(afterDelStats.total_comments, 2_799_998, "Deleted content's 2 main comments must be subtracted from cached total_comments");
-  assert.equal(afterDelStats.main_total_comments, 2_799_998);
+  assert.equal(afterDelStats.total_comments, 2_800_000, "6h comment recount throttle keeps cached total_comments without full scan");
   assert.match(delBatchSqls[4] || "", /SELECT 0 as c/i, "Stats recompute after content delete must keep SELECT 0 as c");
 
   // [Sourcery r5116554875 + r5116554853] (a) While invalidateStatsCache R2 put is pending, GET skips stale R2 snapshot;
@@ -10343,10 +10342,12 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   );
   let releaseInvPut;
   let invPutEntered;
+  let invPutPaused = false;
   const invPutStarted = new Promise(resolve => { invPutEntered = resolve; });
   const origInvSPut = envSInv.BUCKET.put.bind(envSInv.BUCKET);
   envSInv.BUCKET.put = async (key, val, opts) => {
-    if (key === "meta/stats_cache.json" && typeof val === "string" && JSON.parse(val).at === 0) {
+    if (key === "meta/stats_cache.json" && !invPutPaused && typeof val === "string" && JSON.parse(val).at === 0) {
+      invPutPaused = true;
       invPutEntered?.();
       await new Promise(resolve => { releaseInvPut = resolve; });
     }
@@ -10360,25 +10361,56 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   releaseInvPut?.();
   await pendingInv;
 
-  // Cross-isolate CAS: isolate A computes stale total_contents=55 with old ETag; isolate B writes at=0 first -> A's conditional put fails (null) and does not resurrect fresh snapshot
+  // Cross-isolate CAS [CodeRabbit #5116646636]:
+  // 1) Stale compute fails ETag CAS when another isolate updated R2 first;
+  // 2) Second normal GET must read the fresh R2 snapshot (NOT stay pinned to stale memory cache/ETag!).
   const envSCas = makeEnv();
   await envSCas.BUCKET.put(
     "meta/stats_cache.json",
-    JSON.stringify({ at: 0, data: { total_contents: 55, total_comments: 100, main_total_comments: 100, comments_counted_at: Date.now() } })
+    JSON.stringify({ at: Date.now() - 6 * 60_000, data: { total_contents: 55, total_comments: 100, main_total_comments: 100, comments_counted_at: Date.now() } })
   );
   let casInjected = false;
   const origCasPut = envSCas.BUCKET.put.bind(envSCas.BUCKET);
   envSCas.BUCKET.put = async (key, val, opts) => {
     if (key === "meta/stats_cache.json" && opts?.onlyIf?.etagMatches && !casInjected) {
       casInjected = true;
-      // Simulate another isolate writing at=0 (advancing R2 ETag) before isolate A's put lands
-      await origCasPut(key, JSON.stringify({ at: 0, data: { total_contents: 0, total_comments: 100, main_total_comments: 100, comments_counted_at: Date.now() } }));
+      // Simulate another isolate publishing fresh total_contents=42 (advancing R2 ETag) before isolate A's put lands
+      await origCasPut(key, JSON.stringify({ at: Date.now(), data: { total_contents: 42, total_comments: 100, main_total_comments: 100, comments_counted_at: Date.now() } }));
     }
     return origCasPut(key, val, opts);
   };
   await callWorker(envSCas, "/api/stats");
-  const r2AfterCas = JSON.parse(await (await envSCas.BUCKET.get("meta/stats_cache.json")).text());
-  assert.equal(r2AfterCas.at, 0, "Stale cross-isolate compute must NOT overwrite newer at=0 invalidation via ETag CAS");
+  await flushWaitUntil();
+  const secondNormalGet = await (await callWorker(envSCas, "/api/stats")).json();
+  assert.equal(secondNormalGet.total_contents, 42, "After ETag CAS conflict, second normal GET must serve the newer R2 snapshot instead of stale local cache");
+
+  // [P1 Fuzzing] Long Chinese / escaped '%' search queries must NOT hit D1 LIKE pattern byte limit
+  const envLongQ = makeEnv();
+  const longChinese = "分布式共识算法实践指南".repeat(50); // >500 Chinese chars (>1500 UTF-8 bytes)
+  const matchPrefix = longChinese.slice(0, 100);
+  envLongQ.DB.sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, author_name, excerpt, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+    VALUES ('answer:lq1', 'answer', 'lq1', ?, '77001', ?, 'https://zhihu.com/q/77001/a/lq1', 'AuthLQ', ?, '', ?, 'hlq1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run(matchPrefix, matchPrefix, matchPrefix, matchPrefix);
+  envLongQ.DB.sqlite.prepare(`
+    INSERT INTO upvotes (content_pk, first_seen_at, last_seen_at, upvote_time)
+    VALUES ('answer:lq1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run();
+  const cLongRes = await callWorker(envLongQ, `/api/contents?q=${encodeURIComponent(longChinese)}`);
+  assert.equal(cLongRes.status, 200);
+  const cLongJson = await cLongRes.json();
+  assert.equal(cLongJson.data.length, 1, "500-char Chinese search on /api/contents must succeed and match truncated 100-char title via instr()");
+  const qLongRes = await callWorker(envLongQ, `/api/questions?q=${encodeURIComponent(longChinese)}`);
+  assert.equal(qLongRes.status, 200);
+  const qLongJson = await qLongRes.json();
+  assert.equal(qLongJson.data.length, 1, "500-char Chinese search on /api/questions must succeed via instr()");
+  const pctQuery = "%".repeat(100);
+  const cPctRes = await callWorker(envLongQ, `/api/contents?q=${encodeURIComponent(pctQuery)}`);
+  assert.equal(cPctRes.status, 200, "100 '%' chars must not trigger LIKE pattern too complex");
+  const searchClauseShort = dbMod.buildSubstringSearchClause(["c.title"], "Hello", 100);
+  assert.match(searchClauseShort.clause, /LIKE \? ESCAPE/i, "Short ASCII queries continue using LIKE");
+  const searchClauseLong = dbMod.buildSubstringSearchClause(["c.title"], longChinese, 100);
+  assert.match(searchClauseLong.clause, /instr\(lower\(c\.title\), \?\) > 0/i, "Long UTF-8 queries switch to instr(lower(...), ?)");
 
   // [P2-1 + Sourcery r5116554896] /api/questions?page=1 cancels skipped R2ObjectBody stream WITHOUT calling text(), and rejects stale snapshot invalidated during obj.text()
   const questionsMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "questions.ts"), workerOverrides));
