@@ -3174,7 +3174,7 @@ export const jsxs = jsx;`,
       itemRO.cb([{ target: { dataset: { vkey: "a-2" }, offsetHeight: 220 }, borderBoxSize: [{ blockSize: 220 }] }]);
     };
 
-    // Case 1: Filter replace + scroll to top cancels pending scrollBy(0, 120)
+    // Case 1: Filter replace cancels pending rAF and clears stale scrollBy(0, 120) (even at non-zero scrollY)
     react.__reset();
     roInstances = [];
     scrollByCalls.length = 0;
@@ -3184,18 +3184,57 @@ export const jsxs = jsx;`,
     flushRafs();
     triggerAboveViewportDelta();
     assert.ok(rafQueue.size > 0, "Height delta should schedule rAF");
+    const pendingMeasureIds1 = Array.from(rafQueue.keys());
     winMock.scrollY = 0;
     renderVL(makeItems("b", 60));
+    for (const id of pendingMeasureIds1) {
+      assert.equal(rafQueue.has(id), false, "Filter replace must cancel queued measurement rAF");
+    }
     flushRafs();
     assert.deepEqual(scrollByCalls, [], "Filter replace to scrollY=0 must NOT replay stale scrollBy(0, 120)");
 
-    // Case 2: Shrink below threshold (!active) cancels pending scrollBy
+    // Case 1b: Internal reorder retaining same length + first/last keys is NOT an append;
+    // even if passive effects are deferred (NOT flushed), synchronous listEpochRef blocks stale rAF at scrollY=800
+    react.__reset();
+    roInstances = [];
+    scrollByCalls.length = 0;
+    rafQueue.clear();
+    winMock.scrollY = 800;
+    const baseItems = makeItems("a", 80);
+    renderVL(baseItems);
+    flushRafs();
+    triggerAboveViewportDelta();
+    assert.ok(rafQueue.size > 0, "Height delta should schedule rAF before internal reorder");
+    const reordered = baseItems.slice();
+    reordered[1] = baseItems[2];
+    reordered[2] = baseItems[1];
+    // Render WITHOUT flushing passive effects (simulates React deferring passive effect)
+    react.__beginRender();
+    VirtualList({
+      items: reordered,
+      getKey: item => item.id,
+      renderItem: item => ({ type: "div", props: { id: item.id } }),
+      estimateHeight: 100,
+      threshold: 40
+    });
+    flushRafs();
+    assert.deepEqual(scrollByCalls, [], "Internal reorder with same boundary keys + deferred effect must NOT replay stale scrollBy");
+
+    // Case 2: Shrink below threshold (!active) cancels pending rAF and clears scrollBy
+    react.__reset();
     winMock.scrollY = 800;
     roInstances = [];
+    scrollByCalls.length = 0;
+    rafQueue.clear();
     renderVL(makeItems("a", 80));
     flushRafs();
     triggerAboveViewportDelta();
+    assert.ok(rafQueue.size > 0, "Height delta should schedule rAF before deactivation");
+    const pendingMeasureIds2 = Array.from(rafQueue.keys());
     renderVL(makeItems("c", 20));
+    for (const id of pendingMeasureIds2) {
+      assert.equal(rafQueue.has(id), false, "Deactivating VirtualList (!active) must cancel queued measurement rAF");
+    }
     flushRafs();
     assert.deepEqual(scrollByCalls, [], "Deactivating VirtualList (!active) must NOT replay stale scrollBy");
 

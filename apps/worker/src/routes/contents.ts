@@ -253,7 +253,7 @@ contentRoutes.post("/:pk/delete", async c => {
       );
     }
     await invalidateQuestionsPage1Cache(c.env);
-    await invalidateStatsCache(c.env);
+    await invalidateStatsCache(c.env, { deletedMainComments: res.deletedMainComments });
     invalidateRecommendCache(c.env);
     return c.json({
       ok: true,

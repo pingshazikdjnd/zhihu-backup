@@ -10295,7 +10295,14 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   assert.equal(afterRmStats.total_comments, 2_800_000);
   assert.match(delBatchSqls[4] || "", /SELECT 0 as c/i, "Stats recompute after collection remove must keep SELECT 0 as c");
 
-  // Delete content -> invalidates stats without deleting R2 snapshot or recounting comments
+  // Seed 2 main-D1 comments on answer:88001 so deleteContentByPk decrements cached total_comments by 2 (no full table scan!)
+  envDel.DB.sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, author_name, content_md, comment_hash, first_seen_at, last_seen_at)
+    VALUES ('sd-c1', 'answer:88001', 'A', 'c1', 'h1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+           ('sd-c2', 'answer:88001', 'B', 'c2', 'h2', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run();
+
+  // Delete content -> invalidates stats without deleting R2 snapshot or recounting comments, AND decrements deletedMainComments
   const delRes = await callWorker(
     envDel,
     "/api/contents/answer%3A88001/delete",
@@ -10305,14 +10312,80 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   assert.equal(delStatsDeletes, 0, "Content delete must NEVER delete meta/stats_cache.json");
   const afterDelStats = await (await callWorker(envDel, "/api/stats")).json();
   assert.equal(afterDelStats.total_contents, 0, "Stats after content delete must immediately reflect 0 contents");
-  assert.equal(afterDelStats.total_comments, 2_800_000);
+  assert.equal(afterDelStats.total_comments, 2_799_998, "Deleted content's 2 main comments must be subtracted from cached total_comments");
+  assert.equal(afterDelStats.main_total_comments, 2_799_998);
   assert.match(delBatchSqls[4] || "", /SELECT 0 as c/i, "Stats recompute after content delete must keep SELECT 0 as c");
 
-  // [P2-1] /api/questions?page=1 cancels skipped R2ObjectBody stream and rejects stale snapshot invalidated during obj.text()
+  // [Sourcery r5116554875 + r5116554853] (a) While invalidateStatsCache R2 put is pending, GET skips stale R2 snapshot;
+  // (b) Cross-isolate R2 ETag CAS rejects stale compute from overwriting at=0 invalidation
+  const statsMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "stats.ts"), workerOverrides));
+  const envSInv = makeEnv();
+  await envSInv.BUCKET.put(
+    "meta/stats_cache.json",
+    JSON.stringify({
+      at: Date.now(),
+      data: {
+        total_contents: 77,
+        total_answers: 77,
+        total_articles: 0,
+        total_pins: 0,
+        total_upvotes: 0,
+        total_comments: 500,
+        main_total_comments: 500,
+        comments_counted_at: Date.now(),
+        comments_max_rowid: 500,
+        total_collections: 0,
+        total_collection_items: 0,
+        total_followed_users: 0,
+        my_answers_count: null
+      }
+    })
+  );
+  let releaseInvPut;
+  let invPutEntered;
+  const invPutStarted = new Promise(resolve => { invPutEntered = resolve; });
+  const origInvSPut = envSInv.BUCKET.put.bind(envSInv.BUCKET);
+  envSInv.BUCKET.put = async (key, val, opts) => {
+    if (key === "meta/stats_cache.json" && typeof val === "string" && JSON.parse(val).at === 0) {
+      invPutEntered?.();
+      await new Promise(resolve => { releaseInvPut = resolve; });
+    }
+    return origInvSPut(key, val, opts);
+  };
+  const pendingInv = statsMod.invalidateStatsCache(envSInv);
+  await invPutStarted;
+  // GET starting AFTER generation increment, while R2 put(at=0) is still pending, must NOT return stale total_contents=77
+  const midInvStats = await (await callWorker(envSInv, "/api/stats")).json();
+  assert.equal(midInvStats.total_contents, 0, "GET during active invalidation must NOT serve stale R2 snapshot");
+  releaseInvPut?.();
+  await pendingInv;
+
+  // Cross-isolate CAS: isolate A computes stale total_contents=55 with old ETag; isolate B writes at=0 first -> A's conditional put fails (null) and does not resurrect fresh snapshot
+  const envSCas = makeEnv();
+  await envSCas.BUCKET.put(
+    "meta/stats_cache.json",
+    JSON.stringify({ at: 0, data: { total_contents: 55, total_comments: 100, main_total_comments: 100, comments_counted_at: Date.now() } })
+  );
+  let casInjected = false;
+  const origCasPut = envSCas.BUCKET.put.bind(envSCas.BUCKET);
+  envSCas.BUCKET.put = async (key, val, opts) => {
+    if (key === "meta/stats_cache.json" && opts?.onlyIf?.etagMatches && !casInjected) {
+      casInjected = true;
+      // Simulate another isolate writing at=0 (advancing R2 ETag) before isolate A's put lands
+      await origCasPut(key, JSON.stringify({ at: 0, data: { total_contents: 0, total_comments: 100, main_total_comments: 100, comments_counted_at: Date.now() } }));
+    }
+    return origCasPut(key, val, opts);
+  };
+  await callWorker(envSCas, "/api/stats");
+  const r2AfterCas = JSON.parse(await (await envSCas.BUCKET.get("meta/stats_cache.json")).text());
+  assert.equal(r2AfterCas.at, 0, "Stale cross-isolate compute must NOT overwrite newer at=0 invalidation via ETag CAS");
+
+  // [P2-1 + Sourcery r5116554896] /api/questions?page=1 cancels skipped R2ObjectBody stream WITHOUT calling text(), and rejects stale snapshot invalidated during obj.text()
   const questionsMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "questions.ts"), workerOverrides));
   const envQR2A = makeEnv();
   let getInvTriggered = false;
   let cancelledBodies = 0;
+  let textCalled = false;
   let releaseGetA;
   const origGetA = envQR2A.BUCKET.get.bind(envQR2A.BUCKET);
   envQR2A.BUCKET.get = async key => {
@@ -10323,6 +10396,7 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
         body: { cancel: async () => { cancelledBodies++; } },
         bodyUsed: false,
         text: async () => {
+          textCalled = true;
           throw new Error("Should not consume body after generation changed");
         }
       };
@@ -10335,6 +10409,7 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   releaseGetA?.();
   const qRespA = await qReqA;
   const qJsonA = await qRespA.json();
+  assert.equal(textCalled, false, "Pre-text() generation check must prevent calling obj.text()");
   assert.equal(cancelledBodies, 1, "Skipped R2ObjectBody after concurrent invalidation must be cancelled");
   assert.equal(qJsonA.total, 0);
 

@@ -772,7 +772,13 @@ export async function deleteContentByPk(
   bucket?: R2Bucket,
   cacheOrigins?: string[],
   policy?: ExternalTargetUrlPolicy
-): Promise<{ deleted: boolean; notFound?: boolean; partialCleanup?: boolean; tooManyThreads?: boolean }> {
+): Promise<{
+  deleted: boolean;
+  deletedMainComments?: number;
+  notFound?: boolean;
+  partialCleanup?: boolean;
+  tooManyThreads?: boolean;
+}> {
   return withKeyLock(pk, () => withKeyLock(`comments:${pk}`, async () => {
     // 动态估算已消耗的 Workers 子请求数（覆盖 authorizeWrite + 初始 2 次 D1 查询），
     // 为免费版 50 子请求上限预留安全余量，避免大帖删完主库后清理外部库撞 Too many subrequests
@@ -856,7 +862,7 @@ export async function deleteContentByPk(
     // 显式删除所有外键子表并留存一条 content.deleted 审计事件；
     // 不全表扫描无 content_pk 索引的 change_events 表（3.4GB 库保护）。
     usedSubrequests++;
-    await db.batch([
+    const batchResults = await db.batch([
       db.prepare(`DELETE FROM collection_items WHERE content_pk = ?`).raw(pk),
       db.prepare(`DELETE FROM upvotes WHERE content_pk = ?`).raw(pk),
       db.prepare(`DELETE FROM image_tasks WHERE content_pk = ?`).raw(pk),
@@ -874,6 +880,7 @@ export async function deleteContentByPk(
         payload: { pk, manual: true }
       })
     ]);
+    const deletedMainComments = Math.max(0, Number(batchResults?.[5]?.meta?.changes ?? 0) || 0);
 
     usedSubrequests += 2;
     await ackCommentRefreshQueue([pk]).catch(() => {});
@@ -1049,6 +1056,8 @@ export async function deleteContentByPk(
       }
     }
 
-    return partialCleanup ? { deleted: true, partialCleanup: true } : { deleted: true };
+    return partialCleanup
+      ? { deleted: true, deletedMainComments, partialCleanup: true }
+      : { deleted: true, deletedMainComments };
   }));
 }

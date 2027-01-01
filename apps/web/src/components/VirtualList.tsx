@@ -63,11 +63,8 @@ export default function VirtualList<T>({
   const [measureVer, setMeasureVer] = useState(0);
   const rafMeasureRef = useRef(0);
   const pendingScrollDeltaRef = useRef(0);
-  const prevListMetaRef = useRef<{ len: number; firstKey: string | null; lastKey: string | null }>({
-    len: 0,
-    firstKey: null,
-    lastKey: null
-  });
+  const listEpochRef = useRef(0);
+  const prevKeysRef = useRef<string[]>([]);
   const getKeyRef = useRef(getKey);
   getKeyRef.current = getKey;
   const overscanRef = useRef(overscan);
@@ -79,11 +76,16 @@ export default function VirtualList<T>({
 
   const scheduleMeasureCommit = useCallback(() => {
     if (!rafMeasureRef.current) {
+      const scheduledEpoch = listEpochRef.current;
       rafMeasureRef.current = window.requestAnimationFrame(() => {
         rafMeasureRef.current = 0;
+        // 即使 React 推迟了被动 effect，只要列表已被替换/重排/失活，立即丢弃旧测量补偿
+        if (!activeRef.current || scheduledEpoch !== listEpochRef.current) {
+          pendingScrollDeltaRef.current = 0;
+          return;
+        }
         const deltaY = pendingScrollDeltaRef.current;
         pendingScrollDeltaRef.current = 0;
-        if (!activeRef.current) return;
         if (deltaY !== 0 && typeof window.scrollBy === "function" && window.scrollY > 0) {
           const root = rootRef.current;
           const containerTop = root ? root.getBoundingClientRect().top + window.scrollY : 0;
@@ -128,23 +130,43 @@ export default function VirtualList<T>({
   }, [scheduleMeasureCommit]);
 
   // 计算每一项的累积位置（heights 更新或 items 变化时重算；getKey 通过 ref 读取避免内联回调抖动）
-  const { offsets, totalHeight } = useMemo(() => {
+  const { offsets, totalHeight, currentKeys } = useMemo(() => {
     const n = items.length;
     const out = new Array<number>(n + 1);
+    const keys = new Array<string>(n);
     const idxMap = new Map<string, number>();
     out[0] = 0;
     const map = heightsRef.current;
     const keyFn = getKeyRef.current;
     for (let i = 0; i < n; i++) {
       const k = keyFn(items[i], i);
+      keys[i] = k;
       idxMap.set(k, i);
       const h = map.get(k) ?? estimateHeight;
       out[i + 1] = out[i] + h;
     }
     indexByKeyRef.current = idxMap;
-    return { offsets: out, totalHeight: out[n] };
+    return { offsets: out, totalHeight: out[n], currentKeys: keys };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, estimateHeight, measureVer]);
+
+  // 同步检测完整前缀变化：替换/重排/失活时立即推进 listEpochRef，防止被动 effect 延后期间旧 rAF 误推新列表
+  const isSameOrAppend = useMemo(() => {
+    const prev = prevKeysRef.current;
+    if (prev.length === 0) return true;
+    if (currentKeys.length < prev.length) return false;
+    for (let i = 0; i < prev.length; i++) {
+      if (currentKeys[i] !== prev[i]) return false;
+    }
+    return true;
+  }, [currentKeys]);
+  const prevWasActiveRef = useRef(active);
+  if ((!active && prevWasActiveRef.current) || !isSameOrAppend) {
+    listEpochRef.current += 1;
+    pendingScrollDeltaRef.current = 0;
+  }
+  prevWasActiveRef.current = active;
+  prevKeysRef.current = currentKeys;
 
   offsetsRef.current = offsets;
   const itemsLenRef = useRef<number>(items.length);
@@ -194,20 +216,11 @@ export default function VirtualList<T>({
     };
   }, [active, computeRange]);
 
-  // 列表变更或失活时清理陈旧滚动补偿；仅保留“同列表尾部追加”场景的锚点补偿，避免误伤无限滚动
+  // 列表变更或失活时取消待处理测量帧（同步 epoch 已阻断旧 rAF；effect 负责清理 rAF 句柄与重算视口）
+  const handledEpochRef = useRef(listEpochRef.current);
   useEffect(() => {
-    const len = items.length;
-    const firstKey = len > 0 ? getKeyRef.current(items[0], 0) : null;
-    const lastKey = len > 0 ? getKeyRef.current(items[len - 1], len - 1) : null;
-    const prev = prevListMetaRef.current;
-    const isSameOrAppend =
-      prev.len > 0 &&
-      len >= prev.len &&
-      firstKey === prev.firstKey &&
-      getKeyRef.current(items[prev.len - 1], prev.len - 1) === prev.lastKey;
-    prevListMetaRef.current = { len, firstKey, lastKey };
-
-    if (!active || !isSameOrAppend) {
+    if (!active || handledEpochRef.current !== listEpochRef.current) {
+      handledEpochRef.current = listEpochRef.current;
       pendingScrollDeltaRef.current = 0;
       if (rafMeasureRef.current) {
         window.cancelAnimationFrame(rafMeasureRef.current);
