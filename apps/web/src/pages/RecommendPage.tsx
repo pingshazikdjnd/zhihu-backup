@@ -28,6 +28,7 @@ export default function RecommendPage() {
   const [similarLoadingPks, setSimilarLoadingPks] = useState<Record<string, boolean>>({});
   const [similarError, setSimilarError] = useState<Record<string, string>>({});
   const reqIdRef = useRef(0);
+  const mountedRef = useRef(true);
   // 每个 pk 独立序号：并行查找不同条目时，旧响应/旧 finally 不得覆盖新结果或清掉别人的 loading
   const similarSeqRef = useRef<Record<string, number>>({});
 
@@ -40,12 +41,16 @@ export default function RecommendPage() {
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
 
-  useEffect(() => () => {
-    // 卸载时作废在途请求：旧回包不得再 setState 或写回共享 store
-    reqIdRef.current++;
-    for (const pk of Object.keys(similarSeqRef.current)) {
-      similarSeqRef.current[pk] += 1;
-    }
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      // 卸载时作废在途请求：旧回包不得再 setState 或写回共享 store
+      reqIdRef.current++;
+      for (const pk of Object.keys(similarSeqRef.current)) {
+        similarSeqRef.current[pk] += 1;
+      }
+    };
   }, []);
 
   const fetchRecommend = async (ch = channel, newSeed = Date.now()) => {
@@ -100,7 +105,8 @@ export default function RecommendPage() {
       aiLoadingSetRef,
       setAiLoadingPks,
       setAiResults,
-      errorPrefix: "AI 风险鉴定失败"
+      errorPrefix: "AI 风险鉴定失败",
+      isMountedRef: mountedRef
     });
   };
 
@@ -115,7 +121,8 @@ export default function RecommendPage() {
       aiLoadingSetRef,
       setAiLoadingPks,
       setAiResults,
-      errorPrefix: "AI 风险鉴定失败"
+      errorPrefix: "AI 风险鉴定失败",
+      isMountedRef: mountedRef
     });
   };
 

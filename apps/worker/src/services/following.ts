@@ -703,7 +703,9 @@ export async function getFollowedUserContents(
             total_zhihu_items: (user.answer_count || 0) + (user.articles_count || 0),
             default_quota_items: Math.min((user.answer_count || 0) + (user.articles_count || 0), 50)
           }
-        : { url_token: urlToken, name: rows[0]?.author_name || urlToken, answer_count: 0, articles_count: 0, backed_up_count: backedUpTotal, sync_mode: "default" },
+        : backedUpTotal > 0
+          ? { url_token: urlToken, name: rows[0]?.author_name || urlToken, answer_count: 0, articles_count: 0, backed_up_count: backedUpTotal, sync_mode: "default" }
+          : null,
       backed_up_count: backedUpTotal,
       total: backedUpTotal,
       data: enriched
@@ -733,7 +735,9 @@ export async function getFollowedUserContents(
           total_zhihu_items: (user.answer_count || 0) + (user.articles_count || 0),
           default_quota_items: Math.min((user.answer_count || 0) + (user.articles_count || 0), 50)
         }
-      : { url_token: urlToken, name: rows[0]?.author_name || urlToken, answer_count: 0, articles_count: 0, backed_up_count: backedUpTotal, sync_mode: "default" },
+      : backedUpTotal > 0
+        ? { url_token: urlToken, name: rows[0]?.author_name || urlToken, answer_count: 0, articles_count: 0, backed_up_count: backedUpTotal, sync_mode: "default" }
+        : null,
     backed_up_count: backedUpTotal,
     total: enriched.length,
     data: enriched.slice(offset, offset + limit)

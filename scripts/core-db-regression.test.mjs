@@ -9761,6 +9761,93 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
     assert.equal(statsJson.total_answers, 1);
     assert.equal(statsJson.total_articles, 1);
     assert.equal(statsJson.total_pins, 2, "/api/stats must report total_pins count");
+
+    // [Tail P0-1] probeExternalTarget must redact long JWT before slicing so persisted lastTestMsg never leaks via GET /api/auth/external-targets
+    const envProbe = makeEnv();
+    const saveProbeRes = await (
+      await callWorker(
+        envProbe,
+        "/api/auth/external-targets",
+        authJson("test-secret", {
+          name: "Probe JWT Leak Check",
+          provider: "turso",
+          endpointUrl: "https://turso-redact.turso.io",
+          authToken: longJwt,
+          syncScopes: ["comments"],
+          storageRole: "offload",
+          enabled: true
+        })
+      )
+    ).json();
+    assert.ok(saveProbeRes.target?.id);
+    const probeResp = await (
+      await callWorker(
+        envProbe,
+        "/api/auth/external-targets/test",
+        authJson("test-secret", { id: saveProbeRes.target.id })
+      )
+    ).json();
+    assert.equal(probeResp.ok, false);
+    assert.ok(!String(probeResp.message || "").includes(longJwt.slice(0, 16)), "Probe response must not leak long JWT prefix");
+    assert.ok(String(probeResp.message || "").includes("***"), "Probe response must include redacted placeholder");
+    const anonTargets = await (await callWorker(envProbe, "/api/auth/external-targets")).json();
+    const persistedTarget = (anonTargets.targets || []).find(t => t.id === saveProbeRes.target.id);
+    assert.ok(persistedTarget, "Target should appear in public list");
+    assert.ok(!String(persistedTarget.lastTestMsg || "").includes(longJwt.slice(0, 16)), "Persisted lastTestMsg must not leak long JWT prefix");
+    assert.ok(String(persistedTarget.lastTestMsg || "").includes("***"), "Persisted lastTestMsg must contain redaction placeholder");
+
+    // [Tail P0-2] readExternalTargetsWithVersion must not share in-flight I/O Promise across concurrent requests
+    const storeMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "store.ts"), workerOverrides));
+    const envIso = makeEnv();
+    await envIso.BUCKET.put(
+      "meta/external_storage_targets.json",
+      JSON.stringify([
+        {
+          id: "iso-t1",
+          name: "Isolated Target",
+          provider: "turso",
+          endpointUrl: "https://iso.turso.io",
+          authToken: "tok",
+          syncScopes: ["comments"],
+          storageRole: "offload",
+          enabled: true,
+          createdAt: "2026-12-01T00:00:00Z",
+          updatedAt: "2026-12-01T00:00:00Z"
+        }
+      ])
+    );
+    authMod.invalidateExternalTargetsCache();
+    let r2ReadCalls = 0;
+    let releaseFirstRead;
+    const origIsoGet = envIso.BUCKET.get.bind(envIso.BUCKET);
+    envIso.BUCKET.get = async key => {
+      if (key === "meta/external_storage_targets.json") {
+        r2ReadCalls++;
+        if (r2ReadCalls === 1) {
+          await new Promise(resolve => { releaseFirstRead = resolve; });
+          throw new Error("request-1 IoContext cancelled");
+        }
+      }
+      return origIsoGet(key);
+    };
+    const p1 = dbMod.dbContext.run(envIso.DB, () => storeMod.readExternalTargetsWithVersion(envIso.BUCKET));
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const p2 = dbMod.dbContext.run(envIso.DB, () => storeMod.readExternalTargetsWithVersion(envIso.BUCKET));
+    const r2 = await p2;
+    releaseFirstRead?.();
+    const r1 = await p1;
+    assert.equal(r2ReadCalls, 2, "Separate concurrent HTTP requests must NOT share an in-flight Promise across IoContexts");
+    assert.equal(r2.targets.length, 1, "Second concurrent request must succeed independently even if first request fails");
+    assert.ok(r1.r2ReadErr, "First request records its own R2 error without failing the second request");
+
+    // [Tail P2-1] Non-existent followed user with 0 backed-up items returns user: null
+    const envFol = makeEnv();
+    const missingUserRes = await (await callWorker(envFol, "/api/following/users/nonexistent-token-xyz")).json();
+    assert.equal(missingUserRes.user, null, "Non-existent urlToken with 0 items must return user: null");
+    assert.equal(missingUserRes.backed_up_count, 0);
+    assert.equal(missingUserRes.total, 0);
+    assert.deepEqual(missingUserRes.data, []);
+
     authMod.invalidateExternalTargetsCache();
   } finally {
     globalThis.fetch = origFetch;

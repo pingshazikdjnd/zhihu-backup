@@ -2866,6 +2866,96 @@ export default function VirtualList({ items, renderItem, endSentinelRef }) {
         );
         assert.equal(gwRes.status, 200);
         assert.equal(cancelled404, true, "Discarded 404 asset response body must be cancelled before SPA fallback");
+
+        // [Tail P1-2] assessContentRisk respects isMountedRef on 401, error, and valid result
+        const aiDir = path.join(tempDir, "ai-assess-unmount-check");
+        mkdirSync(aiDir, { recursive: true });
+        writeFileSync(
+          path.join(aiDir, "api.js"),
+          `let nextFn = async () => ({});
+export function __setNext(fn) { nextFn = fn; }
+export function api(p, opts) { return nextFn(p, opts); }`,
+          "utf8"
+        );
+        writeFileSync(
+          path.join(aiDir, "password-prompt.js"),
+          `export let promptCalls = 0;
+export async function requestWriteToken() { promptCalls++; return "secret"; }`,
+          "utf8"
+        );
+        writeFileSync(
+          path.join(aiDir, "store.js"),
+          `export const recommendStore = { aiCache: {} };
+export function getStoreGeneration() { return 1; }`,
+          "utf8"
+        );
+        const aiOut = ts.transpileModule(
+          readFileSync(path.join(repoRoot, "apps/web/src/lib/ai-assess.ts"), "utf8"),
+          { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+        ).outputText;
+        writeFileSync(path.join(aiDir, "ai-assess.mjs"), aiOut, "utf8");
+        const aiApiStub = await import(pathToFileURL(path.join(aiDir, "api.js")).href);
+        const aiPromptStub = await import(pathToFileURL(path.join(aiDir, "password-prompt.js")).href);
+        const aiStoreStub = await import(pathToFileURL(path.join(aiDir, "store.js")).href);
+        const aiAssessMod = await import(pathToFileURL(path.join(aiDir, "ai-assess.mjs")).href);
+        const prevAlert = globalThis.alert;
+        let alertCount = 0;
+        globalThis.alert = () => { alertCount++; };
+        try {
+          const mountedA = { current: true };
+          let rej401;
+          aiApiStub.__setNext(() => new Promise((_res, rej) => { rej401 = rej; }));
+          const p401 = aiAssessMod.assessContentRisk({
+            pk: "answer:ai-401",
+            aiResults: {},
+            aiLoadingSetRef: { current: new Set() },
+            setAiLoadingPks: () => {},
+            setAiResults: () => {},
+            isMountedRef: mountedA
+          });
+          mountedA.current = false;
+          rej401(new Error("401 Unauthorized"));
+          await p401;
+          assert.equal(aiPromptStub.promptCalls, 0, "Unmounted 401 must not trigger password modal");
+          assert.equal(alertCount, 0, "Unmounted 401 must not trigger alert");
+
+          const mountedB = { current: true };
+          let rejTimeout;
+          aiApiStub.__setNext(() => new Promise((_res, rej) => { rejTimeout = rej; }));
+          const pErr = aiAssessMod.assessContentRisk({
+            pk: "answer:ai-err",
+            aiResults: {},
+            aiLoadingSetRef: { current: new Set() },
+            setAiLoadingPks: () => {},
+            setAiResults: () => {},
+            isMountedRef: mountedB
+          });
+          mountedB.current = false;
+          rejTimeout(new Error("504 timeout"));
+          await pErr;
+          assert.equal(alertCount, 0, "Unmounted timeout error must not trigger alert");
+
+          const mountedC = { current: true };
+          let resOk;
+          let setAiCalls = 0;
+          aiApiStub.__setNext(() => new Promise(res => { resOk = res; }));
+          const pOk = aiAssessMod.assessContentRisk({
+            pk: "answer:ai-ok",
+            aiResults: {},
+            aiLoadingSetRef: { current: new Set() },
+            setAiLoadingPks: () => {},
+            setAiResults: () => { setAiCalls++; },
+            isMountedRef: mountedC
+          });
+          mountedC.current = false;
+          resOk({ ai: { risk: "high", reason: "cached" } });
+          await pOk;
+          assert.deepEqual(aiStoreStub.recommendStore.aiCache["answer:ai-ok"], { risk: "high", reason: "cached" });
+          assert.equal(setAiCalls, 0, "Unmounted valid AI response caches result without calling setAiResults");
+        } finally {
+          if (prevAlert === undefined) delete globalThis.alert;
+          else globalThis.alert = prevAlert;
+        }
       } finally {
         if (prevWin2 === undefined) delete globalThis.window;
         else globalThis.window = prevWin2;

@@ -320,7 +320,8 @@ function FollowingHome() {
       aiLoadingSetRef,
       setAiLoadingPks,
       setAiResults,
-      errorPrefix: "AI 评估失败"
+      errorPrefix: "AI 评估失败",
+      isMountedRef: mountedRef
     });
   };
 
@@ -335,7 +336,8 @@ function FollowingHome() {
       aiLoadingSetRef,
       setAiLoadingPks,
       setAiResults,
-      errorPrefix: "AI 评估失败"
+      errorPrefix: "AI 评估失败",
+      isMountedRef: mountedRef
     });
   };
 
@@ -706,9 +708,12 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   const [loadError, setLoadError] = useState("");
   const [toggling, setToggling] = useState(false);
   // 每次请求独立序号；onlyRisk 切换或 urlToken 改变后，旧响应不得覆盖新数据/loading/error
+  const mountedRef = useRef(true);
   const seqRef = useRef(0);
   const urlTokenRef = useRef(urlToken);
   urlTokenRef.current = urlToken;
+  const onlyRiskRef = useRef(onlyRisk);
+  onlyRiskRef.current = onlyRisk;
   const dataRef = useRef<any>(data);
   dataRef.current = data;
 
@@ -735,9 +740,13 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
     };
   }, [urlToken]);
 
-  useEffect(() => () => {
-    // 卸载时作废在途请求，避免回包后继续 setState
-    seqRef.current++;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      // 卸载时作废在途请求，避免回包后继续 setState
+      seqRef.current++;
+    };
   }, []);
 
   const loadDetail = async (riskOnly = onlyRisk, targetPage = 1) => {
@@ -839,21 +848,25 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
     ) {
       return;
     }
+    const requestToken = urlToken;
     setToggling(true);
     try {
-      await postUserModeWithAuth(urlToken, nextMode);
+      await postUserModeWithAuth(requestToken, nextMode);
       followingStore.users = [];
       followingStore.summary = null;
       followingStore.usersLoadedKey = "";
-      delete followingStore.userDetailCache[urlToken];
+      delete followingStore.userDetailCache[requestToken];
+      if (!mountedRef.current || requestToken !== urlTokenRef.current) return;
       // loadDetail 自己 catch 并展示 loadError，避免这里再弹一次“切换失败”
-      await loadDetail(onlyRisk);
+      await loadDetail(onlyRiskRef.current);
     } catch (e: any) {
-      if (e?.message !== "已取消密码验证") {
+      if (mountedRef.current && requestToken === urlTokenRef.current && e?.message !== "已取消密码验证") {
         alert(`切换失败: ${e?.message || e}`);
       }
     } finally {
-      setToggling(false);
+      if (mountedRef.current && requestToken === urlTokenRef.current) {
+        setToggling(false);
+      }
     }
   };
 
