@@ -196,6 +196,8 @@ app.get("/api/images/*", async c => {
       try {
         const negHit = await edgeCache.match(negCacheUrl);
         if (negHit) {
+          // fire-and-forget 取消流：避免在 tee()/clone() 场景下 await cancel() 等待另一分支造成死锁
+          void negHit.body?.cancel?.().catch(() => {});
           return c.json({ error: "not found" }, 404, {
             "cache-control": `public, max-age=${IMAGE_MISS_CACHE_SECONDS}`
           });

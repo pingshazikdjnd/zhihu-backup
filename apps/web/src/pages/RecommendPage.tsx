@@ -21,10 +21,10 @@ export default function RecommendPage() {
   const [stats, setStats] = useState<any>(recommendStore.stats);
   const [loading, setLoading] = useState(recommendStore.items.length === 0);
   const [error, setError] = useState("");
-  const [aiResults, setAiResults] = useState<Record<string, any>>(recommendStore.aiCache);
+  const [aiResults, setAiResults] = useState<Record<string, any>>(() => ({ ...recommendStore.aiCache }));
   const [aiLoadingPks, setAiLoadingPks] = useState<Record<string, boolean>>({});
   const aiLoadingSetRef = useRef<Set<string>>(new Set());
-  const [similarMap, setSimilarMap] = useState<Record<string, any[]>>(recommendStore.similarCache);
+  const [similarMap, setSimilarMap] = useState<Record<string, any[]>>(() => ({ ...recommendStore.similarCache }));
   const [similarLoadingPks, setSimilarLoadingPks] = useState<Record<string, boolean>>({});
   const [similarError, setSimilarError] = useState<Record<string, string>>({});
   const reqIdRef = useRef(0);
@@ -85,6 +85,7 @@ export default function RecommendPage() {
 
   const handleChannelChange = (ch: "mix" | "risk" | "authors" | "classic") => {
     setChannel(ch);
+    setItems([]);
     recommendStore.scrollPosition = 0;
     window.scrollTo(0, 0);
     fetchRecommend(ch, Date.now());
@@ -149,7 +150,7 @@ export default function RecommendPage() {
       // store 写入必须在 updater 之外：updater 必须是纯函数（StrictMode 会双调用）
       const rows = Array.isArray(res?.data) ? res.data : [];
       recommendStore.similarCache[pk] = rows;
-      setSimilarMap(prev => ({ ...prev, [pk]: rows }));
+      setSimilarMap({ ...recommendStore.similarCache });
     } catch (err: any) {
       if (similarSeqRef.current[pk] !== seq) return;
       setSimilarError(prev => ({ ...prev, [pk]: err?.message || "查找相似回答失败" }));

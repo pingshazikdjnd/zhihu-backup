@@ -26,21 +26,28 @@ export type RootCommentPagerState<T> = {
   hasMore: boolean;
 };
 
+export type RootCommentsSort = "default" | "latest";
+
 export type RootCommentsQueryOptions = {
   limit?: number;
   offset?: number;
   cursor?: string;
+  sort?: RootCommentsSort;
 };
 
 export function buildRootCommentsQueryPath(contentPk: string, opts?: RootCommentsQueryOptions): string {
   const limit = opts && opts.limit !== undefined ? opts.limit : 20;
   const offset = opts && opts.offset !== undefined ? opts.offset : 0;
-  const base = `/api/contents/${encodeURIComponent(contentPk)}/root-comments?limit=${limit}&offset=${offset}`;
+  let path = `/api/contents/${encodeURIComponent(contentPk)}/root-comments?limit=${limit}&offset=${offset}`;
+  const sort = opts ? opts.sort : undefined;
+  if (sort === "latest") {
+    path += "&sort=latest";
+  }
   const cursor = opts ? opts.cursor : undefined;
   if (typeof cursor === "string" && cursor) {
-    return `${base}&cursor=${encodeURIComponent(cursor)}`;
+    path += `&cursor=${encodeURIComponent(cursor)}`;
   }
-  return base;
+  return path;
 }
 
 export function createRootCommentPagerState(
@@ -72,13 +79,18 @@ export function createRootCommentPagerState(
 
 export function buildNextRootCommentsRequest(
   state: RootCommentPagerState<any>,
-  limit: number
+  limit: number,
+  sort?: RootCommentsSort
 ): RootCommentsQueryOptions {
   const offset = state ? state.offset : 0;
+  const req: RootCommentsQueryOptions = { limit, offset };
   if (state && state.cursor) {
-    return { limit, offset, cursor: state.cursor };
+    req.cursor = state.cursor;
   }
-  return { limit, offset };
+  if (sort === "latest") {
+    req.sort = "latest";
+  }
+  return req;
 }
 
 export function applyRootCommentsPage(

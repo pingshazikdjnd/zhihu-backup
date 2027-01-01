@@ -63,7 +63,13 @@ export function stripHtmlToText(raw: unknown, maxLen = 0): string {
     .replace(/\s+/g, " ")
     .trim();
   if (maxLen > 0 && cleaned.length > maxLen) {
-    return `${cleaned.slice(0, maxLen)}…`;
+    // UTF-16 代理对保护：若截断点恰好落在高代理码元（0xD800..0xDBFF），回退一格避免末尾产生孤立乱码
+    let cut = maxLen;
+    const lastCode = cleaned.charCodeAt(cut - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      cut -= 1;
+    }
+    return `${cleaned.slice(0, cut)}…`;
   }
   return cleaned;
 }

@@ -57,12 +57,15 @@ export default function ContentDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   // 评论单独维护错误/加载态：评论接口挂了不能把整篇正文一起判死
+  const [commentSort, setCommentSort] = useState<"default" | "latest">("default");
   const [commentError, setCommentError] = useState("");
   const [commentLoading, setCommentLoading] = useState(false);
   // 每次切换 pk 自增，旧请求回来时据此丢弃，避免串台
   const requestIdRef = useRef(0);
-  // 评论重试独立序号：避免连续点击“重试加载评论”时并发竞态覆写
+  // 评论重试/切换排序独立序号：避免连续点击时并发竞态覆写
   const commentReqSeqRef = useRef(0);
+  const commentSortRef = useRef<"default" | "latest">(commentSort);
+  commentSortRef.current = commentSort;
 
   // 网页端手动加入本地爬虫「评论全量刷新队列」（云端 Worker 不直连知乎，防 40352 风控）
   const enqueueRefreshComments = async () => {
@@ -127,12 +130,16 @@ export default function ContentDetailPage() {
     }
   };
 
-  const loadRootComments = useCallback(async (reqId: number, signal?: AbortSignal) => {
+  const loadRootComments = useCallback(async (
+    reqId: number,
+    sort: "default" | "latest" = commentSortRef.current,
+    signal?: AbortSignal
+  ) => {
     const commentSeq = ++commentReqSeqRef.current;
     setCommentError("");
     setCommentLoading(true);
     try {
-      const res = await fetchRootComments(pk, { limit: 20, offset: 0, signal });
+      const res = await fetchRootComments(pk, { limit: 20, offset: 0, sort, signal });
       if (requestIdRef.current !== reqId || commentReqSeqRef.current !== commentSeq) return;
       setComments(res.data || []);
       setCommentsHasMore(typeof res.hasMore === "boolean" ? res.hasMore : undefined);
@@ -147,12 +154,25 @@ export default function ContentDetailPage() {
     }
   }, [pk]);
 
+  const handleCommentSortChange = (nextSort: "default" | "latest") => {
+    if (nextSort === commentSort && !commentError) return;
+    setCommentSort(nextSort);
+    commentSortRef.current = nextSort;
+    setComments([]);
+    setCommentsHasMore(undefined);
+    setCommentsNextCursor(undefined);
+    setCommentsDegraded(false);
+    void loadRootComments(requestIdRef.current, nextSort);
+  };
+
   useEffect(() => {
     if (!pk) return;
     const reqId = ++requestIdRef.current;
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     setDetail(null);
     setComments([]);
+    setCommentSort("default");
+    commentSortRef.current = "default";
     setCommentsHasMore(undefined);
     setCommentsNextCursor(undefined);
     setCommentsDegraded(false);
@@ -185,7 +205,7 @@ export default function ContentDetailPage() {
         if (requestIdRef.current === reqId) setLoading(false);
       });
 
-    loadRootComments(reqId, controller?.signal);
+    loadRootComments(reqId, "default", controller?.signal);
     return () => {
       requestIdRef.current++;
       commentReqSeqRef.current++;
@@ -384,6 +404,26 @@ export default function ContentDetailPage() {
               )}
             </>
           )}
+          <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className={`sort-chip ${commentSort === "default" ? "active" : ""}`}
+              onClick={() => handleCommentSortChange("default")}
+              aria-pressed={commentSort === "default"}
+              disabled={commentLoading && commentSort === "default"}
+            >
+              默认
+            </button>
+            <button
+              type="button"
+              className={`sort-chip ${commentSort === "latest" ? "active" : ""}`}
+              onClick={() => handleCommentSortChange("latest")}
+              aria-pressed={commentSort === "latest"}
+              disabled={commentLoading && commentSort === "latest"}
+            >
+              最新
+            </button>
+          </div>
         </div>
         {commentError && (
           <div style={{ fontSize: 13, color: "var(--zhihu-red)", marginBottom: 10, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -392,7 +432,7 @@ export default function ContentDetailPage() {
               type="button"
               className="btn-ghost"
               disabled={commentLoading}
-              onClick={() => loadRootComments(requestIdRef.current)}
+              onClick={() => loadRootComments(requestIdRef.current, commentSort)}
             >
               {commentLoading ? "加载中…" : "重试加载评论"}
             </button>
@@ -406,9 +446,10 @@ export default function ContentDetailPage() {
         )}
         {!(commentLoading && comments.length === 0) && !(commentError && comments.length === 0) && (
           <CommentTree
-            key={pk}
+            key={`${pk}:${commentSort}`}
             comments={comments}
             contentPk={pk}
+            sort={commentSort}
             initialHasMore={commentsHasMore}
             initialNextCursor={commentsNextCursor}
             initialDegraded={commentsDegraded}

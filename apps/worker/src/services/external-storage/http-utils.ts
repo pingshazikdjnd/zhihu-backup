@@ -33,11 +33,17 @@ export async function cancelResponseBodyQuietly(res: Response | null | undefined
   } catch { /* ignore */ }
 }
 
-/** 脱敏上游错误文本，防止凭据/密钥在异常或日志中回显 */
+/** 脱敏上游错误文本，防止凭据/密钥在异常或日志中回显（先脱敏再由调用方截断） */
 export function redactSecret(text: string, secret?: string | null): string {
+  if (!text) return text;
+  let out = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer ***");
   const s = typeof secret === "string" ? secret.trim() : "";
-  if (!s || !text) return text;
-  return text.split(s).join("***");
+  if (s) {
+    out = out.split(s).join("***");
+    const encoded = encodeURIComponent(s);
+    if (encoded !== s) out = out.split(encoded).join("***");
+  }
+  return out;
 }
 
 export async function readRemoteResponseBody<T>(

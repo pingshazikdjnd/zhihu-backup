@@ -8,6 +8,8 @@ export const questionRoutes = new Hono<{ Bindings: Bindings }>();
 const QUESTIONS_FRESH_MS = 2 * 60_000;
 const QUESTIONS_STALE_MS = 24 * 60 * 60_000;
 const QUESTIONS_BG_REFRESH_LEASE_MS = 30_000;
+const QUESTIONS_CLOCK_SKEW_MS = 60_000;
+const QUESTIONS_FRESH_COOLDOWN_MS = 15_000;
 const R2_QUESTIONS_PAGE1_KEY = "meta/questions_page1.json";
 
 type Page1Cache = { at: number; data: any[]; total: number };
@@ -28,6 +30,14 @@ function getQuestionsState(env: Bindings): QuestionsDbState {
     dbQuestionsStateMap.set(key, st);
   }
   return st;
+}
+
+/** 写操作（删除备份 / 移出收藏夹）成功后失效首页内存缓存，保证随后的 ?fresh=1 立即反映最新结果 */
+export function invalidateQuestionsPage1Cache(env?: Bindings): void {
+  if (!env) return;
+  const st = getQuestionsState(env);
+  st.cached = null;
+  st.bgRefreshBusyUntil = 0;
 }
 
 async function computeAndStoreQuestionsPage1(env: Bindings): Promise<{ data: any[]; total: number }> {
@@ -82,15 +92,27 @@ questionRoutes.get("/", async c => {
 
   if (page === 1 && !q) {
     const state = getQuestionsState(c.env);
+    const now = Date.now();
+    // 公开只读模式下对 ?fresh=1 增加短冷却节流，避免连点刷新或恶意爬虫反复击穿 2s+ 三表聚合与 R2 写入；
+    // 写操作会通过 invalidateQuestionsPage1Cache 清空 state.cached，不受此冷却阻塞。
+    if (fresh && state.cached) {
+      const cachedRawAge = now - state.cached.at;
+      if (
+        (cachedRawAge >= -QUESTIONS_CLOCK_SKEW_MS && cachedRawAge < QUESTIONS_FRESH_COOLDOWN_MS) ||
+        now < state.bgRefreshBusyUntil
+      ) {
+        setCacheHeader();
+        return c.json({ data: state.cached.data, total: state.cached.total });
+      }
+    }
     if (!fresh) {
-      const now = Date.now();
       if (state.cached) {
-        const age = now - state.cached.at;
-        if (age >= 0 && age < QUESTIONS_FRESH_MS) {
+        const rawAge = now - state.cached.at;
+        if (rawAge >= -QUESTIONS_CLOCK_SKEW_MS && rawAge < QUESTIONS_FRESH_MS) {
           setCacheHeader();
           return c.json({ data: state.cached.data, total: state.cached.total });
         }
-        if (age >= 0 && age < QUESTIONS_STALE_MS) {
+        if (rawAge >= -QUESTIONS_CLOCK_SKEW_MS && rawAge < QUESTIONS_STALE_MS) {
           schedulePage1Refresh(c);
           setCacheHeader();
           return c.json({ data: state.cached.data, total: state.cached.total });
@@ -104,8 +126,10 @@ questionRoutes.get("/", async c => {
             const parsed = JSON.parse(await obj.text()) as { at?: number; data?: any[]; total?: number };
             const at = Number(parsed?.at);
             if (Array.isArray(parsed?.data) && Number.isFinite(at)) {
-              const age = now - at;
-              if (age >= 0 && age < QUESTIONS_STALE_MS) {
+              // R2 读取完成后再取当前时间，并容忍跨节点 60s 内时钟轻微超前，防止误判刚写入的快照失效
+              const rawAge = Date.now() - at;
+              if (rawAge >= -QUESTIONS_CLOCK_SKEW_MS && rawAge < QUESTIONS_STALE_MS) {
+                const age = Math.max(0, rawAge);
                 const total = Number(parsed.total ?? parsed.data.length) || 0;
                 state.cached = { at, data: parsed.data, total };
                 if (age >= QUESTIONS_FRESH_MS) schedulePage1Refresh(c);

@@ -104,7 +104,7 @@ function fromTursoCell(cell: any): any {
 function parseTursoExecuteResult(first: any, index: number, secret?: string): RemoteSqlResult {
   if (!first) throw new Error(`Turso 返回缺少 results[${index}]`);
   if (first.type === "error") {
-    throw new Error(`Turso SQL 错误: ${redactSecret(JSON.stringify(first.error ?? first).slice(0, 180), secret)}`);
+    throw new Error(`Turso SQL 错误: ${redactSecret(JSON.stringify(first.error ?? first), secret).slice(0, 180)}`);
   }
   const result = first.response?.result ?? {};
   const cols: Array<{ name?: string }> = Array.isArray(result.cols) ? result.cols : [];
@@ -154,7 +154,7 @@ async function executeTursoBatch(
     } catch (err) {
       if (signal.aborted) throw err;
     }
-    throw new Error(`Turso ${res.status}: ${redactSecret(text.slice(0, 180), target.authToken)}`);
+    throw new Error(`Turso ${res.status}: ${redactSecret(text, target.authToken).slice(0, 180)}`);
   }
   let json: any = null;
   try {
@@ -201,7 +201,7 @@ async function executeD1Statement(
     } catch (err) {
       if (signal.aborted) throw err;
     }
-    throw new Error(`Cloudflare D1 ${res.status}: ${redactSecret(text.slice(0, 180), target.authToken)}`);
+    throw new Error(`Cloudflare D1 ${res.status}: ${redactSecret(text, target.authToken).slice(0, 180)}`);
   }
   let json: any = null;
   try {
@@ -211,7 +211,7 @@ async function executeD1Statement(
   }
   if (!json || typeof json !== "object" || json.success !== true || !Array.isArray(json.result)) {
     throw new Error(
-      `Cloudflare D1 错误: ${redactSecret(JSON.stringify(json?.errors || json || "invalid JSON response").slice(0, 180), target.authToken)}`
+      `Cloudflare D1 错误: ${redactSecret(JSON.stringify(json?.errors || json || "invalid JSON response"), target.authToken).slice(0, 180)}`
     );
   }
   const first = json.result[0];

@@ -221,7 +221,7 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
 
 export async function fetchRootComments(
   contentPk: string,
-  opts?: { limit?: number; offset?: number; cursor?: string; signal?: AbortSignal }
+  opts?: { limit?: number; offset?: number; cursor?: string; sort?: "default" | "latest"; signal?: AbortSignal }
 ) {
   // URL 构造（含「仅非空 cursor 才追加」规则）统一走 root-comment-pager 的纯函数，
   // 便于回归测试真实执行。

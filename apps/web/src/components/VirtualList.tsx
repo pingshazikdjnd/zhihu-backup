@@ -60,15 +60,25 @@ export default function VirtualList<T>({
   const lastWidthRef = useRef<number>(0);
   const [measureVer, setMeasureVer] = useState(0);
   const rafMeasureRef = useRef(0);
+  const pendingScrollDeltaRef = useRef(0);
   const getKeyRef = useRef(getKey);
   getKeyRef.current = getKey;
   const overscanRef = useRef(overscan);
   overscanRef.current = overscan;
+  const estimateHeightRef = useRef(estimateHeight);
+  estimateHeightRef.current = estimateHeight;
+  const indexByKeyRef = useRef<Map<string, number>>(new Map());
+  const offsetsRef = useRef<number[]>([0]);
 
   const scheduleMeasureCommit = useCallback(() => {
     if (!rafMeasureRef.current) {
       rafMeasureRef.current = window.requestAnimationFrame(() => {
         rafMeasureRef.current = 0;
+        const deltaY = pendingScrollDeltaRef.current;
+        pendingScrollDeltaRef.current = 0;
+        if (deltaY !== 0 && typeof window.scrollBy === "function") {
+          window.scrollBy(0, deltaY);
+        }
         setMeasureVer(v => v + 1);
       });
     }
@@ -79,6 +89,21 @@ export default function VirtualList<T>({
     const map = heightsRef.current;
     const prev = map.get(key);
     if (prev !== undefined && Math.abs(prev - h) < 2) return;
+    const oldHeight = prev ?? estimateHeightRef.current;
+    const delta = h - oldHeight;
+    if (delta !== 0) {
+      const idx = indexByKeyRef.current.get(key);
+      const root = rootRef.current;
+      if (idx !== undefined && root) {
+        const containerTop = root.getBoundingClientRect().top + window.scrollY;
+        const viewTop = Math.max(0, window.scrollY - containerTop);
+        const itemTop = offsetsRef.current[idx] ?? 0;
+        // 视口顶部之上的过扫描项高度发生变化时，补偿对应滚动偏移以保持当前可视首项位置稳定
+        if (window.scrollY > containerTop && itemTop < viewTop) {
+          pendingScrollDeltaRef.current += delta;
+        }
+      }
+    }
     if (map.size >= 4000 && !map.has(key)) {
       let evicted = 0;
       for (const oldKey of map.keys()) {
@@ -94,18 +119,21 @@ export default function VirtualList<T>({
   const { offsets, totalHeight } = useMemo(() => {
     const n = items.length;
     const out = new Array<number>(n + 1);
+    const idxMap = new Map<string, number>();
     out[0] = 0;
     const map = heightsRef.current;
     const keyFn = getKeyRef.current;
     for (let i = 0; i < n; i++) {
-      const h = map.get(keyFn(items[i], i)) ?? estimateHeight;
+      const k = keyFn(items[i], i);
+      idxMap.set(k, i);
+      const h = map.get(k) ?? estimateHeight;
       out[i + 1] = out[i] + h;
     }
+    indexByKeyRef.current = idxMap;
     return { offsets: out, totalHeight: out[n] };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, estimateHeight, measureVer]);
 
-  const offsetsRef = useRef<number[]>(offsets);
   offsetsRef.current = offsets;
   const itemsLenRef = useRef<number>(items.length);
   itemsLenRef.current = items.length;
@@ -160,8 +188,10 @@ export default function VirtualList<T>({
   }, [active, items, measureVer]);
 
   // 监听容器宽度变化（切横竖屏/缩放窗口时清旧高度并重测当前可见项）与当前可见项动态高度变化（如展开 AI 评估/相似面板）
-  const start = active ? Math.min(range[0], items.length) : 0;
-  const rawEnd = active && range[0] === 0 && range[1] === 0 && items.length > 0
+  // 筛选缩容时若旧 range[0] 已越过新列表长度，首帧直接兜底渲染前 30 项，避免 slice=[] 整屏闪白
+  const outOfRange = active && items.length > 0 && range[0] >= items.length;
+  const start = active ? (outOfRange ? 0 : Math.min(range[0], items.length)) : 0;
+  const rawEnd = active && items.length > 0 && (outOfRange || (range[0] === 0 && range[1] === 0))
     ? Math.min(items.length, 30)
     : range[1];
   const end = active ? Math.min(Math.max(rawEnd, start), items.length) : items.length;

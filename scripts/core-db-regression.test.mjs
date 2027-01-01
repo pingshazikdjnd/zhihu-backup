@@ -9581,3 +9581,188 @@ test("PR #26 deep-audit worker fixes: legacy external D1 delete, discovery degra
     globalThis.fetch = origFetch;
   }
 });
+
+test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions, P2-6 ssrf & stats total_pins", async () => {
+  const ssrfMod = await import(await moduleUrlFor(path.join(workerSrc, "utils", "ssrf.ts"), workerOverrides));
+  const remoteSqlMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "remote-sql.ts"), workerOverrides));
+  const origFetch = globalThis.fetch;
+
+  try {
+    // [P0-1] Redact BEFORE slice for long Turso JWT and boundary-straddling S3 credentials
+    const longJwt = "eyJhbGciOiJFZERTQSJ9." + "A1b2C3d4E5f6G7h8I9j0".repeat(11) + ".sig999";
+    assert.ok(longJwt.length > 220);
+    const ak40 = "AKIA1234567890ABCDEFGHIJKLMN1234567890AB";
+    const sk64 = "SecretKey1234567890abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGH";
+    globalThis.fetch = async url => {
+      const u = String(url);
+      if (u.includes("turso-redact.turso.io")) {
+        return new Response(JSON.stringify({ error: `Unauthorized: Bearer ${longJwt} token rejected` }), { status: 401 });
+      }
+      if (u.includes("s3.redact-test.example.com")) {
+        const pad = "x".repeat(95);
+        return new Response(`<Error><Message>${pad}${ak40}|${sk64}</Message></Error>`, { status: 500 });
+      }
+      return origFetch(url);
+    };
+    await assert.rejects(
+      () =>
+        remoteSqlMod.executeRemoteSql(
+          {
+            id: "t-redact",
+            name: "Turso Redact",
+            provider: "turso",
+            endpointUrl: "https://turso-redact.turso.io",
+            authToken: longJwt,
+            syncScopes: ["comments"],
+            storageRole: "offload",
+            enabled: true
+          },
+          "SELECT 1"
+        ),
+      err => {
+        const msg = String(err?.message || err);
+        assert.ok(!msg.includes(longJwt), "Full long JWT must not leak");
+        assert.ok(!msg.includes(longJwt.slice(0, 16)), "Long JWT prefix must not leak after truncation");
+        assert.ok(msg.includes("***"), "Redacted marker must appear");
+        return true;
+      }
+    );
+    const s3Probe = await s3ClientMod.probeExternalObjectBucket({
+      id: "s3-redact",
+      name: "S3 Redact",
+      provider: "s3_r2",
+      endpointUrl: "https://s3.redact-test.example.com",
+      databaseId: "bucket-redact",
+      accessKeyId: ak40,
+      authToken: sk64,
+      syncScopes: ["images"],
+      storageRole: "offload",
+      enabled: true
+    });
+    assert.equal(s3Probe.ok, false);
+    assert.ok(!s3Probe.message.includes(ak40.slice(0, 16)), "Boundary-straddling accessKeyId prefix must not leak");
+    assert.ok(!s3Probe.message.includes(sk64.slice(0, 16)), "Boundary-straddling authToken prefix must not leak");
+    assert.ok(s3Probe.message.includes("***"), "S3 probe error must contain redaction placeholder");
+
+    // [P2-6] SSRF blocks GCP metadata.goog alias
+    assert.ok(
+      ssrfMod.validateOutboundUrl("https://metadata.goog/computeMetadata/v1/"),
+      "metadata.goog must be blocked by validateOutboundUrl"
+    );
+
+    // [P1-1] Rescued deleted/collapsed rows (>=450) must not starve normal topVoteRows
+    const envRec = makeEnv();
+    const insRec = envRec.DB.sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, content_hash, voteup_count, is_deleted, is_collapsed, first_seen_at, last_seen_at)
+      VALUES (?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `);
+    envRec.DB.sqlite.exec("BEGIN");
+    for (let i = 0; i < 240; i++) {
+      insRec.run(`answer:del-${i}`, "answer", `del-${i}`, `已删 ${i}`, `https://zhihu.com/q/1/a/del-${i}`, "u1", `hd${i}`, 500 + i, 1, 0);
+    }
+    for (let i = 0; i < 240; i++) {
+      insRec.run(`answer:col-${i}`, "answer", `col-${i}`, `已折叠 ${i}`, `https://zhihu.com/q/1/a/col-${i}`, "u2", `hc${i}`, 400 + i, 0, 1);
+    }
+    for (let i = 0; i < 300; i++) {
+      insRec.run(`answer:norm-${i}`, "answer", `norm-${i}`, `正常高赞回答 ${i}`, `https://zhihu.com/q/2/a/norm-${i}`, "u3", `hn${i}`, 10000 + i, 0, 0);
+    }
+    envRec.DB.sqlite.exec("COMMIT");
+    const mixRes = await (await callWorker(envRec, "/api/recommend?channel=mix&limit=30")).json();
+    assert.equal(mixRes.stats.candidate_pool, 450);
+    const normalInMix = (mixRes.data || []).filter(item => item.is_deleted === 0 && item.is_collapsed === 0);
+    assert.ok(normalInMix.length > 0, "Normal high-vote answers must survive in mix feed even when deleted+collapsed >= 450");
+
+    // [P1-2] GET /api/recommend/similar/:pk caches repeat calls and sends Cache-Control header
+    envRec.DB.sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, content_hash, voteup_count, is_deleted, is_collapsed, first_seen_at, last_seen_at)
+      VALUES ('article:sim-target', 'article', 'sim-target', '分布式 共识算法指南', 'https://zhuanlan.zhihu.com/p/sim-target', '匿名', '', '', 'hsim0', 50, 0, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+             ('article:sim-match', 'article', 'sim-match', '分布式系统工程笔记', 'https://zhuanlan.zhihu.com/p/sim-match', 'other-author', '', '', 'hsim1', 99999, 0, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `).run();
+    const simResp1 = await callWorker(envRec, "/api/recommend/similar/article%3Asim-target");
+    assert.equal(simResp1.status, 200);
+    assert.ok((simResp1.headers.get("cache-control") || "").includes("max-age=60"), "Similar endpoint must set Cache-Control in public read mode");
+    const simJson1 = await simResp1.json();
+    assert.ok(simJson1.data.some(x => x.pk === "article:sim-match"), "Stage 3 bounded window must still find high-vote similar title");
+    let simDbPrepares = 0;
+    const origPrepareSim = envRec.DB.prepare.bind(envRec.DB);
+    envRec.DB.prepare = sql => {
+      simDbPrepares++;
+      return origPrepareSim(sql);
+    };
+    const simResp2 = await callWorker(envRec, "/api/recommend/similar/article%3Asim-target");
+    assert.equal(simResp2.status, 200);
+    assert.equal(simDbPrepares, 0, "Second GET /api/recommend/similar/:pk must hit in-memory cache with 0 D1 queries");
+
+    // [P1-3] /api/changes: D1 timeout must NOT fallback to NOT LIKE; only_comments uses range predicate
+    const envChg = makeEnv();
+    envChg.DB.sqlite.prepare(`
+      INSERT INTO change_events (event_type, entity_type, entity_pk, content_pk, summary, created_at)
+      VALUES ('content.created', 'content', 'answer:1', 'answer:1', 'created', '2026-12-01T00:00:00Z'),
+             ('comment.added', 'comment', 'c1', 'answer:1', 'commented', '2026-12-02T00:00:00Z')
+    `).run();
+    const onlyChgSql = [];
+    const origChgPrepare = envChg.DB.prepare.bind(envChg.DB);
+    envChg.DB.prepare = sql => {
+      onlyChgSql.push(String(sql));
+      return origChgPrepare(sql);
+    };
+    const onlyRes = await (await callWorker(envChg, "/api/changes?only_comments=true")).json();
+    assert.equal(onlyRes.data.length, 1);
+    assert.equal(onlyRes.data[0].event_type, "comment.added");
+    assert.ok(
+      onlyChgSql.some(s => s.includes("event_type >= 'comment.' AND event_type < 'comment/'")),
+      "only_comments=true must use index-friendly range predicate"
+    );
+    let timeoutCalls = 0;
+    envChg.DB.prepare = sql => {
+      timeoutCalls++;
+      return {
+        bind() { return this; },
+        async all() { throw new Error("D1_ERROR: timeout"); },
+        async first() { throw new Error("D1_ERROR: timeout"); },
+        async run() { throw new Error("D1_ERROR: timeout"); }
+      };
+    };
+    const timeoutResp = await callWorker(envChg, "/api/changes?exclude_comments=true");
+    assert.ok(timeoutResp.status >= 500, "D1 timeout on exclude_comments must propagate error instead of falling back to slow NOT LIKE");
+    assert.equal(timeoutCalls, 1, "D1 timeout must NOT issue second fallback query");
+
+    // [P1-4] & [P2-7] /api/questions: tolerate slight clock skew on R2 snapshot and throttle public ?fresh=1
+    const envQ = makeEnv();
+    await envQ.BUCKET.put(
+      "meta/questions_page1.json",
+      JSON.stringify({ at: Date.now() + 300, data: [{ question_id: "q-r2", question_title: "R2快照" }], total: 80 })
+    );
+    let qDbCalls = 0;
+    let qR2Puts = 0;
+    const origQPrepare = envQ.DB.prepare.bind(envQ.DB);
+    const origQPut = envQ.BUCKET.put.bind(envQ.BUCKET);
+    envQ.DB.prepare = sql => { qDbCalls++; return origQPrepare(sql); };
+    envQ.BUCKET.put = (...args) => { qR2Puts++; return origQPut(...args); };
+    const qRes1 = await (await callWorker(envQ, "/api/questions?page=1")).json();
+    assert.equal(qRes1.total, 80);
+    assert.equal(qDbCalls, 0, "Slightly future-skewed R2 snapshot must hit without falling through to D1");
+    assert.equal(qR2Puts, 0, "Slightly future-skewed R2 snapshot must not rewrite R2");
+    const qResFreshThrottled = await (await callWorker(envQ, "/api/questions?page=1&fresh=1")).json();
+    assert.equal(qResFreshThrottled.total, 80);
+    assert.equal(qDbCalls, 0, "Repeated ?fresh=1 within 15s cooldown must serve cached page 1");
+
+    // [UI-P2] /api/stats returns total_pins alongside total_answers & total_articles
+    const envStats = makeEnv();
+    envStats.DB.sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+      VALUES ('answer:s1', 'answer', 's1', 'A1', 'https://zhihu.com/q/1/a/s1', '', '', 'hs1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+             ('article:s2', 'article', 's2', 'Ar1', 'https://zhuanlan.zhihu.com/p/s2', '', '', 'hs2', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+             ('pin:s3', 'pin', 's3', 'P1', 'https://www.zhihu.com/pin/s3', '', '', 'hs3', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+             ('pin:s4', 'pin', 's4', 'P2', 'https://www.zhihu.com/pin/s4', '', '', 'hs4', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `).run();
+    const statsJson = await (await callWorker(envStats, "/api/stats?fresh=1")).json();
+    assert.equal(statsJson.total_contents, 4);
+    assert.equal(statsJson.total_answers, 1);
+    assert.equal(statsJson.total_articles, 1);
+    assert.equal(statsJson.total_pins, 2, "/api/stats must report total_pins count");
+    authMod.invalidateExternalTargetsCache();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

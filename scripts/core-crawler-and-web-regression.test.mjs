@@ -2778,6 +2778,94 @@ export default function VirtualList({ items, renderItem, endSentinelRef }) {
         const qErrTree = react2.__render();
         assert.ok(textOf2(qErrTree).includes("请刷新或重新提交搜索"), "Exhausted QuestionsPage retries must surface error banner");
         react2.__unmount();
+
+        // Post-merge hardening frontend checks:
+        // [UI-P1] root-comment-pager sort=latest query & next-page request preservation
+        const pagerOut = ts.transpileModule(
+          readFileSync(path.join(repoRoot, "apps/web/src/lib/root-comment-pager.ts"), "utf8"),
+          { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+        ).outputText;
+        const pagerFile = path.join(tempDir, "root-comment-pager-sort.mjs");
+        writeFileSync(pagerFile, pagerOut, "utf8");
+        const pagerMod = await import(pathToFileURL(pagerFile).href);
+        assert.equal(
+          pagerMod.buildRootCommentsQueryPath("answer:10", { limit: 20, offset: 0, sort: "latest" }),
+          "/api/contents/answer%3A10/root-comments?limit=20&offset=0&sort=latest"
+        );
+        assert.equal(
+          pagerMod.buildRootCommentsQueryPath("answer:10", { limit: 20, offset: 0, sort: "default" }),
+          "/api/contents/answer%3A10/root-comments?limit=20&offset=0"
+        );
+        const latestReq = pagerMod.buildNextRootCommentsRequest(
+          { items: [], committedCount: 20, offset: 20, cursor: "cur-1", hasMore: true },
+          20,
+          "latest"
+        );
+        assert.deepEqual(latestReq, { limit: 20, offset: 20, cursor: "cur-1", sort: "latest" });
+
+        // [P2-4] stripHtmlToText must not leave an unpaired UTF-16 high surrogate at truncation boundary
+        const fmtMod = await import(pathToFileURL(path.join(uiDir2, "lib", "format.js")).href);
+        const truncatedEmoji = fmtMod.stripHtmlToText("测试🔥内容", 3);
+        assert.equal(truncatedEmoji, "测试…", "Surrogate pair split at maxLen must back off cleanly");
+        for (let i = 0; i < truncatedEmoji.length; i++) {
+          const code = truncatedEmoji.charCodeAt(i);
+          assert.ok(code < 0xd800 || code > 0xdfff, "Truncated excerpt must not contain lone UTF-16 surrogate");
+        }
+
+        // [P2-1] sanitizeHtml strips Bidi controls decoded from HTML entities after DOMPurify.sanitize
+        const sanDir = path.join(tempDir, "sanitize-bidi-check");
+        mkdirSync(sanDir, { recursive: true });
+        writeFileSync(
+          path.join(sanDir, "dompurify-stub.mjs"),
+          `export default {
+  addHook() {},
+  sanitize(str) {
+    return String(str)
+      .replace(/&#x202e;/gi, "\\u202E")
+      .replace(/&#8238;/g, "\\u202E")
+      .replace(/&rlm;/gi, "\\u200F");
+  }
+};`,
+          "utf8"
+        );
+        const sanOut = ts.transpileModule(
+          readFileSync(path.join(repoRoot, "apps/web/src/lib/sanitize.ts"), "utf8"),
+          { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+        ).outputText.replace(/from\s+"dompurify"/g, `from "./dompurify-stub.mjs"`);
+        writeFileSync(path.join(sanDir, "sanitize.mjs"), sanOut, "utf8");
+        const sanMod = await import(pathToFileURL(path.join(sanDir, "sanitize.mjs")).href);
+        const cleanedBidi = sanMod.sanitizeHtml(`<p>report&#x202E;gnp.exe</p><a title="&#8238;x">&rlm;link</a>`);
+        assert.equal(/[\u202A-\u202E\u2066-\u2069\u200E\u200F]/.test(cleanedBidi), false, "Entity-encoded Bidi controls must be stripped after sanitize");
+
+        // [P1-7] followingStore persists feedHasMore / riskFeedHasMore and resets on clearAllStores
+        store2.followingStore.feedHasMore = false;
+        store2.followingStore.riskFeedHasMore = false;
+        store2.clearAllStores();
+        assert.equal(store2.followingStore.feedHasMore, true);
+        assert.equal(store2.followingStore.riskFeedHasMore, true);
+
+        // [P2-5] Pages _worker.js cancels discarded 404 Response body before SPA fallback
+        const workerGwMod = await import(pathToFileURL(path.join(repoRoot, "apps/web/public/_worker.js")).href);
+        let cancelled404 = false;
+        const mock404Res = {
+          status: 404,
+          headers: new Headers(),
+          body: { cancel: async () => { cancelled404 = true; } }
+        };
+        const mockIndexRes = new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } });
+        const gwRes = await workerGwMod.default.fetch(
+          new Request("https://backup.example/contents/answer%3A1", { headers: { accept: "text/html" } }),
+          {
+            ASSETS: {
+              fetch: async reqOrUrl => {
+                const u = typeof reqOrUrl === "string" ? reqOrUrl : reqOrUrl.url || String(reqOrUrl);
+                return u.endsWith("/index.html") ? mockIndexRes : mock404Res;
+              }
+            }
+          }
+        );
+        assert.equal(gwRes.status, 200);
+        assert.equal(cancelled404, true, "Discarded 404 asset response body must be cancelled before SPA fallback");
       } finally {
         if (prevWin2 === undefined) delete globalThis.window;
         else globalThis.window = prevWin2;

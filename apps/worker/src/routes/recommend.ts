@@ -32,7 +32,10 @@ recommendRoutes.get("/", async c => {
 // 获取某篇回答的相似回答推荐
 recommendRoutes.get("/similar/:pk", async c => {
   const pk = c.req.param("pk");
-  const res = await getSimilarContents(pk);
+  const res = await getSimilarContents(pk, c.env);
+  if (c.env.READ_AUTH_REQUIRED !== "true") {
+    c.header("Cache-Control", "private, max-age=60, stale-while-revalidate=300");
+  }
   return c.json(res);
 });
 

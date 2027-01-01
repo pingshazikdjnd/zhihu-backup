@@ -91,7 +91,8 @@ async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Pr
     db.prepare(`SELECT count(*) as c FROM collections`).raw(),
     db.prepare(`SELECT count(*) as c FROM collection_items WHERE is_removed = 0`).raw(),
     db.prepare(`SELECT count(*) as c FROM followed_users WHERE is_unfollowed = 0`).raw(),
-    db.prepare(`SELECT COALESCE(MAX(rowid), 0) as c FROM comments`).raw()
+    db.prepare(`SELECT COALESCE(MAX(rowid), 0) as c FROM comments`).raw(),
+    db.prepare(`SELECT count(*) as c FROM contents WHERE source_type = 'pin' AND is_deleted = 0`).raw()
   ];
   if (owner) {
     stmts.push(
@@ -158,6 +159,7 @@ async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Pr
     total_contents: countAt(0),
     total_answers: countAt(1),
     total_articles: countAt(2),
+    total_pins: countAt(9),
     total_upvotes: countAt(3),
     total_comments: totalComments,
     main_total_comments: mainCommentsCount,
@@ -166,7 +168,7 @@ async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Pr
     total_collections: countAt(5),
     total_collection_items: countAt(6),
     total_followed_users: countAt(7),
-    my_answers_count: owner ? countAt(9) : null
+    my_answers_count: owner ? countAt(10) : null
   };
 
   const now = Date.now();

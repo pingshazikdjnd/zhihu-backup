@@ -78,6 +78,7 @@ type LegacyCommentItem = {
 interface CommentTreeProps {
   comments: (RootComment | LegacyCommentItem)[];
   contentPk?: string;
+  sort?: "default" | "latest";
   initialHasMore?: boolean;
   initialNextCursor?: string;
   initialDegraded?: boolean;
@@ -578,6 +579,7 @@ function RootCommentItemView({ comment, contentPk }: { comment: RootComment; con
 export default function CommentTree({
   comments: initialComments,
   contentPk = "",
+  sort = "default",
   initialHasMore,
   initialNextCursor,
   initialDegraded
@@ -597,6 +599,7 @@ export default function CommentTree({
     <RootCommentList
       initialComments={initialComments as RootComment[]}
       contentPk={contentPk}
+      sort={sort}
       initialHasMore={initialHasMore}
       initialNextCursor={initialNextCursor}
       initialDegraded={initialDegraded}
@@ -607,12 +610,14 @@ export default function CommentTree({
 function RootCommentList({
   initialComments,
   contentPk,
+  sort = "default",
   initialHasMore,
   initialNextCursor,
   initialDegraded
 }: {
   initialComments: RootComment[];
   contentPk: string;
+  sort?: "default" | "latest";
   initialHasMore?: boolean;
   initialNextCursor?: string;
   initialDegraded?: boolean;
@@ -638,7 +643,7 @@ function RootCommentList({
     setPager(createRootCommentPagerState(initialComments, initialHasMore, initialNextCursor, initialDegraded));
     setLoadError("");
     setLoadingMore(false);
-  }, [initialComments, initialHasMore, initialNextCursor, initialDegraded]);
+  }, [initialComments, initialHasMore, initialNextCursor, initialDegraded, sort]);
 
   const rootComments = pager.items as RootComment[];
   const hasMore = pager.hasMore;
@@ -657,7 +662,7 @@ function RootCommentList({
     setLoadError("");
     try {
       const limit = 20;
-      const res = await fetchRootComments(reqPk, buildNextRootCommentsRequest(pager, limit));
+      const res = await fetchRootComments(reqPk, buildNextRootCommentsRequest(pager, limit, sort));
       if (reqPk !== resolvedPkRef.current || reqSeq !== loadMoreSeqRef.current) return;
       setPager(prev => applyRootCommentsPage(prev, res, limit));
     } catch (e: any) {
