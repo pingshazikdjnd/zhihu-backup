@@ -2802,6 +2802,18 @@ export default function VirtualList({ items, renderItem, endSentinelRef }) {
           "latest"
         );
         assert.deepEqual(latestReq, { limit: 20, offset: 20, cursor: "cur-1", sort: "latest" });
+        // [CodeRabbit #1] sort=latest respects 1,000-row window cap: clamps final page limit and stops at offset >= 1000
+        assert.equal(pagerMod.isRootCommentsWindowReached({ items: [], committedCount: 990, offset: 990, cursor: undefined, hasMore: true }, "latest"), false);
+        assert.deepEqual(
+          pagerMod.buildNextRootCommentsRequest(
+            { items: [], committedCount: 990, offset: 990, cursor: undefined, hasMore: true },
+            20,
+            "latest"
+          ),
+          { limit: 10, offset: 990, sort: "latest" }
+        );
+        assert.equal(pagerMod.isRootCommentsWindowReached({ items: [], committedCount: 1000, offset: 1000, cursor: undefined, hasMore: true }, "latest"), true);
+        assert.equal(pagerMod.isRootCommentsWindowReached({ items: [], committedCount: 1000, offset: 1000, cursor: undefined, hasMore: true }, "default"), false);
 
         // [P2-4] stripHtmlToText must not leave an unpaired UTF-16 high surrogate at truncation boundary
         const fmtMod = await import(pathToFileURL(path.join(uiDir2, "lib", "format.js")).href);
@@ -2812,38 +2824,39 @@ export default function VirtualList({ items, renderItem, endSentinelRef }) {
           assert.ok(code < 0xd800 || code > 0xdfff, "Truncated excerpt must not contain lone UTF-16 surrogate");
         }
 
-        // [P2-1] sanitizeHtml strips Bidi controls decoded from HTML entities after DOMPurify.sanitize
+        // [P2-1 + CodeRabbit #2] sanitizeHtml with REAL DOMPurify + JSDOM strips entity-encoded Bidi controls AND re-sanitizes to block java&#x202E;script: XSS bypass
         const sanDir = path.join(tempDir, "sanitize-bidi-check");
         mkdirSync(sanDir, { recursive: true });
         writeFileSync(
-          path.join(sanDir, "dompurify-stub.mjs"),
-          `export default {
-  addHook() {},
-  sanitize(str) {
-    return String(str)
-      .replace(/&#x202e;/gi, "\\u202E")
-      .replace(/&#8238;/g, "\\u202E")
-      .replace(/&#x061c;/gi, "\\u061C")
-      .replace(/&rlm;/gi, "\\u200F");
-  }
-};`,
+          path.join(sanDir, "dompurify-real.mjs"),
+          `import { createRequire } from "node:module";
+const req = createRequire(${JSON.stringify(path.join(repoRoot, "package.json"))});
+const createDOMPurify = req(req.resolve("dompurify", { paths: [${JSON.stringify(path.join(repoRoot, "apps/web"))}] }));
+const { JSDOM } = req(req.resolve("jsdom", { paths: [${JSON.stringify(path.join(repoRoot, "apps/apify-crawler"))}] }));
+const purify = createDOMPurify(new JSDOM("").window);
+export default purify;`,
           "utf8"
         );
         const sanOut = ts.transpileModule(
           readFileSync(path.join(repoRoot, "apps/web/src/lib/sanitize.ts"), "utf8"),
           { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
-        ).outputText.replace(/from\s+"dompurify"/g, `from "./dompurify-stub.mjs"`);
+        ).outputText.replace(/from\s+"dompurify"/g, `from "./dompurify-real.mjs"`);
         writeFileSync(path.join(sanDir, "sanitize.mjs"), sanOut, "utf8");
         const sanMod = await import(pathToFileURL(path.join(sanDir, "sanitize.mjs")).href);
         const cleanedBidi = sanMod.sanitizeHtml(`<p>report&#x202E;gnp.exe&#x061C;</p><a title="&#8238;x">&rlm;link</a>`);
         assert.equal(/[\u061C\u202A-\u202E\u2066-\u2069\u200E\u200F]/.test(cleanedBidi), false, "Entity-encoded Bidi controls (including U+061C) must be stripped after sanitize");
+        const cleanedJsHref = sanMod.sanitizeHtml(`<a href="java&#x202E;script:alert(1)">click</a>`);
+        assert.equal(/javascript:/i.test(cleanedJsHref), false, "Re-sanitizing after Bidi strip must remove synthesized javascript: href");
+        assert.equal(/\bhref\s*=/i.test(cleanedJsHref), false, "Dangerous javascript: href attribute must be completely removed");
 
-        // [P1-7] followingStore persists feedHasMore / riskFeedHasMore and resets on clearAllStores
-        store2.followingStore.feedHasMore = false;
-        store2.followingStore.riskFeedHasMore = false;
+        // [P1-7 + CodeRabbit #3] followingStore initializes feedHasMore / riskFeedHasMore to false (no load-more before page 1 succeeds) and resets to false on clearAllStores
+        assert.equal(store2.followingStore.feedHasMore, false);
+        assert.equal(store2.followingStore.riskFeedHasMore, false);
+        store2.followingStore.feedHasMore = true;
+        store2.followingStore.riskFeedHasMore = true;
         store2.clearAllStores();
-        assert.equal(store2.followingStore.feedHasMore, true);
-        assert.equal(store2.followingStore.riskFeedHasMore, true);
+        assert.equal(store2.followingStore.feedHasMore, false);
+        assert.equal(store2.followingStore.riskFeedHasMore, false);
 
         // [P2-5] Pages _worker.js cancels discarded 404 Response body before SPA fallback
         const workerGwMod = await import(pathToFileURL(path.join(repoRoot, "apps/web/public/_worker.js")).href);

@@ -2,9 +2,11 @@ import { useState, useEffect, useMemo, useRef } from "react";
 import { sanitizeHtml } from "../lib/sanitize.js";
 import { fetchChildComments, fetchRootComments } from "../lib/api.js";
 import {
+  LATEST_ROOT_COMMENTS_MAX_WINDOW,
   applyRootCommentsPage,
   buildNextRootCommentsRequest,
-  createRootCommentPagerState
+  createRootCommentPagerState,
+  isRootCommentsWindowReached
 } from "../lib/root-comment-pager.js";
 
 export type PreviewReply = {
@@ -647,6 +649,8 @@ function RootCommentList({
 
   const rootComments = pager.items as RootComment[];
   const hasMore = pager.hasMore;
+  const latestWindowReached = isRootCommentsWindowReached(pager, sort);
+  const canLoadMore = hasMore && !latestWindowReached;
 
   const resolvedPk = contentPk || (rootComments[0]?.content_pk ?? "");
   // 异步返回后要拿最新的 pk 比对，闭包里的 resolvedPk 永远是发起时的旧值
@@ -654,7 +658,7 @@ function RootCommentList({
   resolvedPkRef.current = resolvedPk;
 
   const handleLoadMore = async () => {
-    if (loadMoreInFlightRef.current || !resolvedPk) return;
+    if (loadMoreInFlightRef.current || !resolvedPk || latestWindowReached) return;
     const reqPk = resolvedPk;
     const reqSeq = ++loadMoreSeqRef.current;
     loadMoreInFlightRef.current = true;
@@ -662,9 +666,10 @@ function RootCommentList({
     setLoadError("");
     try {
       const limit = 20;
-      const res = await fetchRootComments(reqPk, buildNextRootCommentsRequest(pager, limit, sort));
+      const req = buildNextRootCommentsRequest(pager, limit, sort);
+      const res = await fetchRootComments(reqPk, req);
       if (reqPk !== resolvedPkRef.current || reqSeq !== loadMoreSeqRef.current) return;
-      setPager(prev => applyRootCommentsPage(prev, res, limit));
+      setPager(prev => applyRootCommentsPage(prev, res, req.limit ?? limit));
     } catch (e: any) {
       if (reqPk !== resolvedPkRef.current || reqSeq !== loadMoreSeqRef.current) return;
       setLoadError(e?.message || "加载更多评论失败");
@@ -688,7 +693,7 @@ function RootCommentList({
         <p className="empty-state">暂无评论</p>
       )}
 
-      {hasMore && (
+      {canLoadMore && (
         <div style={{ textAlign: "center", padding: "16px 0" }}>
           <button
             type="button"
@@ -735,6 +740,12 @@ function RootCommentList({
               {loadError}
             </div>
           )}
+        </div>
+      )}
+
+      {hasMore && latestWindowReached && (
+        <div style={{ textAlign: "center", padding: "12px 0", fontSize: 13, color: "var(--zhihu-meta)" }}>
+          按「最新」排序最多展示前 {LATEST_ROOT_COMMENTS_MAX_WINDOW} 条根评论，切换为「默认」排序可继续浏览更多评论。
         </div>
       )}
     </div>

@@ -77,13 +77,31 @@ export function createRootCommentPagerState(
   };
 }
 
+export const LATEST_ROOT_COMMENTS_MAX_WINDOW = 1000;
+
+export function isRootCommentsWindowReached(
+  state: RootCommentPagerState<any>,
+  sort?: RootCommentsSort
+): boolean {
+  const offset = state ? state.offset : 0;
+  return sort === "latest" && offset >= 1000;
+}
+
 export function buildNextRootCommentsRequest(
   state: RootCommentPagerState<any>,
   limit: number,
   sort?: RootCommentsSort
 ): RootCommentsQueryOptions {
   const offset = state ? state.offset : 0;
-  const req: RootCommentsQueryOptions = { limit, offset };
+  let effectiveLimit = limit;
+  if (sort === "latest") {
+    // 后端 sort=latest 路由校验 offset + limit <= 1000，接近窗口上限时自动钳制本次 limit
+    const remaining = 1000 - offset;
+    if (remaining > 0 && remaining < effectiveLimit) {
+      effectiveLimit = remaining;
+    }
+  }
+  const req: RootCommentsQueryOptions = { limit: effectiveLimit, offset };
   if (state && state.cursor) {
     req.cursor = state.cursor;
   }

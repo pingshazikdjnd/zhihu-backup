@@ -168,11 +168,11 @@ export const followingStore = {
   feed: [] as any[],
   feedPage: 1,
   feedTotal: 0,
-  feedHasMore: true,
+  feedHasMore: false,
   riskFeed: [] as any[],
   riskFeedPage: 1,
   riskFeedTotal: 0,
-  riskFeedHasMore: true,
+  riskFeedHasMore: false,
   scrollPosition: 0,
   fetchedAt: 0,
   usersFetchedAt: 0,
@@ -284,11 +284,11 @@ export function clearAllStores(): void {
   followingStore.feed = [];
   followingStore.feedPage = 1;
   followingStore.feedTotal = 0;
-  followingStore.feedHasMore = true;
+  followingStore.feedHasMore = false;
   followingStore.riskFeed = [];
   followingStore.riskFeedPage = 1;
   followingStore.riskFeedTotal = 0;
-  followingStore.riskFeedHasMore = true;
+  followingStore.riskFeedHasMore = false;
   followingStore.scrollPosition = 0;
   followingStore.fetchedAt = 0;
   followingStore.usersFetchedAt = 0;

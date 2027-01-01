@@ -108,13 +108,13 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
       ${selectCandidateCols}
       WHERE c.is_deleted = 1 ${authorFilterClause}
       ORDER BY c.voteup_count DESC, c.last_seen_at DESC
-      LIMIT 250
+      LIMIT 450
     `)),
     bindAuthor(db.prepare(`
       ${selectCandidateCols}
       WHERE c.is_deleted = 0 AND c.is_collapsed = 1 ${authorFilterClause}
       ORDER BY c.voteup_count DESC, c.last_seen_at DESC
-      LIMIT 250
+      LIMIT 450
     `)),
     bindAuthor(db.prepare(`
       ${selectCandidateCols}
@@ -210,9 +210,12 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
 
 async function getScoredPool(env: Bindings): Promise<ScoredPool> {
   const state = getRecommendState(env);
+  const startGen = state.generation;
   if (state.scoredPool && state.scoredPool.expiresAt > Date.now()) return state.scoredPool;
   const pool = await buildScoredPool(env);
-  state.scoredPool = pool;
+  if (state.generation === startGen) {
+    state.scoredPool = pool;
+  }
   return pool;
 }
 
@@ -221,6 +224,7 @@ export async function getRecommendFeed(
   params?: { channel?: string; seed?: number; limit?: number }
 ) {
   const state = getRecommendState(env);
+  const startGen = state.generation;
   const channel = params?.channel || "mix";
   const seed = Number.isFinite(Number(params?.seed)) ? Number(params?.seed) : Date.now();
   const limit = Math.min(Math.max(Number(params?.limit) || 20, 5), 50);
@@ -289,11 +293,13 @@ export async function getRecommendFeed(
     }) => rest)
   };
 
-  if (state.feedCache.size >= FEED_CACHE_MAX_ENTRIES) {
-    const oldest = state.feedCache.keys().next().value;
-    if (oldest) state.feedCache.delete(oldest);
+  if (state.generation === startGen) {
+    if (state.feedCache.size >= FEED_CACHE_MAX_ENTRIES) {
+      const oldest = state.feedCache.keys().next().value;
+      if (oldest) state.feedCache.delete(oldest);
+    }
+    state.feedCache.set(cacheKey, { at: Date.now(), data: result });
   }
-  state.feedCache.set(cacheKey, { at: Date.now(), data: result });
   return result;
 }
 

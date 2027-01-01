@@ -42,6 +42,10 @@ export async function invalidateQuestionsPage1Cache(env?: Bindings): Promise<voi
   st.bgRefreshBusyUntil = 0;
   if (env.BUCKET) {
     await env.BUCKET.delete(R2_QUESTIONS_PAGE1_KEY).catch(() => {});
+    // R2 删除等待期间，并发读可能刚拿到未删完的旧快照并以新代次回填内存，
+    // 删除完成后再次递增代次并清空内存，彻底阻断旧快照回流。
+    st.generation += 1;
+    st.cached = null;
   }
 }
 
@@ -62,6 +66,10 @@ async function computeAndStoreQuestionsPage1(env: Bindings): Promise<{ data: any
           { httpMetadata: { contentType: "application/json; charset=utf-8" } }
         );
       } catch { /* ignore */ }
+      // put 期间若发生失效，晚完成的旧快照会覆盖并发删除结果，需要再次删除
+      if (state.generation !== startGen) {
+        await env.BUCKET.delete(R2_QUESTIONS_PAGE1_KEY).catch(() => {});
+      }
     }
   }
   return { data: rows, total };

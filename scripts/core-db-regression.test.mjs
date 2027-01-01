@@ -9598,9 +9598,13 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
       if (u.includes("turso-redact.turso.io")) {
         return new Response(JSON.stringify({ error: `Unauthorized: Bearer ${longJwt} token rejected` }), { status: 401 });
       }
-      if (u.includes("s3.redact-test.example.com")) {
+      if (u.includes("s3.redact-ak.example.com")) {
         const pad = "x".repeat(95);
-        return new Response(`<Error><Message>${pad}${ak40}|${sk64}</Message></Error>`, { status: 500 });
+        return new Response(`<Error><Message>${pad}${ak40}</Message></Error>`, { status: 500 });
+      }
+      if (u.includes("s3.redact-sk.example.com")) {
+        const pad = "x".repeat(95);
+        return new Response(`<Error><Message>${pad}${sk64}</Message></Error>`, { status: 500 });
       }
       return origFetch(url);
     };
@@ -9627,11 +9631,11 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
         return true;
       }
     );
-    const s3Probe = await s3ClientMod.probeExternalObjectBucket({
-      id: "s3-redact",
-      name: "S3 Redact",
+    const s3ProbeAk = await s3ClientMod.probeExternalObjectBucket({
+      id: "s3-redact-ak",
+      name: "S3 Redact AK",
       provider: "s3_r2",
-      endpointUrl: "https://s3.redact-test.example.com",
+      endpointUrl: "https://s3.redact-ak.example.com",
       databaseId: "bucket-redact",
       accessKeyId: ak40,
       authToken: sk64,
@@ -9639,12 +9643,27 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
       storageRole: "offload",
       enabled: true
     });
-    assert.equal(s3Probe.ok, false);
-    assert.ok(!s3Probe.message.includes(ak40.slice(0, 16)), "Boundary-straddling accessKeyId prefix must not leak");
-    assert.ok(!s3Probe.message.includes(sk64.slice(0, 16)), "Boundary-straddling authToken prefix must not leak");
-    assert.ok(s3Probe.message.includes("***"), "S3 probe error must contain redaction placeholder");
+    assert.equal(s3ProbeAk.ok, false);
+    assert.ok(!s3ProbeAk.message.includes(ak40.slice(0, 5)), "Boundary-straddling accessKeyId short prefix must not leak");
+    assert.ok(s3ProbeAk.message.includes("***"), "S3 AK probe error must contain redaction placeholder");
 
-    // [P0-1 + Sourcery #1] Lowercase percent-encoded credential variant must also be redacted
+    const s3ProbeSk = await s3ClientMod.probeExternalObjectBucket({
+      id: "s3-redact-sk",
+      name: "S3 Redact SK",
+      provider: "s3_r2",
+      endpointUrl: "https://s3.redact-sk.example.com",
+      databaseId: "bucket-redact",
+      accessKeyId: ak40,
+      authToken: sk64,
+      syncScopes: ["images"],
+      storageRole: "offload",
+      enabled: true
+    });
+    assert.equal(s3ProbeSk.ok, false);
+    assert.ok(!s3ProbeSk.message.includes(sk64.slice(0, 5)), "Boundary-straddling authToken short prefix must not leak");
+    assert.ok(s3ProbeSk.message.includes("***"), "S3 SK probe error must contain redaction placeholder");
+
+    // [P0-1 + Sourcery #1 + CodeRabbit #6] Exact credential & lowercase percent-encoded variants must be redacted BEFORE generic Bearer regex
     const httpUtilsMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "http-utils.ts"), workerOverrides));
     const secretWithSlash = "sec/ret+val=123";
     const lowerEncoded = encodeURIComponent(secretWithSlash).replace(/%[0-9A-F]{2}/g, m => m.toLowerCase());
@@ -9652,6 +9671,16 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
       httpUtilsMod.redactSecret(`echo=${lowerEncoded}&ok=1`, secretWithSlash),
       "echo=***&ok=1",
       "redactSecret must redact lowercase percent-encoded credential variants"
+    );
+    const specialBearerSecret = "abcdefgh!longsecret1234567890";
+    const redactedSpecialBearer = httpUtilsMod.redactSecret(
+      `Authorization: Bearer ${specialBearerSecret}`,
+      specialBearerSecret
+    );
+    assert.equal(
+      redactedSpecialBearer,
+      "Authorization: Bearer ***",
+      "Exact secret replacement must run before generic Bearer regex so special-char secrets do not leak suffix"
     );
 
     // [P2-6] SSRF blocks GCP metadata.goog alias
@@ -9881,6 +9910,107 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
     assert.equal(missingUserRes.backed_up_count, 0);
     assert.equal(missingUserRes.total, 0);
     assert.deepEqual(missingUserRes.data, []);
+
+    // [CodeRabbit #4 & #5] questions.ts invalidation races: (a) concurrent R2 read during delete must not repopulate memory cache; (b) late R2 put after invalidation must delete stale snapshot
+    const questionsRouteMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "questions.ts"), workerOverrides));
+    const envQRace = makeEnv();
+    await envQRace.BUCKET.put(
+      "meta/questions_page1.json",
+      JSON.stringify({ at: Date.now(), data: [{ question_id: "q-stale", title: "Stale Q" }], total: 1 })
+    );
+    let releaseQDel;
+    const origQRaceDel = envQRace.BUCKET.delete.bind(envQRace.BUCKET);
+    let delIntercepted = false;
+    envQRace.BUCKET.delete = async key => {
+      if (key === "meta/questions_page1.json" && !delIntercepted) {
+        delIntercepted = true;
+        await new Promise(resolve => { releaseQDel = resolve; });
+      }
+      return origQRaceDel(key);
+    };
+    const invPromise = questionsRouteMod.invalidateQuestionsPage1Cache(envQRace);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    // Concurrent read while delete is still pending sees the old R2 object
+    const duringDelRes = await (await callWorker(envQRace, "/api/questions?page=1")).json();
+    assert.equal(duringDelRes.total, 1);
+    releaseQDel?.();
+    await invPromise;
+    // After invalidation completes, memory cache must be cleared again so next read recomputes from empty D1
+    const afterDelRes = await (await callWorker(envQRace, "/api/questions?page=1")).json();
+    assert.equal(afterDelRes.total, 0, "Post-delete cache re-invalidation must prevent stale R2 read from sticking in memory");
+
+    // Race (b): late BUCKET.put finishing after invalidateQuestionsPage1Cache must delete the resurrected R2 object
+    const envQPutRace = makeEnv();
+    let releaseQPut;
+    let putIntercepted = false;
+    const origQPutRace = envQPutRace.BUCKET.put.bind(envQPutRace.BUCKET);
+    envQPutRace.BUCKET.put = async (key, val, opts) => {
+      if (key === "meta/questions_page1.json" && !putIntercepted) {
+        putIntercepted = true;
+        await new Promise(resolve => { releaseQPut = resolve; });
+      }
+      return origQPutRace(key, val, opts);
+    };
+    const coldPageReq = callWorker(envQPutRace, "/api/questions?page=1");
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await questionsRouteMod.invalidateQuestionsPage1Cache(envQPutRace);
+    releaseQPut?.();
+    await coldPageReq;
+    const r2AfterLatePut = await envQPutRace.BUCKET.get("meta/questions_page1.json");
+    assert.equal(r2AfterLatePut, null, "Late BUCKET.put after invalidation must clean up resurrected R2 snapshot");
+
+    // [CodeRabbit #7 & #8] recommend-feed: (a) single rescued category fills up to 450 when normal rows are absent; (b) in-flight pool/feed writeback skips stale cache after invalidateRecommendCache
+    const recFeedMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "recommend-feed.ts"), workerOverrides));
+    const envRecOnlyDel = makeEnv();
+    const insDelOnly = envRecOnlyDel.DB.sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, content_hash, voteup_count, is_deleted, is_collapsed, first_seen_at, last_seen_at)
+      VALUES (?, 'answer', ?, ?, 'https://zhihu.com/q/1/a/x', ?, '', '', 'h', ?, 1, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `);
+    envRecOnlyDel.DB.sqlite.exec("BEGIN");
+    for (let i = 1; i <= 300; i++) {
+      insDelOnly.run(`answer:delonly-${i}`, `delonly-${i}`, `Del ${i}`, `Author-${i % 40}`, 1000 + i);
+    }
+    envRecOnlyDel.DB.sqlite.exec("COMMIT");
+    const delOnlyFeed = await dbMod.dbContext.run(envRecOnlyDel.DB, () =>
+      recFeedMod.getRecommendFeed(envRecOnlyDel, { channel: "mix", seed: 7, limit: 20 })
+    );
+    assert.equal(
+      delOnlyFeed.stats.candidate_pool,
+      300,
+      "Single rescued category must not be artificially capped at 250 when normal rows are absent"
+    );
+
+    const envRecRace = makeEnv();
+    envRecRace.DB.sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, content_hash, voteup_count, is_deleted, is_collapsed, first_seen_at, last_seen_at)
+      VALUES ('answer:race-del', 'answer', 'race-del', 'Race Del', 'https://zhihu.com/q/1/a/r1', 'AuthR', '', '', 'hr1', 500, 0, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `).run();
+    let releaseRecBucket;
+    let recBucketIntercepted = false;
+    const origRecBucketGet = envRecRace.BUCKET.get.bind(envRecRace.BUCKET);
+    envRecRace.BUCKET.get = async key => {
+      if (key === "meta/followed_users.json" && !recBucketIntercepted) {
+        recBucketIntercepted = true;
+        await new Promise(resolve => { releaseRecBucket = resolve; });
+      }
+      return origRecBucketGet(key);
+    };
+    const inFlightFeedPromise = dbMod.dbContext.run(envRecRace.DB, () =>
+      recFeedMod.getRecommendFeed(envRecRace, { channel: "mix", seed: 99, limit: 10 })
+    );
+    await new Promise(resolve => setTimeout(resolve, 10));
+    envRecRace.DB.sqlite.prepare(`DELETE FROM contents WHERE pk = 'answer:race-del'`).run();
+    recFeedMod.invalidateRecommendCache(envRecRace);
+    releaseRecBucket?.();
+    await inFlightFeedPromise;
+    const freshFeedAfterRace = await dbMod.dbContext.run(envRecRace.DB, () =>
+      recFeedMod.getRecommendFeed(envRecRace, { channel: "mix", seed: 99, limit: 10 })
+    );
+    assert.equal(
+      freshFeedAfterRace.data.some(item => item.pk === "answer:race-del"),
+      false,
+      "In-flight getScoredPool/getRecommendFeed must not repopulate cache after invalidateRecommendCache"
+    );
 
     authMod.invalidateExternalTargetsCache();
   } finally {
