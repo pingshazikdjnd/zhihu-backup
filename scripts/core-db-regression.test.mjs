@@ -10384,6 +10384,21 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   const secondNormalGet = await (await callWorker(envSCas, "/api/stats")).json();
   assert.equal(secondNormalGet.total_contents, 42, "After ETag CAS conflict, second normal GET must serve the newer R2 snapshot instead of stale local cache");
 
+  // Consecutive invalidations must emit distinct payloads (so content-MD5 R2 ETags always advance, preventing ABA overwrite)
+  const envSAba = makeEnv();
+  await envSAba.BUCKET.put(
+    "meta/stats_cache.json",
+    JSON.stringify({ at: 0, data: { total_contents: 10, total_comments: 50, main_total_comments: 50, comments_counted_at: Date.now() } })
+  );
+  await statsMod.invalidateStatsCache(envSAba);
+  const abaPayload1 = await (await envSAba.BUCKET.get("meta/stats_cache.json")).text();
+  await statsMod.invalidateStatsCache(envSAba);
+  const abaPayload2 = await (await envSAba.BUCKET.get("meta/stats_cache.json")).text();
+  assert.notEqual(abaPayload1, abaPayload2, "Consecutive invalidateStatsCache calls must produce distinct R2 payloads (distinct MD5 ETags)");
+  const abaParsed2 = JSON.parse(abaPayload2);
+  assert.equal(abaParsed2.at, 0);
+  assert.ok(typeof abaParsed2.rev === "string" && abaParsed2.rev.length > 0, "Invalidation payload must include a non-empty rev nonce");
+
   // [P1 Fuzzing] Long Chinese / escaped '%' search queries must NOT hit D1 LIKE pattern byte limit
   const envLongQ = makeEnv();
   const longChinese = "分布式共识算法实践指南".repeat(50); // >500 Chinese chars (>1500 UTF-8 bytes)
@@ -10411,6 +10426,22 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   assert.match(searchClauseShort.clause, /LIKE \? ESCAPE/i, "Short ASCII queries continue using LIKE");
   const searchClauseLong = dbMod.buildSubstringSearchClause(["c.title"], longChinese, 100);
   assert.match(searchClauseLong.clause, /instr\(lower\(c\.title\), \?\) > 0/i, "Long UTF-8 queries switch to instr(lower(...), ?)");
+  // Non-ASCII uppercase characters (e.g. É) must NOT be lowercased so JS param matches SQLite ASCII-only lower()
+  const nonAsciiLong = `ÉCOLE-${"分布式".repeat(20)}`;
+  const nonAsciiClause = dbMod.buildSubstringSearchClause(["c.title"], nonAsciiLong, 100);
+  assert.equal(
+    nonAsciiClause.params[0],
+    `École-${"分布式".repeat(20)}`,
+    "Long instr() query must fold only ASCII A-Z to match SQLite lower()"
+  );
+  envLongQ.DB.sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, author_name, excerpt, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+    VALUES ('answer:lq2', 'answer', 'lq2', ?, '77002', ?, 'https://zhihu.com/q/77002/a/lq2', 'AuthLQ', ?, '', ?, 'hlq2', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run(nonAsciiLong, nonAsciiLong, nonAsciiLong, nonAsciiLong);
+  const nonAsciiRes = await callWorker(envLongQ, `/api/contents?q=${encodeURIComponent(nonAsciiLong)}`);
+  assert.equal(nonAsciiRes.status, 200);
+  const nonAsciiJson = await nonAsciiRes.json();
+  assert.equal(nonAsciiJson.data.length, 1, "Long query containing non-ASCII uppercase 'É' must match exact title in SQLite");
 
   // [P2-1 + Sourcery r5116554896] /api/questions?page=1 cancels skipped R2ObjectBody stream WITHOUT calling text(), and rejects stale snapshot invalidated during obj.text()
   const questionsMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "questions.ts"), workerOverrides));

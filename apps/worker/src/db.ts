@@ -53,7 +53,7 @@ export function buildSubstringSearchClause(
       params: columns.map(() => escaped)
     };
   }
-  const lowerQ = q.toLowerCase();
+  const lowerQ = q.replace(/[A-Z]+/g, s => s.toLowerCase());
   return {
     clause: `(${columns.map(col => `instr(lower(${col}), ?) > 0`).join(" OR ")})`,
     params: columns.map(() => lowerQ)

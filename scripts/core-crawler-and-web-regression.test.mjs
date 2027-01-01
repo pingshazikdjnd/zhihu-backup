@@ -3288,9 +3288,15 @@ export const jsxs = jsx;`,
     renderVL(swap5);
     flushRafs();
     const treeAfter5 = renderVL(swap5);
-    assert.ok(
-      treeAfter5.props.children[0].props.style.paddingTop >= 0,
-      "Re-render after reorder must preserve valid height commit"
+    assert.equal(
+      treeBefore5.props.children[0].props.style.paddingTop,
+      200,
+      "Pre-commit paddingTop starts at 200"
+    );
+    assert.equal(
+      treeAfter5.props.children[0].props.style.paddingTop,
+      320,
+      "Re-render after reorder must commit recorded height (200 + 120 = 320)"
     );
     assert.deepEqual(scrollByCalls, [[0, 120]], "Same-list re-render must not falsely bump epoch and discard valid scroll/height commit");
 

@@ -171,7 +171,10 @@ export async function invalidateStatsCache(
         if (r2Read.failed) {
           break;
         }
-        const payload = JSON.stringify({ at: 0, data: dataToKeep });
+        const invRev = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const payload = JSON.stringify({ at: 0, rev: invRev, data: dataToKeep });
         const onlyIf = r2Read.entry?.etag
           ? { etagMatches: r2Read.entry.etag }
           : { etagDoesNotMatch: "*" };
