@@ -10,6 +10,7 @@ export const ALWAYS_BLOCKED_HOSTS = new Set([
   "::ffff:6464:64c8",       // 100.100.100.200 的 IPv4-mapped IPv6 归一化形式
   "::ffff:100.100.100.200",
   "metadata.google.internal",
+  "metadata.goog",
   "metadata"
 ]);
 

@@ -75,6 +75,7 @@ export default {
       !url.pathname.startsWith("/ingest/") &&
       (request.headers.get("accept") || "").includes("text/html")
     ) {
+      void res.body?.cancel?.().catch(() => {});
       return withAssetSecurityHeaders(await env.ASSETS.fetch(new URL("/index.html", request.url), request), "/index.html");
     }
     return withAssetSecurityHeaders(res, url.pathname);

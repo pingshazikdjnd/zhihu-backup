@@ -5,6 +5,9 @@ import type { Bindings } from "../types.js";
 
 const FEED_CACHE_TTL_MS = 60_000;
 const FEED_CACHE_MAX_ENTRIES = 32;
+const SIMILAR_CACHE_TTL_MS = 5 * 60_000;
+const SIMILAR_CACHE_MAX_ENTRIES = 128;
+const SIMILAR_STAGE3_WINDOW_LIMIT = 800;
 
 type BaseScoredCandidate = Record<string, any> & {
   _baseMixScore: number;
@@ -19,22 +22,34 @@ type ScoredPool = {
 };
 
 type RecommendDbState = {
+  generation: number;
   scoredPool: ScoredPool | null;
   feedCache: Map<string, { at: number; data: any }>;
+  similarCache: Map<string, { at: number; data: any }>;
 };
 
 const recommendStateMap = new WeakMap<object, RecommendDbState>();
-const fallbackRecommendState: RecommendDbState = { scoredPool: null, feedCache: new Map() };
+const fallbackRecommendState: RecommendDbState = { generation: 0, scoredPool: null, feedCache: new Map(), similarCache: new Map() };
 
-function getRecommendState(env: Bindings): RecommendDbState {
+function getRecommendState(env?: Bindings): RecommendDbState {
   const key = env?.DB as object | undefined;
   if (!key || typeof key !== "object") return fallbackRecommendState;
   let st = recommendStateMap.get(key);
   if (!st) {
-    st = { scoredPool: null, feedCache: new Map() };
+    st = { generation: 0, scoredPool: null, feedCache: new Map(), similarCache: new Map() };
     recommendStateMap.set(key, st);
   }
   return st;
+}
+
+/** 内容被手动删除后清空推荐与相似缓存，防止已删条目在 TTL 内继续出现 */
+export function invalidateRecommendCache(env?: Bindings): void {
+  if (!env) return;
+  const st = getRecommendState(env);
+  st.generation += 1;
+  st.scoredPool = null;
+  st.feedCache.clear();
+  st.similarCache.clear();
 }
 
 function seededNoise(key: string, seed: number): number {
@@ -103,7 +118,7 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
     `)),
     bindAuthor(db.prepare(`
       ${selectCandidateCols}
-      ${ownerUsername ? "WHERE NOT (COALESCE(c.author_url_token, '') = ? OR (COALESCE(c.author_url_token, '') = '' AND COALESCE(c.author_name, '') = ?))" : ""}
+      WHERE c.is_deleted = 0 AND c.is_collapsed = 0 ${authorFilterClause}
       ORDER BY c.voteup_count DESC, c.last_seen_at DESC
       LIMIT 450
     `))
@@ -114,15 +129,20 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
     if (voteDiff !== 0) return voteDiff;
     return String(b.last_seen_at || "").localeCompare(String(a.last_seen_at || ""));
   });
+  // 配额保底：高存量库中已删/已折叠内容不得占满全部 450 上限而饿死正常高赞内容，
+  // 先为删折抢救池预留 180，再由正常高赞补到 450（至少 270），最后若高赞不足再由删折池补齐。
+  const POOL_CAP = 450;
+  const RESCUED_QUOTA = 180;
   const candidateMap = new Map<string, any>();
-  for (const r of rescuedSorted) {
-    if (candidateMap.size >= 450) break;
-    if (r?.pk && !candidateMap.has(r.pk)) candidateMap.set(r.pk, r);
-  }
-  for (const r of topVoteRows) {
-    if (candidateMap.size >= 450) break;
-    if (r?.pk && !candidateMap.has(r.pk)) candidateMap.set(r.pk, r);
-  }
+  const addUpTo = (rows: any[], cap: number) => {
+    for (const r of rows) {
+      if (candidateMap.size >= cap) break;
+      if (r?.pk && !candidateMap.has(r.pk)) candidateMap.set(r.pk, r);
+    }
+  };
+  addUpTo(rescuedSorted, RESCUED_QUOTA);
+  addUpTo(topVoteRows, POOL_CAP);
+  addUpTo(rescuedSorted, POOL_CAP);
   const candidates = Array.from(candidateMap.values());
 
   const authorFreq = new Map<string, number>();
@@ -190,9 +210,12 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
 
 async function getScoredPool(env: Bindings): Promise<ScoredPool> {
   const state = getRecommendState(env);
+  const startGen = state.generation;
   if (state.scoredPool && state.scoredPool.expiresAt > Date.now()) return state.scoredPool;
   const pool = await buildScoredPool(env);
-  state.scoredPool = pool;
+  if (state.generation === startGen) {
+    state.scoredPool = pool;
+  }
   return pool;
 }
 
@@ -201,6 +224,7 @@ export async function getRecommendFeed(
   params?: { channel?: string; seed?: number; limit?: number }
 ) {
   const state = getRecommendState(env);
+  const startGen = state.generation;
   const channel = params?.channel || "mix";
   const seed = Number.isFinite(Number(params?.seed)) ? Number(params?.seed) : Date.now();
   const limit = Math.min(Math.max(Number(params?.limit) || 20, 5), 50);
@@ -269,15 +293,26 @@ export async function getRecommendFeed(
     }) => rest)
   };
 
-  if (state.feedCache.size >= FEED_CACHE_MAX_ENTRIES) {
-    const oldest = state.feedCache.keys().next().value;
-    if (oldest) state.feedCache.delete(oldest);
+  if (state.generation === startGen) {
+    if (state.feedCache.size >= FEED_CACHE_MAX_ENTRIES) {
+      const oldest = state.feedCache.keys().next().value;
+      if (oldest) state.feedCache.delete(oldest);
+    }
+    state.feedCache.set(cacheKey, { at: Date.now(), data: result });
   }
-  state.feedCache.set(cacheKey, { at: Date.now(), data: result });
   return result;
 }
 
-export async function getSimilarContents(pk: string) {
+export async function getSimilarContents(pk: string, env?: Bindings) {
+  const state = env ? getRecommendState(env) : null;
+  const startGen = state ? state.generation : 0;
+  if (state) {
+    const cached = state.similarCache.get(pk);
+    if (cached && Date.now() - cached.at < SIMILAR_CACHE_TTL_MS) {
+      return cached.data;
+    }
+  }
+
   const target = await db.prepare(`
     SELECT pk, title, question_id, question_title, author_name, author_url_token
     FROM contents WHERE pk = ?
@@ -351,18 +386,25 @@ export async function getSimilarContents(pk: string) {
       const likeArgs: string[] = [];
       for (const w of words) likeArgs.push(`%${w}%`, `%${w}%`);
       const stage3Limit = MAX_SIMILAR + seenPks.size;
+      // 3.4GB D1 保护：绝不对整张 contents 表做无界前导通配符 LIKE 扫描；
+      // 先沿 idx_contents_voteup_last_seen 取有界高赞窗口，再在窗口内做标题词匹配。
       const likeRows = await db.prepare(`
-        ${SELECT_SIMILAR_COLS}
-        WHERE c.pk != ?
-          AND (${likeClauses})
+        SELECT c.*
+        FROM (
+          ${SELECT_SIMILAR_COLS}
+          WHERE c.pk != ?
+          ORDER BY c.voteup_count DESC, c.last_seen_at DESC
+          LIMIT ?
+        ) c
+        WHERE (${likeClauses})
         ORDER BY c.voteup_count DESC
         LIMIT ?
-      `).all<any>(pk, ...likeArgs, stage3Limit);
+      `).all<any>(pk, SIMILAR_STAGE3_WINDOW_LIMIT, ...likeArgs, stage3Limit);
       pushUnique(likeRows);
     }
   }
 
-  return {
+  const result = {
     data: collected.map(r => ({
       ...r,
       ...evaluateContentRisk(r),
@@ -375,4 +417,14 @@ export async function getSimilarContents(pk: string) {
           : "相似主题"
     }))
   };
+
+  if (state && state.generation === startGen) {
+    if (state.similarCache.size >= SIMILAR_CACHE_MAX_ENTRIES) {
+      const oldest = state.similarCache.keys().next().value;
+      if (oldest) state.similarCache.delete(oldest);
+    }
+    state.similarCache.set(pk, { at: Date.now(), data: result });
+  }
+
+  return result;
 }

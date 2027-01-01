@@ -1,4 +1,4 @@
-import { db, dbContext } from "../../db.js";
+import { db, requestScopeContext } from "../../db.js";
 import { withKeyLock } from "../lock.js";
 import {
   DEFAULT_STORAGE_ROLE,
@@ -49,21 +49,6 @@ let cachedExternalTargets: {
 } | null = null;
 let lastExternalTargetsWriteMs = 0;
 let targetsCacheGeneration = 0;
-let inFlightTargetsRead: {
-  gen: number;
-  dbStore: unknown;
-  bucket: unknown;
-  promise: Promise<{
-    targets: ExternalStorageTarget[];
-    d1UpdatedAt: string | null;
-    r2Etag: string | null | undefined;
-    r2UpdatedMs: number;
-    d1ReadErr?: unknown;
-    r2ReadErr?: unknown;
-    r2Corrupt: boolean;
-    configVersion: string;
-  }>;
-} | null = null;
 let cachedMainCommentCount: { at: number; count: number; configVersion: string } | null = null;
 let mainCommentCountErrorCooldownUntil = 0;
 
@@ -73,7 +58,6 @@ export function hasWarmExternalTargetsCache(): boolean {
 
 export function invalidateExternalTargetsCache(): void {
   cachedExternalTargets = null;
-  inFlightTargetsRead = null;
   targetsCacheGeneration += 1;
 }
 
@@ -221,20 +205,33 @@ export async function readExternalTargetsWithVersion(
       configVersion: cachedExternalTargets.configVersion
     };
   }
+  // 仅在当前请求作用域（requestScopeContext）内合并并发读，严禁模块级跨请求共享未决 D1/R2 I/O Promise
+  // （Cloudflare Workers IoContext 隔离：不同 HTTP 请求各持有独立 Map，绝不互相连坐或触发跨请求 I/O 崩溃）。
   const readGen = targetsCacheGeneration;
-  const dbStore = dbContext.getStore();
-  if (
-    inFlightTargetsRead &&
-    inFlightTargetsRead.gen === readGen &&
-    inFlightTargetsRead.dbStore === dbStore &&
-    inFlightTargetsRead.bucket === bucket
-  ) {
-    const shared = await inFlightTargetsRead.promise;
+  const reqScope = requestScopeContext.getStore();
+  type InFlightEntry = {
+    gen: number;
+    bucket: unknown;
+    promise: Promise<{
+      targets: ExternalStorageTarget[];
+      d1UpdatedAt: string | null;
+      r2Etag: string | null | undefined;
+      r2UpdatedMs: number;
+      d1ReadErr?: unknown;
+      r2ReadErr?: unknown;
+      r2Corrupt: boolean;
+      configVersion: string;
+    }>;
+  };
+  const IN_FLIGHT_KEY = "external_targets_in_flight_read";
+  const existingInFlight = reqScope?.get(IN_FLIGHT_KEY) as InFlightEntry | undefined;
+  if (existingInFlight && existingInFlight.gen === readGen && existingInFlight.bucket === bucket) {
+    const shared = await existingInFlight.promise;
     return { ...shared, targets: cloneTargets(shared.targets) };
   }
 
   const readPromise = (async () => {
-    let d1Targets: any[] | null = null;
+  let d1Targets: any[] | null = null;
     let d1UpdatedMs = 0;
     let d1UpdatedAt: string | null = null;
     let d1ReadErr: unknown = null;
@@ -358,13 +355,16 @@ export async function readExternalTargetsWithVersion(
     };
   })();
 
-  inFlightTargetsRead = { gen: readGen, dbStore, bucket, promise: readPromise };
+  if (reqScope) {
+    reqScope.set(IN_FLIGHT_KEY, { gen: readGen, bucket, promise: readPromise });
+  }
   try {
     const res = await readPromise;
     return { ...res, targets: cloneTargets(res.targets) };
   } finally {
-    if (inFlightTargetsRead?.promise === readPromise) {
-      inFlightTargetsRead = null;
+    const current = reqScope?.get(IN_FLIGHT_KEY) as InFlightEntry | undefined;
+    if (current?.promise === readPromise) {
+      reqScope?.delete(IN_FLIGHT_KEY);
     }
   }
 }

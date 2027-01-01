@@ -33,11 +33,31 @@ export async function cancelResponseBodyQuietly(res: Response | null | undefined
   } catch { /* ignore */ }
 }
 
-/** 脱敏上游错误文本，防止凭据/密钥在异常或日志中回显 */
+/** 脱敏上游错误文本，防止凭据/密钥在异常或日志中回显（先脱敏再由调用方截断） */
 export function redactSecret(text: string, secret?: string | null): string {
+  if (!text) return text;
+  let out = text;
   const s = typeof secret === "string" ? secret.trim() : "";
-  if (!s || !text) return text;
-  return text.split(s).join("***");
+  if (s) {
+    // 必须先替换完整凭据及其 URL 编码变体，再跑通用 Bearer 正则兜底：
+    // 否则含特殊字符的凭据（如 abcdefgh!longsecret...）会被 Bearer 正则先截断前缀，
+    // 导致后续精确匹配失效并明文泄露剩余片段。
+    out = out.split(s).join("***");
+    const encoded = encodeURIComponent(s);
+    if (encoded !== s) {
+      // 同时匹配大小写百分号十六进制转义（如 %2f / %2F），防止上游小写转义绕过脱敏
+      const pattern = encoded
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        .replace(/%[0-9A-Fa-f]{2}/g, hex => {
+          const p1 = /[A-Fa-f]/.test(hex[1]) ? `[${hex[1].toUpperCase()}${hex[1].toLowerCase()}]` : hex[1];
+          const p2 = /[A-Fa-f]/.test(hex[2]) ? `[${hex[2].toUpperCase()}${hex[2].toLowerCase()}]` : hex[2];
+          return `%${p1}${p2}`;
+        });
+      out = out.replace(new RegExp(pattern, "g"), "***");
+    }
+  }
+  out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer ***");
+  return out;
 }
 
 export async function readRemoteResponseBody<T>(

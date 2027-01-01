@@ -1,7 +1,18 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 // D1Database is provided by @cloudflare/workers-types
-export const dbContext = new AsyncLocalStorage<any>();
+const rawDbContext = new AsyncLocalStorage<any>();
+/**
+ * 每请求独立的临时作用域（随 dbContext.run 创建）：
+ * 仅允许在同一请求的 IoContext 内部合并并发读，绝不跨请求共享未决 D1/R2 Promise。
+ */
+export const requestScopeContext = new AsyncLocalStorage<Map<string, unknown>>();
+
+export const dbContext = {
+  getStore: () => rawDbContext.getStore(),
+  run: <T>(d1: any, callback: () => T): T =>
+    rawDbContext.run(d1, () => requestScopeContext.run(new Map<string, unknown>(), callback))
+};
 
 /**
  * 共享收藏聚合 JOIN（配合 0004 的 idx_collection_items_content_removed 覆盖索引）。

@@ -197,13 +197,22 @@ export default function DashboardPage() {
     const totalCollections = fmtStatNum(stats.total_collections);
     const totalUpvotes = fmtStatNum(stats.total_upvotes);
     const totalFollowed = fmtStatNum(stats.total_followed_users);
+    const totalContentsNum = Number(stats.total_contents) || 0;
+    const totalAnswersNum = Number(stats.total_answers) || 0;
+    const totalArticlesNum = Number(stats.total_articles) || 0;
+    const totalPinsNum =
+      stats.total_pins != null
+        ? Number(stats.total_pins) || 0
+        : Math.max(0, totalContentsNum - totalAnswersNum - totalArticlesNum);
     return [
       {
         to: "/contents",
         label: "总收录内容",
         num: totalContents.display,
         title: `总收录内容：${totalContents.full}`,
-        sub: `回答 ${fmtCompact(stats.total_answers)} · 文章 ${fmtCompact(stats.total_articles)}`
+        sub: totalPinsNum > 0
+          ? `回答 ${fmtCompact(totalAnswersNum)} · 文章 ${fmtCompact(totalArticlesNum)} · 想法 ${fmtCompact(totalPinsNum)}`
+          : `回答 ${fmtCompact(totalAnswersNum)} · 文章 ${fmtCompact(totalArticlesNum)}`
       },
       {
         to: "/changes?tab=comments",

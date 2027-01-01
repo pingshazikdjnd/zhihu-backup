@@ -9581,3 +9581,572 @@ test("PR #26 deep-audit worker fixes: legacy external D1 delete, discovery degra
     globalThis.fetch = origFetch;
   }
 });
+
+test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions, P2-6 ssrf & stats total_pins", async () => {
+  const ssrfMod = await import(await moduleUrlFor(path.join(workerSrc, "utils", "ssrf.ts"), workerOverrides));
+  const remoteSqlMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "remote-sql.ts"), workerOverrides));
+  const origFetch = globalThis.fetch;
+
+  try {
+    // [P0-1] Redact BEFORE slice for long Turso JWT and boundary-straddling S3 credentials
+    const longJwt = "eyJhbGciOiJFZERTQSJ9." + "A1b2C3d4E5f6G7h8I9j0".repeat(11) + ".sig999";
+    assert.ok(longJwt.length > 220);
+    const ak40 = "AKIA1234567890ABCDEFGHIJKLMN1234567890AB";
+    const sk64 = "SecretKey1234567890abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGH";
+    globalThis.fetch = async url => {
+      const u = String(url);
+      if (u.includes("turso-redact.turso.io")) {
+        return new Response(JSON.stringify({ error: `Unauthorized: Bearer ${longJwt} token rejected` }), { status: 401 });
+      }
+      if (u.includes("s3.redact-ak.example.com")) {
+        const pad = "x".repeat(95);
+        return new Response(`<Error><Message>${pad}${ak40}</Message></Error>`, { status: 500 });
+      }
+      if (u.includes("s3.redact-sk.example.com")) {
+        const pad = "x".repeat(95);
+        return new Response(`<Error><Message>${pad}${sk64}</Message></Error>`, { status: 500 });
+      }
+      return origFetch(url);
+    };
+    await assert.rejects(
+      () =>
+        remoteSqlMod.executeRemoteSql(
+          {
+            id: "t-redact",
+            name: "Turso Redact",
+            provider: "turso",
+            endpointUrl: "https://turso-redact.turso.io",
+            authToken: longJwt,
+            syncScopes: ["comments"],
+            storageRole: "offload",
+            enabled: true
+          },
+          "SELECT 1"
+        ),
+      err => {
+        const msg = String(err?.message || err);
+        assert.ok(!msg.includes(longJwt), "Full long JWT must not leak");
+        assert.ok(!msg.includes(longJwt.slice(0, 16)), "Long JWT prefix must not leak after truncation");
+        assert.ok(msg.includes("***"), "Redacted marker must appear");
+        return true;
+      }
+    );
+    const s3ProbeAk = await s3ClientMod.probeExternalObjectBucket({
+      id: "s3-redact-ak",
+      name: "S3 Redact AK",
+      provider: "s3_r2",
+      endpointUrl: "https://s3.redact-ak.example.com",
+      databaseId: "bucket-redact",
+      accessKeyId: ak40,
+      authToken: sk64,
+      syncScopes: ["images"],
+      storageRole: "offload",
+      enabled: true
+    });
+    assert.equal(s3ProbeAk.ok, false);
+    assert.ok(!s3ProbeAk.message.includes(ak40.slice(0, 5)), "Boundary-straddling accessKeyId short prefix must not leak");
+    assert.ok(s3ProbeAk.message.includes("***"), "S3 AK probe error must contain redaction placeholder");
+
+    const s3ProbeSk = await s3ClientMod.probeExternalObjectBucket({
+      id: "s3-redact-sk",
+      name: "S3 Redact SK",
+      provider: "s3_r2",
+      endpointUrl: "https://s3.redact-sk.example.com",
+      databaseId: "bucket-redact",
+      accessKeyId: ak40,
+      authToken: sk64,
+      syncScopes: ["images"],
+      storageRole: "offload",
+      enabled: true
+    });
+    assert.equal(s3ProbeSk.ok, false);
+    assert.ok(!s3ProbeSk.message.includes(sk64.slice(0, 5)), "Boundary-straddling authToken short prefix must not leak");
+    assert.ok(s3ProbeSk.message.includes("***"), "S3 SK probe error must contain redaction placeholder");
+
+    // [P0-1 + Sourcery #1 + CodeRabbit #6] Exact credential & lowercase percent-encoded variants must be redacted BEFORE generic Bearer regex
+    const httpUtilsMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "http-utils.ts"), workerOverrides));
+    const secretWithSlash = "sec/ret+val=123";
+    const lowerEncoded = encodeURIComponent(secretWithSlash).replace(/%[0-9A-F]{2}/g, m => m.toLowerCase());
+    assert.equal(
+      httpUtilsMod.redactSecret(`echo=${lowerEncoded}&ok=1`, secretWithSlash),
+      "echo=***&ok=1",
+      "redactSecret must redact lowercase percent-encoded credential variants"
+    );
+    const specialBearerSecret = "abcdefgh!longsecret1234567890";
+    const redactedSpecialBearer = httpUtilsMod.redactSecret(
+      `Authorization: Bearer ${specialBearerSecret}`,
+      specialBearerSecret
+    );
+    assert.equal(
+      redactedSpecialBearer,
+      "Authorization: Bearer ***",
+      "Exact secret replacement must run before generic Bearer regex so special-char secrets do not leak suffix"
+    );
+
+    // [P2-6] SSRF blocks GCP metadata.goog alias
+    assert.ok(
+      ssrfMod.validateOutboundUrl("https://metadata.goog/computeMetadata/v1/"),
+      "metadata.goog must be blocked by validateOutboundUrl"
+    );
+
+    // [P1-1 + Sourcery #2/#10] Even when >=450 deleted/collapsed rows have HIGHER votes than normal rows,
+    // topVoteRows must filter to normal rows and preserve the 270/180 quota split.
+    const envRec = makeEnv();
+    const insRec = envRec.DB.sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, content_hash, voteup_count, is_deleted, is_collapsed, first_seen_at, last_seen_at)
+      VALUES (?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `);
+    envRec.DB.sqlite.exec("BEGIN");
+    for (let i = 0; i < 240; i++) {
+      insRec.run(`answer:del-${i}`, "answer", `del-${i}`, `已删 ${i}`, `https://zhihu.com/q/1/a/del-${i}`, "u1", `hd${i}`, 50000 + i, 1, 0);
+    }
+    for (let i = 0; i < 240; i++) {
+      insRec.run(`answer:col-${i}`, "answer", `col-${i}`, `已折叠 ${i}`, `https://zhihu.com/q/1/a/col-${i}`, "u2", `hc${i}`, 40000 + i, 0, 1);
+    }
+    for (let i = 0; i < 300; i++) {
+      insRec.run(`answer:norm-${i}`, "answer", `norm-${i}`, `普通日常笔记 ${i}`, `https://zhihu.com/q/2/a/norm-${i}`, "u3", `hn${i}`, 100 + i, 0, 0);
+    }
+    envRec.DB.sqlite.exec("COMMIT");
+    const mixRes = await (await callWorker(envRec, "/api/recommend?channel=mix&limit=30")).json();
+    assert.equal(mixRes.stats.candidate_pool, 450);
+    // All 180 rescued items are high/medium risk, and normal items occupy the remaining 270 slots
+    assert.equal(mixRes.stats.high_risk_count + mixRes.stats.medium_risk_count, 180, "Rescued deleted/collapsed rows must be capped at 180 when normal rows fill 270 quota");
+    const normalInMix = (mixRes.data || []).filter(item => item.is_deleted === 0 && item.is_collapsed === 0);
+    assert.ok(normalInMix.length > 0, "Normal answers must survive in mix feed even when >=450 deleted+collapsed rows outrank them by votes");
+
+    // [P1-2 + Sourcery #6/#11/#13] GET /api/recommend/similar/:pk caches repeat calls, sets exact max-age=60,
+    // bounds Stage 3 SQL window before LIKE, and invalidates cache when content is deleted.
+    envRec.DB.sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, content_hash, voteup_count, is_deleted, is_collapsed, first_seen_at, last_seen_at)
+      VALUES ('article:sim-target', 'article', 'sim-target', '分布式 共识算法指南', 'https://zhuanlan.zhihu.com/p/sim-target', '匿名', '', '', 'hsim0', 50, 0, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+             ('article:sim-match', 'article', 'sim-match', '分布式系统工程笔记', 'https://zhuanlan.zhihu.com/p/sim-match', 'other-author', '', '', 'hsim1', 99999, 0, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `).run();
+    const simSqlLog = [];
+    const origPrepareSim1 = envRec.DB.prepare.bind(envRec.DB);
+    envRec.DB.prepare = sql => {
+      simSqlLog.push(String(sql));
+      return origPrepareSim1(sql);
+    };
+    const simResp1 = await callWorker(envRec, "/api/recommend/similar/article%3Asim-target");
+    assert.equal(simResp1.status, 200);
+    const ccDirectives = (simResp1.headers.get("cache-control") || "").split(",").map(s => s.trim().toLowerCase());
+    assert.ok(ccDirectives.includes("max-age=60"), "Similar endpoint must set exact max-age=60 directive in public read mode");
+    const simJson1 = await simResp1.json();
+    assert.ok(simJson1.data.some(x => x.pk === "article:sim-match"), "Stage 3 bounded window must still find high-vote similar title");
+    assert.ok(
+      simSqlLog.some(s => /FROM\s*\([\s\S]*LIMIT\s*\?\s*\)\s*c[\s\S]*LIKE/i.test(s)),
+      "Stage 3 SQL must apply bounded subquery LIMIT before LIKE title filtering"
+    );
+    let simDbPrepares = 0;
+    envRec.DB.prepare = sql => {
+      simDbPrepares++;
+      return origPrepareSim1(sql);
+    };
+    const simResp2 = await callWorker(envRec, "/api/recommend/similar/article%3Asim-target");
+    assert.equal(simResp2.status, 200);
+    assert.equal(simDbPrepares, 0, "Second GET /api/recommend/similar/:pk must hit in-memory cache with 0 D1 queries");
+    // Delete matched content -> similar cache must be invalidated so deleted item disappears immediately
+    envRec.DB.prepare = origPrepareSim1;
+    const delSimMatch = await callWorker(envRec, "/api/contents/article%3Asim-match/delete", authJson("test-secret", {}));
+    assert.equal(delSimMatch.status, 200);
+    const simAfterDel = await (await callWorker(envRec, "/api/recommend/similar/article%3Asim-target")).json();
+    assert.equal(
+      simAfterDel.data.some(x => x.pk === "article:sim-match"),
+      false,
+      "Deleting content must invalidate similarCache so deleted item no longer appears"
+    );
+
+    // [P1-3] /api/changes: D1 timeout must NOT fallback to NOT LIKE; only_comments uses range predicate
+    const envChg = makeEnv();
+    envChg.DB.sqlite.prepare(`
+      INSERT INTO change_events (event_type, entity_type, entity_pk, content_pk, summary, created_at)
+      VALUES ('content.created', 'content', 'answer:1', 'answer:1', 'created', '2026-12-01T00:00:00Z'),
+             ('comment.added', 'comment', 'c1', 'answer:1', 'commented', '2026-12-02T00:00:00Z')
+    `).run();
+    const onlyChgSql = [];
+    const origChgPrepare = envChg.DB.prepare.bind(envChg.DB);
+    envChg.DB.prepare = sql => {
+      onlyChgSql.push(String(sql));
+      return origChgPrepare(sql);
+    };
+    const onlyRes = await (await callWorker(envChg, "/api/changes?only_comments=true")).json();
+    assert.equal(onlyRes.data.length, 1);
+    assert.equal(onlyRes.data[0].event_type, "comment.added");
+    assert.ok(
+      onlyChgSql.some(s => s.includes("event_type >= 'comment.' AND event_type < 'comment/'")),
+      "only_comments=true must use index-friendly range predicate"
+    );
+    let timeoutCalls = 0;
+    envChg.DB.prepare = sql => {
+      timeoutCalls++;
+      return {
+        bind() { return this; },
+        async all() { throw new Error("D1_ERROR: timeout"); },
+        async first() { throw new Error("D1_ERROR: timeout"); },
+        async run() { throw new Error("D1_ERROR: timeout"); }
+      };
+    };
+    const timeoutResp = await callWorker(envChg, "/api/changes?exclude_comments=true");
+    assert.ok(timeoutResp.status >= 500, "D1 timeout on exclude_comments must propagate error instead of falling back to slow NOT LIKE");
+    assert.equal(timeoutCalls, 1, "D1 timeout must NOT issue second fallback query");
+
+    // [P1-4] & [P2-7] /api/questions: tolerate slight clock skew on R2 snapshot and throttle public ?fresh=1
+    const envQ = makeEnv();
+    await envQ.BUCKET.put(
+      "meta/questions_page1.json",
+      JSON.stringify({ at: Date.now() + 300, data: [{ question_id: "q-r2", question_title: "R2快照" }], total: 80 })
+    );
+    let qDbCalls = 0;
+    let qR2Puts = 0;
+    const origQPrepare = envQ.DB.prepare.bind(envQ.DB);
+    const origQPut = envQ.BUCKET.put.bind(envQ.BUCKET);
+    envQ.DB.prepare = sql => { qDbCalls++; return origQPrepare(sql); };
+    envQ.BUCKET.put = (...args) => { qR2Puts++; return origQPut(...args); };
+    const qRes1 = await (await callWorker(envQ, "/api/questions?page=1")).json();
+    assert.equal(qRes1.total, 80);
+    assert.equal(qDbCalls, 0, "Slightly future-skewed R2 snapshot must hit without falling through to D1");
+    assert.equal(qR2Puts, 0, "Slightly future-skewed R2 snapshot must not rewrite R2");
+    const qResFreshThrottled = await (await callWorker(envQ, "/api/questions?page=1&fresh=1")).json();
+    assert.equal(qResFreshThrottled.total, 80);
+    assert.equal(qDbCalls, 0, "Repeated ?fresh=1 within 15s cooldown must serve cached page 1");
+
+    // [UI-P2] /api/stats returns total_pins alongside total_answers & total_articles
+    const envStats = makeEnv();
+    envStats.DB.sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+      VALUES ('answer:s1', 'answer', 's1', 'A1', 'https://zhihu.com/q/1/a/s1', '', '', 'hs1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+             ('article:s2', 'article', 's2', 'Ar1', 'https://zhuanlan.zhihu.com/p/s2', '', '', 'hs2', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+             ('pin:s3', 'pin', 's3', 'P1', 'https://www.zhihu.com/pin/s3', '', '', 'hs3', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+             ('pin:s4', 'pin', 's4', 'P2', 'https://www.zhihu.com/pin/s4', '', '', 'hs4', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `).run();
+    const statsJson = await (await callWorker(envStats, "/api/stats?fresh=1")).json();
+    assert.equal(statsJson.total_contents, 4);
+    assert.equal(statsJson.total_answers, 1);
+    assert.equal(statsJson.total_articles, 1);
+    assert.equal(statsJson.total_pins, 2, "/api/stats must report total_pins count");
+
+    // [Tail P0-1] probeExternalTarget must redact long JWT before slicing so persisted lastTestMsg never leaks via GET /api/auth/external-targets
+    const envProbe = makeEnv();
+    const saveProbeRes = await (
+      await callWorker(
+        envProbe,
+        "/api/auth/external-targets",
+        authJson("test-secret", {
+          name: "Probe JWT Leak Check",
+          provider: "turso",
+          endpointUrl: "https://turso-redact.turso.io",
+          authToken: longJwt,
+          syncScopes: ["comments"],
+          storageRole: "offload",
+          enabled: true
+        })
+      )
+    ).json();
+    assert.ok(saveProbeRes.target?.id);
+    const probeResp = await (
+      await callWorker(
+        envProbe,
+        "/api/auth/external-targets/test",
+        authJson("test-secret", { id: saveProbeRes.target.id })
+      )
+    ).json();
+    assert.equal(probeResp.ok, false);
+    assert.ok(!String(probeResp.message || "").includes(longJwt.slice(0, 16)), "Probe response must not leak long JWT prefix");
+    assert.ok(String(probeResp.message || "").includes("***"), "Probe response must include redacted placeholder");
+    const anonTargets = await (await callWorker(envProbe, "/api/auth/external-targets")).json();
+    const persistedTarget = (anonTargets.targets || []).find(t => t.id === saveProbeRes.target.id);
+    assert.ok(persistedTarget, "Target should appear in public list");
+    assert.ok(!String(persistedTarget.lastTestMsg || "").includes(longJwt.slice(0, 16)), "Persisted lastTestMsg must not leak long JWT prefix");
+    assert.ok(String(persistedTarget.lastTestMsg || "").includes("***"), "Persisted lastTestMsg must contain redaction placeholder");
+
+    // [Tail P0-2] readExternalTargetsWithVersion must not share in-flight I/O Promise across concurrent requests
+    const storeMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "store.ts"), workerOverrides));
+    const envIso = makeEnv();
+    await envIso.BUCKET.put(
+      "meta/external_storage_targets.json",
+      JSON.stringify([
+        {
+          id: "iso-t1",
+          name: "Isolated Target",
+          provider: "turso",
+          endpointUrl: "https://iso.turso.io",
+          authToken: "tok",
+          syncScopes: ["comments"],
+          storageRole: "offload",
+          enabled: true,
+          createdAt: "2026-12-01T00:00:00Z",
+          updatedAt: "2026-12-01T00:00:00Z"
+        }
+      ])
+    );
+    authMod.invalidateExternalTargetsCache();
+    let r2ReadCalls = 0;
+    let releaseFirstRead;
+    const origIsoGet = envIso.BUCKET.get.bind(envIso.BUCKET);
+    envIso.BUCKET.get = async key => {
+      if (key === "meta/external_storage_targets.json") {
+        r2ReadCalls++;
+        if (r2ReadCalls === 1) {
+          await new Promise(resolve => { releaseFirstRead = resolve; });
+          throw new Error("request-1 IoContext cancelled");
+        }
+      }
+      return origIsoGet(key);
+    };
+    const p1 = dbMod.dbContext.run(envIso.DB, () => storeMod.readExternalTargetsWithVersion(envIso.BUCKET));
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const p2 = dbMod.dbContext.run(envIso.DB, () => storeMod.readExternalTargetsWithVersion(envIso.BUCKET));
+    const r2 = await p2;
+    releaseFirstRead?.();
+    const r1 = await p1;
+    assert.equal(r2ReadCalls, 2, "Separate concurrent HTTP requests must NOT share an in-flight Promise across IoContexts");
+    assert.equal(r2.targets.length, 1, "Second concurrent request must succeed independently even if first request fails");
+    assert.ok(r1.r2ReadErr, "First request records its own R2 error without failing the second request");
+
+    // [Tail P2-1] Non-existent followed user with 0 backed-up items returns user: null
+    const envFol = makeEnv();
+    const missingUserRes = await (await callWorker(envFol, "/api/following/users/nonexistent-token-xyz")).json();
+    assert.equal(missingUserRes.user, null, "Non-existent urlToken with 0 items must return user: null");
+    assert.equal(missingUserRes.backed_up_count, 0);
+    assert.equal(missingUserRes.total, 0);
+    assert.deepEqual(missingUserRes.data, []);
+
+    // [CodeRabbit #4 & #5] questions.ts invalidation races: (a) concurrent R2 read during delete must not repopulate memory cache; (b) late R2 put after invalidation must delete stale snapshot
+    const questionsRouteMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "questions.ts"), workerOverrides));
+    const envQRace = makeEnv();
+    await envQRace.BUCKET.put(
+      "meta/questions_page1.json",
+      JSON.stringify({ at: Date.now(), data: [{ question_id: "q-stale", title: "Stale Q" }], total: 1 })
+    );
+    let releaseQDel;
+    const origQRaceDel = envQRace.BUCKET.delete.bind(envQRace.BUCKET);
+    let delIntercepted = false;
+    envQRace.BUCKET.delete = async key => {
+      if (key === "meta/questions_page1.json" && !delIntercepted) {
+        delIntercepted = true;
+        await new Promise(resolve => { releaseQDel = resolve; });
+      }
+      return origQRaceDel(key);
+    };
+    const invPromise = questionsRouteMod.invalidateQuestionsPage1Cache(envQRace);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    // Concurrent read while delete is still pending sees the old R2 object
+    const duringDelRes = await (await callWorker(envQRace, "/api/questions?page=1")).json();
+    assert.equal(duringDelRes.total, 1);
+    releaseQDel?.();
+    await invPromise;
+    // After invalidation completes, memory cache must be cleared again so next read recomputes from empty D1
+    const afterDelRes = await (await callWorker(envQRace, "/api/questions?page=1")).json();
+    assert.equal(afterDelRes.total, 0, "Post-delete cache re-invalidation must prevent stale R2 read from sticking in memory");
+
+    // Race (b): late BUCKET.put finishing after invalidateQuestionsPage1Cache must delete the resurrected R2 object
+    const envQPutRace = makeEnv();
+    let releaseQPut;
+    let putIntercepted = false;
+    const origQPutRace = envQPutRace.BUCKET.put.bind(envQPutRace.BUCKET);
+    envQPutRace.BUCKET.put = async (key, val, opts) => {
+      if (key === "meta/questions_page1.json" && !putIntercepted) {
+        putIntercepted = true;
+        await new Promise(resolve => { releaseQPut = resolve; });
+      }
+      return origQPutRace(key, val, opts);
+    };
+    const coldPageReq = callWorker(envQPutRace, "/api/questions?page=1");
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await questionsRouteMod.invalidateQuestionsPage1Cache(envQPutRace);
+    releaseQPut?.();
+    await coldPageReq;
+    const r2AfterLatePut = await envQPutRace.BUCKET.get("meta/questions_page1.json");
+    assert.equal(r2AfterLatePut, null, "Late BUCKET.put after invalidation must clean up resurrected R2 snapshot");
+
+    // [CodeRabbit #7 & #8] recommend-feed: (a) single rescued category fills up to 450 when normal rows are absent; (b) in-flight pool/feed writeback skips stale cache after invalidateRecommendCache
+    const recFeedMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "recommend-feed.ts"), workerOverrides));
+    const envRecOnlyDel = makeEnv();
+    const insDelOnly = envRecOnlyDel.DB.sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, content_hash, voteup_count, is_deleted, is_collapsed, first_seen_at, last_seen_at)
+      VALUES (?, 'answer', ?, ?, 'https://zhihu.com/q/1/a/x', ?, '', '', 'h', ?, 1, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `);
+    envRecOnlyDel.DB.sqlite.exec("BEGIN");
+    for (let i = 1; i <= 300; i++) {
+      insDelOnly.run(`answer:delonly-${i}`, `delonly-${i}`, `Del ${i}`, `Author-${i % 40}`, 1000 + i);
+    }
+    envRecOnlyDel.DB.sqlite.exec("COMMIT");
+    const delOnlyFeed = await dbMod.dbContext.run(envRecOnlyDel.DB, () =>
+      recFeedMod.getRecommendFeed(envRecOnlyDel, { channel: "mix", seed: 7, limit: 20 })
+    );
+    assert.equal(
+      delOnlyFeed.stats.candidate_pool,
+      300,
+      "Single rescued category must not be artificially capped at 250 when normal rows are absent"
+    );
+
+    const envRecRace = makeEnv();
+    envRecRace.DB.sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, content_hash, voteup_count, is_deleted, is_collapsed, first_seen_at, last_seen_at)
+      VALUES ('answer:race-del', 'answer', 'race-del', 'Race Del', 'https://zhihu.com/q/1/a/r1', 'AuthR', '', '', 'hr1', 500, 0, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `).run();
+    let releaseRecSql;
+    let signalSqlCaptured;
+    const sqlCaptured = new Promise(resolve => { signalSqlCaptured = resolve; });
+    let recSqlIntercepted = false;
+    const origRecPrepare = envRecRace.DB.prepare.bind(envRecRace.DB);
+    envRecRace.DB.prepare = sql => {
+      const stmt = origRecPrepare(sql);
+      if (typeof sql === "string" && sql.includes("WHERE c.is_deleted = 0 AND c.is_collapsed = 0")) {
+        const wrapAll = s => {
+          const origAll = s.all.bind(s);
+          const origBind = s.bind.bind(s);
+          return {
+            ...s,
+            bind: (...args) => wrapAll(origBind(...args)),
+            all: async (...args) => {
+              const res = await origAll(...args);
+              if (!recSqlIntercepted) {
+                recSqlIntercepted = true;
+                signalSqlCaptured?.();
+                await new Promise(resolve => { releaseRecSql = resolve; });
+              }
+              return res;
+            }
+          };
+        };
+        return wrapAll(stmt);
+      }
+      return stmt;
+    };
+    const inFlightFeedPromise = dbMod.dbContext.run(envRecRace.DB, () =>
+      recFeedMod.getRecommendFeed(envRecRace, { channel: "mix", seed: 99, limit: 10 })
+    );
+    await sqlCaptured;
+    // SQL has already fetched stale 'answer:race-del' row; now delete and invalidate before returning
+    envRecRace.DB.sqlite.prepare(`DELETE FROM contents WHERE pk = 'answer:race-del'`).run();
+    recFeedMod.invalidateRecommendCache(envRecRace);
+    releaseRecSql?.();
+    await inFlightFeedPromise;
+    const freshFeedAfterRace = await dbMod.dbContext.run(envRecRace.DB, () =>
+      recFeedMod.getRecommendFeed(envRecRace, { channel: "mix", seed: 99, limit: 10 })
+    );
+    assert.equal(
+      freshFeedAfterRace.data.some(item => item.pk === "answer:race-del"),
+      false,
+      "In-flight getScoredPool/getRecommendFeed must not repopulate cache after invalidateRecommendCache"
+    );
+
+    // [CodeRabbit #1 round-2] End-to-end degraded sort=latest final page (healthy empty external shard + 1005 main rows) stops pager via windowEnd without advancing committed offset
+    const envLatestDeg = makeEnv();
+    await envLatestDeg.BUCKET.put(
+      "meta/external_storage_targets.json",
+      JSON.stringify([
+        {
+          id: "empty-latest-shard",
+          name: "Empty Comment Shard",
+          provider: "turso",
+          endpointUrl: "https://empty-latest.turso.io",
+          authToken: "tok-empty",
+          syncScopes: ["comments"],
+          storageRole: "offload",
+          enabled: true,
+          createdAt: "2026-12-01T00:00:00Z",
+          updatedAt: "2026-12-01T00:00:00Z"
+        }
+      ])
+    );
+    const prevFetchForDeg = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes("empty-latest.turso.io")) {
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } }] }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return prevFetchForDeg(url, init);
+    };
+    try {
+      envLatestDeg.DB.sqlite.prepare(`
+        INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_md, content_hash, comment_count, first_seen_at, last_seen_at)
+        VALUES ('answer:deg1005', 'answer', 'deg1005', 'Deg 1005', 'https://zhihu.com/q/1/a/deg1005', '', '', 'hdeg', 1005, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+      `).run();
+      const insDeg = envLatestDeg.DB.sqlite.prepare(`
+        INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+        VALUES (?, 'answer:deg1005', NULL, 'U', 'c', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-30T00:00:00Z', 0, 0)
+      `);
+      envLatestDeg.DB.sqlite.exec("BEGIN");
+      for (let i = 1; i <= 1005; i++) insDeg.run(String(20_000 + i));
+      envLatestDeg.DB.sqlite.exec("COMMIT");
+      const degResp = await (
+        await callWorker(envLatestDeg, "/api/contents/answer:deg1005/root-comments?sort=latest&offset=980&limit=20")
+      ).json();
+      assert.equal(degResp.data.length, 20);
+      assert.equal(degResp.hasMore, true);
+      assert.equal(degResp.degraded, true);
+      const pagerUrl = await moduleUrlFor(path.join(repoRoot, "apps", "web", "src", "lib", "root-comment-pager.ts"), {});
+      const pagerMod = await import(pagerUrl);
+      const nextPager = pagerMod.applyRootCommentsPage(
+        { items: Array.from({ length: 980 }, (_, i) => ({ id: String(21_005 - i) })), committedCount: 980, offset: 980, cursor: undefined, hasMore: true },
+        degResp,
+        20,
+        980
+      );
+      assert.equal(nextPager.offset, 980);
+      assert.equal(nextPager.windowEnd, 1000);
+      assert.equal(nextPager.degraded, true);
+      assert.equal(pagerMod.isRootCommentsWindowReached(nextPager, "latest"), true);
+    } finally {
+      globalThis.fetch = prevFetchForDeg;
+    }
+
+    // [CodeRabbit #2 round-2] Compensating delete in computeAndStoreQuestionsPage1 must re-invalidate memory cache so concurrent GET during delete cannot stick stale data
+    const envQCompRace = makeEnv();
+    let releaseCompPut;
+    let releaseCompDel;
+    let compPutHit = false;
+    let compDelCalls = 0;
+    let compDelSecondReady;
+    const compDelSecondEntered = new Promise(resolve => { compDelSecondReady = resolve; });
+    const origCompPut = envQCompRace.BUCKET.put.bind(envQCompRace.BUCKET);
+    const origCompDel = envQCompRace.BUCKET.delete.bind(envQCompRace.BUCKET);
+    envQCompRace.BUCKET.put = async (key, val, opts) => {
+      if (key === "meta/questions_page1.json" && !compPutHit) {
+        compPutHit = true;
+        await new Promise(resolve => { releaseCompPut = resolve; });
+      }
+      return origCompPut(key, val, opts);
+    };
+    envQCompRace.BUCKET.delete = async key => {
+      if (key === "meta/questions_page1.json") {
+        compDelCalls++;
+        if (compDelCalls === 2) {
+          compDelSecondReady?.();
+          await new Promise(resolve => { releaseCompDel = resolve; });
+        }
+      }
+      return origCompDel(key);
+    };
+    envQCompRace.DB.sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+      VALUES ('answer:qcomp', 'answer', 'qcomp', 'QComp', '99111', 'QComp Title', 'https://zhihu.com/q/99111/a/qcomp', '', '', 'hqc', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `).run();
+    envQCompRace.DB.sqlite.prepare(`
+      INSERT INTO upvotes (content_pk, first_seen_at, last_seen_at, upvote_time)
+      VALUES ('answer:qcomp', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `).run();
+    const coldCompReq = callWorker(envQCompRace, "/api/questions?page=1");
+    await new Promise(resolve => setTimeout(resolve, 10));
+    envQCompRace.DB.sqlite.prepare(`DELETE FROM upvotes WHERE content_pk = 'answer:qcomp'`).run();
+    envQCompRace.DB.sqlite.prepare(`DELETE FROM contents WHERE pk = 'answer:qcomp'`).run();
+    await questionsRouteMod.invalidateQuestionsPage1Cache(envQCompRace);
+    releaseCompPut?.();
+    await compDelSecondEntered;
+    // During compensating delete, concurrent GET reads resurrected stale R2 object
+    const midCompRead = await (await callWorker(envQCompRace, "/api/questions?page=1")).json();
+    assert.equal(midCompRead.total, 1);
+    releaseCompDel?.();
+    await coldCompReq;
+    const afterCompRead = await (await callWorker(envQCompRace, "/api/questions?page=1")).json();
+    assert.equal(afterCompRead.total, 0, "Compensating delete must invalidate memory cache so concurrent read during delete does not stick");
+
+    authMod.invalidateExternalTargetsCache();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

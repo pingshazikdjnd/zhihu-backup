@@ -19,7 +19,12 @@ const THEME_LABEL: Record<ThemeMode, string> = {
 export default function Layout({ children }: { children: ReactNode }) {
   const [searchKw, setSearchKw] = useState("");
   const [syncInfoOpen, setSyncInfoOpen] = useState(false);
-  const [themeMode, setThemeModeState] = useState<ThemeMode>(() => getThemeMode());
+  const [themeState, setThemeState] = useState<{ mode: ThemeMode; effective: "light" | "dark" }>(() => {
+    const mode = getThemeMode();
+    return { mode, effective: resolveEffectiveTheme(mode) };
+  });
+  const themeMode = themeState.mode;
+  const effectiveTheme = themeState.effective;
   const syncMenuRef = useRef<HTMLDivElement | null>(null);
   const syncToggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -27,7 +32,10 @@ export default function Layout({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const location = useLocation();
 
-  useEffect(() => subscribeTheme(() => setThemeModeState(getThemeMode())), []);
+  useEffect(() => subscribeTheme(() => {
+    const mode = getThemeMode();
+    setThemeState({ mode, effective: resolveEffectiveTheme(mode) });
+  }), []);
 
   // 按 "/" 快捷键聚焦全站搜索框
   useEffect(() => {
@@ -94,7 +102,6 @@ export default function Layout({ children }: { children: ReactNode }) {
     navigate(kw ? `/contents?q=${encodeURIComponent(kw)}` : "/contents");
   };
 
-  const effectiveTheme = resolveEffectiveTheme(themeMode);
   const themeIcon = themeMode === "auto" ? (effectiveTheme === "dark" ? "◐" : "◑") : themeMode === "dark" ? "☾" : "☀";
 
   return (
@@ -138,7 +145,10 @@ export default function Layout({ children }: { children: ReactNode }) {
               className="theme-toggle-btn"
               title={THEME_LABEL[themeMode]}
               aria-label={THEME_LABEL[themeMode]}
-              onClick={() => setThemeModeState(cycleThemeMode())}
+              onClick={() => {
+                const next = cycleThemeMode();
+                setThemeState({ mode: next, effective: resolveEffectiveTheme(next) });
+              }}
             >
               <span aria-hidden="true">{themeIcon}</span>
             </button>

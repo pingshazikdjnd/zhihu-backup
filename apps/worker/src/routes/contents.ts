@@ -22,6 +22,8 @@ import {
   type ExternalTargetUrlPolicy
 } from "./auth.js";
 import { getR2TextWithEdgeCache, resolveEdgeCacheOrigin, resolveEdgeCacheOrigins } from "../utils/r2-cache.js";
+import { invalidateQuestionsPage1Cache } from "./questions.js";
+import { invalidateRecommendCache } from "../services/recommend-feed.js";
 import { db } from "../db.js";
 import type { Bindings } from "../types.js";
 
@@ -249,6 +251,8 @@ contentRoutes.post("/:pk/delete", async c => {
         409
       );
     }
+    await invalidateQuestionsPage1Cache(c.env);
+    invalidateRecommendCache(c.env);
     return c.json({
       ok: true,
       pk,

@@ -34,7 +34,11 @@ changeRoutes.get("/", async c => {
       ).all(limit);
       setCacheHeader();
       return c.json({ data: fast });
-    } catch { /* 索引缺失（未跑迁移 0002）时回落通用查询 */ }
+    } catch (err: any) {
+      // 仅在索引缺失（未跑迁移 0002）时回落通用查询；D1 瞬时超时/过载直接抛错，避免雪崩回退 2.7s 全表扫描
+      const msg = String(err?.message || err || "");
+      if (!/no such index/i.test(msg)) throw err;
+    }
   }
   let query = `SELECT ${cols} FROM change_events`;
   // 不返回 payload_json：评论事件会把整条原文（可到 10KB/条）存进 payload，
@@ -42,7 +46,8 @@ changeRoutes.get("/", async c => {
   if (excludeComments) {
     query += ` WHERE event_type NOT LIKE 'comment.%'`;
   } else if (onlyComments) {
-    query += ` WHERE event_type LIKE 'comment.%'`;
+    // 使用二进制范围谓词替代大小写不敏感 LIKE 'comment.%'，可直接命中 idx_change_events_type_time
+    query += ` WHERE event_type >= 'comment.' AND event_type < 'comment/'`;
   }
   query += ` ORDER BY created_at DESC LIMIT ?`;
 

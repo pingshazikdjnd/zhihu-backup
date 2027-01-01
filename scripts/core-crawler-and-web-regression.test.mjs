@@ -2778,6 +2778,215 @@ export default function VirtualList({ items, renderItem, endSentinelRef }) {
         const qErrTree = react2.__render();
         assert.ok(textOf2(qErrTree).includes("请刷新或重新提交搜索"), "Exhausted QuestionsPage retries must surface error banner");
         react2.__unmount();
+
+        // Post-merge hardening frontend checks:
+        // [UI-P1] root-comment-pager sort=latest query & next-page request preservation
+        const pagerOut = ts.transpileModule(
+          readFileSync(path.join(repoRoot, "apps/web/src/lib/root-comment-pager.ts"), "utf8"),
+          { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+        ).outputText;
+        const pagerFile = path.join(tempDir, "root-comment-pager-sort.mjs");
+        writeFileSync(pagerFile, pagerOut, "utf8");
+        const pagerMod = await import(pathToFileURL(pagerFile).href);
+        assert.equal(
+          pagerMod.buildRootCommentsQueryPath("answer:10", { limit: 20, offset: 0, sort: "latest" }),
+          "/api/contents/answer%3A10/root-comments?limit=20&offset=0&sort=latest"
+        );
+        assert.equal(
+          pagerMod.buildRootCommentsQueryPath("answer:10", { limit: 20, offset: 0, sort: "default" }),
+          "/api/contents/answer%3A10/root-comments?limit=20&offset=0"
+        );
+        const latestReq = pagerMod.buildNextRootCommentsRequest(
+          { items: [], committedCount: 20, offset: 20, cursor: "cur-1", hasMore: true },
+          20,
+          "latest"
+        );
+        assert.deepEqual(latestReq, { limit: 20, offset: 20, cursor: "cur-1", sort: "latest" });
+        // [CodeRabbit #1] sort=latest respects 1,000-row window cap: clamps final page limit and stops at offset >= 1000
+        assert.equal(pagerMod.isRootCommentsWindowReached({ items: [], committedCount: 990, offset: 990, cursor: undefined, hasMore: true }, "latest"), false);
+        assert.deepEqual(
+          pagerMod.buildNextRootCommentsRequest(
+            { items: [], committedCount: 990, offset: 990, cursor: undefined, hasMore: true },
+            20,
+            "latest"
+          ),
+          { limit: 10, offset: 990, sort: "latest" }
+        );
+        assert.equal(pagerMod.isRootCommentsWindowReached({ items: [], committedCount: 1000, offset: 1000, cursor: undefined, hasMore: true }, "latest"), true);
+        assert.equal(pagerMod.isRootCommentsWindowReached({ items: [], committedCount: 1000, offset: 1000, cursor: undefined, hasMore: true }, "default"), false);
+        // [CodeRabbit #1 round-2] Degraded final page at offset=980+20 stops normal pagination via windowEnd without advancing committed offset
+        const beforeDegradedEnd = { items: Array.from({ length: 980 }, (_, i) => ({ id: `r${i}` })), committedCount: 980, offset: 980, cursor: undefined, hasMore: true };
+        const degradedEndPage = pagerMod.applyRootCommentsPage(
+          beforeDegradedEnd,
+          { data: Array.from({ length: 20 }, (_, i) => ({ id: `r${980 + i}` })), hasMore: true, degraded: true },
+          20,
+          980
+        );
+        assert.equal(degradedEndPage.offset, 980, "Degraded page must NOT advance committed offset");
+        assert.equal(degradedEndPage.windowEnd, 1000, "Degraded final page must track observed windowEnd");
+        assert.equal(degradedEndPage.degraded, true, "Degraded state must be preserved for explicit retry UI");
+        assert.equal(pagerMod.isRootCommentsWindowReached(degradedEndPage, "latest"), true, "Window check must stop pagination even when offset stays at 980");
+        assert.equal(pagerMod.isRootCommentsWindowReached(degradedEndPage, "default"), false);
+
+        // [P2-4] stripHtmlToText must not leave an unpaired UTF-16 high surrogate at truncation boundary
+        const fmtMod = await import(pathToFileURL(path.join(uiDir2, "lib", "format.js")).href);
+        const truncatedEmoji = fmtMod.stripHtmlToText("测试🔥内容", 3);
+        assert.equal(truncatedEmoji, "测试…", "Surrogate pair split at maxLen must back off cleanly");
+        for (let i = 0; i < truncatedEmoji.length; i++) {
+          const code = truncatedEmoji.charCodeAt(i);
+          assert.ok(code < 0xd800 || code > 0xdfff, "Truncated excerpt must not contain lone UTF-16 surrogate");
+        }
+
+        // [P2-1 + CodeRabbit #2] sanitizeHtml with REAL DOMPurify + JSDOM strips entity-encoded Bidi controls AND re-sanitizes to block java&#x202E;script: XSS bypass
+        const sanDir = path.join(tempDir, "sanitize-bidi-check");
+        mkdirSync(sanDir, { recursive: true });
+        writeFileSync(
+          path.join(sanDir, "dompurify-real.mjs"),
+          `import { createRequire } from "node:module";
+import path from "node:path";
+const req = createRequire(${JSON.stringify(path.join(repoRoot, "package.json"))});
+const createDOMPurify = req(req.resolve("dompurify", { paths: [${JSON.stringify(path.join(repoRoot, "apps/web"))}] }));
+// pnpm 严格依赖布局下 jsdom 是 crawlee -> @crawlee/jsdom 的传递依赖，不能直接从 apps/apify-crawler 解析（CI 会报 MODULE_NOT_FOUND）
+const crawleePkg = req.resolve("crawlee/package.json", { paths: [${JSON.stringify(path.join(repoRoot, "apps/apify-crawler"))}] });
+const crawleeJsdomPkg = req.resolve("@crawlee/jsdom/package.json", { paths: [path.dirname(crawleePkg)] });
+const { JSDOM } = req(req.resolve("jsdom", { paths: [path.dirname(crawleeJsdomPkg)] }));
+const purify = createDOMPurify(new JSDOM("").window);
+export default purify;`,
+          "utf8"
+        );
+        const sanOut = ts.transpileModule(
+          readFileSync(path.join(repoRoot, "apps/web/src/lib/sanitize.ts"), "utf8"),
+          { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+        ).outputText.replace(/from\s+"dompurify"/g, `from "./dompurify-real.mjs"`);
+        writeFileSync(path.join(sanDir, "sanitize.mjs"), sanOut, "utf8");
+        const sanMod = await import(pathToFileURL(path.join(sanDir, "sanitize.mjs")).href);
+        const cleanedBidi = sanMod.sanitizeHtml(`<p>report&#x202E;gnp.exe&#x061C;</p><a title="&#8238;x">&rlm;link</a>`);
+        assert.equal(/[\u061C\u202A-\u202E\u2066-\u2069\u200E\u200F]/.test(cleanedBidi), false, "Entity-encoded Bidi controls (including U+061C) must be stripped after sanitize");
+        const cleanedJsHref = sanMod.sanitizeHtml(`<a href="java&#x202E;script:alert(1)">click</a>`);
+        assert.equal(/javascript:/i.test(cleanedJsHref), false, "Re-sanitizing after Bidi strip must remove synthesized javascript: href");
+        assert.equal(/\bhref\s*=/i.test(cleanedJsHref), false, "Dangerous javascript: href attribute must be completely removed");
+
+        // [P1-7 + CodeRabbit #3] followingStore initializes feedHasMore / riskFeedHasMore to false (no load-more before page 1 succeeds) and resets to false on clearAllStores
+        assert.equal(store2.followingStore.feedHasMore, false);
+        assert.equal(store2.followingStore.riskFeedHasMore, false);
+        store2.followingStore.feedHasMore = true;
+        store2.followingStore.riskFeedHasMore = true;
+        store2.clearAllStores();
+        assert.equal(store2.followingStore.feedHasMore, false);
+        assert.equal(store2.followingStore.riskFeedHasMore, false);
+
+        // [P2-5] Pages _worker.js cancels discarded 404 Response body before SPA fallback
+        const workerGwMod = await import(pathToFileURL(path.join(repoRoot, "apps/web/public/_worker.js")).href);
+        let cancelled404 = false;
+        const mock404Res = {
+          status: 404,
+          headers: new Headers(),
+          body: { cancel: async () => { cancelled404 = true; } }
+        };
+        const mockIndexRes = new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } });
+        const gwRes = await workerGwMod.default.fetch(
+          new Request("https://backup.example/contents/answer%3A1", { headers: { accept: "text/html" } }),
+          {
+            ASSETS: {
+              fetch: async reqOrUrl => {
+                const u = typeof reqOrUrl === "string" ? reqOrUrl : reqOrUrl.url || String(reqOrUrl);
+                return u.endsWith("/index.html") ? mockIndexRes : mock404Res;
+              }
+            }
+          }
+        );
+        assert.equal(gwRes.status, 200);
+        assert.equal(cancelled404, true, "Discarded 404 asset response body must be cancelled before SPA fallback");
+
+        // [Tail P1-2] assessContentRisk respects isMountedRef on 401, error, and valid result
+        const aiDir = path.join(tempDir, "ai-assess-unmount-check");
+        mkdirSync(aiDir, { recursive: true });
+        writeFileSync(
+          path.join(aiDir, "api.js"),
+          `let nextFn = async () => ({});
+export function __setNext(fn) { nextFn = fn; }
+export function api(p, opts) { return nextFn(p, opts); }`,
+          "utf8"
+        );
+        writeFileSync(
+          path.join(aiDir, "password-prompt.js"),
+          `export let promptCalls = 0;
+export async function requestWriteToken() { promptCalls++; return "secret"; }`,
+          "utf8"
+        );
+        writeFileSync(
+          path.join(aiDir, "store.js"),
+          `export const recommendStore = { aiCache: {} };
+export function getStoreGeneration() { return 1; }`,
+          "utf8"
+        );
+        const aiOut = ts.transpileModule(
+          readFileSync(path.join(repoRoot, "apps/web/src/lib/ai-assess.ts"), "utf8"),
+          { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+        ).outputText;
+        writeFileSync(path.join(aiDir, "ai-assess.mjs"), aiOut, "utf8");
+        const aiApiStub = await import(pathToFileURL(path.join(aiDir, "api.js")).href);
+        const aiPromptStub = await import(pathToFileURL(path.join(aiDir, "password-prompt.js")).href);
+        const aiStoreStub = await import(pathToFileURL(path.join(aiDir, "store.js")).href);
+        const aiAssessMod = await import(pathToFileURL(path.join(aiDir, "ai-assess.mjs")).href);
+        const prevAlert = globalThis.alert;
+        let alertCount = 0;
+        globalThis.alert = () => { alertCount++; };
+        try {
+          const mountedA = { current: true };
+          let rej401;
+          aiApiStub.__setNext(() => new Promise((_res, rej) => { rej401 = rej; }));
+          const p401 = aiAssessMod.assessContentRisk({
+            pk: "answer:ai-401",
+            aiResults: {},
+            aiLoadingSetRef: { current: new Set() },
+            setAiLoadingPks: () => {},
+            setAiResults: () => {},
+            isMountedRef: mountedA
+          });
+          mountedA.current = false;
+          rej401(new Error("401 Unauthorized"));
+          await p401;
+          assert.equal(aiPromptStub.promptCalls, 0, "Unmounted 401 must not trigger password modal");
+          assert.equal(alertCount, 0, "Unmounted 401 must not trigger alert");
+
+          const mountedB = { current: true };
+          let rejTimeout;
+          aiApiStub.__setNext(() => new Promise((_res, rej) => { rejTimeout = rej; }));
+          const pErr = aiAssessMod.assessContentRisk({
+            pk: "answer:ai-err",
+            aiResults: {},
+            aiLoadingSetRef: { current: new Set() },
+            setAiLoadingPks: () => {},
+            setAiResults: () => {},
+            isMountedRef: mountedB
+          });
+          mountedB.current = false;
+          rejTimeout(new Error("504 timeout"));
+          await pErr;
+          assert.equal(alertCount, 0, "Unmounted timeout error must not trigger alert");
+
+          const mountedC = { current: true };
+          let resOk;
+          let setAiCalls = 0;
+          aiApiStub.__setNext(() => new Promise(res => { resOk = res; }));
+          const pOk = aiAssessMod.assessContentRisk({
+            pk: "answer:ai-ok",
+            aiResults: {},
+            aiLoadingSetRef: { current: new Set() },
+            setAiLoadingPks: () => {},
+            setAiResults: () => { setAiCalls++; },
+            isMountedRef: mountedC
+          });
+          mountedC.current = false;
+          resOk({ ai: { risk: "high", reason: "cached" } });
+          await pOk;
+          assert.deepEqual(aiStoreStub.recommendStore.aiCache["answer:ai-ok"], { risk: "high", reason: "cached" });
+          assert.equal(setAiCalls, 0, "Unmounted valid AI response caches result without calling setAiResults");
+        } finally {
+          if (prevAlert === undefined) delete globalThis.alert;
+          else globalThis.alert = prevAlert;
+        }
       } finally {
         if (prevWin2 === undefined) delete globalThis.window;
         else globalThis.window = prevWin2;

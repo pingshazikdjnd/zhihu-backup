@@ -152,7 +152,9 @@ export async function forwardToExternalTargets(
             if (parsed.ok) {
               initializedMirrorTargets.add(schemaKey);
             } else {
-              console.warn(`[mirror:${t.name}] turso failed HTTP ${parsed.status}: ${redactSecret(parsed.errText.slice(0, 160), t.authToken)}`);
+              console.warn(
+                `[mirror:${t.name}] turso failed HTTP ${parsed.status}: ${redactSecret(redactSecret(parsed.errText, t.authToken), t.accessKeyId).slice(0, 160)}`
+              );
             }
           } else if (t.provider === "cloudflare_d1") {
             const ids = parseCloudflareD1DatabaseId(t.databaseId);
@@ -222,7 +224,9 @@ export async function forwardToExternalTargets(
               parsedWrite = await parseD1WriteResult(writeRes);
             }
             if (!parsedWrite.ok) {
-              console.warn(`[mirror:${t.name}] cloudflare_d1 write failed HTTP ${parsedWrite.status}: ${redactSecret(parsedWrite.errText.slice(0, 160), t.authToken)}`);
+              console.warn(
+                `[mirror:${t.name}] cloudflare_d1 write failed HTTP ${parsedWrite.status}: ${redactSecret(redactSecret(parsedWrite.errText, t.authToken), t.accessKeyId).slice(0, 160)}`
+              );
             }
           } else if (isObjectStorageProvider(t.provider)) {
             const objectKey = `${scope}/${entityKey}.json`;
@@ -314,6 +318,10 @@ export async function probeExternalTarget(opts: {
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
+  // 所有错误片段必须先脱敏（含 authToken、accessKeyId、URL 编码与 Bearer 片段）再截断，
+  // 防止超长 Turso/Supabase JWT 或跨截断边界密钥落盘到 lastTestMsg 并在公开读模式泄露。
+  const sanitizeSnippet = (raw: string, maxLen: number) =>
+    redactSecret(redactSecret(raw, authToken), accessKeyId).slice(0, maxLen);
   try {
     const readTextSafe = async (res: Response) => {
       try {
@@ -358,7 +366,7 @@ export async function probeExternalTarget(opts: {
         const results = Array.isArray(json?.results) ? json.results : null;
         const sqlErr = results ? results.find((r: any) => r?.type === "error") : null;
         if (sqlErr) {
-          testMsg = `Turso SQL 错误: ${JSON.stringify(sqlErr.error ?? sqlErr).slice(0, 120)}`;
+          testMsg = `Turso SQL 错误: ${sanitizeSnippet(JSON.stringify(sqlErr.error ?? sqlErr), 120)}`;
         } else if (!results || results.length < 1 || results[0]?.type !== "ok") {
           testMsg = `Turso 响应格式无效（非合法 Hrana JSON）`;
         } else {
@@ -368,7 +376,7 @@ export async function probeExternalTarget(opts: {
       } else {
         const text = await readTextSafe(res);
         await cancelResponseBodyQuietly(res);
-        testMsg = `Turso 响应异常: ${res.status} ${text.slice(0, 100)}`;
+        testMsg = `Turso 响应异常: ${res.status} ${sanitizeSnippet(text, 100)}`;
       }
     } else if (provider === "cloudflare_d1") {
       const d1Ids = parseCloudflareD1DatabaseId(databaseId);
@@ -396,12 +404,12 @@ export async function probeExternalTarget(opts: {
           testOk = true;
           testMsg = `Cloudflare D1 探测成功 (${res.status} OK)`;
         } else {
-          testMsg = `Cloudflare D1 错误: ${JSON.stringify(json?.errors || json || "invalid JSON response").slice(0, 120)}`;
+          testMsg = `Cloudflare D1 错误: ${sanitizeSnippet(JSON.stringify(json?.errors || json || "invalid JSON response"), 120)}`;
         }
       } else {
         const text = await readTextSafe(res);
         await cancelResponseBodyQuietly(res);
-        testMsg = `Cloudflare API 响应异常: ${res.status} ${text.slice(0, 100)}`;
+        testMsg = `Cloudflare API 响应异常: ${res.status} ${sanitizeSnippet(text, 100)}`;
       }
     } else if (provider === "supabase") {
       const supaUrl = `${endpointUrl.replace(/\/+$/, "")}/rest/v1/`;
@@ -420,7 +428,7 @@ export async function probeExternalTarget(opts: {
       } else {
         const text = await readTextSafe(res);
         await cancelResponseBodyQuietly(res);
-        testMsg = `Supabase 响应异常: ${res.status} ${text.slice(0, 100)}`;
+        testMsg = `Supabase 响应异常: ${res.status} ${sanitizeSnippet(text, 100)}`;
       }
     } else if (isObjectStorageProvider(provider)) {
       const probeRes = await probeExternalObjectBucket(
@@ -487,12 +495,12 @@ export async function probeExternalTarget(opts: {
     testOk = false;
     testMsg = (controller.signal.aborted || err?.name === "AbortError")
       ? "连接超时（>8秒）"
-      : `连接失败: ${String(err?.message || err).slice(0, 100)}`;
+      : `连接失败: ${sanitizeSnippet(String(err?.message || err), 100)}`;
   } finally {
     clearTimeout(timer);
   }
 
   const latencyMs = Date.now() - startTime;
-  const safeMsg = authToken ? testMsg.split(authToken).join("***") : testMsg;
+  const safeMsg = redactSecret(redactSecret(testMsg, authToken), accessKeyId);
   return { ok: testOk, message: safeMsg, latencyMs };
 }

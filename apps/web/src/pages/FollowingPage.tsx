@@ -82,25 +82,26 @@ function FollowingHome() {
   const [feed, setFeed] = useState<any[]>(followingStore.feed);
   const [feedPage, setFeedPage] = useState(followingStore.feedPage);
   const [feedTotal, setFeedTotal] = useState(followingStore.feedTotal);
-  const [feedHasMore, setFeedHasMore] = useState(
-    followingStore.feed.length > 0 && followingStore.feed.length < followingStore.feedTotal
-  );
+  const [feedHasMore, setFeedHasMore] = useState(followingStore.feedHasMore);
   const [riskFeed, setRiskFeed] = useState<any[]>(followingStore.riskFeed);
   const [riskFeedPage, setRiskFeedPage] = useState(followingStore.riskFeedPage);
   const [riskFeedTotal, setRiskFeedTotal] = useState(followingStore.riskFeedTotal);
-  const [riskFeedHasMore, setRiskFeedHasMore] = useState(
-    followingStore.riskFeed.length > 0 && followingStore.riskFeed.length < followingStore.riskFeedTotal
-  );
+  const [riskFeedHasMore, setRiskFeedHasMore] = useState(followingStore.riskFeedHasMore);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [togglingToken, setTogglingToken] = useState<string | null>(null);
-  const [aiResults, setAiResults] = useState<Record<string, any>>(recommendStore.aiCache);
+  const [togglingTokens, setTogglingTokens] = useState<Record<string, boolean>>({});
+  const [aiResults, setAiResults] = useState<Record<string, any>>(() => ({ ...recommendStore.aiCache }));
   const [aiLoadingPks, setAiLoadingPks] = useState<Record<string, boolean>>({});
   const aiLoadingSetRef = useRef<Set<string>>(new Set());
   // 关注列表与动态流共用 loading/error，因此共用一个请求序号：
   // 切 tab/搜索/切换 onlyRisk 时旧回包不得再覆盖新列表或清掉新请求的 loading
+  const mountedRef = useRef(true);
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
+  const userQRef = useRef(userQ);
+  userQRef.current = userQ;
+  const modeFilterRef = useRef(modeFilter);
+  modeFilterRef.current = modeFilter;
   const listReqRef = useRef(0);
   const userSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 记录最后一次成功写回列表的筛选条件，切回已缓存 Tab 时若条件已变（含防抖中途切走）则自动重拉
@@ -108,13 +109,17 @@ function FollowingHome() {
     followingStore.users.length > 0 && followingStore.usersLoadedKey ? followingStore.usersLoadedKey : null
   );
 
-  useEffect(() => () => {
-    if (userSearchTimerRef.current) {
-      clearTimeout(userSearchTimerRef.current);
-      userSearchTimerRef.current = null;
-    }
-    // 卸载时作废在途请求：旧回包不得再 setState 或写回共享 store
-    listReqRef.current++;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (userSearchTimerRef.current) {
+        clearTimeout(userSearchTimerRef.current);
+        userSearchTimerRef.current = null;
+      }
+      // 卸载时作废在途请求：旧回包不得再 setState 或写回共享 store
+      listReqRef.current++;
+    };
   }, []);
 
   useEffect(() => {
@@ -193,6 +198,7 @@ function FollowingHome() {
         followingStore.riskFeed = nextItems;
         followingStore.riskFeedPage = page;
         followingStore.riskFeedTotal = nextTotal;
+        followingStore.riskFeedHasMore = nextHasMore;
         if (page === 1) {
           followingStore.riskFeedFetchedAt = now;
           followingStore.fetchedAt = now;
@@ -205,6 +211,7 @@ function FollowingHome() {
         followingStore.feed = nextItems;
         followingStore.feedPage = page;
         followingStore.feedTotal = nextTotal;
+        followingStore.feedHasMore = nextHasMore;
         if (page === 1) {
           followingStore.feedFetchedAt = now;
           followingStore.fetchedAt = now;
@@ -278,20 +285,29 @@ function FollowingHome() {
     ) {
       return;
     }
-    setTogglingToken(u.url_token);
+    const token = u.url_token;
+    setTogglingTokens(prev => ({ ...prev, [token]: true }));
     try {
-      await postUserModeWithAuth(u.url_token, nextMode);
-      delete followingStore.userDetailCache[u.url_token];
+      await postUserModeWithAuth(token, nextMode);
+      delete followingStore.userDetailCache[token];
       followingStore.usersFetchedAt = 0;
+      if (!mountedRef.current) return;
       if (activeTabRef.current === "users") {
-        await loadUsers(userQ, modeFilter);
+        await loadUsers(userQRef.current, modeFilterRef.current);
       }
     } catch (e: any) {
-      if (e?.message !== "已取消密码验证") {
+      if (mountedRef.current && e?.message !== "已取消密码验证") {
         alert(`切换失败: ${e?.message || e}`);
       }
     } finally {
-      setTogglingToken(null);
+      if (mountedRef.current) {
+        setTogglingTokens(prev => {
+          if (!prev[token]) return prev;
+          const next = { ...prev };
+          delete next[token];
+          return next;
+        });
+      }
     }
   };
 
@@ -304,7 +320,8 @@ function FollowingHome() {
       aiLoadingSetRef,
       setAiLoadingPks,
       setAiResults,
-      errorPrefix: "AI 评估失败"
+      errorPrefix: "AI 评估失败",
+      isMountedRef: mountedRef
     });
   };
 
@@ -319,7 +336,8 @@ function FollowingHome() {
       aiLoadingSetRef,
       setAiLoadingPks,
       setAiResults,
-      errorPrefix: "AI 评估失败"
+      errorPrefix: "AI 评估失败",
+      isMountedRef: mountedRef
     });
   };
 
@@ -397,8 +415,11 @@ function FollowingHome() {
                   userSearchTimerRef.current = null;
                 }
                 setModeFilter(v);
+                modeFilterRef.current = v;
                 followingStore.userModeFilter = v;
-                loadUsers(userQ, v);
+                followingStore.scrollPosition = 0;
+                window.scrollTo(0, 0);
+                loadUsers(userQRef.current, v);
               }}
             >
               <option value="">全部答主</option>
@@ -413,24 +434,31 @@ function FollowingHome() {
               onChange={e => {
                 const val = e.target.value;
                 setUserQ(val);
+                userQRef.current = val;
                 followingStore.userQ = val;
                 if (userSearchTimerRef.current) {
                   clearTimeout(userSearchTimerRef.current);
                   userSearchTimerRef.current = null;
                 }
                 if (val.trim() === "") {
-                  loadUsers("", modeFilter);
+                  followingStore.scrollPosition = 0;
+                  window.scrollTo(0, 0);
+                  loadUsers("", modeFilterRef.current);
                 } else {
                   userSearchTimerRef.current = setTimeout(() => {
                     userSearchTimerRef.current = null;
-                    loadUsers(val, modeFilter);
+                    followingStore.scrollPosition = 0;
+                    window.scrollTo(0, 0);
+                    loadUsers(val, modeFilterRef.current);
                   }, 300);
                 }
               }}
               onKeyDown={e => {
                 if (e.key === "Enter") {
                   if (userSearchTimerRef.current) clearTimeout(userSearchTimerRef.current);
-                  loadUsers(userQ, modeFilter);
+                  followingStore.scrollPosition = 0;
+                  window.scrollTo(0, 0);
+                  loadUsers(userQRef.current, modeFilterRef.current);
                 }
               }}
             />
@@ -484,7 +512,7 @@ function FollowingHome() {
                         <button
                           type="button"
                           className={`card-action-btn ${isFull ? "is-active" : ""}`}
-                          disabled={togglingToken === u.url_token}
+                          disabled={Boolean(togglingTokens[u.url_token])}
                           onClick={() => handleToggleMode(u)}
                           title={
                             isFull
@@ -493,7 +521,7 @@ function FollowingHome() {
                           }
                           style={{ height: 30, padding: "0 12px" }}
                         >
-                          {togglingToken === u.url_token
+                          {togglingTokens[u.url_token]
                             ? "切换中…"
                             : isFull
                             ? "全量备份中 · 切回精选"
@@ -680,9 +708,12 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
   const [loadError, setLoadError] = useState("");
   const [toggling, setToggling] = useState(false);
   // 每次请求独立序号；onlyRisk 切换或 urlToken 改变后，旧响应不得覆盖新数据/loading/error
+  const mountedRef = useRef(true);
   const seqRef = useRef(0);
   const urlTokenRef = useRef(urlToken);
   urlTokenRef.current = urlToken;
+  const onlyRiskRef = useRef(onlyRisk);
+  onlyRiskRef.current = onlyRisk;
   const dataRef = useRef<any>(data);
   dataRef.current = data;
 
@@ -709,9 +740,13 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
     };
   }, [urlToken]);
 
-  useEffect(() => () => {
-    // 卸载时作废在途请求，避免回包后继续 setState
-    seqRef.current++;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      // 卸载时作废在途请求，避免回包后继续 setState
+      seqRef.current++;
+    };
   }, []);
 
   const loadDetail = async (riskOnly = onlyRisk, targetPage = 1) => {
@@ -813,21 +848,25 @@ function FollowedUserDetail({ urlToken }: { urlToken: string }) {
     ) {
       return;
     }
+    const requestToken = urlToken;
     setToggling(true);
     try {
-      await postUserModeWithAuth(urlToken, nextMode);
+      await postUserModeWithAuth(requestToken, nextMode);
       followingStore.users = [];
       followingStore.summary = null;
       followingStore.usersLoadedKey = "";
-      delete followingStore.userDetailCache[urlToken];
+      delete followingStore.userDetailCache[requestToken];
+      if (!mountedRef.current || requestToken !== urlTokenRef.current) return;
       // loadDetail 自己 catch 并展示 loadError，避免这里再弹一次“切换失败”
-      await loadDetail(onlyRisk);
+      await loadDetail(onlyRiskRef.current);
     } catch (e: any) {
-      if (e?.message !== "已取消密码验证") {
+      if (mountedRef.current && requestToken === urlTokenRef.current && e?.message !== "已取消密码验证") {
         alert(`切换失败: ${e?.message || e}`);
       }
     } finally {
-      setToggling(false);
+      if (mountedRef.current && requestToken === urlTokenRef.current) {
+        setToggling(false);
+      }
     }
   };
 
