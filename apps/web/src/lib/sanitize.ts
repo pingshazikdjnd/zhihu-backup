@@ -57,7 +57,7 @@ if (!hookInstalled) {
   hookInstalled = true;
 }
 
-const BIDI_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069\u200E\u200F]/g;
+const BIDI_CONTROL_RE = /[\u061C\u202A-\u202E\u2066-\u2069\u200E\u200F]/g;
 
 export function sanitizeHtml(html?: string | null): string {
   if (!html) return "";

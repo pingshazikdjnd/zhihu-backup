@@ -45,6 +45,6 @@ collectionRoutes.post("/:id/items/remove", async c => {
   }
   const res = await removeCollectionItemManual(c.req.param("id"), sourceType, sourceId);
   if (res.notFound) return c.json({ error: "收藏条目不存在" }, 404);
-  invalidateQuestionsPage1Cache(c.env);
+  await invalidateQuestionsPage1Cache(c.env);
   return c.json({ ok: true, removed: res.removed });
 });

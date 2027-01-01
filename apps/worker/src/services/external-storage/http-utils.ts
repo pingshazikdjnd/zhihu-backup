@@ -41,7 +41,17 @@ export function redactSecret(text: string, secret?: string | null): string {
   if (s) {
     out = out.split(s).join("***");
     const encoded = encodeURIComponent(s);
-    if (encoded !== s) out = out.split(encoded).join("***");
+    if (encoded !== s) {
+      // 同时匹配大小写百分号十六进制转义（如 %2f / %2F），防止上游小写转义绕过脱敏
+      const pattern = encoded
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        .replace(/%[0-9A-Fa-f]{2}/g, hex => {
+          const p1 = /[A-Fa-f]/.test(hex[1]) ? `[${hex[1].toUpperCase()}${hex[1].toLowerCase()}]` : hex[1];
+          const p2 = /[A-Fa-f]/.test(hex[2]) ? `[${hex[2].toUpperCase()}${hex[2].toLowerCase()}]` : hex[2];
+          return `%${p1}${p2}`;
+        });
+      out = out.replace(new RegExp(pattern, "g"), "***");
+    }
   }
   return out;
 }

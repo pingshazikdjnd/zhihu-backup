@@ -2823,6 +2823,7 @@ export default function VirtualList({ items, renderItem, endSentinelRef }) {
     return String(str)
       .replace(/&#x202e;/gi, "\\u202E")
       .replace(/&#8238;/g, "\\u202E")
+      .replace(/&#x061c;/gi, "\\u061C")
       .replace(/&rlm;/gi, "\\u200F");
   }
 };`,
@@ -2834,8 +2835,8 @@ export default function VirtualList({ items, renderItem, endSentinelRef }) {
         ).outputText.replace(/from\s+"dompurify"/g, `from "./dompurify-stub.mjs"`);
         writeFileSync(path.join(sanDir, "sanitize.mjs"), sanOut, "utf8");
         const sanMod = await import(pathToFileURL(path.join(sanDir, "sanitize.mjs")).href);
-        const cleanedBidi = sanMod.sanitizeHtml(`<p>report&#x202E;gnp.exe</p><a title="&#8238;x">&rlm;link</a>`);
-        assert.equal(/[\u202A-\u202E\u2066-\u2069\u200E\u200F]/.test(cleanedBidi), false, "Entity-encoded Bidi controls must be stripped after sanitize");
+        const cleanedBidi = sanMod.sanitizeHtml(`<p>report&#x202E;gnp.exe&#x061C;</p><a title="&#8238;x">&rlm;link</a>`);
+        assert.equal(/[\u061C\u202A-\u202E\u2066-\u2069\u200E\u200F]/.test(cleanedBidi), false, "Entity-encoded Bidi controls (including U+061C) must be stripped after sanitize");
 
         // [P1-7] followingStore persists feedHasMore / riskFeedHasMore and resets on clearAllStores
         store2.followingStore.feedHasMore = false;

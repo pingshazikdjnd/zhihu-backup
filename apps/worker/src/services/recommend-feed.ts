@@ -22,23 +22,34 @@ type ScoredPool = {
 };
 
 type RecommendDbState = {
+  generation: number;
   scoredPool: ScoredPool | null;
   feedCache: Map<string, { at: number; data: any }>;
   similarCache: Map<string, { at: number; data: any }>;
 };
 
 const recommendStateMap = new WeakMap<object, RecommendDbState>();
-const fallbackRecommendState: RecommendDbState = { scoredPool: null, feedCache: new Map(), similarCache: new Map() };
+const fallbackRecommendState: RecommendDbState = { generation: 0, scoredPool: null, feedCache: new Map(), similarCache: new Map() };
 
 function getRecommendState(env?: Bindings): RecommendDbState {
   const key = env?.DB as object | undefined;
   if (!key || typeof key !== "object") return fallbackRecommendState;
   let st = recommendStateMap.get(key);
   if (!st) {
-    st = { scoredPool: null, feedCache: new Map(), similarCache: new Map() };
+    st = { generation: 0, scoredPool: null, feedCache: new Map(), similarCache: new Map() };
     recommendStateMap.set(key, st);
   }
   return st;
+}
+
+/** 内容被手动删除后清空推荐与相似缓存，防止已删条目在 TTL 内继续出现 */
+export function invalidateRecommendCache(env?: Bindings): void {
+  if (!env) return;
+  const st = getRecommendState(env);
+  st.generation += 1;
+  st.scoredPool = null;
+  st.feedCache.clear();
+  st.similarCache.clear();
 }
 
 function seededNoise(key: string, seed: number): number {
@@ -107,7 +118,7 @@ async function buildScoredPool(env: Bindings): Promise<ScoredPool> {
     `)),
     bindAuthor(db.prepare(`
       ${selectCandidateCols}
-      ${ownerUsername ? "WHERE NOT (COALESCE(c.author_url_token, '') = ? OR (COALESCE(c.author_url_token, '') = '' AND COALESCE(c.author_name, '') = ?))" : ""}
+      WHERE c.is_deleted = 0 AND c.is_collapsed = 0 ${authorFilterClause}
       ORDER BY c.voteup_count DESC, c.last_seen_at DESC
       LIMIT 450
     `))
@@ -288,6 +299,7 @@ export async function getRecommendFeed(
 
 export async function getSimilarContents(pk: string, env?: Bindings) {
   const state = env ? getRecommendState(env) : null;
+  const startGen = state ? state.generation : 0;
   if (state) {
     const cached = state.similarCache.get(pk);
     if (cached && Date.now() - cached.at < SIMILAR_CACHE_TTL_MS) {
@@ -400,7 +412,7 @@ export async function getSimilarContents(pk: string, env?: Bindings) {
     }))
   };
 
-  if (state) {
+  if (state && state.generation === startGen) {
     if (state.similarCache.size >= SIMILAR_CACHE_MAX_ENTRIES) {
       const oldest = state.similarCache.keys().next().value;
       if (oldest) state.similarCache.delete(oldest);

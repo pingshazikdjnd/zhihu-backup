@@ -9644,13 +9644,24 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
     assert.ok(!s3Probe.message.includes(sk64.slice(0, 16)), "Boundary-straddling authToken prefix must not leak");
     assert.ok(s3Probe.message.includes("***"), "S3 probe error must contain redaction placeholder");
 
+    // [P0-1 + Sourcery #1] Lowercase percent-encoded credential variant must also be redacted
+    const httpUtilsMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "http-utils.ts"), workerOverrides));
+    const secretWithSlash = "sec/ret+val=123";
+    const lowerEncoded = encodeURIComponent(secretWithSlash).replace(/%[0-9A-F]{2}/g, m => m.toLowerCase());
+    assert.equal(
+      httpUtilsMod.redactSecret(`echo=${lowerEncoded}&ok=1`, secretWithSlash),
+      "echo=***&ok=1",
+      "redactSecret must redact lowercase percent-encoded credential variants"
+    );
+
     // [P2-6] SSRF blocks GCP metadata.goog alias
     assert.ok(
       ssrfMod.validateOutboundUrl("https://metadata.goog/computeMetadata/v1/"),
       "metadata.goog must be blocked by validateOutboundUrl"
     );
 
-    // [P1-1] Rescued deleted/collapsed rows (>=450) must not starve normal topVoteRows
+    // [P1-1 + Sourcery #2/#10] Even when >=450 deleted/collapsed rows have HIGHER votes than normal rows,
+    // topVoteRows must filter to normal rows and preserve the 270/180 quota split.
     const envRec = makeEnv();
     const insRec = envRec.DB.sqlite.prepare(`
       INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, content_hash, voteup_count, is_deleted, is_collapsed, first_seen_at, last_seen_at)
@@ -9658,40 +9669,63 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
     `);
     envRec.DB.sqlite.exec("BEGIN");
     for (let i = 0; i < 240; i++) {
-      insRec.run(`answer:del-${i}`, "answer", `del-${i}`, `已删 ${i}`, `https://zhihu.com/q/1/a/del-${i}`, "u1", `hd${i}`, 500 + i, 1, 0);
+      insRec.run(`answer:del-${i}`, "answer", `del-${i}`, `已删 ${i}`, `https://zhihu.com/q/1/a/del-${i}`, "u1", `hd${i}`, 50000 + i, 1, 0);
     }
     for (let i = 0; i < 240; i++) {
-      insRec.run(`answer:col-${i}`, "answer", `col-${i}`, `已折叠 ${i}`, `https://zhihu.com/q/1/a/col-${i}`, "u2", `hc${i}`, 400 + i, 0, 1);
+      insRec.run(`answer:col-${i}`, "answer", `col-${i}`, `已折叠 ${i}`, `https://zhihu.com/q/1/a/col-${i}`, "u2", `hc${i}`, 40000 + i, 0, 1);
     }
     for (let i = 0; i < 300; i++) {
-      insRec.run(`answer:norm-${i}`, "answer", `norm-${i}`, `正常高赞回答 ${i}`, `https://zhihu.com/q/2/a/norm-${i}`, "u3", `hn${i}`, 10000 + i, 0, 0);
+      insRec.run(`answer:norm-${i}`, "answer", `norm-${i}`, `普通日常笔记 ${i}`, `https://zhihu.com/q/2/a/norm-${i}`, "u3", `hn${i}`, 100 + i, 0, 0);
     }
     envRec.DB.sqlite.exec("COMMIT");
     const mixRes = await (await callWorker(envRec, "/api/recommend?channel=mix&limit=30")).json();
     assert.equal(mixRes.stats.candidate_pool, 450);
+    // All 180 rescued items are high/medium risk, and normal items occupy the remaining 270 slots
+    assert.equal(mixRes.stats.high_risk_count + mixRes.stats.medium_risk_count, 180, "Rescued deleted/collapsed rows must be capped at 180 when normal rows fill 270 quota");
     const normalInMix = (mixRes.data || []).filter(item => item.is_deleted === 0 && item.is_collapsed === 0);
-    assert.ok(normalInMix.length > 0, "Normal high-vote answers must survive in mix feed even when deleted+collapsed >= 450");
+    assert.ok(normalInMix.length > 0, "Normal answers must survive in mix feed even when >=450 deleted+collapsed rows outrank them by votes");
 
-    // [P1-2] GET /api/recommend/similar/:pk caches repeat calls and sends Cache-Control header
+    // [P1-2 + Sourcery #6/#11/#13] GET /api/recommend/similar/:pk caches repeat calls, sets exact max-age=60,
+    // bounds Stage 3 SQL window before LIKE, and invalidates cache when content is deleted.
     envRec.DB.sqlite.prepare(`
       INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, content_hash, voteup_count, is_deleted, is_collapsed, first_seen_at, last_seen_at)
       VALUES ('article:sim-target', 'article', 'sim-target', '分布式 共识算法指南', 'https://zhuanlan.zhihu.com/p/sim-target', '匿名', '', '', 'hsim0', 50, 0, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
              ('article:sim-match', 'article', 'sim-match', '分布式系统工程笔记', 'https://zhuanlan.zhihu.com/p/sim-match', 'other-author', '', '', 'hsim1', 99999, 0, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
     `).run();
+    const simSqlLog = [];
+    const origPrepareSim1 = envRec.DB.prepare.bind(envRec.DB);
+    envRec.DB.prepare = sql => {
+      simSqlLog.push(String(sql));
+      return origPrepareSim1(sql);
+    };
     const simResp1 = await callWorker(envRec, "/api/recommend/similar/article%3Asim-target");
     assert.equal(simResp1.status, 200);
-    assert.ok((simResp1.headers.get("cache-control") || "").includes("max-age=60"), "Similar endpoint must set Cache-Control in public read mode");
+    const ccDirectives = (simResp1.headers.get("cache-control") || "").split(",").map(s => s.trim().toLowerCase());
+    assert.ok(ccDirectives.includes("max-age=60"), "Similar endpoint must set exact max-age=60 directive in public read mode");
     const simJson1 = await simResp1.json();
     assert.ok(simJson1.data.some(x => x.pk === "article:sim-match"), "Stage 3 bounded window must still find high-vote similar title");
+    assert.ok(
+      simSqlLog.some(s => /FROM\s*\([\s\S]*LIMIT\s*\?\s*\)\s*c[\s\S]*LIKE/i.test(s)),
+      "Stage 3 SQL must apply bounded subquery LIMIT before LIKE title filtering"
+    );
     let simDbPrepares = 0;
-    const origPrepareSim = envRec.DB.prepare.bind(envRec.DB);
     envRec.DB.prepare = sql => {
       simDbPrepares++;
-      return origPrepareSim(sql);
+      return origPrepareSim1(sql);
     };
     const simResp2 = await callWorker(envRec, "/api/recommend/similar/article%3Asim-target");
     assert.equal(simResp2.status, 200);
     assert.equal(simDbPrepares, 0, "Second GET /api/recommend/similar/:pk must hit in-memory cache with 0 D1 queries");
+    // Delete matched content -> similar cache must be invalidated so deleted item disappears immediately
+    envRec.DB.prepare = origPrepareSim1;
+    const delSimMatch = await callWorker(envRec, "/api/contents/article%3Asim-match/delete", authJson("test-secret", {}));
+    assert.equal(delSimMatch.status, 200);
+    const simAfterDel = await (await callWorker(envRec, "/api/recommend/similar/article%3Asim-target")).json();
+    assert.equal(
+      simAfterDel.data.some(x => x.pk === "article:sim-match"),
+      false,
+      "Deleting content must invalidate similarCache so deleted item no longer appears"
+    );
 
     // [P1-3] /api/changes: D1 timeout must NOT fallback to NOT LIKE; only_comments uses range predicate
     const envChg = makeEnv();

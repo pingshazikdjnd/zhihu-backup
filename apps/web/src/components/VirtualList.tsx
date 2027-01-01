@@ -98,8 +98,8 @@ export default function VirtualList<T>({
         const containerTop = root.getBoundingClientRect().top + window.scrollY;
         const viewTop = Math.max(0, window.scrollY - containerTop);
         const itemTop = offsetsRef.current[idx] ?? 0;
-        // 视口顶部之上的过扫描项高度发生变化时，补偿对应滚动偏移以保持当前可视首项位置稳定
-        if (window.scrollY > containerTop && itemTop < viewTop) {
+        // 仅对底部完全位于视口顶边之上的过扫描项补偿滚动偏移，避免跨视口顶边半露卡片高度变化推走当前视野
+        if (window.scrollY > containerTop && itemTop + oldHeight <= viewTop) {
           pendingScrollDeltaRef.current += delta;
         }
       }
