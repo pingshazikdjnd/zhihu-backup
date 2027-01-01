@@ -2830,9 +2830,13 @@ export default function VirtualList({ items, renderItem, endSentinelRef }) {
         writeFileSync(
           path.join(sanDir, "dompurify-real.mjs"),
           `import { createRequire } from "node:module";
+import path from "node:path";
 const req = createRequire(${JSON.stringify(path.join(repoRoot, "package.json"))});
 const createDOMPurify = req(req.resolve("dompurify", { paths: [${JSON.stringify(path.join(repoRoot, "apps/web"))}] }));
-const { JSDOM } = req(req.resolve("jsdom", { paths: [${JSON.stringify(path.join(repoRoot, "apps/apify-crawler"))}] }));
+// pnpm 严格依赖布局下 jsdom 是 crawlee -> @crawlee/jsdom 的传递依赖，不能直接从 apps/apify-crawler 解析（CI 会报 MODULE_NOT_FOUND）
+const crawleePkg = req.resolve("crawlee/package.json", { paths: [${JSON.stringify(path.join(repoRoot, "apps/apify-crawler"))}] });
+const crawleeJsdomPkg = req.resolve("@crawlee/jsdom/package.json", { paths: [path.dirname(crawleePkg)] });
+const { JSDOM } = req(req.resolve("jsdom", { paths: [path.dirname(crawleeJsdomPkg)] }));
 const purify = createDOMPurify(new JSDOM("").window);
 export default purify;`,
           "utf8"
