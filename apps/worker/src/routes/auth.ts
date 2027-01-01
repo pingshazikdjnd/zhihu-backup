@@ -168,7 +168,7 @@ export async function authorizeWrite(c: any): Promise<{ ok: boolean; storageErro
 export const NO_WRITE_TOKEN_HINT =
   "尚未配置操作密码或 API_SECRET，请先在设置页初始化操作密码";
 
-async function denyWrite(
+export async function denyWrite(
   c: any,
   fallback: string,
   authRes?: { ok: boolean; storageError?: boolean }

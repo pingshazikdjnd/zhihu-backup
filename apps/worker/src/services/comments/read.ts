@@ -234,19 +234,60 @@ async function hydrateMainRootPreviews(
   }));
 }
 
+/** 最新时间序比较器：纯数字知乎评论 ID 按位数+字典序降序（等同数值降序），纯数字 ID 优先于异常非数字 ID */
+function compareLatestRootComments(a: RootCommentRow, b: RootCommentRow): number {
+  const idA = String(a.id ?? "");
+  const idB = String(b.id ?? "");
+  const numA = /^\d+$/.test(idA);
+  const numB = /^\d+$/.test(idB);
+  if (numA !== numB) return numB ? 1 : -1;
+  if (idA.length !== idB.length) return idB.length - idA.length;
+  if (idB === idA) return 0;
+  return idB > idA ? 1 : -1;
+}
+
+function buildMainLatestRootSql(liveOnly: boolean, includeStatusColumns = true): string {
+  const liveFilter = liveOnly ? " AND c.is_deleted = 0" : "";
+  const statusColsSql = includeStatusColumns ? " c.is_collapsed, c.is_reviewing," : "";
+  const childCountSelectSql = liveOnly
+    ? `CASE
+         WHEN t.root_id IS NOT NULL THEN COALESCE(c.child_count, 0)
+         ELSE COALESCE(NULLIF(c.child_count, 0), (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id AND ch.is_deleted = 0), 0)
+       END`
+    : `COALESCE(
+         t.child_count,
+         NULLIF(c.child_count, 0),
+         (SELECT COUNT(*) FROM comments ch WHERE ch.parent_comment_id IS NOT NULL AND ch.parent_comment_id = c.id),
+         0
+       )`;
+  return `
+    SELECT c.id, c.content_pk, c.author_name, c.author_avatar, c.be_replied,
+           c.content_md, c.img_url, c.time_text, c.location, c.likes,
+           c.is_author, c.is_top, c.is_featured, c.is_deleted,${statusColsSql} c.comment_hash,
+           c.first_seen_at, c.last_seen_at,
+           ${childCountSelectSql} AS child_count,
+           COALESCE(t.is_complete, 0) AS is_complete,
+           t.preview_json AS preview_json,
+           t.synced_at AS thread_synced_at,
+           CASE WHEN t.root_id IS NOT NULL AND COALESCE(t.is_complete, 0) = 0 THEN 1 ELSE 0 END AS needs_thread_retry
+    FROM comments c
+    LEFT JOIN comment_threads t ON t.root_id = c.id
+    WHERE c.content_pk = ? AND c.parent_comment_id IS NULL${liveFilter}
+    ORDER BY (c.id NOT GLOB '*[^0-9]*') DESC, LENGTH(c.id) DESC, c.id DESC
+    LIMIT ? OFFSET ?
+  `;
+}
+
 export async function listRootCommentsPage(
   database: D1Database,
   contentPk: string,
-  opts: { limit?: number; offset?: number; liveOnly?: boolean; cursor?: string } = {},
+  opts: { limit?: number; offset?: number; liveOnly?: boolean; cursor?: string; sort?: "hot" | "latest" } = {},
   bucket?: any
 ): Promise<{ data: RootCommentRow[]; hasMore: boolean; degraded?: boolean; nextCursor?: string }> {
-  // 上限 50：D1 单条 SQL 最多 100 个绑定参数，历史预览兜底查询要为每个根绑定
-  // 一个 id（50 个根 = 50 参数，加外层查询参数仍在 100 以内），留足安全余量；
-  // 前端每页只取 20，完全兼容。
   const limit = clampInt(opts.limit, 20, 1, 50);
-  // 续扫游标（可选）：解析成功时忽略 offset，从 after 排序键之后继续。
-  // 畸形游标一律回退到普通 offset 分页，绝不抛错。
-  const parsedCursor = decodeRootCommentCursor(opts.cursor);
+  const sortMode = opts.sort === "latest" ? "latest" : "hot";
+  // 热度游标仅对 sort=hot 有效，sort=latest 一律忽略热度游标防止错位重启
+  const parsedCursor = sortMode === "hot" ? decodeRootCommentCursor(opts.cursor) : null;
   const rawOffset = Number(opts.offset ?? 0);
   if (!parsedCursor && Number.isFinite(rawOffset) && Math.trunc(rawOffset) > MAX_ROOT_COMMENT_OFFSET) {
     return { data: [], hasMore: false };
@@ -254,11 +295,6 @@ export async function listRootCommentsPage(
   const offset = parsedCursor ? parsedCursor.skip : clampInt(opts.offset, 0, 0, MAX_ROOT_COMMENT_OFFSET);
   const liveOnly = Boolean(opts.liveOnly);
 
-  // 外部目标发现失败不能静默吞成「没有外部库」：那会让带游标的续扫退回 OFFSET 0，
-  // 重复吐出首页并可能永久遮蔽后面的评论。必须记下来并按降级处理。
-  // 真实状态由 auth 的 listReadableCommentOffloadTargetsWithStatus 透出：
-  // D1 与 R2 配置读取同时失败即 failed；只有一边配置源失败（partialFailure）时目标列表可能残缺，
-  // 同样必须按降级处理——否则会把不完整的根评论页当成健康结果返回，外层 catch 只作兜底。
   let targetDiscoveryFailed = false;
   let offloadTargets: ExternalStorageTarget[] = [];
   if (bucket) {
@@ -269,6 +305,313 @@ export async function listRootCommentsPage(
     }));
     offloadTargets = discovery.targets;
     targetDiscoveryFailed = discovery.failed || discovery.partialFailure;
+  }
+
+  // 0) 最新时间序（sort=latest）：专供爬虫轻量时间水位探测，按数字 ID 降序跨源归并
+  if (sortMode === "latest") {
+    const sql = buildMainLatestRootSql(liveOnly, true);
+    const legacySql = buildMainLatestRootSql(liveOnly, false);
+    const withinRange = offset + limit < MAX_ROOT_COMMENT_OFFSET;
+    if (offloadTargets.length === 0) {
+      const mainRes = await database
+        .prepare(sql)
+        .bind(contentPk, limit + 1, offset)
+        .all<RootCommentRow>();
+      const rawRows = mainRes.results ?? [];
+      const hasMore = withinRange && (rawRows.length > limit || targetDiscoveryFailed);
+      const rows = rawRows.length > limit ? rawRows.slice(0, limit) : rawRows;
+      const data = await hydrateMainRootPreviews(database, rows);
+      return targetDiscoveryFailed ? { data, hasMore, degraded: true } : { data, hasMore };
+    }
+    let fetchCount = Math.min(offset + limit + 1, MAX_MULTI_SOURCE_MERGE_ROWS);
+    const cappedTargets = offloadTargets.slice(0, 12);
+    const fetchRemoteLatest = async (
+      target: ExternalStorageTarget,
+      count: number,
+      preferLegacyFirst = false
+    ): Promise<
+      | { status: "fulfilled"; rows: RootCommentRow[]; subrequestsUsed: number; usedLegacy: boolean }
+      | { status: "rejected"; reason: unknown; subrequestsUsed: number; usedLegacy: boolean }
+    > => {
+      const primarySql = preferLegacyFirst ? legacySql : sql;
+      try {
+        const val = await executeRemoteSql(target, primarySql, [contentPk, count, 0], {
+          timeoutMs: INACTIVE_REMOTE_PROBE_TIMEOUT_MS
+        });
+        return {
+          status: "fulfilled",
+          rows: normalizeRemoteRootRows(val.rows),
+          subrequestsUsed: 1,
+          usedLegacy: preferLegacyFirst
+        };
+      } catch (err) {
+        if (!preferLegacyFirst && isMissingCommentStatusColumnError(err)) {
+          try {
+            const fb = await executeRemoteSql(target, legacySql, [contentPk, count, 0], {
+              timeoutMs: INACTIVE_REMOTE_PROBE_TIMEOUT_MS
+            });
+            return {
+              status: "fulfilled",
+              rows: normalizeRemoteRootRows(fb.rows),
+              subrequestsUsed: 2,
+              usedLegacy: true
+            };
+          } catch (fbErr) {
+            return { status: "rejected", reason: fbErr, subrequestsUsed: 2, usedLegacy: true };
+          }
+        }
+        return { status: "rejected", reason: err, subrequestsUsed: 1, usedLegacy: preferLegacyFirst };
+      }
+    };
+
+    const [mainRes, activeTargets, ...remoteResults] = await Promise.all([
+      database.prepare(sql).bind(contentPk, fetchCount, 0).all<RootCommentRow>(),
+      bucket ? resolveActiveOffloadTargets(bucket, "comments").catch(() => []) : Promise.resolve([]),
+      ...cappedTargets.map(target => fetchRemoteLatest(target, fetchCount, false))
+    ]);
+    let mainRows = mainRes.results ?? [];
+    let mainFetchedLimit = fetchCount;
+    const activeTargetIds = new Set(activeTargets.map(t => t.id));
+    let anyFailed = targetDiscoveryFailed || offloadTargets.length > cappedTargets.length;
+    const sources: Array<{
+      index: number;
+      isMain: boolean;
+      isActiveSource: boolean;
+      target?: ExternalStorageTarget;
+      failed: boolean;
+    }> = [
+      { index: 0, isMain: true, isActiveSource: activeTargets.length === 0, failed: false }
+    ];
+    const remoteStates = remoteResults.map((res, i) => {
+      const target = cappedTargets[i];
+      const isActiveSource = activeTargetIds.has(target.id);
+      const failed = res.status === "rejected";
+      if (failed) anyFailed = true;
+      sources.push({
+        index: i + 1,
+        isMain: false,
+        isActiveSource,
+        target,
+        failed
+      });
+      return {
+        index: i + 1,
+        target,
+        isActiveSource,
+        failed,
+        rows: res.status === "fulfilled" ? res.rows : ([] as RootCommentRow[]),
+        fetchedLimit: fetchCount,
+        usedLegacy: res.usedLegacy
+      };
+    });
+
+    const activeSources = sources.filter(s => s.isActiveSource && !s.failed);
+    const targetSurvivors = Math.min(offset + limit + 1, MAX_MULTI_SOURCE_MERGE_ROWS);
+    // 按活跃源缓存已探测到的墓碑最大时间戳（null 表示已查无墓碑，避免跨轮重复 SQL；
+    // 扩窗换入更新副本时按当前副本时间戳实时重算，不跨版本固化压制状态）。
+    const tombstoneCache = new Map<number, Map<string, number | null>>();
+    const getSourceTombMap = (sourceIndex: number) => {
+      let map = tombstoneCache.get(sourceIndex);
+      if (!map) {
+        map = new Map<string, number | null>();
+        tombstoneCache.set(sourceIndex, map);
+      }
+      return map;
+    };
+    const isEntrySuppressed = (entry: RootMergeEntry) => {
+      const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
+      for (const as of activeSources) {
+        if (as.index === entry.sourceIndex) continue;
+        const tombTs = tombstoneCache.get(as.index)?.get(entry.row.id) ?? null;
+        if (tombTs !== null && (entryTs === null || tombTs >= entryTs)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const isEntryFullyChecked = (entry: RootMergeEntry, currentActive: typeof activeSources) =>
+      currentActive.every(
+        as => as.index === entry.sourceIndex || tombstoneCache.get(as.index)?.has(entry.row.id) === true
+      );
+    const isSourceTailAheadOf = (rows: RootCommentRow[], fetchedLimit: number, anchor: RootMergeEntry | undefined) => {
+      if (!anchor || rows.length < fetchedLimit || rows.length === 0) return false;
+      return compareLatestRootComments(rows[rows.length - 1], anchor.row) < 0;
+    };
+
+    let subrequestsUsed = remoteResults.reduce((sum, res) => sum + res.subrequestsUsed, 0);
+    let truncatedByProbeBudget = false;
+    let expandRound = 0;
+    let sorted: RootMergeEntry[] = [];
+    let surviving: RootMergeEntry[] = [];
+
+    while (true) {
+      const bestById = new Map<string, RootMergeEntry>();
+      const pushCandidate = (entry: RootMergeEntry) => {
+        if (!entry.row?.id) return;
+        const prev = bestById.get(entry.row.id);
+        if (!prev || pickPreferredRootRow(prev, entry)) bestById.set(entry.row.id, entry);
+      };
+      for (const row of mainRows) {
+        pushCandidate({ row, isMain: true, isActiveSource: activeTargets.length === 0, sourceIndex: 0 });
+      }
+      for (const rs of remoteStates) {
+        if (rs.failed) continue;
+        for (const row of rs.rows) {
+          pushCandidate({ row, isMain: false, isActiveSource: rs.isActiveSource, sourceIndex: rs.index });
+        }
+      }
+
+      sorted = Array.from(bestById.values()).sort((a, b) => compareLatestRootComments(a.row, b.row));
+      surviving = sorted;
+      if (liveOnly && activeSources.some(s => !s.failed) && sorted.length > 0) {
+        while (true) {
+          const currentActive = activeSources.filter(s => !s.failed);
+          if (currentActive.length === 0) break;
+          let confirmedLiveCount = 0;
+          const batch: RootMergeEntry[] = [];
+          const maxBatch = Math.min(Math.max(1, targetSurvivors), D1_MAX_SQL_PARAMS - 1);
+          for (const entry of sorted) {
+            if (isEntrySuppressed(entry)) continue;
+            if (isEntryFullyChecked(entry, currentActive)) {
+              confirmedLiveCount++;
+              if (confirmedLiveCount >= targetSurvivors) break;
+              continue;
+            }
+            batch.push(entry);
+            if (batch.length >= maxBatch) break;
+          }
+          // 即使 confirmedLiveCount 已达标，若前面还收集了待核验 batch，必须先完成本批墓碑核验再退出。
+          if (batch.length === 0) break;
+          const probeTasks = currentActive
+            .map(activeSource => {
+              const map = getSourceTombMap(activeSource.index);
+              const needEntries = batch.filter(e => e.sourceIndex !== activeSource.index && !map.has(e.row.id));
+              return { activeSource, map, needEntries };
+            })
+            .filter(task => task.needEntries.length > 0);
+          if (probeTasks.length === 0) break;
+          if (subrequestsUsed + probeTasks.length > MULTI_SOURCE_MAX_SUBREQUESTS) {
+            anyFailed = true;
+            truncatedByProbeBudget = true;
+            break;
+          }
+          subrequestsUsed += probeTasks.length;
+          await Promise.all(
+            probeTasks.map(async ({ activeSource, map, needEntries }) => {
+              const otherIds = Array.from(new Set(needEntries.map(e => e.row.id)));
+              if (otherIds.length === 0) return;
+              const placeholders = otherIds.map(() => "?").join(", ");
+              const tombSql = `
+                SELECT id, deleted_at, last_seen_at
+                FROM comments
+                WHERE content_pk = ? AND parent_comment_id IS NULL AND is_deleted = 1
+                  AND id IN (${placeholders})
+              `;
+              try {
+                const rawRows = activeSource.isMain
+                  ? (await database.prepare(tombSql).bind(contentPk, ...otherIds).all<Record<string, any>>()).results ?? []
+                  : (await executeRemoteSql(activeSource.target as ExternalStorageTarget, tombSql, [contentPk, ...otherIds])).rows ?? [];
+                for (const id of otherIds) {
+                  if (!map.has(id)) map.set(id, null);
+                }
+                for (const raw of rawRows) {
+                  const id = raw?.id == null ? "" : String(raw.id);
+                  if (!id || !map.has(id)) continue;
+                  const tombTs = maxTimestampMs(raw?.deleted_at ?? null, raw?.last_seen_at ?? null);
+                  const prevTs = map.get(id) ?? null;
+                  if (tombTs !== null && (prevTs === null || tombTs > prevTs)) {
+                    map.set(id, tombTs);
+                  }
+                }
+              } catch {
+                activeSource.failed = true;
+                anyFailed = true;
+              }
+            })
+          );
+        }
+        const currentActive = activeSources.filter(s => !s.failed);
+        surviving = truncatedByProbeBudget
+          ? sorted.filter(e => !isEntrySuppressed(e) && isEntryFullyChecked(e, currentActive))
+          : sorted.filter(e => !isEntrySuppressed(e));
+      }
+
+      const pageLast = surviving.length >= offset + limit ? surviving[offset + limit - 1] : undefined;
+      const needAllUnexhausted = surviving.length < targetSurvivors;
+      const hasUncoveredPrefix = Boolean(
+        pageLast &&
+        (isSourceTailAheadOf(mainRows, mainFetchedLimit, pageLast) ||
+          remoteStates.some(rs => !rs.failed && isSourceTailAheadOf(rs.rows, rs.fetchedLimit, pageLast)))
+      );
+      if (truncatedByProbeBudget || (surviving.length >= targetSurvivors && !hasUncoveredPrefix)) {
+        break;
+      }
+      const needMainExpand =
+        mainRows.length >= mainFetchedLimit &&
+        (needAllUnexhausted || isSourceTailAheadOf(mainRows, mainFetchedLimit, pageLast));
+      const unexhaustedRemotes = remoteStates.filter(
+        rs =>
+          !rs.failed &&
+          rs.rows.length >= rs.fetchedLimit &&
+          (needAllUnexhausted || isSourceTailAheadOf(rs.rows, rs.fetchedLimit, pageLast))
+      );
+      if ((!needMainExpand && unexhaustedRemotes.length === 0) || fetchCount >= MAX_MULTI_SOURCE_MERGE_ROWS || expandRound >= 2) {
+        break;
+      }
+      if (subrequestsUsed + unexhaustedRemotes.length > MULTI_SOURCE_MAX_SUBREQUESTS) {
+        anyFailed = true;
+        truncatedByProbeBudget = true;
+        break;
+      }
+
+      expandRound++;
+      fetchCount = Math.min(Math.max(fetchCount * 4, 100), MAX_MULTI_SOURCE_MERGE_ROWS);
+      const [nextMainRes, nextRemoteResults] = await Promise.all([
+        needMainExpand
+          ? database.prepare(sql).bind(contentPk, fetchCount, 0).all<RootCommentRow>()
+          : Promise.resolve(null),
+        Promise.all(unexhaustedRemotes.map(rs => fetchRemoteLatest(rs.target, fetchCount, rs.usedLegacy)))
+      ]);
+      if (nextMainRes) {
+        mainRows = nextMainRes.results ?? [];
+        mainFetchedLimit = fetchCount;
+      }
+      nextRemoteResults.forEach((res, idx) => {
+        const rs = unexhaustedRemotes[idx];
+        subrequestsUsed += res.subrequestsUsed;
+        rs.fetchedLimit = fetchCount;
+        rs.usedLegacy = res.usedLegacy;
+        if (res.status === "fulfilled") {
+          rs.rows = res.rows;
+        } else {
+          rs.failed = true;
+          anyFailed = true;
+          const act = activeSources.find(a => a.index === rs.index);
+          if (act) act.failed = true;
+        }
+      });
+    }
+
+    const pageLastAfterLoop = surviving.length >= offset + limit ? surviving[offset + limit - 1] : undefined;
+    const hasUncoveredPrefixAfterLoop = Boolean(
+      pageLastAfterLoop &&
+      (isSourceTailAheadOf(mainRows, mainFetchedLimit, pageLastAfterLoop) ||
+        remoteStates.some(rs => !rs.failed && isSourceTailAheadOf(rs.rows, rs.fetchedLimit, pageLastAfterLoop)))
+    );
+    const hitMergeCap =
+      mainRows.length >= mainFetchedLimit ||
+      remoteStates.some(rs => !rs.failed && rs.rows.length >= rs.fetchedLimit);
+    const truncatedAtCap = (hitMergeCap && surviving.length <= offset + limit) || hasUncoveredPrefixAfterLoop;
+    const pageEntries = surviving.slice(offset, offset + limit);
+    const hasMore =
+      withinRange &&
+      (surviving.length > offset + limit || anyFailed || truncatedByProbeBudget || truncatedAtCap);
+    const isDegraded = anyFailed || truncatedByProbeBudget || truncatedAtCap;
+    const mainInPage = pageEntries.filter(e => e.isMain).map(e => e.row);
+    const hydratedMain = await hydrateMainRootPreviews(database, mainInPage);
+    const hydratedById = new Map(hydratedMain.map(r => [r.id, r]));
+    const data = pageEntries.map(e => (e.isMain ? (hydratedById.get(e.row.id) ?? e.row) : e.row));
+    return isDegraded ? { data, hasMore, degraded: true } : { data, hasMore };
   }
 
   // 1) 无外部扩容库：纯主 D1 原生 LIMIT/OFFSET，零额外开销。

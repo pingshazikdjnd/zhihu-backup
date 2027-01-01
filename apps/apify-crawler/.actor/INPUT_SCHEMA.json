@@ -7,8 +7,8 @@
             "title": "Run Type",
             "type": "string",
             "description": "What to synchronize",
-            "enum": ["all", "answers", "articles", "collections", "upvotes", "following", "following-list", "repair-comments"],
-            "enumTitles": ["Sync All", "Sync Answers", "Sync My Articles", "Sync Collections", "Sync Upvotes", "Sync Following", "Sync Following List Only", "Repair Truncated Comments"],
+            "enum": ["all", "answers", "articles", "collections", "upvotes", "following", "following-list", "repair-comments", "refresh-queue"],
+            "enumTitles": ["Sync All", "Sync Answers", "Sync My Articles", "Sync Collections", "Sync Upvotes", "Sync Following", "Sync Following List Only", "Repair Truncated Comments", "Refresh Queued Comments"],
             "default": "all"
         },
         "isFast": {
@@ -75,6 +75,15 @@
                 "type": "string"
             },
             "description": "Content primary keys (e.g. answer:123, article:456) to re-crawl in repair-comments mode",
+            "editor": "json"
+        },
+        "commentRefreshQueue": {
+            "title": "Queued Comment Refresh Targets",
+            "type": "array",
+            "items": {
+                "type": "string"
+            },
+            "description": "Content primary keys queued from the Web UI for full comment refresh",
             "editor": "json"
         },
         "syncOwnerId": {

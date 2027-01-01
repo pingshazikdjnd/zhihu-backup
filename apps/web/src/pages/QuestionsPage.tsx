@@ -3,7 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { formatDateZh, isDuplicateExcerpt, stripHtmlToText } from "../lib/format.js";
 import { useSafeBack } from "../lib/navigation.js";
-import { appendUniqueByKey, getStoreGeneration, isStoreFresh, questionsStore } from "../lib/store.js";
+import { appendUniqueByKey, getCollectionMutationGeneration, getStoreGeneration, isStoreFresh, questionsStore } from "../lib/store.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { DetailSkeleton, FeedCardSkeleton } from "../components/Skeleton.js";
 import VirtualList from "../components/VirtualList.js";
@@ -73,9 +73,10 @@ function QuestionList() {
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
 
-  const fetchPage = async (p: number, queryStr = activeQ, fresh = false) => {
+  const fetchPage = async (p: number, queryStr = activeQ, fresh = false, retriesLeft = 2) => {
     const seq = ++reqIdRef.current;
     const gen = getStoreGeneration();
+    const mutGen = getCollectionMutationGeneration();
     const committedQ = queryStr.trim();
     // 分页耗尽标记只在请求成功后更新：请求前提前复位会让「刷新/搜索失败」时
     // 旧列表重新冒出「加载更多」，点下去只会请求没有数据的下一页
@@ -87,6 +88,11 @@ function QuestionList() {
       if (fresh) qs.set("fresh", "1");
       const res = await api<{ data: QuestionRow[]; total?: number }>(`/api/questions?${qs.toString()}`);
       if (!aliveRef.current || seq !== reqIdRef.current || gen !== getStoreGeneration()) return;
+      if (mutGen !== getCollectionMutationGeneration()) {
+        if (retriesLeft > 0) void fetchPage(1, committedQ, true, retriesLeft - 1);
+        else setError("收藏记录刚发生变化，请刷新或重新提交搜索");
+        return;
+      }
       const incoming = Array.isArray(res?.data) ? res.data : [];
       const nextRows = p === 1 ? incoming : appendUniqueByKey(questionsStore.list, incoming, x => x.question_id);
       questionsStore.list = nextRows;

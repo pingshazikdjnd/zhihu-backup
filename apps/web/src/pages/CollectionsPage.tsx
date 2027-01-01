@@ -2,7 +2,7 @@ import { useEffect, useState, useRef, useCallback } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { formatDateZh, formatSourceType, isDuplicateExcerpt, stripHtmlToText } from "../lib/format.js";
-import { allCollectionsStore, appendUniqueByKey, getStoreGeneration, isStoreFresh } from "../lib/store.js";
+import { allCollectionsStore, appendUniqueByKey, getCollectionMutationGeneration, getStoreGeneration, isStoreFresh } from "../lib/store.js";
 import ReadAuthNotice from "../components/ReadAuthNotice.js";
 import { FeedCardSkeleton } from "../components/Skeleton.js";
 import VirtualList from "../components/VirtualList.js";
@@ -73,14 +73,20 @@ export default function CollectionsPage() {
     allCollectionsStore.sortBy = sortBy;
   }, [sortBy]);
 
-  const loadCollections = () => {
+  const loadCollections = (retriesLeft = 2) => {
     const seq = ++collectionsSeqRef.current;
     const gen = getStoreGeneration();
+    const mutGen = getCollectionMutationGeneration();
     setCollectionsLoading(true);
     setError("");
     api<{ data: any[] }>("/api/collections")
       .then(res => {
         if (!aliveRef.current || seq !== collectionsSeqRef.current || gen !== getStoreGeneration()) return;
+        if (mutGen !== getCollectionMutationGeneration()) {
+          if (retriesLeft > 0) loadCollections(retriesLeft - 1);
+          else setError("收藏记录刚发生变化，请点击重试重新加载");
+          return;
+        }
         const rows = Array.isArray(res?.data) ? res.data : [];
         setCollections(rows);
         allCollectionsStore.collections = rows;
@@ -103,16 +109,25 @@ export default function CollectionsPage() {
     }
   }, []);
 
-  const fetchItems = async (page: number, sort: "time" | "vote" = sortBy) => {
+  const fetchItems = async (page: number, sort: "time" | "vote" = sortBy, retriesLeft = 2) => {
     const reqKey = `items:${page}:${sort}`;
     const seq = ++itemsSeqRef.current;
     const gen = getStoreGeneration();
+    const mutGen = getCollectionMutationGeneration();
     inFlightRef.current = reqKey;
     setIsLoading(true);
     setError("");
     try {
       const res = await api<{ data: any[] }>(`/api/collections/items?page=${page}&sort=${sort}`);
       if (!aliveRef.current || seq !== itemsSeqRef.current || gen !== getStoreGeneration()) return;
+      if (mutGen !== getCollectionMutationGeneration()) {
+        if (retriesLeft > 0) void fetchItems(1, sort, retriesLeft - 1);
+        else {
+          failedItemsPageRef.current = 1;
+          setError("收藏记录刚发生变化，请点击重试从第 1 页重新加载");
+        }
+        return;
+      }
       const incoming = Array.isArray(res?.data) ? res.data : [];
 
       if (incoming.length < 50) {

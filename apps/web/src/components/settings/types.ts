@@ -58,6 +58,7 @@ export type ZhihuStatus = {
   cookieCount: number;
   hasZC0: boolean;
   writeTokenRequired?: boolean;
+  readAuthRequired?: boolean;
   tokenSource?: "db" | "env" | "api_secret" | "none";
   lastRun?: {
     status: string | null;

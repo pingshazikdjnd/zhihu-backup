@@ -6,14 +6,18 @@ import {
   IngestCommentsSchema,
   IngestContentSchema
 } from "shared";
-import { computeContentHash, upsertContent } from "../services/contents.js";
+import { computeContentHash, upsertContent, type ExistingContentBeforeWrite } from "../services/contents.js";
 import { replaceComments, replaceCommentsByRoot } from "../services/comments.js";
 import { upsertCollectionSnapshot } from "../services/collections.js";
 import { upsertUpvote } from "../services/upvotes.js";
-import { prepareContentImages, type PreparedImageTask } from "../services/images.js";
+import { prepareContentImages, type PreparedContentImages, type PreparedImageTask } from "../services/images.js";
 import {
-  enqueueImageTasksDetailed,
+  buildImageTaskStatements,
+  DEFERRED_IMAGE_ERROR,
+  FAILED_RETRY_COOLDOWN_MS,
   kickImageDrain,
+  PERMANENT_IMAGE_ERROR_RE,
+  SUPERSEDED_IMAGE_ERROR,
   processImageBatch,
   IMAGE_TASK_BATCH_DEFAULT_LIMIT,
   IMAGE_TASK_INGEST_KICK_LIMIT
@@ -41,6 +45,11 @@ import {
   type ExternalSyncScope
 } from "./auth.js";
 import { acquireSyncLock, releaseSyncLock, renewSyncLockThrottled } from "./sync.js";
+import {
+  REFRESH_QUEUE_KEY,
+  ackCommentRefreshQueue,
+  parseCommentRefreshQueueJson
+} from "../services/refresh-queue.js";
 import { requireSecret } from "../middleware/require-secret.js";
 import { db, dbContext } from "../db.js";
 import { purgeR2EdgeCache, resolveEdgeCacheOrigins } from "../utils/r2-cache.js";
@@ -103,6 +112,167 @@ ingestRoutes.use("*", async (c, next) => {
   await next();
 });
 
+/**
+ * 批量预检接口：爬虫/未来浏览器插件在拿到知乎列表页（20 条）后先批量查询本地已存快照摘要，
+ * 在抓取端用纯 Web Crypto 计算 content_hash 对比，完全未变更的条目 0 上传、0 写入，直接跳过 /ingest/content。
+ */
+ingestRoutes.post("/check-existing", async c => {
+  const body = await c.req.json().catch(() => null) as { pks?: unknown; includeUpvotes?: unknown } | null;
+  if (!body || !Array.isArray(body.pks)) {
+    return c.json({ error: "pks array is required" }, 400);
+  }
+  const uniquePks = Array.from(
+    new Set(
+      body.pks
+        .slice(0, 200)
+        .map(pk => (typeof pk === "string" ? pk.trim() : ""))
+        .filter(Boolean)
+    )
+  );
+
+  const existing: Record<
+    string,
+    {
+      contentHash: string;
+      title: string;
+      commentCount: number;
+      archivedCommentCount: number;
+      voteupCount: number;
+      favoriteCount: number;
+      visitCount: number;
+      authorName: string;
+      authorUrlToken: string | null;
+      authorHeadline: string | null;
+      authorAvatar: string | null;
+      updatedTime: string | null;
+      isCollapsed: boolean;
+      collapseReason: string | null;
+      commentStatus: string | null;
+      commentStatusText: string | null;
+      isLabeled: boolean;
+      isDeleted: boolean;
+      hasBody: boolean;
+      hasMainComments: boolean;
+      mainRootCount: number;
+      hasIncompleteMainComments: boolean;
+      hasRetryableFailedImages: boolean;
+    }
+  > = {};
+  const upvotes: Record<string, string> = {};
+  const includeUpvotes = body.includeUpvotes === true;
+  const commentOffloads = c.env.BUCKET
+    ? await resolveActiveOffloadTargets(c.env.BUCKET, "comments", { allowLocalLoopback: isLocalDevRequest(c) }).catch(() => [])
+    : [];
+  const commentOffloadActive = commentOffloads.length > 0;
+  const retryBefore = new Date(Date.now() - FAILED_RETRY_COOLDOWN_MS).toISOString();
+
+  // D1 单条 SQL 绑定参数上限 100，按 90 条分批查询
+  const CHUNK_SIZE = 90;
+  for (let i = 0; i < uniquePks.length; i += CHUNK_SIZE) {
+    const chunk = uniquePks.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(", ");
+    // EXISTS 必须带 cm.parent_comment_id IS NULL 才能精确命中 idx_comments_root_rank，避免扫 280 万行全表
+    const rows = await db.prepare(`
+      SELECT pk, content_hash, title, comment_count, archived_comment_count, voteup_count, favorite_count, visit_count,
+             author_name, author_url_token, author_headline, author_avatar,
+             updated_time, is_collapsed, collapse_reason, comment_status, comment_status_text,
+             is_labeled, is_deleted,
+             CASE WHEN (content_md IS NOT NULL AND content_md != '') OR EXISTS(SELECT 1 FROM content_versions cv WHERE cv.content_pk = contents.pk AND cv.version_hash = contents.content_hash) THEN 1 ELSE 0 END AS has_body,
+             EXISTS(SELECT 1 FROM comments cm WHERE cm.content_pk = contents.pk AND cm.parent_comment_id IS NULL) AS has_main_comments,
+             (SELECT COUNT(*) FROM (SELECT 1 FROM comments cm WHERE cm.content_pk = contents.pk AND cm.parent_comment_id IS NULL AND cm.is_deleted = 0 LIMIT 50)) AS main_root_count,
+             EXISTS(
+               SELECT 1 FROM comment_threads ct
+               JOIN comments cm ON cm.id = ct.root_id
+               WHERE ct.content_pk = contents.pk AND ct.is_complete = 0 AND cm.is_deleted = 0
+             ) AS has_incomplete_main_comments
+      FROM contents
+      WHERE pk IN (${placeholders})
+    `).all<{
+      pk: string;
+      content_hash: string | null;
+      title: string | null;
+      comment_count: number | null;
+      archived_comment_count: number | null;
+      voteup_count: number | null;
+      favorite_count: number | null;
+      visit_count: number | null;
+      author_name: string | null;
+      author_url_token: string | null;
+      author_headline: string | null;
+      author_avatar: string | null;
+      updated_time: string | null;
+      is_collapsed: number | null;
+      collapse_reason: string | null;
+      comment_status: string | null;
+      comment_status_text: string | null;
+      is_labeled: number | null;
+      is_deleted: number | null;
+      has_body: number | null;
+      has_main_comments: number | null;
+      main_root_count: number | null;
+      has_incomplete_main_comments: number | null;
+    }>(...chunk);
+
+    for (const r of rows) {
+      existing[r.pk] = {
+        contentHash: r.content_hash || "",
+        title: r.title || "",
+        commentCount: Number(r.comment_count ?? 0) || 0,
+        archivedCommentCount: Number(r.archived_comment_count ?? 0) || 0,
+        voteupCount: Number(r.voteup_count ?? 0) || 0,
+        favoriteCount: Number(r.favorite_count ?? 0) || 0,
+        visitCount: Number(r.visit_count ?? 0) || 0,
+        authorName: r.author_name || "",
+        authorUrlToken: r.author_url_token || null,
+        authorHeadline: r.author_headline || null,
+        authorAvatar: r.author_avatar || null,
+        updatedTime: r.updated_time || null,
+        isCollapsed: Number(r.is_collapsed ?? 0) === 1,
+        collapseReason: r.collapse_reason || null,
+        commentStatus: r.comment_status || null,
+        commentStatusText: r.comment_status_text || null,
+        isLabeled: Number(r.is_labeled ?? 0) === 1,
+        isDeleted: Number(r.is_deleted ?? 0) === 1,
+        hasBody: Number(r.has_body ?? 0) === 1,
+        hasMainComments: Number(r.has_main_comments ?? 0) === 1,
+        mainRootCount: Number(r.main_root_count ?? 0) || 0,
+        hasIncompleteMainComments: Number(r.has_incomplete_main_comments ?? 0) === 1,
+        hasRetryableFailedImages: false
+      };
+    }
+
+    const failedImgRows = await db.prepare(`
+      SELECT content_pk, last_error
+      FROM image_tasks
+      WHERE content_pk IN (${placeholders}) AND status = 'failed' AND updated_at < ?
+    `).all<{ content_pk: string; last_error: string | null }>(...chunk, retryBefore).catch(() => []);
+    for (const fr of failedImgRows) {
+      if (fr.last_error === DEFERRED_IMAGE_ERROR || fr.last_error === SUPERSEDED_IMAGE_ERROR) continue;
+      if (fr.last_error && PERMANENT_IMAGE_ERROR_RE.test(fr.last_error)) continue;
+      if (existing[fr.content_pk]) {
+        existing[fr.content_pk].hasRetryableFailedImages = true;
+      }
+    }
+
+    if (includeUpvotes) {
+      const upRows = await db.prepare(`
+        SELECT content_pk, upvote_time
+        FROM upvotes
+        WHERE content_pk IN (${placeholders})
+      `).all<{ content_pk: string; upvote_time: string }>(...chunk);
+      for (const u of upRows) {
+        upvotes[u.content_pk] = u.upvote_time || "";
+      }
+    }
+  }
+
+  return c.json(
+    includeUpvotes
+      ? { existing, upvotes, commentOffloadActive }
+      : { existing, commentOffloadActive }
+  );
+});
+
 ingestRoutes.post("/content", async c => {
   const body = await c.req.json().catch(() => null);
   if (!body) return c.json({ error: "invalid json" }, 400);
@@ -127,30 +297,30 @@ ingestRoutes.post("/content", async c => {
   // 把下载任务写进 image_tasks 队列，网络下载交给 /ingest/image-batch 后台批量执行。
   // 改写结果与旧版「下载成功后的 HTML」逐字节一致，因此 content_hash 语义不变：
   // 旧内容（已带 /api/images/ 路径）不会被再次匹配，重同步也不会重复入队。
-  const prepared = htmlToStore && bucket
+  const prepared: PreparedContentImages = htmlToStore && bucket
     ? await prepareContentImages(htmlToStore)
-    : { html: htmlToStore, tasks: [] as PreparedImageTask[] };
+    : { html: htmlToStore, tasks: [] as PreparedImageTask[], referencedObjectKeys: [] as string[] };
   const storedHtml = prepared.html;
   // 修复损坏 blob 用：远端正文未变但本地 R2 对象丢失/为空时，必须强制重写正文，
   // 不能复用 offload 副本，也不能因 putIfAbsent 命中已有对象而跳过
   const forceRewriteBody = parsed.data.forceRewriteBody === true;
 
-  // 先落内容寻址存储（html/{pk}/{hash} 与 md/{pk}/{hash}），再切 D1 指针，
-  // 避免 R2 写入失败时 D1 已更新 content_hash 留下悬空快照与虚假变更事件。
-  // 弱数据源（storedHtml 与 mdToStore 均为空）不写 R2，保持 upsertContent 原有防覆盖旧正文逻辑。
+  // 在 upsertContent 同 pk 锁内执行存储落盘与 D1 指针切换，消除入库与手动删除间的锁外 TOCTOU 竞态
   let htmlOffloadedTo: string | null = null;
   let wroteBodyToStorage = false;
-  if (bucket && (storedHtml || mdToStore)) {
-    const targetHash = await computeContentHash(mdToStore, storedHtml, parsed.data.excerpt);
-    const existingRow = await db
-      .prepare(`SELECT content_hash, content_md FROM contents WHERE pk = ?`)
-      .get<{ content_hash: string; content_md: string | null }>(pk)
-      .catch(() => null);
+  const targetHash = bucket && (storedHtml || mdToStore)
+    ? await computeContentHash(mdToStore, storedHtml, parsed.data.excerpt)
+    : "";
+
+  const beforeWrite = async (existingRow: ExistingContentBeforeWrite | null) => {
+    if (!bucket || (!storedHtml && !mdToStore)) return;
+    htmlOffloadedTo = null;
+    wroteBodyToStorage = false;
     const isSameContentHash = existingRow?.content_hash === targetHash;
-    const hadStoredBody = Boolean(existingRow?.content_md);
+    const hadStoredBody = Boolean(existingRow?.has_body || existingRow?.content_md);
 
     // 正文 hash 未变、库内已有已落盘正文且非强制修复：对象已按内容寻址安全落盘，跳过重复的 R2 HEAD 与远端 offload 探活；
-    // 若此前由弱载荷建行（content_md 为空），即使短正文 hash 与摘要一致也必须补写 R2/外部库。
+    // 若此前由弱载荷建行（未存正文），即使短正文 hash 与摘要一致也必须补写 R2/外部库。
     if (!isSameContentHash || !hadStoredBody || forceRewriteBody) {
       if (storedHtml) {
         const targetPolicy = { allowLocalLoopback: isLocalDevRequest(c) };
@@ -185,11 +355,11 @@ ingestRoutes.post("/content", async c => {
         }
       }
 
-      const putIfAbsent = async (key: string, body: string, contentType: string, kind: string) => {
+      const putIfAbsent = async (key: string, bodyText: string, contentType: string, kind: string) => {
         // 强制重写：跳过 head 探测直接覆盖；非强制路径也要防 0 字节空对象挡住重写
         const existing = forceRewriteBody ? null : await bucket.head(key).catch(() => null);
         if (existing && existing.size > 0) return false;
-        await bucket.put(key, body, {
+        await bucket.put(key, bodyText, {
           httpMetadata: { contentType },
           customMetadata: { pk, kind }
         });
@@ -213,30 +383,30 @@ ingestRoutes.post("/content", async c => {
         if (wroteMd) wroteBodyToStorage = true;
       }
     }
-  }
+  };
 
-  // 存储写入成功后，再原子更新 D1 元数据、版本快照与变更事件
+  // 图片任务语句在锁内并入 upsertContent 同一 db.batch 原子提交：
+  // 杜绝首次入队失败吞错留空、正文删图后旧失败任务无限重传，以及未变更内容静默吞错。
+  let shouldDrainImages = false;
+  const prepareExtraBatchStatements = async () => {
+    if (!bucket || (!prepared.tasks.length && !htmlToStore)) return [];
+    const built = await buildImageTaskStatements(pk, prepared.tasks, {
+      supersedeMissingFailed: Boolean(htmlToStore),
+      referencedObjectKeys: prepared.referencedObjectKeys
+    });
+    shouldDrainImages = built.queueStmtCount > 0 || built.hasPending;
+    return built.stmts;
+  };
+
+  // 存储写入成功后，在同一锁内原子更新 D1 元数据、版本快照、变更事件与图片任务队列
   const result = await upsertContent(
     storedHtml === htmlToStore ? parsed.data : { ...parsed.data, contentHtml: storedHtml },
-    bucket
+    bucket,
+    bucket && (storedHtml || mdToStore) ? { beforeWrite, prepareExtraBatchStatements } : undefined
   );
 
-  // 图片任务入队：即使正文未变更也需检查缺失或已过 72h 冷却的非永久失败任务，
-  // 防止首次入队遇瞬时异常被吞后图片永久无任务行且无法兜底回源；
-  // enqueueImageTasksDetailed 内部已对 done / 冷却期 failed / 永久 404/410 零写入跳过。
-  if (bucket && prepared.tasks.length) {
-    let enqueued = 0;
-    let hasPending = false;
-    try {
-      const queued = await enqueueImageTasksDetailed(pk, prepared.tasks);
-      enqueued = queued.enqueued;
-      hasPending = queued.hasPending;
-    } catch (err) {
-      console.warn("[ingest] enqueue image tasks failed:", err instanceof Error ? err.message : err);
-    }
-    if (enqueued > 0 || hasPending) {
-      triggerImageDrain(c);
-    }
+  if (bucket && shouldDrainImages) {
+    triggerImageDrain(c);
   }
 
   // 外部镜像仅在新建、正文/非计数资料或状态元数据实质变更或本次实际补写了存储对象（如弱载荷首次补全）时触发；
@@ -378,8 +548,8 @@ ingestRoutes.get("/sync-state", async c => {
   c.header("Cache-Control", "no-store");
   // 供本地同步脚本拉取线上最新断点游标与网页端更新的 cookie（受 requireSecret 保护）
   const rows = await db.prepare(
-    `SELECT key, value, updated_at FROM app_settings WHERE key IN ('upvotes_cursor', 'zhihu_cookie')`
-  ).all<{ key: string; value: string; updated_at: string }>();
+    `SELECT key, value, updated_at FROM app_settings WHERE key IN ('upvotes_cursor', 'zhihu_cookie', ?)`
+  ).all<{ key: string; value: string; updated_at: string }>(REFRESH_QUEUE_KEY);
   const map: Record<string, string> = {};
   for (const r of rows) map[r.key] = r.value;
   const fallbackZc0 = normalizeFallbackZc0Cookie(c.env.ZHIHU_COOKIE_Z_C0) || null;
@@ -398,14 +568,29 @@ ingestRoutes.get("/sync-state", async c => {
     };
   }
   const syncConfig = await getSyncConfig(c.env.BUCKET);
+  const refreshQueueItems = parseCommentRefreshQueueJson(map[REFRESH_QUEUE_KEY]);
   return c.json({
     upvotesCursor: isValidZhihuCursorUrl(map["upvotes_cursor"]) ? map["upvotes_cursor"] : null,
     cookieString: map["zhihu_cookie"] || c.env.ZHIHU_COOKIE_STRING || fallbackZc0 || null,
     zhihuUsername: c.env.ZHIHU_USERNAME || null,
     fullModeUsers,
     followedProgress,
-    syncConfig
+    syncConfig,
+    commentRefreshQueue: refreshQueueItems.map(item => item.pk)
   });
+});
+
+/** 爬虫完成网页端排队的「手动刷新评论」任务后调用，批量出队 */
+ingestRoutes.post("/comment-refresh-queue/ack", async c => {
+  const body = await c.req.json().catch(() => null) as { pks?: unknown } | null;
+  if (!body || !Array.isArray(body.pks)) {
+    return c.json({ error: "pks array is required" }, 400);
+  }
+  const pks = body.pks
+    .slice(0, 200)
+    .filter((pk): pk is string => typeof pk === "string" && pk.trim().length > 0);
+  const res = await ackCommentRefreshQueue(pks);
+  return c.json({ ok: true, ...res });
 });
 
 ingestRoutes.post("/followed-user-progress", async c => {

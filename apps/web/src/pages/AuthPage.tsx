@@ -29,6 +29,7 @@ export default function AuthPage() {
   const [cfg, setCfg] = useState<SyncConfig>(DEFAULT_CFG);
   const cfgInitRef = useRef(false);
   const dirtySectionsRef = useRef<Set<CfgSection>>(new Set());
+  const sectionRevRef = useRef<Record<CfgSection, number>>({ comments: 0, image: 0, ai: 0 });
   const aliveRef = useRef(true);
   const targetsReqSeqRef = useRef(0);
   const statusReqSeqRef = useRef(0);
@@ -108,6 +109,7 @@ export default function AuthPage() {
   const updateCfg = (patch: Partial<SyncConfig>) => {
     for (const section of getDirtySectionsFromPatch(patch)) {
       dirtySectionsRef.current.add(section);
+      sectionRevRef.current[section] += 1;
     }
     setCfg(prev => ({ ...prev, ...patch }));
   };
@@ -204,12 +206,23 @@ export default function AuthPage() {
   };
 
   const saveConfig = async (section: CfgSection) => {
+    if (!cfgInitRef.current) {
+      setCfgMsg({
+        section,
+        type: "err",
+        text: status?.readAuthRequired
+          ? "当前已开启私有读取保护，请先在页面顶部输入并验证操作密码以加载服务器配置"
+          : "正在加载当前服务器配置，请稍候再保存"
+      });
+      return;
+    }
     const reqToken = token.trim();
     if (needToken && !reqToken) {
       setCfgMsg({ section, type: "err", text: "请先在页面顶部【管理员操作密码验证】框中输入你设置的操作密码" });
       return;
     }
     const gen = getStoreGeneration();
+    const startRev = sectionRevRef.current[section];
     setSavingCfg(true);
     setCfgMsg(null);
     try {
@@ -225,7 +238,8 @@ export default function AuthPage() {
               commentsCollections: cfg.commentsCollections,
               commentsUpvotes: cfg.commentsUpvotes,
               commentsFollowing: cfg.commentsFollowing,
-              followingSensitivity: cfg.followingSensitivity
+              followingSensitivity: cfg.followingSensitivity,
+              upvotesIncrementalDays: cfg.upvotesIncrementalDays === 30 ? 30 : 0
             }
           : section === "image"
           ? { imageQuality: cfg.imageQuality }
@@ -246,15 +260,24 @@ export default function AuthPage() {
         return;
       }
       persistTokenIfUnchanged(reqToken);
-      dirtySectionsRef.current.delete(section);
+      const unchangedRev = sectionRevRef.current[section] === startRev;
+      if (unchangedRev) {
+        dirtySectionsRef.current.delete(section);
+      }
       if (res.syncConfig) {
-        setCfg(prev => mergeCleanSections(prev, res.syncConfig, [section]));
+        setCfg(prev => mergeCleanSections(prev, res.syncConfig, unchangedRev ? [section] : []));
       }
       if (section === "ai") {
         setFallbackKeyInput("");
         setClearFallbackKey(false);
       }
-      setCfgMsg({ section, type: "ok", text: "设置已保存生效！下次自动或手动同步将按新策略执行。" });
+      setCfgMsg({
+        section,
+        type: "ok",
+        text: unchangedRev
+          ? "设置已保存生效！下次自动或手动同步将按新策略执行。"
+          : "提交的设置已保存，当前修改尚未保存，请再次保存。"
+      });
       load(false);
     } catch (e: any) {
       if (!aliveRef.current || gen !== getStoreGeneration()) return;
@@ -422,7 +445,7 @@ export default function AuthPage() {
                 width: 200,
                 padding: "8px 12px",
                 borderRadius: 6,
-                border: "1px solid var(--zhihu-border, #d1d5db)",
+                border: "1px solid var(--zhihu-border)",
                 background: "var(--zhihu-input-bg)",
                 color: "var(--zhihu-text)",
                 fontSize: 14

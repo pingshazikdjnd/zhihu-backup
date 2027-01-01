@@ -1,31 +1,37 @@
 import { db } from "../db.js";
 import { buildChangeStatement } from "./changes.js";
 import { hasOffloadedComments } from "./comments.js";
-import { isAvatarUrlChanged, isSignificantCounterDelta, normalizeForHash, sha256 } from "../utils/hash.js";
+import { ackCommentRefreshQueue } from "./refresh-queue.js";
+import {
+  deleteExternalObject,
+  executeRemoteSql,
+  executeRemoteSqlBatch,
+  isNoSuchTableError,
+  isObjectStorageProvider,
+  listReadableCommentOffloadTargetsWithStatus,
+  listReadableContentOffloadTargetsWithStatus,
+  type ExternalStorageTarget,
+  type ExternalTargetUrlPolicy,
+  type RemoteSqlStatement
+} from "./external-storage/index.js";
+import { isAvatarUrlChanged, isSignificantCounterDelta } from "../utils/hash.js";
 import { withKeyLock } from "./lock.js";
-import { buildSearchText, safeTruncate } from "shared";
+import { buildSearchText, computeContentHash, normalizeHtmlForHash, safeTruncate } from "shared";
 import type { IngestContentInput } from "shared";
+import { purgeR2EdgeCache } from "../utils/r2-cache.js";
+
+export { computeContentHash, normalizeHtmlForHash };
 
 // D1 单行正文上限：正文原文存 R2，D1 只留纯文本供检索
 const SEARCH_TEXT_LIMIT = 4000;
 
 /**
- * 用于哈希的 HTML 归一化：知乎图片 CDN 域名（pic1/picx/pic2...）与签名 query
- * 每次请求都可能不同，直接参与哈希会导致同一篇回答每轮都被判为「正文已更新」，
- * 进而无限追加版本与变更事件。这里只改哈希输入，不改落库/R2 的原始 HTML。
+ * 两阶段删除临时 hash 前缀：在删主 R2 对象之前先把 D1 的 content_hash 标记为
+ * `__deleting__:<原hash>` 并清空 `content_md`，确保：
+ * 1) 若后续 R2 或 D1 batch 失败且用户重试删除，仍可还原原 hash 完整清理所有对象；
+ * 2) 若用户不再重试删除，后续普通同步看到的 `has_body=0` 且 hash 不匹配，会自动补写 R2 正文并恢复。
  */
-export function normalizeHtmlForHash(html: string): string {
-  return html
-    .replace(/https?:\/\/pic[0-9a-z-]*\.zhimg\.com/gi, "https://zhimg.com")
-    // 仅对 <img src> 归一化尺寸后缀与查询签名（兼容单/双引号，正则对齐 images.ts 的 _\d+w(?=\.[^./]+$)）；
-    // 正文纯文本里的 _720w 不得被剥掉，否则不同正文可能归一成同一串
-    .replace(/(<img\b[^>]*?\ssrc=)(?:"([^"]*)"|'([^']*)')/gi, (_m, prefix, doubleUrl, singleUrl) => {
-      const quote = doubleUrl !== undefined ? '"' : "'";
-      const url = doubleUrl ?? singleUrl ?? "";
-      const cleanUrl = String(url).replace(/\?.*$/, "").replace(/_\d+w(?=\.[^./]+$)/i, "");
-      return `${prefix}${quote}${cleanUrl}${quote}`;
-    });
-}
+export const DELETING_CONTENT_HASH_PREFIX = "__deleting__:";
 
 /**
  * 占位 URL 识别：抓取端缺字段时会拼出 /question/undefined/、/answer/null 这类地址。
@@ -51,23 +57,32 @@ function isCanonicalQuestionAnswerUrl(url: string): boolean {
   }
 }
 
-/** 与 upsertContentInner 完全一致的确定性内容哈希计算，供路由先落内容寻址存储再切 D1 指针 */
-export async function computeContentHash(
-  contentMd?: string | null,
-  contentHtml?: string | null,
-  excerpt?: string | null
-): Promise<string> {
-  return sha256(
-    normalizeForHash(normalizeHtmlForHash((contentMd ?? "") || (contentHtml ?? "") || (excerpt ?? "")))
-  );
-}
+export type ExistingContentBeforeWrite = {
+  content_hash: string | null;
+  content_md: string | null;
+  has_body: boolean;
+};
 
-export function upsertContent(input: IngestContentInput, bucket?: R2Bucket) {
+export function upsertContent(
+  input: IngestContentInput,
+  bucket?: R2Bucket,
+  opts?: {
+    beforeWrite?: (existing: ExistingContentBeforeWrite | null) => Promise<void>;
+    prepareExtraBatchStatements?: (existing: ExistingContentBeforeWrite | null) => Promise<unknown[]>;
+  }
+) {
   // 同 pk 写串行化：消除读-比-写的并发覆盖窗口（详见 lock.ts）
-  return withKeyLock(`${input.sourceType}:${input.sourceId}`, () => upsertContentInner(input, bucket));
+  return withKeyLock(`${input.sourceType}:${input.sourceId}`, () => upsertContentInner(input, bucket, opts));
 }
 
-async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) {
+async function upsertContentInner(
+  input: IngestContentInput,
+  bucket?: R2Bucket,
+  opts?: {
+    beforeWrite?: (existing: ExistingContentBeforeWrite | null) => Promise<void>;
+    prepareExtraBatchStatements?: (existing: ExistingContentBeforeWrite | null) => Promise<unknown[]>;
+  }
+) {
   const now = new Date().toISOString();
   const pk = `${input.sourceType}:${input.sourceId}`;
   const isRealTime = (s?: string | null) => !!s && !s.startsWith("1970-01-01");
@@ -104,10 +119,26 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
            author_name, author_avatar, author_headline,
            content_html, content_md,
            is_collapsed, collapse_reason, comment_status, comment_status_text,
-           is_labeled, label_info, is_deleted
+           is_labeled, label_info, is_deleted,
+           CASE WHEN (content_md IS NOT NULL AND content_md != '') OR EXISTS(SELECT 1 FROM content_versions cv WHERE cv.content_pk = contents.pk AND cv.version_hash = contents.content_hash) THEN 1 ELSE 0 END AS has_body
     FROM contents
     WHERE pk = ?
   `).get(pk) as any;
+
+  // 在同 pk 的单层锁内先执行存储前写回调（确保与 deleteContentByPk 严格串行，杜绝锁外 TOCTOU）
+  const existingSnapshot: ExistingContentBeforeWrite | null = existing
+    ? {
+        content_hash: existing.content_hash ?? null,
+        content_md: existing.content_md ?? null,
+        has_body: Number(existing.has_body ?? 0) === 1
+      }
+    : null;
+  if (opts?.beforeWrite) {
+    await opts.beforeWrite(existingSnapshot);
+  }
+  const extraStmts = opts?.prepareExtraBatchStatements
+    ? await opts.prepareExtraBatchStatements(existingSnapshot)
+    : [];
 
   if (!existing) {
     // D1 没有交互式事务：正文行、版本快照与 content.created 事件必须在同一个
@@ -190,6 +221,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       summary: input.title || pk,
       payload: { pk, sourceUrl: input.sourceUrl }
     }));
+    if (extraStmts.length > 0) createStmts.push(...extraStmts);
 
     await db.batch(createStmts);
 
@@ -294,14 +326,25 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
   const profileChanges: string[] = [];
   const counterChanges: string[] = [];
   let isBodyChanged = false;
+  let isRecoveringDeletedBody = false;
 
   // title 参与变更检测：否则"仅改标题"的更新走零事件分支，标题根本不落库
   if (existing.title !== safeTitle) {
     bodyChanges.push(`标题(${existing.title || "无"} -> ${safeTitle || "无"})`);
   }
   if (existing.content_hash !== contentHash) {
-    bodyChanges.push("正文已更新");
-    isBodyChanged = true;
+    const rawDeletingHash =
+      typeof existing.content_hash === "string" && existing.content_hash.startsWith(DELETING_CONTENT_HASH_PREFIX)
+        ? existing.content_hash.slice(DELETING_CONTENT_HASH_PREFIX.length)
+        : null;
+    if (rawDeletingHash !== null && rawDeletingHash === contentHash) {
+      // 从中断的删除中恢复同一版正文：走 bodyChanges 更新写回 content_hash/content_md，但不记为正文改写
+      bodyChanges.push("正文已修复");
+      isRecoveringDeletedBody = true;
+    } else {
+      bodyChanges.push("正文已更新");
+      isBodyChanged = true;
+    }
   }
   if (isSignificantCounterDelta(existing.voteup_count, safeVoteupCount)) {
     counterChanges.push(`点赞数(${existing.voteup_count} -> ${safeVoteupCount})`);
@@ -464,7 +507,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       pk
     ));
 
-    // 同样：无正文的更新不写版本，只更新计数
+    // 同样：无正文的更新不写版本，只更新计数；从删除中断恢复同一版正文时仅在缺失版本行时补齐（避免重复版本快照）
     if (isBodyChanged && (rawHtml || rawMd)) {
       stmts.push(db.prepare(`
         INSERT INTO content_versions (
@@ -482,6 +525,29 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
         safeCommentCount,
         now
       ));
+    } else if (isRecoveringDeletedBody && (rawHtml || rawMd)) {
+      stmts.push(db.prepare(`
+        INSERT INTO content_versions (
+          content_pk, version_hash, title, content_html, content_md, excerpt,
+          voteup_count, comment_count, snapshot_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM content_versions WHERE content_pk = ? AND version_hash = ?
+        )
+      `).raw(
+        pk,
+        contentHash,
+        safeTitle,
+        "",
+        "",
+        safeExcerpt,
+        safeVoteupCount,
+        safeCommentCount,
+        now,
+        pk,
+        contentHash
+      ));
     }
 
     // content.updated 事件并入同一个 batch：D1 batch 内整体成功或整体失败，
@@ -494,6 +560,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       summary: `[数据更新] ${safeTitle || pk} - ${changes.join(", ")}`,
       payload: { pk, sourceUrl: safeSourceUrl }
     }));
+    if (extraStmts.length > 0) stmts.push(...extraStmts);
 
     await db.batch(stmts);
 
@@ -502,14 +569,15 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
   } else if (profileChanges.length > 0 && counterChanges.length === 0) {
     // 仅作者资料/元数据变化：轻量更新，不写版本、不发事件、
     // changed 保持 false，让爬虫的早停判定正常工作
-    await db.prepare(`
+    const profileUpdateSql = `
       UPDATE contents
       SET author_name = ?, author_url_token = ?, author_avatar = ?, author_headline = ?,
           source_url = ?, question_id = ?, question_title = ?,
           collapse_reason = ?, comment_status = ?, comment_status_text = ?, label_info = ?,
           excerpt = ?, content_md = ?, created_time = ?, updated_time = ?, last_seen_at = ?
       WHERE pk = ?
-    `).run(
+    `;
+    const profileParams = [
       safeAuthorName,
       safeUrlToken ?? null,
       safeAuthorAvatar,
@@ -527,7 +595,12 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       safeUpdatedTime ?? null,
       now,
       pk
-    );
+    ];
+    if (extraStmts.length > 0) {
+      await db.batch([db.prepare(profileUpdateSql).raw(...profileParams), ...extraStmts]);
+    } else {
+      await db.prepare(profileUpdateSql).run(...profileParams);
+    }
 
     return {
       pk,
@@ -543,7 +616,7 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
     // 只更新计数字段：单条 UPDATE（4 个数字 + last_seen_at），不写版本、不发事件、
     // changed 保持 false，让爬虫的早停判定生效。
     // 若同时有 profileChanges，在同一句里顺带写作者与元数据列，避免资料或修复字段不落库
-    await db.prepare(`
+    const counterUpdateSql = `
       UPDATE contents
       SET voteup_count = ?, comment_count = ?, archived_comment_count = MAX(COALESCE(archived_comment_count, 0), comment_count, ?), favorite_count = ?, visit_count = ?,
           author_name = ?, author_url_token = ?, author_avatar = ?, author_headline = ?,
@@ -551,7 +624,8 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
           collapse_reason = ?, comment_status = ?, comment_status_text = ?, label_info = ?,
           excerpt = ?, content_md = ?, created_time = ?, updated_time = ?, last_seen_at = ?
       WHERE pk = ?
-    `).run(
+    `;
+    const counterParams = [
       safeVoteupCount,
       safeCommentCount,
       nextArchivedCommentCount,
@@ -574,7 +648,12 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       safeUpdatedTime ?? null,
       now,
       pk
-    );
+    ];
+    if (extraStmts.length > 0) {
+      await db.batch([db.prepare(counterUpdateSql).raw(...counterParams), ...extraStmts]);
+    } else {
+      await db.prepare(counterUpdateSql).run(...counterParams);
+    }
 
     return {
       pk,
@@ -586,6 +665,10 @@ async function upsertContentInner(input: IngestContentInput, bucket?: R2Bucket) 
       prevCommentCount: await resolvePrevCommentCount(),
       hash: contentHash
     };
+  }
+
+  if (extraStmts.length > 0) {
+    await db.batch(extraStmts);
   }
 
   // 什么都没变：不执行任何 UPDATE（无谓的 last_seen_at 写入同样是每日额度黑洞）
@@ -679,4 +762,293 @@ export async function getContentDetail(pk: string) {
   `).all(pk);
 
   return { content, versions };
+}
+
+/**
+ * 显式删除单篇备份内容及其关联数据（仅由网页端用户确认后触发，绝不被自动同步调用）。
+ */
+export async function deleteContentByPk(
+  pk: string,
+  bucket?: R2Bucket,
+  cacheOrigins?: string[],
+  policy?: ExternalTargetUrlPolicy
+): Promise<{ deleted: boolean; notFound?: boolean; partialCleanup?: boolean; tooManyThreads?: boolean }> {
+  return withKeyLock(pk, () => withKeyLock(`comments:${pk}`, async () => {
+    // 动态估算已消耗的 Workers 子请求数（覆盖 authorizeWrite + 初始 2 次 D1 查询），
+    // 为免费版 50 子请求上限预留安全余量，避免大帖删完主库后清理外部库撞 Too many subrequests
+    let usedSubrequests = 3;
+    const existing = await db.prepare(`SELECT pk, title, content_hash, content_md FROM contents WHERE pk = ?`)
+      .get<{ pk: string; title: string | null; content_hash: string | null; content_md: string | null }>(pk);
+    if (!existing) return { deleted: false, notFound: true };
+
+    const versionRows = await db.prepare(
+      `SELECT DISTINCT version_hash FROM content_versions WHERE content_pk = ?`
+    ).all<{ version_hash: string }>(pk);
+
+    const threadR2Keys: string[] = [];
+    let lastRootId = "";
+    let scannedThreads = 0;
+    let lastBatchSize = 0;
+    const THREAD_PAGE_SIZE = 2000;
+    const THREAD_SAFETY_CAP = 20_000;
+    while (scannedThreads < THREAD_SAFETY_CAP) {
+      usedSubrequests++;
+      const batchRows = await db.prepare(
+        lastRootId
+          ? `SELECT root_id, r2_key FROM comment_threads WHERE content_pk = ? AND root_id > ? ORDER BY root_id ASC LIMIT ?`
+          : `SELECT root_id, r2_key FROM comment_threads WHERE content_pk = ? ORDER BY root_id ASC LIMIT ?`
+      ).all<{ root_id: string; r2_key: string }>(...(lastRootId ? [pk, lastRootId, THREAD_PAGE_SIZE] : [pk, THREAD_PAGE_SIZE]));
+      lastBatchSize = batchRows.length;
+      if (batchRows.length === 0) break;
+      scannedThreads += batchRows.length;
+      for (const t of batchRows) {
+        if (t.r2_key) threadR2Keys.push(t.r2_key);
+      }
+      lastRootId = batchRows[batchRows.length - 1].root_id;
+      if (batchRows.length < THREAD_PAGE_SIZE) break;
+    }
+    if (scannedThreads >= THREAD_SAFETY_CAP && lastBatchSize === THREAD_PAGE_SIZE && lastRootId) {
+      usedSubrequests++;
+      const overflowRow = await db.prepare(
+        `SELECT 1 AS has_more FROM comment_threads WHERE content_pk = ? AND root_id > ? LIMIT 1`
+      ).get<{ has_more: number }>(pk, lastRootId);
+      if (overflowRow) {
+        return { deleted: false, tooManyThreads: true };
+      }
+    }
+
+    const rawExistingHash =
+      typeof existing.content_hash === "string" && existing.content_hash.startsWith(DELETING_CONTENT_HASH_PREFIX)
+        ? existing.content_hash.slice(DELETING_CONTENT_HASH_PREFIX.length)
+        : (existing.content_hash || "");
+    const hashes = new Set<string>();
+    if (rawExistingHash) hashes.add(rawExistingHash);
+    for (const v of versionRows) {
+      if (v.version_hash) hashes.add(v.version_hash);
+    }
+
+    // 两阶段安全删除：在删除主 R2 对象之前，先以 O(1) 主键更新将 D1 的 content_md 置空并把
+    // content_hash 标记为 `__deleting__:<rawHash>`。
+    // - 若后续 R2 删除或 D1 batch 失败且用户重试删除：可从前缀还原原 hash，不丢失任何待清理对象；
+    // - 若用户放弃重试删除：后续普通同步看到的 `has_body=0` 且 hash 不匹配，会自动触发重新抓取与 R2 补写。
+    if (bucket) {
+      const deletingHash = `${DELETING_CONTENT_HASH_PREFIX}${rawExistingHash}`;
+      if (existing.content_hash !== deletingHash || existing.content_md) {
+        usedSubrequests++;
+        await db.prepare(`UPDATE contents SET content_md = '', content_hash = ? WHERE pk = ?`).run(deletingHash, pk);
+      }
+
+      const r2Keys: string[] = [`html/${pk}`, `md/${pk}`];
+      for (const h of hashes) {
+        r2Keys.push(`html/${pk}/${h}`, `md/${pk}/${h}`);
+      }
+      for (const k of threadR2Keys) {
+        r2Keys.push(k);
+      }
+      const uniqueR2Keys = Array.from(new Set(r2Keys));
+      for (let i = 0; i < uniqueR2Keys.length; i += 1000) {
+        usedSubrequests++;
+        const chunk = uniqueR2Keys.slice(i, i + 1000);
+        await bucket.delete(chunk);
+      }
+    }
+
+    // 显式删除所有外键子表并留存一条 content.deleted 审计事件；
+    // 不全表扫描无 content_pk 索引的 change_events 表（3.4GB 库保护）。
+    usedSubrequests++;
+    await db.batch([
+      db.prepare(`DELETE FROM collection_items WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM upvotes WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM image_tasks WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM comment_versions WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM comment_threads WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM comments WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM content_versions WHERE content_pk = ?`).raw(pk),
+      db.prepare(`DELETE FROM contents WHERE pk = ?`).raw(pk),
+      buildChangeStatement({
+        eventType: "content.deleted",
+        entityType: "content",
+        entityPk: pk,
+        contentPk: pk,
+        summary: `手动删除备份：${existing.title || pk}`,
+        payload: { pk, manual: true }
+      })
+    ]);
+
+    usedSubrequests += 2;
+    await ackCommentRefreshQueue([pk]).catch(() => {});
+
+    let partialCleanup = false;
+    if (bucket) {
+      const urgentHtmlKeys = [`html/${pk}`];
+      for (const h of hashes) urgentHtmlKeys.push(`html/${pk}/${h}`);
+
+      // 覆盖全部可读外部存储目标（SQL + S3/R2 对象存储，含 archive 归档库），严格检查配置发现状态。
+      // 注：storageRole="mirror"（含 Webhook）按设计作为单向只增灾备镜像，不随主库删除自动撤回，前端删除确认文案已明确告知用户。
+      usedSubrequests += 2;
+      const [commentDiscovery, contentDiscovery] = await Promise.all([
+        listReadableCommentOffloadTargetsWithStatus(bucket, policy),
+        listReadableContentOffloadTargetsWithStatus(bucket, policy)
+      ]);
+      if (
+        commentDiscovery.failed ||
+        commentDiscovery.partialFailure ||
+        contentDiscovery.failed ||
+        contentDiscovery.partialFailure
+      ) {
+        partialCleanup = true;
+        console.warn(`[deleteContentByPk] external target discovery degraded (${pk})`, {
+          commentFailed: commentDiscovery.failed,
+          commentPartial: commentDiscovery.partialFailure,
+          contentFailed: contentDiscovery.failed,
+          contentPartial: contentDiscovery.partialFailure
+        });
+      }
+
+      const sqlTargetMeta = new Map<
+        string,
+        { target: ExternalStorageTarget; hasComments: boolean; hasContents: boolean }
+      >();
+      for (const t of commentDiscovery.targets) {
+        if (t.provider === "turso" || t.provider === "cloudflare_d1") {
+          sqlTargetMeta.set(t.id, { target: t, hasComments: true, hasContents: false });
+        }
+      }
+      const objectTargetsMap = new Map<string, ExternalStorageTarget>();
+      for (const t of contentDiscovery.targets) {
+        if (t.provider === "turso" || t.provider === "cloudflare_d1") {
+          const prev = sqlTargetMeta.get(t.id);
+          if (prev) {
+            prev.hasContents = true;
+          } else {
+            sqlTargetMeta.set(t.id, { target: t, hasComments: false, hasContents: true });
+          }
+        } else if (isObjectStorageProvider(t.provider)) {
+          objectTargetsMap.set(t.id, t);
+        }
+      }
+
+      const WORKER_FREE_SAFE_SUBREQUEST_LIMIT = 46;
+      let remainingBudget = Math.max(0, WORKER_FREE_SAFE_SUBREQUEST_LIMIT - usedSubrequests);
+
+      const sqlTasksToRun: Array<{
+        target: ExternalStorageTarget;
+        coreStatements: RemoteSqlStatement[];
+        cleanVersionedBlobs: boolean;
+      }> = [];
+      for (const meta of sqlTargetMeta.values()) {
+        const coreStatements: RemoteSqlStatement[] = [];
+        if (meta.hasComments) {
+          coreStatements.push(
+            { sql: `DELETE FROM child_comment_blobs WHERE content_pk = ?`, params: [pk] },
+            { sql: `DELETE FROM comment_threads WHERE content_pk = ?`, params: [pk] },
+            { sql: `DELETE FROM comments WHERE content_pk = ?`, params: [pk] }
+          );
+        }
+        if (meta.hasContents) {
+          coreStatements.push({ sql: `DELETE FROM content_blobs WHERE pk = ?`, params: [pk] });
+        }
+        if (coreStatements.length === 0) continue;
+        const coreCost = meta.target.provider === "cloudflare_d1" ? coreStatements.length : 1;
+        const versionedCost = meta.hasContents ? 1 : 0;
+        if (coreCost + versionedCost > remainingBudget) {
+          partialCleanup = true;
+          console.warn(
+            `[deleteContentByPk] skipped external SQL cleanup for ${meta.target.name || meta.target.id} (${pk}): subrequest budget exceeded`
+          );
+          continue;
+        }
+        remainingBudget -= coreCost + versionedCost;
+        sqlTasksToRun.push({
+          target: meta.target,
+          coreStatements,
+          cleanVersionedBlobs: meta.hasContents
+        });
+      }
+
+      const objectTasksToRun: Array<{ target: ExternalStorageTarget; keys: string[] }> = [];
+      for (const target of objectTargetsMap.values()) {
+        const cost = urgentHtmlKeys.length;
+        if (cost > remainingBudget) {
+          partialCleanup = true;
+          console.warn(
+            `[deleteContentByPk] skipped external object cleanup for ${target.name || target.id} (${pk}): subrequest budget exceeded`
+          );
+          continue;
+        }
+        remainingBudget -= cost;
+        objectTasksToRun.push({ target, keys: urgentHtmlKeys });
+      }
+
+      const sqlResults = await Promise.allSettled(
+        sqlTasksToRun.map(async task => {
+          await executeRemoteSqlBatch(task.target, task.coreStatements, {
+            timeoutMs: 4_000,
+            allowLocalLoopback: policy?.allowLocalLoopback
+          });
+          if (task.cleanVersionedBlobs) {
+            try {
+              // content_blob_versions 在旧/归档库中可能不存在：独立执行并忽略缺表错误，
+              // 绝不阻断前面的 content_blobs 删除，也不误报 partialCleanup
+              await executeRemoteSql(
+                task.target,
+                `DELETE FROM content_blob_versions WHERE pk = ?`,
+                [pk],
+                { timeoutMs: 4_000, allowLocalLoopback: policy?.allowLocalLoopback }
+              );
+            } catch (err) {
+              if (!isNoSuchTableError(err)) throw err;
+            }
+          }
+        })
+      );
+      sqlResults.forEach((res, idx) => {
+        if (res.status === "rejected") {
+          partialCleanup = true;
+          const target = sqlTasksToRun[idx]?.target;
+          console.warn(`[deleteContentByPk] external SQL cleanup failed (${target?.name || target?.id}, ${pk}):`, res.reason);
+        }
+      });
+
+      if (objectTasksToRun.length > 0) {
+        const objectDeletes = objectTasksToRun.flatMap(task =>
+          task.keys.map(key => ({
+            target: task.target,
+            key,
+            promise: deleteExternalObject(task.target, key, { policy, timeoutMs: 4_000 })
+          }))
+        );
+        const objResults = await Promise.allSettled(objectDeletes.map(item => item.promise));
+        objResults.forEach((res, idx) => {
+          if (res.status === "rejected") {
+            partialCleanup = true;
+            const item = objectDeletes[idx];
+            console.warn(
+              `[deleteContentByPk] external object cleanup failed (${item?.target.name || item?.target.id}, ${item?.key}):`,
+              res.reason
+            );
+          }
+        });
+      }
+
+      // 优先保障外部持久存储清理后，再用剩余子请求预算清理 R2 边缘缓存；预算不足时截断并标记 partialCleanup
+      if (cacheOrigins && cacheOrigins.length > 0 && urgentHtmlKeys.length > 0) {
+        const perKeyCost = cacheOrigins.length;
+        const allowedKeys = Math.min(urgentHtmlKeys.length, Math.floor(remainingBudget / perKeyCost));
+        if (allowedKeys > 0) {
+          remainingBudget -= allowedKeys * perKeyCost;
+          const keysToPurge = urgentHtmlKeys.slice(0, allowedKeys);
+          await Promise.allSettled(keysToPurge.map(k => purgeR2EdgeCache(k, { cacheOrigins })));
+        }
+        if (allowedKeys < urgentHtmlKeys.length) {
+          partialCleanup = true;
+          console.warn(
+            `[deleteContentByPk] skipped ${urgentHtmlKeys.length - allowedKeys}/${urgentHtmlKeys.length} edge cache purge(s) for ${pk}: subrequest budget exceeded`
+          );
+        }
+      }
+    }
+
+    return partialCleanup ? { deleted: true, partialCleanup: true } : { deleted: true };
+  }));
 }

@@ -44,8 +44,10 @@ const IMAGE_TASK_KICK_TOTAL_LIMIT = 4;
 const MAX_IMAGE_TASK_ATTEMPTS = 3;
 const PROCESSING_STALE_MS = 10 * 60 * 1000;
 // failed 任务的重试冷却拉长到 72 小时，防止永久 404 死图每 6 小时反复复活刷 D1 写配额。
-const FAILED_RETRY_COOLDOWN_MS = 72 * 60 * 60 * 1000;
-const PERMANENT_IMAGE_ERROR_RE = /\b(?:404|410)\b/;
+export const FAILED_RETRY_COOLDOWN_MS = 72 * 60 * 60 * 1000;
+export const PERMANENT_IMAGE_ERROR_RE = /\b(?:404|410)\b/;
+export const DEFERRED_IMAGE_ERROR = "deferred:window";
+export const SUPERSEDED_IMAGE_ERROR = "superseded:removed";
 
 export type ImageTaskStatus = "pending" | "processing" | "done" | "failed";
 
@@ -79,18 +81,17 @@ function warnTasks(message: string, err?: unknown): void {
 }
 
 /**
- * 把一篇正文的图片任务写进队列。
- *
- * 重同步同一篇正文时只补插新对象名：已 done 的不再下载；failed 且已过冷却期
- * （updated_at 早于 6 小时前）的重新排队，attempts 归零并刷新为本次的新签名 URL。
- * 重排队用条件 UPDATE 按数据库当前 status='failed' 做 CAS，防止读取后状态被
- * 其他消费者改掉时误复活；done/pending/processing 行完全不动。
+ * 构造一篇正文的图片队列与淘汰语句（供 upsertContent 同批原子提交或独立入队复用）。
  */
-export async function enqueueImageTasksDetailed(
+export async function buildImageTaskStatements(
   contentPk: string,
-  tasks: PreparedImageTask[]
-): Promise<{ enqueued: number; hasPending: boolean }> {
-  if (!tasks.length) return { enqueued: 0, hasPending: false };
+  tasks: PreparedImageTask[],
+  opts?: { supersedeMissingFailed?: boolean; referencedObjectKeys?: Iterable<string> }
+): Promise<{ stmts: unknown[]; queueStmtCount: number; hasPending: boolean }> {
+  const supersedeMissing = Boolean(opts?.supersedeMissingFailed);
+  if (!tasks.length && !supersedeMissing) {
+    return { stmts: [], queueStmtCount: 0, hasPending: false };
+  }
 
   const nowMs = Date.now();
   const now = new Date(nowMs).toISOString();
@@ -100,10 +101,18 @@ export async function enqueueImageTasksDetailed(
     `SELECT object_key, status, attempts, updated_at, last_error FROM image_tasks WHERE content_pk = ?`
   ).all<{ object_key: string; status: string; attempts: number; updated_at: string; last_error: string | null }>(contentPk);
   const known = new Map(existing.map(row => [row.object_key, row]));
+  const taskKeySet = new Set(tasks.map(t => t.objectKey));
+  const referencedKeySet = opts?.referencedObjectKeys
+    ? new Set([...taskKeySet, ...opts.referencedObjectKeys])
+    : taskKeySet;
+  const seenTaskKeys = new Set<string>();
 
   const stmts: unknown[] = [];
+  let queueStmtCount = 0;
   let hasPending = false;
   for (const task of tasks) {
+    if (seenTaskKeys.has(task.objectKey)) continue;
+    seenTaskKeys.add(task.objectKey);
     const row = known.get(task.objectKey);
     if (!row) {
       stmts.push(db.prepare(`
@@ -111,25 +120,57 @@ export async function enqueueImageTasksDetailed(
           (content_pk, image_url, object_key, status, attempts, created_at, updated_at)
         VALUES (?, ?, ?, 'pending', 0, ?, ?)
       `).raw(contentPk, task.imageUrl, task.objectKey, now, now));
+      queueStmtCount++;
       continue;
     }
     if (row.status === "pending" || (row.status === "processing" && row.updated_at < staleBefore)) {
       hasPending = true;
       continue;
     }
-    // 冷却期已过的 failed 行：仅对非永久 404/410 错误复活重排队
+    // 冷却期已过的 failed 行（或因 50 图窗口退出的 deferred:window、删图后重新加回的 superseded:removed）：仅对非永久 404/410 错误复活重排队
     if (row.status === "failed") {
-      if (row.updated_at >= retryBefore) continue;
+      const isDeferredOrSuperseded =
+        row.last_error === DEFERRED_IMAGE_ERROR || row.last_error === SUPERSEDED_IMAGE_ERROR;
+      if (!isDeferredOrSuperseded && row.updated_at >= retryBefore) continue;
       if (row.last_error && PERMANENT_IMAGE_ERROR_RE.test(row.last_error)) continue;
       stmts.push(db.prepare(`
         UPDATE image_tasks
-        SET status = 'pending', attempts = 0, image_url = ?, updated_at = ?
+        SET status = 'pending', attempts = 0, last_error = NULL, image_url = ?, updated_at = ?
         WHERE content_pk = ? AND object_key = ?
-          AND status = 'failed' AND updated_at < ?
-      `).raw(task.imageUrl, now, contentPk, task.objectKey, retryBefore));
+          AND status = 'failed' AND (last_error IN (?, ?) OR updated_at < ?)
+      `).raw(task.imageUrl, now, contentPk, task.objectKey, DEFERRED_IMAGE_ERROR, SUPERSEDED_IMAGE_ERROR, retryBefore));
+      queueStmtCount++;
     }
   }
 
+  // 完整正文已删除某张旧图时，将仍处于可重试态的旧 failed 任务标记为 superseded:removed（不命中 404/410，日后重新加回可立即复活）；
+  // 若图片仍在正文中但被挤出前 50 张窗口，则标记为 deferred:window，保留恢复重排队资格。
+  if (supersedeMissing) {
+    for (const row of existing) {
+      if (taskKeySet.has(row.object_key)) continue;
+      if (row.status !== "failed") continue;
+      if (row.last_error && PERMANENT_IMAGE_ERROR_RE.test(row.last_error)) continue;
+      const nextLastError = referencedKeySet.has(row.object_key)
+        ? DEFERRED_IMAGE_ERROR
+        : SUPERSEDED_IMAGE_ERROR;
+      if (row.last_error === nextLastError) continue;
+      stmts.push(db.prepare(`
+        UPDATE image_tasks
+        SET last_error = ?, updated_at = ?
+        WHERE content_pk = ? AND object_key = ? AND status = 'failed'
+      `).raw(nextLastError, now, contentPk, row.object_key));
+    }
+  }
+
+  return { stmts, queueStmtCount, hasPending };
+}
+
+export async function enqueueImageTasksDetailed(
+  contentPk: string,
+  tasks: PreparedImageTask[],
+  opts?: { supersedeMissingFailed?: boolean; referencedObjectKeys?: Iterable<string> }
+): Promise<{ enqueued: number; hasPending: boolean }> {
+  const { stmts, hasPending } = await buildImageTaskStatements(contentPk, tasks, opts);
   if (!stmts.length) return { enqueued: 0, hasPending };
   const batchResults = await db.batch(stmts);
   if (!Array.isArray(batchResults)) return { enqueued: stmts.length, hasPending };

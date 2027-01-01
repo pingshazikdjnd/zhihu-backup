@@ -10,6 +10,7 @@ export type SyncConfig = {
   commentsUpvotes: CommentSyncMode;
   commentsFollowing: CommentSyncMode;
   followingSensitivity: "strict" | "standard" | "relaxed";
+  upvotesIncrementalDays: 0 | 30;
   preferredAiModel: string;
   // 正文图片备份质量（Worker 端 processContentImages 读取）
   imageQuality: ImageQuality;
@@ -27,6 +28,7 @@ export const DEFAULT_CFG: SyncConfig = {
   commentsUpvotes: "hot",
   commentsFollowing: "hot",
   followingSensitivity: "standard",
+  upvotesIncrementalDays: 0,
   preferredAiModel: "@cf/qwen/qwen3-30b-a3b-fp8",
   imageQuality: "original",
   fallbackAiBaseUrl: "",
@@ -35,7 +37,7 @@ export const DEFAULT_CFG: SyncConfig = {
 };
 
 export const CFG_SECTION_FIELDS: Record<CfgSection, readonly (keyof SyncConfig)[]> = {
-  comments: ["commentsMyAnswers", "commentsCollections", "commentsUpvotes", "commentsFollowing", "followingSensitivity"],
+  comments: ["commentsMyAnswers", "commentsCollections", "commentsUpvotes", "commentsFollowing", "followingSensitivity", "upvotesIncrementalDays"],
   image: ["imageQuality"],
   ai: ["preferredAiModel", "fallbackAiBaseUrl", "fallbackAiModel", "hasFallbackAiKey"]
 };
@@ -54,7 +56,15 @@ export function mergeCleanSections(
   incoming: SyncConfig,
   sectionsToApply: readonly CfgSection[]
 ): SyncConfig {
-  const mergedIncoming: SyncConfig = { ...DEFAULT_CFG, ...incoming };
+  const sanitizedIncoming: Partial<SyncConfig> = {};
+  for (const [k, v] of Object.entries(incoming as Record<string, unknown>)) {
+    if (v !== undefined) (sanitizedIncoming as Record<string, unknown>)[k] = v;
+  }
+  const mergedIncoming: SyncConfig = {
+    ...DEFAULT_CFG,
+    ...sanitizedIncoming,
+    upvotesIncrementalDays: Number(sanitizedIncoming.upvotesIncrementalDays) === 30 ? 30 : 0
+  };
   const next: SyncConfig = { ...prev };
   for (const section of sectionsToApply) {
     for (const field of CFG_SECTION_FIELDS[section]) {

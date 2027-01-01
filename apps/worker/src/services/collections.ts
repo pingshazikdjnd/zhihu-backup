@@ -382,3 +382,69 @@ export async function getCollectionDetail(
     hasMore
   };
 }
+
+/**
+ * 网页端显式手动移出收藏夹条目（永不自动调用，仅响应用户确认后的主动操作）。
+ * 注意：仅将本地 collection_items.is_removed 设为 1（不删正文备份）；
+ * 同步以知乎远端收藏夹为准，若知乎原收藏夹仍保留该条目，下次快照同步会自动恢复，属预期行为。
+ */
+export async function removeCollectionItemManual(
+  collectionId: string,
+  sourceType: string,
+  sourceId: string
+): Promise<{ removed: boolean; notFound?: boolean }> {
+  return withKeyLock(`collection:${collectionId}`, async () => {
+    // 优先查当前仍在收藏夹中的有效行，防止历史重复行导致误命中已移除记录
+    const activeRow = await db.prepare(`
+      SELECT id, title
+      FROM collection_items
+      WHERE collection_id = ? AND source_type = ? AND source_id = ? AND is_removed = 0
+      ORDER BY id DESC
+      LIMIT 1
+    `).get<{ id: number; title: string | null }>(collectionId, sourceType, sourceId);
+
+    if (!activeRow) {
+      const anyRow = await db.prepare(`
+        SELECT 1 AS ok
+        FROM collection_items
+        WHERE collection_id = ? AND source_type = ? AND source_id = ?
+        LIMIT 1
+      `).get(collectionId, sourceType, sourceId);
+      if (!anyRow) return { removed: false, notFound: true };
+      return { removed: false };
+    }
+
+    const now = new Date().toISOString();
+    const key = `${sourceType}:${sourceId}`;
+    const col = await db.prepare(`SELECT title FROM collections WHERE id = ?`).get<{ title: string }>(collectionId);
+    const colTitle = col?.title || collectionId;
+
+    // 单 db.batch() 原子提交：仅当本次真正将 is_removed 由 0→1（changes() > 0）时才写入审计事件，兼顾跨 isolate 幂等
+    const payloadJson = JSON.stringify({ collectionId, sourceType, sourceId, manual: true });
+    const batchResults = await db.batch([
+      db.prepare(`
+        UPDATE collection_items
+        SET is_removed = 1, removed_at = ?, last_seen_at = ?
+        WHERE collection_id = ? AND source_type = ? AND source_id = ? AND is_removed = 0
+      `).raw(now, now, collectionId, sourceType, sourceId),
+      db.prepare(`
+        INSERT INTO change_events (
+          event_type, entity_type, entity_pk, content_pk, summary, payload_json, created_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?
+        WHERE changes() > 0
+      `).raw(
+        "collection.item_removed",
+        "collection_item",
+        `${collectionId}:${key}`,
+        key,
+        `${colTitle} - ${activeRow.title || key}（手动移出）`,
+        payloadJson,
+        now
+      )
+    ]);
+    const firstRes = Array.isArray(batchResults) ? batchResults[0] : null;
+    const changedRows = Number((firstRes as any)?.meta?.changes ?? (firstRes as any)?.changes ?? 0);
+    return { removed: changedRows > 0 };
+  });
+}
