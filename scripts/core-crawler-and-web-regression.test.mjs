@@ -2616,6 +2616,7 @@ export default function VirtualList({ items, renderItem, endSentinelRef }) {
           if (node == null || typeof node === "boolean") return "";
           if (typeof node === "string" || typeof node === "number") return String(node);
           if (Array.isArray(node)) return node.map(textOf2).join("");
+          if (typeof node.type === "function") return textOf2(node.type(node.props || {}));
           return textOf2(node.props?.children);
         };
 
@@ -2700,6 +2701,82 @@ export default function VirtualList({ items, renderItem, endSentinelRef }) {
         assert.ok(qIds.includes("q51"), "Boundary q51 must not be skipped after offset shift");
         assert.equal(store2.questionsStore.page, 1);
         assert.equal(store2.questionsStore.hasMore, true);
+        react2.__unmount();
+
+        // Case C: Repeated mutations exhausting retriesLeft surface an explicit error banner and allow page-1 recovery
+        const exhaustColReqs = [];
+        const pendingColResolvers = [];
+        store2.allCollectionsStore.activeTab = "items";
+        store2.allCollectionsStore.collections = [{ id: "col-1", title: "C1" }];
+        store2.allCollectionsStore.collectionsLoaded = true;
+        store2.allCollectionsStore.collectionsFetchedAt = Date.now();
+        store2.allCollectionsStore.items = Array.from({ length: 50 }, (_, idx) => mkItem(idx + 1));
+        store2.allCollectionsStore.itemsPage = 1;
+        store2.allCollectionsStore.itemsLoaded = true;
+        store2.allCollectionsStore.hasMoreItems = true;
+        store2.allCollectionsStore.itemsFetchedAt = Date.now();
+        api2.__setApiHandler(reqPath => {
+          exhaustColReqs.push(reqPath);
+          return new Promise(res => { pendingColResolvers.push(res); });
+        });
+        const colTreeEx = react2.__mount(() => CollectionsPage());
+        findNodes2(colTreeEx, () => false);
+        vl2.lastEndSentinelRef({});
+        ioCallback([{ isIntersecting: true }]);
+        for (let step = 0; step < 3; step++) {
+          store2.invalidateCollectionMutationStores();
+          const resolveFn = pendingColResolvers.shift();
+          assert.equal(typeof resolveFn, "function", `Expected in-flight CollectionsPage request at step ${step}`);
+          resolveFn({ data: [mkItem(999)] });
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+        assert.deepEqual(exhaustColReqs, [
+          "/api/collections/items?page=2&sort=time",
+          "/api/collections/items?page=1&sort=time",
+          "/api/collections/items?page=1&sort=time"
+        ]);
+        const colErrTree = react2.__render();
+        assert.ok(textOf2(colErrTree).includes("请点击重试从第 1 页重新加载"), "Exhausted CollectionsPage retries must surface error banner");
+        const colRetryBtn = findNodes2(colErrTree, n => n.type === "button" && textOf2(n).includes("点击重试"))[0];
+        assert.ok(colRetryBtn, "CollectionsPage error banner must render retry button");
+        colRetryBtn.props.onClick();
+        assert.equal(exhaustColReqs[exhaustColReqs.length - 1], "/api/collections/items?page=1&sort=time", "Retry button after exhaustion must request page 1");
+        pendingColResolvers.shift()({ data: [mkItem(2)] });
+        await new Promise(resolve => setTimeout(resolve, 0));
+        react2.__unmount();
+
+        const exhaustQReqs = [];
+        const pendingQResolvers = [];
+        store2.questionsStore.list = Array.from({ length: 50 }, (_, idx) => mkQ(idx + 1));
+        store2.questionsStore.page = 1;
+        store2.questionsStore.q = "topic";
+        store2.questionsStore.total = 100;
+        store2.questionsStore.hasMore = true;
+        store2.questionsStore.fetchedAt = Date.now();
+        api2.__setApiHandler(reqPath => {
+          exhaustQReqs.push(reqPath);
+          return new Promise(res => { pendingQResolvers.push(res); });
+        });
+        const qTreeEx = react2.__mount(() => {
+          const outer = QuestionsPage();
+          return outer.type(outer.props);
+        });
+        const qLoadMore = findNodes2(qTreeEx, n => n.type === "button" && textOf2(n).includes("加载更多"))[0];
+        qLoadMore.props.onClick();
+        for (let step = 0; step < 3; step++) {
+          store2.invalidateCollectionMutationStores();
+          const resolveFn = pendingQResolvers.shift();
+          assert.equal(typeof resolveFn, "function", `Expected in-flight QuestionsPage request at step ${step}`);
+          resolveFn({ data: [mkQ(999)], total: 100 });
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+        assert.deepEqual(exhaustQReqs, [
+          "/api/questions?page=2&q=topic",
+          "/api/questions?page=1&q=topic&fresh=1",
+          "/api/questions?page=1&q=topic&fresh=1"
+        ]);
+        const qErrTree = react2.__render();
+        assert.ok(textOf2(qErrTree).includes("请刷新或重新提交搜索"), "Exhausted QuestionsPage retries must surface error banner");
         react2.__unmount();
       } finally {
         if (prevWin2 === undefined) delete globalThis.window;

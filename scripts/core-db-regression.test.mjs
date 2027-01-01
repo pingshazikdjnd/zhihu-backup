@@ -9544,7 +9544,25 @@ test("PR #26 deep-audit worker fixes: legacy external D1 delete, discovery degra
       "Recovering identical body hash must not insert duplicate content_versions rows"
     );
 
-    // Fault injection (b): fail D1 batch again, simulate residual R2 object, then retry delete and verify full cleanup
+    // Fault injection (b): fail R2 delete before removing body objects -> GET detail must still read intact R2 body by stripping __deleting__: prefix
+    const origR2Delete = envTwoPhase.BUCKET.delete.bind(envTwoPhase.BUCKET);
+    let failNextR2Delete = true;
+    envTwoPhase.BUCKET.delete = async keys => {
+      if (failNextR2Delete) {
+        failNextR2Delete = false;
+        throw new Error("injected R2 delete failure before body removal");
+      }
+      return origR2Delete(keys);
+    };
+    const r2FailDelRes = await callWorker(envTwoPhase, "/api/contents/answer%3A74007/delete", authJson("test-secret", {}));
+    assert.ok(r2FailDelRes.status >= 500, `R2 delete failure must return 5xx, got ${r2FailDelRes.status}`);
+    const detailWhileDeleting = await (await callWorker(envTwoPhase, "/api/contents/answer%3A74007")).json();
+    assert.ok(
+      String(detailWhileDeleting?.content?.content_html || "").includes("two-phase safe delete body content"),
+      "GET /api/contents/:pk must strip __deleting__: prefix and still serve intact R2 body after R2 delete failure"
+    );
+
+    // Fault injection (c): fail D1 batch again, simulate residual R2 object, then retry delete and verify full cleanup
     failNextBatch = true;
     const failedDelRes2 = await callWorker(envTwoPhase, "/api/contents/answer%3A74007/delete", authJson("test-secret", {}));
     assert.ok(failedDelRes2.status >= 500);

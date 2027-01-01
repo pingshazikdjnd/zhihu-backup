@@ -135,9 +135,15 @@ contentRoutes.get("/:pk", async c => {
   const pk = c.req.param("pk");
   const detail = await getContentDetail(pk);
   if (detail && detail.content) {
-    // 新 key 带 content_hash（旧版本不会被覆盖）；读不到就回落旧 key，兼容历史数据
+    // 新 key 带 content_hash（旧版本不会被覆盖）；读不到就回落旧 key，兼容历史数据。
+    // 删除中断留下的 __deleting__:<hash> 标记仅在读取对象时剥离前缀：若 R2 删除前就失败，
+    // 原对象仍可直接读回；若对象已删则沿用后续回退逻辑，且不缓存空文本。
     const rawHash = detail.content.content_hash as string | null | undefined;
-    const hash = rawHash && !rawHash.startsWith(DELETING_CONTENT_HASH_PREFIX) ? rawHash : null;
+    const hash = rawHash
+      ? (rawHash.startsWith(DELETING_CONTENT_HASH_PREFIX)
+          ? rawHash.slice(DELETING_CONTENT_HASH_PREFIX.length) || null
+          : rawHash)
+      : null;
     let htmlFound = false;
 
     const cacheOrigin = resolveEdgeCacheOrigin(c.req.url, c.env.ALLOWED_ORIGIN);

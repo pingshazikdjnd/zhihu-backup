@@ -67,7 +67,7 @@ export default function DashboardPage() {
   const [updatedAt, setUpdatedAt] = useState(dashboardStore.fetchedAt);
   const reqSeqRef = useRef(0);
 
-  const loadAll = useCallback((forceFresh = false, retryOnMutated = true) => {
+  const loadAll = useCallback((forceFresh = false, retriesLeft = 2) => {
     const seq = ++reqSeqRef.current;
     const gen = getStoreGeneration();
     const mutGen = getCollectionMutationGeneration();
@@ -87,9 +87,13 @@ export default function DashboardPage() {
     let retried = false;
     const checkMutatedOrRetry = () => {
       if (mutGen === getCollectionMutationGeneration()) return false;
-      if (!retried && retryOnMutated && reqSeqRef.current === seq) {
+      if (!retried && reqSeqRef.current === seq) {
         retried = true;
-        loadAll(true, false);
+        if (retriesLeft > 0) {
+          loadAll(true, retriesLeft - 1);
+        } else {
+          setStatsError("收藏记录刚发生变化，请点击刷新");
+        }
       }
       return true;
     };

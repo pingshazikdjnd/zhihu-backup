@@ -73,7 +73,7 @@ function QuestionList() {
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
 
-  const fetchPage = async (p: number, queryStr = activeQ, fresh = false, retryOnMutated = true) => {
+  const fetchPage = async (p: number, queryStr = activeQ, fresh = false, retriesLeft = 2) => {
     const seq = ++reqIdRef.current;
     const gen = getStoreGeneration();
     const mutGen = getCollectionMutationGeneration();
@@ -89,7 +89,8 @@ function QuestionList() {
       const res = await api<{ data: QuestionRow[]; total?: number }>(`/api/questions?${qs.toString()}`);
       if (!aliveRef.current || seq !== reqIdRef.current || gen !== getStoreGeneration()) return;
       if (mutGen !== getCollectionMutationGeneration()) {
-        if (retryOnMutated) void fetchPage(1, committedQ, true, false);
+        if (retriesLeft > 0) void fetchPage(1, committedQ, true, retriesLeft - 1);
+        else setError("收藏记录刚发生变化，请刷新或重新提交搜索");
         return;
       }
       const incoming = Array.isArray(res?.data) ? res.data : [];
