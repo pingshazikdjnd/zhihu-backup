@@ -66,9 +66,10 @@ async function computeAndStoreQuestionsPage1(env: Bindings): Promise<{ data: any
           { httpMetadata: { contentType: "application/json; charset=utf-8" } }
         );
       } catch { /* ignore */ }
-      // put 期间若发生失效，晚完成的旧快照会覆盖并发删除结果，需要再次删除
+      // put 期间若发生失效，晚完成的旧快照会覆盖并发删除结果；
+      // 必须走 invalidateQuestionsPage1Cache 在补偿删除前后都递增代次并清空内存，阻断并发读回填旧快照。
       if (state.generation !== startGen) {
-        await env.BUCKET.delete(R2_QUESTIONS_PAGE1_KEY).catch(() => {});
+        await invalidateQuestionsPage1Cache(env);
       }
     }
   }

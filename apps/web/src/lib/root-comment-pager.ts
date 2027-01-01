@@ -24,6 +24,10 @@ export type RootCommentPagerState<T> = {
   offset: number;
   cursor: string | undefined;
   hasMore: boolean;
+  /** 最近一次响应观测到的窗口末端（与已确认 offset 分离，避免降级末页无限重复请求） */
+  windowEnd?: number;
+  /** 最近一次响应是否处于降级态 */
+  degraded?: boolean;
 };
 
 export type RootCommentsSort = "default" | "latest";
@@ -65,7 +69,9 @@ export function createRootCommentPagerState(
       committedCount: 0,
       offset: 0,
       cursor: undefined,
-      hasMore: initialHasMore !== undefined ? initialHasMore : true
+      hasMore: initialHasMore !== undefined ? initialHasMore : true,
+      windowEnd: items.length,
+      degraded: true
     };
   }
   return {
@@ -73,7 +79,9 @@ export function createRootCommentPagerState(
     committedCount: items.length,
     offset: items.length,
     cursor: initialNextCursor || undefined,
-    hasMore: initialHasMore !== undefined ? initialHasMore : items.length >= 20
+    hasMore: initialHasMore !== undefined ? initialHasMore : items.length >= 20,
+    windowEnd: items.length,
+    degraded: false
   };
 }
 
@@ -83,8 +91,8 @@ export function isRootCommentsWindowReached(
   state: RootCommentPagerState<any>,
   sort?: RootCommentsSort
 ): boolean {
-  const offset = state ? state.offset : 0;
-  return sort === "latest" && offset >= 1000;
+  const end = state && typeof state.windowEnd === "number" ? state.windowEnd : (state ? state.offset : 0);
+  return sort === "latest" && end >= 1000;
 }
 
 export function buildNextRootCommentsRequest(
@@ -114,12 +122,15 @@ export function buildNextRootCommentsRequest(
 export function applyRootCommentsPage(
   state: RootCommentPagerState<any>,
   res: RootCommentPageResponse<any>,
-  limit: number
+  limit: number,
+  reqOffset?: number
 ): RootCommentPagerState<any> {
   const stateItems = state && Array.isArray(state.items) ? state.items : [];
   const committedCount = state && typeof state.committedCount === "number" ? state.committedCount : 0;
   const base = stateItems.slice(0, committedCount);
   const newItems = res && Array.isArray(res.data) ? res.data : [];
+  const baseOffset = state && typeof state.offset === "number" ? state.offset : 0;
+  const effectiveReqOffset = typeof reqOffset === "number" && Number.isFinite(reqOffset) ? reqOffset : baseOffset;
 
   // newItems 自身按 id 去重（同 id 取最新），并保持首次出现的位置
   const dedupedNew = [];
@@ -151,9 +162,11 @@ export function applyRootCommentsPage(
     return {
       items: base.concat(provisional),
       committedCount,
-      offset: state ? state.offset : 0,
+      offset: baseOffset,
       cursor: state ? state.cursor : undefined,
-      hasMore: typeof res.hasMore === "boolean" ? res.hasMore : true
+      hasMore: typeof res.hasMore === "boolean" ? res.hasMore : true,
+      windowEnd: Math.max(baseOffset, effectiveReqOffset + newItems.length),
+      degraded: true
     };
   }
 
@@ -174,11 +187,14 @@ export function applyRootCommentsPage(
       merged.push(item);
     }
   }
+  const nextOffset = baseOffset + newItems.length;
   return {
     items: merged,
     committedCount: merged.length,
-    offset: (state ? state.offset : 0) + newItems.length,
+    offset: nextOffset,
     cursor: typeof res.nextCursor === "string" && res.nextCursor ? res.nextCursor : undefined,
-    hasMore: typeof res.hasMore === "boolean" ? res.hasMore : newItems.length >= limit
+    hasMore: typeof res.hasMore === "boolean" ? res.hasMore : newItems.length >= limit,
+    windowEnd: nextOffset,
+    degraded: false
   };
 }

@@ -2814,6 +2814,19 @@ export default function VirtualList({ items, renderItem, endSentinelRef }) {
         );
         assert.equal(pagerMod.isRootCommentsWindowReached({ items: [], committedCount: 1000, offset: 1000, cursor: undefined, hasMore: true }, "latest"), true);
         assert.equal(pagerMod.isRootCommentsWindowReached({ items: [], committedCount: 1000, offset: 1000, cursor: undefined, hasMore: true }, "default"), false);
+        // [CodeRabbit #1 round-2] Degraded final page at offset=980+20 stops normal pagination via windowEnd without advancing committed offset
+        const beforeDegradedEnd = { items: Array.from({ length: 980 }, (_, i) => ({ id: `r${i}` })), committedCount: 980, offset: 980, cursor: undefined, hasMore: true };
+        const degradedEndPage = pagerMod.applyRootCommentsPage(
+          beforeDegradedEnd,
+          { data: Array.from({ length: 20 }, (_, i) => ({ id: `r${980 + i}` })), hasMore: true, degraded: true },
+          20,
+          980
+        );
+        assert.equal(degradedEndPage.offset, 980, "Degraded page must NOT advance committed offset");
+        assert.equal(degradedEndPage.windowEnd, 1000, "Degraded final page must track observed windowEnd");
+        assert.equal(degradedEndPage.degraded, true, "Degraded state must be preserved for explicit retry UI");
+        assert.equal(pagerMod.isRootCommentsWindowReached(degradedEndPage, "latest"), true, "Window check must stop pagination even when offset stays at 980");
+        assert.equal(pagerMod.isRootCommentsWindowReached(degradedEndPage, "default"), false);
 
         // [P2-4] stripHtmlToText must not leave an unpaired UTF-16 high surrogate at truncation boundary
         const fmtMod = await import(pathToFileURL(path.join(uiDir2, "lib", "format.js")).href);

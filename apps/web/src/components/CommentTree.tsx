@@ -657,8 +657,8 @@ function RootCommentList({
   const resolvedPkRef = useRef(resolvedPk);
   resolvedPkRef.current = resolvedPk;
 
-  const handleLoadMore = async () => {
-    if (loadMoreInFlightRef.current || !resolvedPk || latestWindowReached) return;
+  const handleLoadMore = async (allowDegradedRetry = false) => {
+    if (loadMoreInFlightRef.current || !resolvedPk || (latestWindowReached && !allowDegradedRetry)) return;
     const reqPk = resolvedPk;
     const reqSeq = ++loadMoreSeqRef.current;
     loadMoreInFlightRef.current = true;
@@ -669,7 +669,7 @@ function RootCommentList({
       const req = buildNextRootCommentsRequest(pager, limit, sort);
       const res = await fetchRootComments(reqPk, req);
       if (reqPk !== resolvedPkRef.current || reqSeq !== loadMoreSeqRef.current) return;
-      setPager(prev => applyRootCommentsPage(prev, res, req.limit ?? limit));
+      setPager(prev => applyRootCommentsPage(prev, res, req.limit ?? limit, req.offset ?? 0));
     } catch (e: any) {
       if (reqPk !== resolvedPkRef.current || reqSeq !== loadMoreSeqRef.current) return;
       setLoadError(e?.message || "加载更多评论失败");
@@ -697,7 +697,7 @@ function RootCommentList({
         <div style={{ textAlign: "center", padding: "16px 0" }}>
           <button
             type="button"
-            onClick={handleLoadMore}
+            onClick={() => handleLoadMore(false)}
             disabled={loadingMore}
             className="btn-ghost"
             style={{
@@ -745,7 +745,36 @@ function RootCommentList({
 
       {hasMore && latestWindowReached && (
         <div style={{ textAlign: "center", padding: "12px 0", fontSize: 13, color: "var(--zhihu-meta)" }}>
-          按「最新」排序最多展示前 {LATEST_ROOT_COMMENTS_MAX_WINDOW} 条根评论，切换为「默认」排序可继续浏览更多评论。
+          <div>
+            按「最新」排序最多展示前 {LATEST_ROOT_COMMENTS_MAX_WINDOW} 条根评论，切换为「默认」排序可继续浏览更多评论。
+          </div>
+          {pager.degraded && (
+            <div style={{ marginTop: 8 }}>
+              <button
+                type="button"
+                onClick={() => handleLoadMore(true)}
+                disabled={loadingMore}
+                className="btn-ghost"
+                style={{
+                  cursor: loadingMore ? "not-allowed" : "pointer",
+                  padding: "6px 14px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--zhihu-border)",
+                  background: "var(--zhihu-card)",
+                  color: "var(--zhihu-blue)",
+                  fontSize: "13px",
+                  fontWeight: 500
+                }}
+              >
+                {loadingMore ? "正在重试…" : "外部库降级，重试当前页"}
+              </button>
+              {loadError && (
+                <div style={{ fontSize: 13, color: "var(--zhihu-red)", marginTop: 6 }}>
+                  {loadError}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

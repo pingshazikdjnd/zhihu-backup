@@ -9985,23 +9985,43 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
       INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, content_html, content_md, content_hash, voteup_count, is_deleted, is_collapsed, first_seen_at, last_seen_at)
       VALUES ('answer:race-del', 'answer', 'race-del', 'Race Del', 'https://zhihu.com/q/1/a/r1', 'AuthR', '', '', 'hr1', 500, 0, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
     `).run();
-    let releaseRecBucket;
-    let recBucketIntercepted = false;
-    const origRecBucketGet = envRecRace.BUCKET.get.bind(envRecRace.BUCKET);
-    envRecRace.BUCKET.get = async key => {
-      if (key === "meta/followed_users.json" && !recBucketIntercepted) {
-        recBucketIntercepted = true;
-        await new Promise(resolve => { releaseRecBucket = resolve; });
+    let releaseRecSql;
+    let signalSqlCaptured;
+    const sqlCaptured = new Promise(resolve => { signalSqlCaptured = resolve; });
+    let recSqlIntercepted = false;
+    const origRecPrepare = envRecRace.DB.prepare.bind(envRecRace.DB);
+    envRecRace.DB.prepare = sql => {
+      const stmt = origRecPrepare(sql);
+      if (typeof sql === "string" && sql.includes("WHERE c.is_deleted = 0 AND c.is_collapsed = 0")) {
+        const wrapAll = s => {
+          const origAll = s.all.bind(s);
+          const origBind = s.bind.bind(s);
+          return {
+            ...s,
+            bind: (...args) => wrapAll(origBind(...args)),
+            all: async (...args) => {
+              const res = await origAll(...args);
+              if (!recSqlIntercepted) {
+                recSqlIntercepted = true;
+                signalSqlCaptured?.();
+                await new Promise(resolve => { releaseRecSql = resolve; });
+              }
+              return res;
+            }
+          };
+        };
+        return wrapAll(stmt);
       }
-      return origRecBucketGet(key);
+      return stmt;
     };
     const inFlightFeedPromise = dbMod.dbContext.run(envRecRace.DB, () =>
       recFeedMod.getRecommendFeed(envRecRace, { channel: "mix", seed: 99, limit: 10 })
     );
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await sqlCaptured;
+    // SQL has already fetched stale 'answer:race-del' row; now delete and invalidate before returning
     envRecRace.DB.sqlite.prepare(`DELETE FROM contents WHERE pk = 'answer:race-del'`).run();
     recFeedMod.invalidateRecommendCache(envRecRace);
-    releaseRecBucket?.();
+    releaseRecSql?.();
     await inFlightFeedPromise;
     const freshFeedAfterRace = await dbMod.dbContext.run(envRecRace.DB, () =>
       recFeedMod.getRecommendFeed(envRecRace, { channel: "mix", seed: 99, limit: 10 })
@@ -10011,6 +10031,119 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
       false,
       "In-flight getScoredPool/getRecommendFeed must not repopulate cache after invalidateRecommendCache"
     );
+
+    // [CodeRabbit #1 round-2] End-to-end degraded sort=latest final page (healthy empty external shard + 1005 main rows) stops pager via windowEnd without advancing committed offset
+    const envLatestDeg = makeEnv();
+    await envLatestDeg.BUCKET.put(
+      "meta/external_storage_targets.json",
+      JSON.stringify([
+        {
+          id: "empty-latest-shard",
+          name: "Empty Comment Shard",
+          provider: "turso",
+          endpointUrl: "https://empty-latest.turso.io",
+          authToken: "tok-empty",
+          syncScopes: ["comments"],
+          storageRole: "offload",
+          enabled: true,
+          createdAt: "2026-12-01T00:00:00Z",
+          updatedAt: "2026-12-01T00:00:00Z"
+        }
+      ])
+    );
+    const prevFetchForDeg = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes("empty-latest.turso.io")) {
+        return new Response(
+          JSON.stringify({ results: [{ type: "ok", response: { type: "execute", result: { cols: [], rows: [] } } }] }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return prevFetchForDeg(url, init);
+    };
+    try {
+      envLatestDeg.DB.sqlite.prepare(`
+        INSERT INTO contents (pk, source_type, source_id, title, source_url, content_html, content_md, content_hash, comment_count, first_seen_at, last_seen_at)
+        VALUES ('answer:deg1005', 'answer', 'deg1005', 'Deg 1005', 'https://zhihu.com/q/1/a/deg1005', '', '', 'hdeg', 1005, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+      `).run();
+      const insDeg = envLatestDeg.DB.sqlite.prepare(`
+        INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+        VALUES (?, 'answer:deg1005', NULL, 'U', 'c', 0, 'h', '2026-01-01T00:00:00Z', '2026-12-30T00:00:00Z', 0, 0)
+      `);
+      envLatestDeg.DB.sqlite.exec("BEGIN");
+      for (let i = 1; i <= 1005; i++) insDeg.run(String(20_000 + i));
+      envLatestDeg.DB.sqlite.exec("COMMIT");
+      const degResp = await (
+        await callWorker(envLatestDeg, "/api/contents/answer:deg1005/root-comments?sort=latest&offset=980&limit=20")
+      ).json();
+      assert.equal(degResp.data.length, 20);
+      assert.equal(degResp.hasMore, true);
+      assert.equal(degResp.degraded, true);
+      const pagerUrl = await moduleUrlFor(path.join(repoRoot, "apps", "web", "src", "lib", "root-comment-pager.ts"), {});
+      const pagerMod = await import(pagerUrl);
+      const nextPager = pagerMod.applyRootCommentsPage(
+        { items: Array.from({ length: 980 }, (_, i) => ({ id: String(21_005 - i) })), committedCount: 980, offset: 980, cursor: undefined, hasMore: true },
+        degResp,
+        20,
+        980
+      );
+      assert.equal(nextPager.offset, 980);
+      assert.equal(nextPager.windowEnd, 1000);
+      assert.equal(nextPager.degraded, true);
+      assert.equal(pagerMod.isRootCommentsWindowReached(nextPager, "latest"), true);
+    } finally {
+      globalThis.fetch = prevFetchForDeg;
+    }
+
+    // [CodeRabbit #2 round-2] Compensating delete in computeAndStoreQuestionsPage1 must re-invalidate memory cache so concurrent GET during delete cannot stick stale data
+    const envQCompRace = makeEnv();
+    let releaseCompPut;
+    let releaseCompDel;
+    let compPutHit = false;
+    let compDelCalls = 0;
+    let compDelSecondReady;
+    const compDelSecondEntered = new Promise(resolve => { compDelSecondReady = resolve; });
+    const origCompPut = envQCompRace.BUCKET.put.bind(envQCompRace.BUCKET);
+    const origCompDel = envQCompRace.BUCKET.delete.bind(envQCompRace.BUCKET);
+    envQCompRace.BUCKET.put = async (key, val, opts) => {
+      if (key === "meta/questions_page1.json" && !compPutHit) {
+        compPutHit = true;
+        await new Promise(resolve => { releaseCompPut = resolve; });
+      }
+      return origCompPut(key, val, opts);
+    };
+    envQCompRace.BUCKET.delete = async key => {
+      if (key === "meta/questions_page1.json") {
+        compDelCalls++;
+        if (compDelCalls === 2) {
+          compDelSecondReady?.();
+          await new Promise(resolve => { releaseCompDel = resolve; });
+        }
+      }
+      return origCompDel(key);
+    };
+    envQCompRace.DB.sqlite.prepare(`
+      INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+      VALUES ('answer:qcomp', 'answer', 'qcomp', 'QComp', '99111', 'QComp Title', 'https://zhihu.com/q/99111/a/qcomp', '', '', 'hqc', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `).run();
+    envQCompRace.DB.sqlite.prepare(`
+      INSERT INTO upvotes (content_pk, first_seen_at, last_seen_at, upvote_time)
+      VALUES ('answer:qcomp', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+    `).run();
+    const coldCompReq = callWorker(envQCompRace, "/api/questions?page=1");
+    await new Promise(resolve => setTimeout(resolve, 10));
+    envQCompRace.DB.sqlite.prepare(`DELETE FROM upvotes WHERE content_pk = 'answer:qcomp'`).run();
+    envQCompRace.DB.sqlite.prepare(`DELETE FROM contents WHERE pk = 'answer:qcomp'`).run();
+    await questionsRouteMod.invalidateQuestionsPage1Cache(envQCompRace);
+    releaseCompPut?.();
+    await compDelSecondEntered;
+    // During compensating delete, concurrent GET reads resurrected stale R2 object
+    const midCompRead = await (await callWorker(envQCompRace, "/api/questions?page=1")).json();
+    assert.equal(midCompRead.total, 1);
+    releaseCompDel?.();
+    await coldCompReq;
+    const afterCompRead = await (await callWorker(envQCompRace, "/api/questions?page=1")).json();
+    assert.equal(afterCompRead.total, 0, "Compensating delete must invalidate memory cache so concurrent read during delete does not stick");
 
     authMod.invalidateExternalTargetsCache();
   } finally {
