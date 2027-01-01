@@ -2998,3 +2998,241 @@ export function getStoreGeneration() { return 1; }`,
     globalThis.fetch = origFetch;
   }
 });
+
+test("VirtualList [P2-2]: clears pending scroll delta on filter replace, deactivation, and width resize while preserving infinite-scroll append", async () => {
+  const vlTempDir = mkdtempSync(path.join(os.tmpdir(), "zhihu-vl-test-"));
+  const reactPath = path.join(vlTempDir, "react.mjs");
+  writeFileSync(
+    reactPath,
+    `let stateVals = [];
+let stateIdx = 0;
+let refs = [];
+let refIdx = 0;
+let memos = [];
+let memoIdx = 0;
+let effects = [];
+let effectIdx = 0;
+let callbacks = [];
+let cbIdx = 0;
+export function __reset() {
+  stateVals = [];
+  refs = [];
+  memos = [];
+  effects = [];
+  callbacks = [];
+}
+export function __beginRender() {
+  stateIdx = 0;
+  refIdx = 0;
+  memoIdx = 0;
+  effectIdx = 0;
+  cbIdx = 0;
+}
+export function __flushEffects() {
+  const toRun = [];
+  for (const e of effects) {
+    if (e && e.dirty) {
+      e.dirty = false;
+      toRun.push(e);
+    }
+  }
+  for (const e of toRun) {
+    if (e.cleanup) { e.cleanup(); e.cleanup = undefined; }
+    const ret = e.fn();
+    if (typeof ret === "function") e.cleanup = ret;
+  }
+}
+export function __unmount() {
+  for (const e of effects) {
+    if (e?.cleanup) { e.cleanup(); e.cleanup = undefined; }
+  }
+}
+function depsEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return false;
+  return true;
+}
+export function useState(init) {
+  const i = stateIdx++;
+  if (!(i in stateVals)) stateVals[i] = typeof init === "function" ? init() : init;
+  const set = v => { stateVals[i] = typeof v === "function" ? v(stateVals[i]) : v; };
+  return [stateVals[i], set];
+}
+export function useRef(init) {
+  const i = refIdx++;
+  if (!(i in refs)) refs[i] = { current: init };
+  return refs[i];
+}
+export function useMemo(fn, deps) {
+  const i = memoIdx++;
+  if (!memos[i] || !depsEqual(memos[i].deps, deps)) {
+    memos[i] = { val: fn(), deps };
+  }
+  return memos[i].val;
+}
+export function useCallback(fn, deps) {
+  const i = cbIdx++;
+  if (!callbacks[i] || !depsEqual(callbacks[i].deps, deps)) {
+    callbacks[i] = { fn, deps };
+  }
+  return callbacks[i].fn;
+}
+export function useEffect(fn, deps) {
+  const i = effectIdx++;
+  const prev = effects[i];
+  const dirty = !prev || !depsEqual(prev.deps, deps);
+  effects[i] = { fn, deps, dirty, cleanup: prev?.cleanup };
+}`,
+    "utf8"
+  );
+  const jsxPath = path.join(vlTempDir, "jsx-runtime.mjs");
+  writeFileSync(
+    jsxPath,
+    `export const Fragment = Symbol("Fragment");
+export function jsx(type, props) { return { type, props }; }
+export const jsxs = jsx;`,
+    "utf8"
+  );
+  const vlSrc = readFileSync(path.join(repoRoot, "apps/web/src/components/VirtualList.tsx"), "utf8");
+  const vlOut = ts
+    .transpileModule(vlSrc, {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        jsx: ts.JsxEmit.ReactJSX
+      }
+    })
+    .outputText
+    .replace(/from\s+"react\/jsx-runtime"/g, `from "./jsx-runtime.mjs"`)
+    .replace(/from\s+"react"/g, `from "./react.mjs"`);
+  writeFileSync(path.join(vlTempDir, "VirtualList.mjs"), vlOut, "utf8");
+
+  const react = await import(pathToFileURL(reactPath).href);
+  const { default: VirtualList } = await import(pathToFileURL(path.join(vlTempDir, "VirtualList.mjs")).href);
+
+  const prevWin = globalThis.window;
+  const prevRO = globalThis.ResizeObserver;
+  let rafSeq = 1;
+  const rafQueue = new Map();
+  const scrollByCalls = [];
+  let roInstances = [];
+  const winMock = {
+    scrollY: 800,
+    innerHeight: 800,
+    scrollBy: (x, y) => { scrollByCalls.push([x, y]); },
+    requestAnimationFrame: fn => { const id = rafSeq++; rafQueue.set(id, fn); return id; },
+    cancelAnimationFrame: id => { rafQueue.delete(id); },
+    addEventListener: () => {},
+    removeEventListener: () => {}
+  };
+  globalThis.window = winMock;
+  globalThis.ResizeObserver = class MockRO {
+    constructor(cb) { this.cb = cb; this.targets = []; roInstances.push(this); }
+    observe(t) { this.targets.push(t); }
+    disconnect() { this.disconnected = true; }
+  };
+
+  const makeItems = (prefix, count) => Array.from({ length: count }, (_, i) => ({ id: `${prefix}-${i}` }));
+  const renderVL = items => {
+    react.__beginRender();
+    const tree = VirtualList({
+      items,
+      getKey: item => item.id,
+      renderItem: item => ({ type: "div", props: { id: item.id } }),
+      estimateHeight: 100,
+      threshold: 40
+    });
+    const listWrap = tree.props?.children?.[0];
+    if (tree.props?.ref && typeof tree.props.ref === "object") {
+      tree.props.ref.current = {
+        clientWidth: 800,
+        // Document-top container at y=0 has viewport-relative top = -window.scrollY
+        getBoundingClientRect: () => ({ top: -winMock.scrollY })
+      };
+    }
+    if (listWrap?.props?.ref && typeof listWrap.props.ref === "function") {
+      listWrap.props.ref({
+        children: (listWrap.props.children || []).map(ch => ({
+          dataset: { vkey: ch.props["data-vkey"] },
+          offsetHeight: 100
+        }))
+      });
+    }
+    react.__flushEffects();
+    return tree;
+  };
+  const flushRafs = () => {
+    const fns = Array.from(rafQueue.values());
+    rafQueue.clear();
+    for (const fn of fns) fn();
+  };
+
+  try {
+    // At scrollY=800, estimateHeight=100, item a-2 sits at [200, 300] (strictly above viewTop=800)
+    const triggerAboveViewportDelta = () => {
+      const itemRO = roInstances[roInstances.length - 1];
+      itemRO.cb([{ target: { dataset: { vkey: "a-2" }, offsetHeight: 220 }, borderBoxSize: [{ blockSize: 220 }] }]);
+    };
+
+    // Case 1: Filter replace + scroll to top cancels pending scrollBy(0, 120)
+    react.__reset();
+    roInstances = [];
+    scrollByCalls.length = 0;
+    rafQueue.clear();
+    winMock.scrollY = 800;
+    renderVL(makeItems("a", 80));
+    flushRafs();
+    triggerAboveViewportDelta();
+    assert.ok(rafQueue.size > 0, "Height delta should schedule rAF");
+    winMock.scrollY = 0;
+    renderVL(makeItems("b", 60));
+    flushRafs();
+    assert.deepEqual(scrollByCalls, [], "Filter replace to scrollY=0 must NOT replay stale scrollBy(0, 120)");
+
+    // Case 2: Shrink below threshold (!active) cancels pending scrollBy
+    winMock.scrollY = 800;
+    roInstances = [];
+    renderVL(makeItems("a", 80));
+    flushRafs();
+    triggerAboveViewportDelta();
+    renderVL(makeItems("c", 20));
+    flushRafs();
+    assert.deepEqual(scrollByCalls, [], "Deactivating VirtualList (!active) must NOT replay stale scrollBy");
+
+    // Case 3: Width resize >= 4px clears pending delta before commit
+    react.__reset();
+    winMock.scrollY = 800;
+    roInstances = [];
+    scrollByCalls.length = 0;
+    rafQueue.clear();
+    renderVL(makeItems("a", 80));
+    flushRafs();
+    const widthRO = roInstances[roInstances.length - 2];
+    triggerAboveViewportDelta();
+    assert.ok(rafQueue.size > 0, "Height delta should schedule rAF before width resize");
+    widthRO.cb([{ contentRect: { width: 600 } }]);
+    flushRafs();
+    assert.deepEqual(scrollByCalls, [], "Width resize clearing heights must also clear pendingScrollDeltaRef");
+
+    // Case 4: Tail append (infinite scroll) PRESERVES pending scroll anchor compensation
+    react.__reset();
+    winMock.scrollY = 800;
+    roInstances = [];
+    scrollByCalls.length = 0;
+    rafQueue.clear();
+    renderVL(makeItems("a", 80));
+    flushRafs();
+    triggerAboveViewportDelta();
+    assert.ok(rafQueue.size > 0, "Height delta should schedule rAF before tail append");
+    renderVL(makeItems("a", 100));
+    flushRafs();
+    assert.deepEqual(scrollByCalls, [[0, 120]], "Infinite-scroll tail append must preserve above-viewport scroll anchor compensation");
+  } finally {
+    react.__unmount();
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevRO === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prevRO;
+    rmSync(vlTempDir, { recursive: true, force: true });
+  }
+});

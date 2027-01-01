@@ -2106,22 +2106,23 @@ test("CodeRabbit review fixes: AI sensitivity/budget/2-model chain, ingest 412/u
     globalThis.fetch = origFetch;
   }
 
-  // 3. [P1 #16 + #17] /api/stats?fresh=1 bypasses cache immediately, updates 0->1 immediately, and throttles 1->2 while exposing comments_max_rowid
-  const stats1 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
+  // 3. [P1 #16 + #17] Authenticated /api/stats?fresh=1 bypasses cache immediately, updates 0->1 immediately, and throttles 1->2 while exposing comments_max_rowid
+  const statsAuth = { headers: { authorization: "Bearer test-secret" } };
+  const stats1 = await (await callWorker(ingestEnv, "/api/stats?fresh=1", statsAuth)).json();
   assert.equal(stats1.comments_max_rowid, 0);
   assert.equal(stats1.total_comments, 0);
   ingestEnv.DB.sqlite.prepare(`
     INSERT INTO comments (id, content_pk, author_name, content_md, comment_hash, first_seen_at, last_seen_at)
     VALUES ('cr-c1', 'answer:77001', '路人', '新评论', 'h1', '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')
   `).run();
-  const stats2 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
+  const stats2 = await (await callWorker(ingestEnv, "/api/stats?fresh=1", statsAuth)).json();
   assert.ok(stats2.comments_max_rowid > stats1.comments_max_rowid, "comments_max_rowid must reflect new comments immediately");
   assert.equal(stats2.total_comments, 1, "Empty-DB total_comments=0 must recount on ?fresh=1 once comments arrive");
   ingestEnv.DB.sqlite.prepare(`
     INSERT INTO comments (id, content_pk, author_name, content_md, comment_hash, first_seen_at, last_seen_at)
     VALUES ('cr-c2', 'answer:77001', '路人2', '新评论2', 'h2', '2026-12-29T00:01:00Z', '2026-12-29T00:01:00Z')
   `).run();
-  const stats3 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
+  const stats3 = await (await callWorker(ingestEnv, "/api/stats?fresh=1", statsAuth)).json();
   assert.ok(stats3.comments_max_rowid > stats2.comments_max_rowid, "comments_max_rowid must advance on subsequent comments");
   assert.equal(stats3.total_comments, 1, "Non-zero total_comments must remain throttled for 6h");
 
@@ -10149,4 +10150,221 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comment throttle) & questions R2 body cancel", async () => {
+  // [P1-1a] /api/stats tolerates slight future clock skew (+30s) without hitting D1,
+  // throttles unauthenticated public ?fresh=1 for 15s, and allows private / Bearer ?fresh=1
+  const envS = makeEnv();
+  const nowS = Date.now();
+  await envS.BUCKET.put(
+    "meta/stats_cache.json",
+    JSON.stringify({
+      at: nowS + 30_000,
+      data: {
+        total_contents: 100,
+        total_answers: 90,
+        total_articles: 5,
+        total_pins: 5,
+        total_upvotes: 10,
+        total_comments: 2_800_000,
+        main_total_comments: 2_800_000,
+        comments_counted_at: nowS,
+        comments_max_rowid: 2_800_000,
+        total_collections: 2,
+        total_collection_items: 20,
+        total_followed_users: 3,
+        my_answers_count: null
+      }
+    })
+  );
+  let statsBatchCalls = 0;
+  let lastBatchSqls = [];
+  const origSBatch = envS.DB.batch.bind(envS.DB);
+  envS.DB.batch = async stmts => {
+    statsBatchCalls++;
+    lastBatchSqls = stmts.map(s => s._sql);
+    return origSBatch(stmts);
+  };
+  let statsBucketDeletes = 0;
+  const origSBDel = envS.BUCKET.delete.bind(envS.BUCKET);
+  envS.BUCKET.delete = async key => {
+    if (key === "meta/stats_cache.json") statsBucketDeletes++;
+    return origSBDel(key);
+  };
+
+  const sHit = await (await callWorker(envS, "/api/stats")).json();
+  assert.equal(sHit.total_contents, 100);
+  assert.equal(statsBatchCalls, 0, "Future-skewed R2 stats snapshot (+30s) must hit cache without D1 batch");
+
+  const sPubFresh = await (await callWorker(envS, "/api/stats?fresh=1")).json();
+  assert.equal(sPubFresh.total_contents, 100);
+  assert.equal(statsBatchCalls, 0, "Unauthenticated public ?fresh=1 within 15s cooldown must serve cached stats");
+
+  const envSPriv = { ...envS, READ_AUTH_REQUIRED: "true" };
+  const sPrivFresh = await (
+    await callWorker(envSPriv, "/api/stats?fresh=1", { headers: { authorization: "Bearer test-secret" } })
+  ).json();
+  assert.equal(sPrivFresh.total_contents, 0, "Private-mode ?fresh=1 must bypass cooldown and recompute");
+  assert.equal(statsBatchCalls, 1);
+  assert.match(lastBatchSqls[4] || "", /SELECT 0 as c/i, "Recount must preserve 6h comment throttle");
+
+  // [P1-1b] Delete content & remove collection item invalidate stats via at=0 (never BUCKET.delete)
+  // while preserving comments_counted_at so next GET /api/stats returns updated counts with SELECT 0 as c
+  const envDel = makeEnv();
+  await callWorker(
+    envDel,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "88001",
+      title: "Stats Del",
+      sourceUrl: "https://www.zhihu.com/question/88000/answer/88001",
+      contentHtml: "<p>body</p>",
+      voteupCount: 1,
+      commentCount: 1
+    })
+  );
+  const collSnapRes = await callWorker(
+    envDel,
+    "/ingest/collection-snapshot",
+    authJson("test-secret", {
+      collection: { id: "col-stats-1", title: "Stats Col" },
+      items: [
+        {
+          sourceType: "answer",
+          sourceId: "88001",
+          title: "Stats Del",
+          sourceUrl: "https://www.zhihu.com/question/88000/answer/88001"
+        }
+      ]
+    })
+  );
+  assert.equal(collSnapRes.status, 200);
+  const countedAt = Date.now();
+  await envDel.BUCKET.put(
+    "meta/stats_cache.json",
+    JSON.stringify({
+      at: countedAt,
+      data: {
+        total_contents: 99,
+        total_answers: 99,
+        total_articles: 0,
+        total_pins: 0,
+        total_upvotes: 0,
+        total_comments: 2_800_000,
+        main_total_comments: 2_800_000,
+        comments_counted_at: countedAt,
+        comments_max_rowid: 2_800_000,
+        total_collections: 1,
+        total_collection_items: 1,
+        total_followed_users: 0,
+        my_answers_count: null
+      }
+    })
+  );
+  let delStatsDeletes = 0;
+  let delBatchSqls = [];
+  const origDelSBDel = envDel.BUCKET.delete.bind(envDel.BUCKET);
+  envDel.BUCKET.delete = async key => {
+    if (key === "meta/stats_cache.json") delStatsDeletes++;
+    return origDelSBDel(key);
+  };
+  const origDelBatch = envDel.DB.batch.bind(envDel.DB);
+  envDel.DB.batch = async stmts => {
+    if (stmts.length >= 10) delBatchSqls = stmts.map(s => s._sql);
+    return origDelBatch(stmts);
+  };
+  // Warm memory cache with stale total_contents=99
+  const warmStats = await (await callWorker(envDel, "/api/stats")).json();
+  assert.equal(warmStats.total_contents, 99);
+
+  // Remove collection item -> invalidates stats without deleting R2 snapshot
+  const rmRes = await callWorker(
+    envDel,
+    "/api/collections/col-stats-1/items/remove",
+    authJson("test-secret", { sourceType: "answer", sourceId: "88001" })
+  );
+  assert.equal(rmRes.status, 200);
+  assert.equal(delStatsDeletes, 0, "invalidateStatsCache must NEVER delete meta/stats_cache.json");
+  const rawAfterRm = JSON.parse(await (await envDel.BUCKET.get("meta/stats_cache.json")).text());
+  assert.equal(rawAfterRm.at, 0, "Invalidated R2 stats snapshot must set top-level at=0");
+  assert.equal(rawAfterRm.data.comments_counted_at, countedAt, "Invalidated R2 stats snapshot must preserve comments_counted_at");
+  const afterRmStats = await (await callWorker(envDel, "/api/stats")).json();
+  assert.equal(afterRmStats.total_collection_items, 0, "Stats after collection remove must immediately reflect 0 items");
+  assert.equal(afterRmStats.total_comments, 2_800_000);
+  assert.match(delBatchSqls[4] || "", /SELECT 0 as c/i, "Stats recompute after collection remove must keep SELECT 0 as c");
+
+  // Delete content -> invalidates stats without deleting R2 snapshot or recounting comments
+  const delRes = await callWorker(
+    envDel,
+    "/api/contents/answer%3A88001/delete",
+    authJson("test-secret", {})
+  );
+  assert.equal(delRes.status, 200);
+  assert.equal(delStatsDeletes, 0, "Content delete must NEVER delete meta/stats_cache.json");
+  const afterDelStats = await (await callWorker(envDel, "/api/stats")).json();
+  assert.equal(afterDelStats.total_contents, 0, "Stats after content delete must immediately reflect 0 contents");
+  assert.equal(afterDelStats.total_comments, 2_800_000);
+  assert.match(delBatchSqls[4] || "", /SELECT 0 as c/i, "Stats recompute after content delete must keep SELECT 0 as c");
+
+  // [P2-1] /api/questions?page=1 cancels skipped R2ObjectBody stream and rejects stale snapshot invalidated during obj.text()
+  const questionsMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "questions.ts"), workerOverrides));
+  const envQR2A = makeEnv();
+  let getInvTriggered = false;
+  let cancelledBodies = 0;
+  let releaseGetA;
+  const origGetA = envQR2A.BUCKET.get.bind(envQR2A.BUCKET);
+  envQR2A.BUCKET.get = async key => {
+    if (key === "meta/questions_page1.json" && !getInvTriggered) {
+      getInvTriggered = true;
+      await new Promise(resolve => { releaseGetA = resolve; });
+      return {
+        body: { cancel: async () => { cancelledBodies++; } },
+        bodyUsed: false,
+        text: async () => {
+          throw new Error("Should not consume body after generation changed");
+        }
+      };
+    }
+    return origGetA(key);
+  };
+  const qReqA = callWorker(envQR2A, "/api/questions?page=1");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  await questionsMod.invalidateQuestionsPage1Cache(envQR2A);
+  releaseGetA?.();
+  const qRespA = await qReqA;
+  const qJsonA = await qRespA.json();
+  assert.equal(cancelledBodies, 1, "Skipped R2ObjectBody after concurrent invalidation must be cancelled");
+  assert.equal(qJsonA.total, 0);
+
+  const envQR2B = makeEnv();
+  let textInvTriggered = false;
+  let releaseTextB;
+  const origGetB = envQR2B.BUCKET.get.bind(envQR2B.BUCKET);
+  envQR2B.BUCKET.get = async key => {
+    if (key === "meta/questions_page1.json" && !textInvTriggered) {
+      textInvTriggered = true;
+      return {
+        body: { cancel: async () => {} },
+        bodyUsed: false,
+        text: async () => {
+          await new Promise(resolve => { releaseTextB = resolve; });
+          return JSON.stringify({ at: Date.now(), data: [{ question_id: "stale-b" }], total: 99 });
+        }
+      };
+    }
+    return origGetB(key);
+  };
+  const qReqB = callWorker(envQR2B, "/api/questions?page=1");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  await questionsMod.invalidateQuestionsPage1Cache(envQR2B);
+  releaseTextB?.();
+  const qRespB = await qReqB;
+  const qJsonB = await qRespB.json();
+  assert.equal(qJsonB.total, 0, "Snapshot invalidated during obj.text() must NOT be returned");
+  assert.equal((qJsonB.data || []).length, 0);
+  // Check cache-control header only if fresh recompute set it? Wait: fresh recompute calls setCacheHeader() in public mode.
+  // The critical invariant is stale parsed.data (total=99, stale-b) is NEVER returned!
+  assert.ok(!JSON.stringify(qJsonB).includes("stale-b"), "Stale question must never leak after invalidation during obj.text()");
 });

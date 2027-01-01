@@ -6,12 +6,15 @@ import {
   listReadableCommentOffloadTargetsWithStatus,
   type ExternalStorageTarget
 } from "../services/external-storage/index.js";
+import { authorizeWrite } from "./auth.js";
 import type { Bindings } from "../types.js";
 
 export const statsRoutes = new Hono<{ Bindings: Bindings }>();
 
 const STATS_FRESH_MS = 5 * 60_000;
 const STATS_STALE_MS = 24 * 60 * 60_000;
+const STATS_CLOCK_SKEW_MS = 60_000;
+const STATS_FRESH_COOLDOWN_MS = 15_000;
 const R2_STATS_CACHE_KEY = "meta/stats_cache.json";
 
 const COMMENTS_RECOUNT_MS = 6 * 60 * 60_000;
@@ -21,39 +24,119 @@ const STATS_REMOTE_COUNT_CONCURRENCY = 6;
 
 type StatsCacheEntry = { at: number; data: Record<string, unknown> };
 type DbStatsState = {
+  generation: number;
   cached: StatsCacheEntry | null;
   bgRefreshBusyUntil: number;
 };
 
 const dbStatsStateMap = new WeakMap<object, DbStatsState>();
-const fallbackStatsState: DbStatsState = { cached: null, bgRefreshBusyUntil: 0 };
+const fallbackStatsState: DbStatsState = { generation: 0, cached: null, bgRefreshBusyUntil: 0 };
 
 function getStatsState(env: Bindings): DbStatsState {
   const key = env?.DB as object | undefined;
   if (!key) return fallbackStatsState;
   let st = dbStatsStateMap.get(key);
   if (!st) {
-    st = { cached: null, bgRefreshBusyUntil: 0 };
+    st = { generation: 0, cached: null, bgRefreshBusyUntil: 0 };
     dbStatsStateMap.set(key, st);
   }
   return st;
 }
 
-async function readStatsFromR2(bucket: any): Promise<StatsCacheEntry | null> {
+async function readStatsFromR2(
+  bucket: any,
+  state?: DbStatsState,
+  readStartGen?: number
+): Promise<StatsCacheEntry | null> {
   if (!bucket) return null;
+  let obj: any = null;
   try {
-    const obj = await bucket.get(R2_STATS_CACHE_KEY);
+    obj = await bucket.get(R2_STATS_CACHE_KEY);
     if (!obj) return null;
-    const parsed = JSON.parse(await obj.text()) as { at?: number; data?: Record<string, unknown> };
+    if (state && readStartGen !== undefined && state.generation !== readStartGen) {
+      // fire-and-forget 取消流：避免在 tee()/clone() 场景下 await cancel() 造成死锁
+      void obj.body?.cancel?.().catch?.(() => {});
+      return null;
+    }
+    const raw = await obj.text();
+    if (state && readStartGen !== undefined && state.generation !== readStartGen) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as { at?: number; data?: Record<string, unknown> };
     const at = Number(parsed?.at);
     if (parsed?.data && Number.isFinite(at)) {
       return { at, data: parsed.data };
     }
-  } catch { /* ignore */ }
+  } catch {
+    if (obj && !obj.bodyUsed) {
+      void obj.body?.cancel?.().catch?.(() => {});
+    }
+  }
   return null;
 }
 
-async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Promise<Record<string, unknown>> {
+/**
+ * 写操作（删除备份 / 移出收藏夹）成功后失效统计缓存。
+ * 绝不删除 R2 `meta/stats_cache.json`：stats.ts 与 external-storage/store.ts 均依赖其中的
+ * comments_counted_at / total_comments 维持 6 小时节流；仅将顶层 at 归零，既强制下次重算
+ * 内容/收藏计数，又避免触发 280 万行 comments 全表扫描。
+ */
+export async function invalidateStatsCache(
+  env?: Bindings,
+  opts?: { preserveCommentMetaFrom?: Record<string, unknown> }
+): Promise<void> {
+  if (!env) return;
+  const st = getStatsState(env);
+  st.generation += 1;
+  st.bgRefreshBusyUntil = 0;
+
+  let prev = st.cached;
+  if (!prev && env.BUCKET) {
+    prev = await readStatsFromR2(env.BUCKET);
+  }
+  let dataToKeep = prev?.data ? { ...prev.data } : null;
+  if (opts?.preserveCommentMetaFrom) {
+    const src = opts.preserveCommentMetaFrom;
+    const srcCountedAt = Number(src.comments_counted_at);
+    const curCountedAt = Number(dataToKeep?.comments_counted_at);
+    if (
+      Number(src.total_comments) > 0 &&
+      Number.isFinite(srcCountedAt) &&
+      (!dataToKeep || !Number.isFinite(curCountedAt) || srcCountedAt > curCountedAt)
+    ) {
+      dataToKeep = {
+        ...(dataToKeep ?? {}),
+        total_comments: src.total_comments,
+        main_total_comments: src.main_total_comments,
+        comments_counted_at: srcCountedAt
+      };
+    }
+  }
+  st.cached = dataToKeep ? { at: 0, data: dataToKeep } : null;
+
+  const genBeforeWrite = st.generation;
+  if (env.BUCKET && dataToKeep) {
+    try {
+      await env.BUCKET.put(
+        R2_STATS_CACHE_KEY,
+        JSON.stringify({ at: 0, data: dataToKeep }),
+        { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+      );
+    } catch { /* R2 写入失败时内存已保留 at=0 元数据 */ }
+  }
+  if (st.generation === genBeforeWrite) {
+    // R2 覆写等待期间若有并发读拿到旧快照，再次递增代次阻断旧快照回填内存
+    st.generation += 1;
+    st.cached = dataToKeep ? { at: 0, data: dataToKeep } : null;
+  }
+}
+
+async function computeAndStoreStatsInner(
+  env: Bindings,
+  state: DbStatsState,
+  prevEntryHint?: StatsCacheEntry | null
+): Promise<Record<string, unknown>> {
+  const startGen = state.generation;
   let owner = String(env?.ZHIHU_USERNAME || "").trim();
   if (!owner) {
     try {
@@ -65,18 +148,21 @@ async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Pr
   }
 
   // 冷启动即使带 ?fresh=1 也先读取 R2 快照里的 comments_counted_at，避免 6 小时节流失效触发 280 万行全表扫描
-  let prevEntry = state.cached;
+  let prevEntry = state.cached ?? prevEntryHint ?? null;
   if (!prevEntry && env.BUCKET) {
     prevEntry = await readStatsFromR2(env.BUCKET);
   }
   const prev = prevEntry?.data as
     | { total_comments?: number; main_total_comments?: number; comments_counted_at?: number }
     | undefined;
+  const commentAgeMs = prev && Number.isFinite(prev.comments_counted_at)
+    ? Date.now() - Number(prev.comments_counted_at)
+    : Infinity;
   const reuseComments =
     !!prev &&
     Number(prev.total_comments) > 0 &&
-    Number.isFinite(prev.comments_counted_at) &&
-    Date.now() - Number(prev.comments_counted_at) < COMMENTS_RECOUNT_MS;
+    commentAgeMs >= -STATS_CLOCK_SKEW_MS &&
+    commentAgeMs < COMMENTS_RECOUNT_MS;
   // 合并为单次 db.batch() 往返（原实现串行 9 次独立查询）
   const stmts = [
     db.prepare(`SELECT count(*) as c FROM contents WHERE is_deleted = 0`).raw(),
@@ -172,25 +258,32 @@ async function computeAndStoreStatsInner(env: Bindings, state: DbStatsState): Pr
   };
 
   const now = Date.now();
-  state.cached = { at: now, data };
+  // 若计算期间发生了删除/移出失效（generation 变化），禁止把变更前旧快照写回内存或 R2
+  if (state.generation === startGen) {
+    state.cached = { at: now, data };
 
-  if (env.BUCKET) {
-    try {
-      await env.BUCKET.put(
-        R2_STATS_CACHE_KEY,
-        JSON.stringify({ at: now, data }),
-        { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-      );
-    } catch { /* R2 缓存写入失败不影响接口返回 */ }
+    if (env.BUCKET) {
+      try {
+        await env.BUCKET.put(
+          R2_STATS_CACHE_KEY,
+          JSON.stringify({ at: now, data }),
+          { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+        );
+      } catch { /* R2 缓存写入失败不影响接口返回 */ }
+      // put 期间若发生失效，补偿覆写 at=0（绝不 delete，保留 comments_counted_at 等节流字段）
+      if (state.generation !== startGen) {
+        await invalidateStatsCache(env, { preserveCommentMetaFrom: data });
+      }
+    }
   }
 
   return data;
 }
 
-function computeAndStoreStats(env: Bindings): Promise<Record<string, unknown>> {
+function computeAndStoreStats(env: Bindings, prevEntryHint?: StatsCacheEntry | null): Promise<Record<string, unknown>> {
   const state = getStatsState(env);
   // 严禁跨请求共享未决 I/O Promise（workerd 会抛 Cannot perform I/O on behalf of a different request）
-  return computeAndStoreStatsInner(env, state);
+  return computeAndStoreStatsInner(env, state, prevEntryHint);
 }
 
 function scheduleBackgroundStatsRefresh(c: any): void {
@@ -198,12 +291,15 @@ function scheduleBackgroundStatsRefresh(c: any): void {
   const state = getStatsState(c.env);
   const now = Date.now();
   if (now < state.bgRefreshBusyUntil) return;
-  state.bgRefreshBusyUntil = now + STATS_BG_REFRESH_LEASE_MS;
+  const leaseUntil = now + STATS_BG_REFRESH_LEASE_MS;
+  state.bgRefreshBusyUntil = leaseUntil;
   const promise = dbContext
     .run(c.env.DB, () => computeAndStoreStatsInner(c.env, state))
     .catch(() => {})
     .finally(() => {
-      state.bgRefreshBusyUntil = 0;
+      if (state.bgRefreshBusyUntil === leaseUntil) {
+        state.bgRefreshBusyUntil = 0;
+      }
     });
   try {
     c.executionCtx?.waitUntil(promise);
@@ -224,14 +320,31 @@ statsRoutes.get("/", async c => {
   const state = getStatsState(c.env);
   const now = Date.now();
 
-  if (!fresh) {
-    if (state.cached) {
-      const age = now - state.cached.at;
-      if (age >= 0 && age < STATS_FRESH_MS) {
+  // 公开只读模式下对未鉴权的 ?fresh=1 增加 15s 冷却节流（已失效快照 at=0 不受冷却拦截，Bearer 鉴权请求放行）
+  if (allowHttpCache && fresh && state.cached && state.cached.at > 0) {
+    const cachedRawAge = now - state.cached.at;
+    const inCooldown =
+      (cachedRawAge >= -STATS_CLOCK_SKEW_MS && cachedRawAge < STATS_FRESH_COOLDOWN_MS) ||
+      now < state.bgRefreshBusyUntil;
+    if (inCooldown) {
+      const hasBearer = Boolean(c.req.header("authorization")?.startsWith("Bearer "));
+      const isAuthed = hasBearer && (await authorizeWrite(c)).ok;
+      if (!isAuthed) {
         setCacheHeader();
         return c.json(state.cached.data);
       }
-      if (age >= 0 && age < STATS_STALE_MS) {
+    }
+  }
+
+  let r2EntryHint: StatsCacheEntry | null = null;
+  if (!fresh) {
+    if (state.cached && state.cached.at > 0) {
+      const rawAge = now - state.cached.at;
+      if (rawAge >= -STATS_CLOCK_SKEW_MS && rawAge < STATS_FRESH_MS) {
+        setCacheHeader();
+        return c.json(state.cached.data);
+      }
+      if (rawAge >= -STATS_CLOCK_SKEW_MS && rawAge < STATS_STALE_MS) {
         scheduleBackgroundStatsRefresh(c);
         setCacheHeader();
         return c.json(state.cached.data);
@@ -239,10 +352,19 @@ statsRoutes.get("/", async c => {
     }
 
     // 冷启动未命中内存缓存：优先读 R2 快照（~5-15ms，避免 280 万行 COUNT(*) 堵死首屏）
-    const r2Entry = await readStatsFromR2(c.env.BUCKET);
+    const readStartGen = state.generation;
+    const r2Entry = await readStatsFromR2(c.env.BUCKET, state, readStartGen);
     if (r2Entry) {
-      const age = now - r2Entry.at;
-      if (age >= 0 && age < STATS_STALE_MS) {
+      r2EntryHint = r2Entry;
+      // R2 读取完成后再取当前时间，并容忍跨节点 60s 内时钟轻微超前，防止误判刚写入的快照失效
+      const rawAge = Date.now() - r2Entry.at;
+      if (
+        state.generation === readStartGen &&
+        r2Entry.at > 0 &&
+        rawAge >= -STATS_CLOCK_SKEW_MS &&
+        rawAge < STATS_STALE_MS
+      ) {
+        const age = Math.max(0, rawAge);
         state.cached = r2Entry;
         if (age >= STATS_FRESH_MS) {
           scheduleBackgroundStatsRefresh(c);
@@ -253,7 +375,7 @@ statsRoutes.get("/", async c => {
     }
   }
 
-  const data = await computeAndStoreStats(c.env);
+  const data = await computeAndStoreStats(c.env, r2EntryHint);
   setCacheHeader();
   return c.json(data);
 });

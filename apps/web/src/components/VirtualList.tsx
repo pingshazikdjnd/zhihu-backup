@@ -54,6 +54,8 @@ export default function VirtualList<T>({
   endSentinelRef
 }: VirtualListProps<T>) {
   const active = items.length > threshold;
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLElement | null>(null);
   const heightsRef = useRef<Map<string, number>>(new Map());
@@ -61,6 +63,11 @@ export default function VirtualList<T>({
   const [measureVer, setMeasureVer] = useState(0);
   const rafMeasureRef = useRef(0);
   const pendingScrollDeltaRef = useRef(0);
+  const prevListMetaRef = useRef<{ len: number; firstKey: string | null; lastKey: string | null }>({
+    len: 0,
+    firstKey: null,
+    lastKey: null
+  });
   const getKeyRef = useRef(getKey);
   getKeyRef.current = getKey;
   const overscanRef = useRef(overscan);
@@ -76,8 +83,13 @@ export default function VirtualList<T>({
         rafMeasureRef.current = 0;
         const deltaY = pendingScrollDeltaRef.current;
         pendingScrollDeltaRef.current = 0;
-        if (deltaY !== 0 && typeof window.scrollBy === "function") {
-          window.scrollBy(0, deltaY);
+        if (!activeRef.current) return;
+        if (deltaY !== 0 && typeof window.scrollBy === "function" && window.scrollY > 0) {
+          const root = rootRef.current;
+          const containerTop = root ? root.getBoundingClientRect().top + window.scrollY : 0;
+          if (window.scrollY > Math.max(0, containerTop)) {
+            window.scrollBy(0, deltaY);
+          }
         }
         setMeasureVer(v => v + 1);
       });
@@ -182,8 +194,26 @@ export default function VirtualList<T>({
     };
   }, [active, computeRange]);
 
-  // 列表变更或测量高度更新时触发一次合并的视口重算
+  // 列表变更或失活时清理陈旧滚动补偿；仅保留“同列表尾部追加”场景的锚点补偿，避免误伤无限滚动
   useEffect(() => {
+    const len = items.length;
+    const firstKey = len > 0 ? getKeyRef.current(items[0], 0) : null;
+    const lastKey = len > 0 ? getKeyRef.current(items[len - 1], len - 1) : null;
+    const prev = prevListMetaRef.current;
+    const isSameOrAppend =
+      prev.len > 0 &&
+      len >= prev.len &&
+      firstKey === prev.firstKey &&
+      getKeyRef.current(items[prev.len - 1], prev.len - 1) === prev.lastKey;
+    prevListMetaRef.current = { len, firstKey, lastKey };
+
+    if (!active || !isSameOrAppend) {
+      pendingScrollDeltaRef.current = 0;
+      if (rafMeasureRef.current) {
+        window.cancelAnimationFrame(rafMeasureRef.current);
+        rafMeasureRef.current = 0;
+      }
+    }
     if (active) scheduleRangeUpdateRef.current();
   }, [active, items, measureVer]);
 
@@ -207,6 +237,7 @@ export default function VirtualList<T>({
         if (w > 0 && lastWidthRef.current > 0 && Math.abs(w - lastWidthRef.current) >= 4) {
           lastWidthRef.current = w;
           heightsRef.current.clear();
+          pendingScrollDeltaRef.current = 0;
           const listEl = listRef.current;
           if (listEl) {
             for (const el of Array.from(listEl.children) as HTMLElement[]) {
@@ -255,7 +286,11 @@ export default function VirtualList<T>({
 
   useEffect(() => {
     return () => {
-      if (rafMeasureRef.current) window.cancelAnimationFrame(rafMeasureRef.current);
+      pendingScrollDeltaRef.current = 0;
+      if (rafMeasureRef.current) {
+        window.cancelAnimationFrame(rafMeasureRef.current);
+        rafMeasureRef.current = 0;
+      }
     };
   }, []);
 

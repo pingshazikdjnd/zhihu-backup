@@ -138,28 +138,39 @@ questionRoutes.get("/", async c => {
       }
 
       if (c.env.BUCKET) {
+        let obj: any = null;
         try {
           const readStartGen = state.generation;
-          const obj = await c.env.BUCKET.get(R2_QUESTIONS_PAGE1_KEY);
-          if (obj && state.generation === readStartGen) {
-            const parsed = JSON.parse(await obj.text()) as { at?: number; data?: any[]; total?: number };
-            const at = Number(parsed?.at);
-            if (Array.isArray(parsed?.data) && Number.isFinite(at)) {
-              // R2 读取完成后再取当前时间，并容忍跨节点 60s 内时钟轻微超前，防止误判刚写入的快照失效
-              const rawAge = Date.now() - at;
-              if (rawAge >= -QUESTIONS_CLOCK_SKEW_MS && rawAge < QUESTIONS_STALE_MS) {
-                const age = Math.max(0, rawAge);
-                const total = Number(parsed.total ?? parsed.data.length) || 0;
-                if (state.generation === readStartGen) {
-                  state.cached = { at, data: parsed.data, total };
+          obj = await c.env.BUCKET.get(R2_QUESTIONS_PAGE1_KEY);
+          if (obj) {
+            if (state.generation !== readStartGen) {
+              // fire-and-forget 取消流：避免在 tee()/clone() 场景下 await cancel() 造成死锁
+              void obj.body?.cancel?.().catch?.(() => {});
+            } else {
+              const raw = await obj.text();
+              if (state.generation === readStartGen) {
+                const parsed = JSON.parse(raw) as { at?: number; data?: any[]; total?: number };
+                const at = Number(parsed?.at);
+                if (Array.isArray(parsed?.data) && Number.isFinite(at)) {
+                  // R2 读取完成后再取当前时间，并容忍跨节点 60s 内时钟轻微超前，防止误判刚写入的快照失效
+                  const rawAge = Date.now() - at;
+                  if (rawAge >= -QUESTIONS_CLOCK_SKEW_MS && rawAge < QUESTIONS_STALE_MS) {
+                    const age = Math.max(0, rawAge);
+                    const total = Number(parsed.total ?? parsed.data.length) || 0;
+                    state.cached = { at, data: parsed.data, total };
+                    if (age >= QUESTIONS_FRESH_MS) schedulePage1Refresh(c);
+                    setCacheHeader();
+                    return c.json({ data: parsed.data, total });
+                  }
                 }
-                if (age >= QUESTIONS_FRESH_MS) schedulePage1Refresh(c);
-                setCacheHeader();
-                return c.json({ data: parsed.data, total });
               }
             }
           }
-        } catch { /* ignore */ }
+        } catch {
+          if (obj && !obj.bodyUsed) {
+            void obj.body?.cancel?.().catch?.(() => {});
+          }
+        }
       }
     }
 
