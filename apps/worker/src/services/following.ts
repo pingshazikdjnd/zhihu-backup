@@ -1,4 +1,4 @@
-import { db, dbContext } from "../db.js";
+import { buildSubstringSearchClause, db, dbContext } from "../db.js";
 import { evaluateContentRisk } from "./risk.js";
 import { withKeyLock } from "./lock.js";
 import { normalizeAvatarUrlForCompare } from "../utils/hash.js";
@@ -762,11 +762,9 @@ export async function listFollowingFeed(
   const limit = 30;
   const offset = (page - 1) * limit;
 
-  const rawQ = (params?.q ?? "").trim().slice(0, 100);
-  const hasQ = rawQ.length > 0;
-  const escapedQ = hasQ ? `%${rawQ.replace(/[\\%_]/g, "\\$&")}%` : "";
-  const qClause = hasQ ? `AND (c.title LIKE ? ESCAPE '\\' OR c.excerpt LIKE ? ESCAPE '\\' OR c.author_name LIKE ? ESCAPE '\\')` : "";
-  const bindArgs = hasQ ? [escapedQ, escapedQ, escapedQ] : [];
+  const search = buildSubstringSearchClause(["c.title", "c.excerpt", "c.author_name"], params?.q ?? "", 100);
+  const qClause = search ? `AND ${search.clause}` : "";
+  const bindArgs = search ? search.params : [];
 
   const authorFilter = buildActiveAuthorFilter(activeUsers);
   const activeBindArgs = [...authorFilter.bindArgs, ...bindArgs];

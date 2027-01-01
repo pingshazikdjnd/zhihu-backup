@@ -2106,22 +2106,23 @@ test("CodeRabbit review fixes: AI sensitivity/budget/2-model chain, ingest 412/u
     globalThis.fetch = origFetch;
   }
 
-  // 3. [P1 #16 + #17] /api/stats?fresh=1 bypasses cache immediately, updates 0->1 immediately, and throttles 1->2 while exposing comments_max_rowid
-  const stats1 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
+  // 3. [P1 #16 + #17] Authenticated /api/stats?fresh=1 bypasses cache immediately, updates 0->1 immediately, and throttles 1->2 while exposing comments_max_rowid
+  const statsAuth = { headers: { authorization: "Bearer test-secret" } };
+  const stats1 = await (await callWorker(ingestEnv, "/api/stats?fresh=1", statsAuth)).json();
   assert.equal(stats1.comments_max_rowid, 0);
   assert.equal(stats1.total_comments, 0);
   ingestEnv.DB.sqlite.prepare(`
     INSERT INTO comments (id, content_pk, author_name, content_md, comment_hash, first_seen_at, last_seen_at)
     VALUES ('cr-c1', 'answer:77001', '路人', '新评论', 'h1', '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')
   `).run();
-  const stats2 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
+  const stats2 = await (await callWorker(ingestEnv, "/api/stats?fresh=1", statsAuth)).json();
   assert.ok(stats2.comments_max_rowid > stats1.comments_max_rowid, "comments_max_rowid must reflect new comments immediately");
   assert.equal(stats2.total_comments, 1, "Empty-DB total_comments=0 must recount on ?fresh=1 once comments arrive");
   ingestEnv.DB.sqlite.prepare(`
     INSERT INTO comments (id, content_pk, author_name, content_md, comment_hash, first_seen_at, last_seen_at)
     VALUES ('cr-c2', 'answer:77001', '路人2', '新评论2', 'h2', '2026-12-29T00:01:00Z', '2026-12-29T00:01:00Z')
   `).run();
-  const stats3 = await (await callWorker(ingestEnv, "/api/stats?fresh=1")).json();
+  const stats3 = await (await callWorker(ingestEnv, "/api/stats?fresh=1", statsAuth)).json();
   assert.ok(stats3.comments_max_rowid > stats2.comments_max_rowid, "comments_max_rowid must advance on subsequent comments");
   assert.equal(stats3.total_comments, 1, "Non-zero total_comments must remain throttled for 6h");
 
@@ -10149,4 +10150,359 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comment throttle) & questions R2 body cancel", async () => {
+  // [P1-1a] /api/stats tolerates slight future clock skew (+30s) without hitting D1,
+  // throttles unauthenticated public ?fresh=1 for 15s, and allows private / Bearer ?fresh=1
+  const envS = makeEnv();
+  const nowS = Date.now();
+  await envS.BUCKET.put(
+    "meta/stats_cache.json",
+    JSON.stringify({
+      at: nowS + 30_000,
+      data: {
+        total_contents: 100,
+        total_answers: 90,
+        total_articles: 5,
+        total_pins: 5,
+        total_upvotes: 10,
+        total_comments: 2_800_000,
+        main_total_comments: 2_800_000,
+        comments_counted_at: nowS,
+        comments_max_rowid: 2_800_000,
+        total_collections: 2,
+        total_collection_items: 20,
+        total_followed_users: 3,
+        my_answers_count: null
+      }
+    })
+  );
+  let statsBatchCalls = 0;
+  let lastBatchSqls = [];
+  const origSBatch = envS.DB.batch.bind(envS.DB);
+  envS.DB.batch = async stmts => {
+    statsBatchCalls++;
+    lastBatchSqls = stmts.map(s => s._sql);
+    return origSBatch(stmts);
+  };
+  let statsBucketDeletes = 0;
+  const origSBDel = envS.BUCKET.delete.bind(envS.BUCKET);
+  envS.BUCKET.delete = async key => {
+    if (key === "meta/stats_cache.json") statsBucketDeletes++;
+    return origSBDel(key);
+  };
+
+  const sHit = await (await callWorker(envS, "/api/stats")).json();
+  assert.equal(sHit.total_contents, 100);
+  assert.equal(statsBatchCalls, 0, "Future-skewed R2 stats snapshot (+30s) must hit cache without D1 batch");
+
+  const sPubFresh = await (await callWorker(envS, "/api/stats?fresh=1")).json();
+  assert.equal(sPubFresh.total_contents, 100);
+  assert.equal(statsBatchCalls, 0, "Unauthenticated public ?fresh=1 within 15s cooldown must serve cached stats");
+
+  const envSPriv = { ...envS, READ_AUTH_REQUIRED: "true" };
+  const sPrivFresh = await (
+    await callWorker(envSPriv, "/api/stats?fresh=1", { headers: { authorization: "Bearer test-secret" } })
+  ).json();
+  assert.equal(sPrivFresh.total_contents, 0, "Private-mode ?fresh=1 must bypass cooldown and recompute");
+  assert.equal(statsBatchCalls, 1);
+  assert.match(lastBatchSqls[4] || "", /SELECT 0 as c/i, "Recount must preserve 6h comment throttle");
+
+  // [P1-1b] Delete content & remove collection item invalidate stats via at=0 (never BUCKET.delete)
+  // while preserving comments_counted_at so next GET /api/stats returns updated counts with SELECT 0 as c
+  const envDel = makeEnv();
+  await callWorker(
+    envDel,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "88001",
+      title: "Stats Del",
+      sourceUrl: "https://www.zhihu.com/question/88000/answer/88001",
+      contentHtml: "<p>body</p>",
+      voteupCount: 1,
+      commentCount: 1
+    })
+  );
+  const collSnapRes = await callWorker(
+    envDel,
+    "/ingest/collection-snapshot",
+    authJson("test-secret", {
+      collection: { id: "col-stats-1", title: "Stats Col" },
+      items: [
+        {
+          sourceType: "answer",
+          sourceId: "88001",
+          title: "Stats Del",
+          sourceUrl: "https://www.zhihu.com/question/88000/answer/88001"
+        }
+      ]
+    })
+  );
+  assert.equal(collSnapRes.status, 200);
+  const countedAt = Date.now();
+  await envDel.BUCKET.put(
+    "meta/stats_cache.json",
+    JSON.stringify({
+      at: countedAt,
+      data: {
+        total_contents: 99,
+        total_answers: 99,
+        total_articles: 0,
+        total_pins: 0,
+        total_upvotes: 0,
+        total_comments: 2_800_000,
+        main_total_comments: 2_800_000,
+        comments_counted_at: countedAt,
+        comments_max_rowid: 2_800_000,
+        total_collections: 1,
+        total_collection_items: 1,
+        total_followed_users: 0,
+        my_answers_count: null
+      }
+    })
+  );
+  let delStatsDeletes = 0;
+  let delBatchSqls = [];
+  const origDelSBDel = envDel.BUCKET.delete.bind(envDel.BUCKET);
+  envDel.BUCKET.delete = async key => {
+    if (key === "meta/stats_cache.json") delStatsDeletes++;
+    return origDelSBDel(key);
+  };
+  const origDelBatch = envDel.DB.batch.bind(envDel.DB);
+  envDel.DB.batch = async stmts => {
+    if (stmts.length >= 10) delBatchSqls = stmts.map(s => s._sql);
+    return origDelBatch(stmts);
+  };
+  // Warm memory cache with stale total_contents=99
+  const warmStats = await (await callWorker(envDel, "/api/stats")).json();
+  assert.equal(warmStats.total_contents, 99);
+
+  // Remove collection item -> invalidates stats without deleting R2 snapshot
+  const rmRes = await callWorker(
+    envDel,
+    "/api/collections/col-stats-1/items/remove",
+    authJson("test-secret", { sourceType: "answer", sourceId: "88001" })
+  );
+  assert.equal(rmRes.status, 200);
+  assert.equal(delStatsDeletes, 0, "invalidateStatsCache must NEVER delete meta/stats_cache.json");
+  const rawAfterRm = JSON.parse(await (await envDel.BUCKET.get("meta/stats_cache.json")).text());
+  assert.equal(rawAfterRm.at, 0, "Invalidated R2 stats snapshot must set top-level at=0");
+  assert.equal(rawAfterRm.data.comments_counted_at, countedAt, "Invalidated R2 stats snapshot must preserve comments_counted_at");
+  const afterRmStats = await (await callWorker(envDel, "/api/stats")).json();
+  assert.equal(afterRmStats.total_collection_items, 0, "Stats after collection remove must immediately reflect 0 items");
+  assert.equal(afterRmStats.total_comments, 2_800_000);
+  assert.match(delBatchSqls[4] || "", /SELECT 0 as c/i, "Stats recompute after collection remove must keep SELECT 0 as c");
+
+  // Seed 2 main-D1 comments on answer:88001 so deleteContentByPk decrements cached total_comments by 2 (no full table scan!)
+  envDel.DB.sqlite.prepare(`
+    INSERT INTO comments (id, content_pk, author_name, content_md, comment_hash, first_seen_at, last_seen_at)
+    VALUES ('sd-c1', 'answer:88001', 'A', 'c1', 'h1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+           ('sd-c2', 'answer:88001', 'B', 'c2', 'h2', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run();
+
+  // Delete content -> invalidates stats without deleting R2 snapshot or recounting comments (6h approximate throttle preserved)
+  const delRes = await callWorker(
+    envDel,
+    "/api/contents/answer%3A88001/delete",
+    authJson("test-secret", {})
+  );
+  assert.equal(delRes.status, 200);
+  assert.equal(delStatsDeletes, 0, "Content delete must NEVER delete meta/stats_cache.json");
+  const afterDelStats = await (await callWorker(envDel, "/api/stats")).json();
+  assert.equal(afterDelStats.total_contents, 0, "Stats after content delete must immediately reflect 0 contents");
+  assert.equal(afterDelStats.total_comments, 2_800_000, "6h comment recount throttle keeps cached total_comments without full scan");
+  assert.match(delBatchSqls[4] || "", /SELECT 0 as c/i, "Stats recompute after content delete must keep SELECT 0 as c");
+
+  // [Sourcery r5116554875 + r5116554853] (a) While invalidateStatsCache R2 put is pending, GET skips stale R2 snapshot;
+  // (b) Cross-isolate R2 ETag CAS rejects stale compute from overwriting at=0 invalidation
+  const statsMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "stats.ts"), workerOverrides));
+  const envSInv = makeEnv();
+  await envSInv.BUCKET.put(
+    "meta/stats_cache.json",
+    JSON.stringify({
+      at: Date.now(),
+      data: {
+        total_contents: 77,
+        total_answers: 77,
+        total_articles: 0,
+        total_pins: 0,
+        total_upvotes: 0,
+        total_comments: 500,
+        main_total_comments: 500,
+        comments_counted_at: Date.now(),
+        comments_max_rowid: 500,
+        total_collections: 0,
+        total_collection_items: 0,
+        total_followed_users: 0,
+        my_answers_count: null
+      }
+    })
+  );
+  let releaseInvPut;
+  let invPutEntered;
+  let invPutPaused = false;
+  const invPutStarted = new Promise(resolve => { invPutEntered = resolve; });
+  const origInvSPut = envSInv.BUCKET.put.bind(envSInv.BUCKET);
+  envSInv.BUCKET.put = async (key, val, opts) => {
+    if (key === "meta/stats_cache.json" && !invPutPaused && typeof val === "string" && JSON.parse(val).at === 0) {
+      invPutPaused = true;
+      invPutEntered?.();
+      await new Promise(resolve => { releaseInvPut = resolve; });
+    }
+    return origInvSPut(key, val, opts);
+  };
+  const pendingInv = statsMod.invalidateStatsCache(envSInv);
+  await invPutStarted;
+  // GET starting AFTER generation increment, while R2 put(at=0) is still pending, must NOT return stale total_contents=77
+  const midInvStats = await (await callWorker(envSInv, "/api/stats")).json();
+  assert.equal(midInvStats.total_contents, 0, "GET during active invalidation must NOT serve stale R2 snapshot");
+  releaseInvPut?.();
+  await pendingInv;
+
+  // Cross-isolate CAS [CodeRabbit #5116646636]:
+  // 1) Stale compute fails ETag CAS when another isolate updated R2 first;
+  // 2) Second normal GET must read the fresh R2 snapshot (NOT stay pinned to stale memory cache/ETag!).
+  const envSCas = makeEnv();
+  await envSCas.BUCKET.put(
+    "meta/stats_cache.json",
+    JSON.stringify({ at: Date.now() - 6 * 60_000, data: { total_contents: 55, total_comments: 100, main_total_comments: 100, comments_counted_at: Date.now() } })
+  );
+  let casInjected = false;
+  const origCasPut = envSCas.BUCKET.put.bind(envSCas.BUCKET);
+  envSCas.BUCKET.put = async (key, val, opts) => {
+    if (key === "meta/stats_cache.json" && opts?.onlyIf?.etagMatches && !casInjected) {
+      casInjected = true;
+      // Simulate another isolate publishing fresh total_contents=42 (advancing R2 ETag) before isolate A's put lands
+      await origCasPut(key, JSON.stringify({ at: Date.now(), data: { total_contents: 42, total_comments: 100, main_total_comments: 100, comments_counted_at: Date.now() } }));
+    }
+    return origCasPut(key, val, opts);
+  };
+  await callWorker(envSCas, "/api/stats");
+  await flushWaitUntil();
+  const secondNormalGet = await (await callWorker(envSCas, "/api/stats")).json();
+  assert.equal(secondNormalGet.total_contents, 42, "After ETag CAS conflict, second normal GET must serve the newer R2 snapshot instead of stale local cache");
+
+  // Consecutive invalidations must emit distinct payloads (so content-MD5 R2 ETags always advance, preventing ABA overwrite)
+  const envSAba = makeEnv();
+  await envSAba.BUCKET.put(
+    "meta/stats_cache.json",
+    JSON.stringify({ at: 0, data: { total_contents: 10, total_comments: 50, main_total_comments: 50, comments_counted_at: Date.now() } })
+  );
+  await statsMod.invalidateStatsCache(envSAba);
+  const abaPayload1 = await (await envSAba.BUCKET.get("meta/stats_cache.json")).text();
+  await statsMod.invalidateStatsCache(envSAba);
+  const abaPayload2 = await (await envSAba.BUCKET.get("meta/stats_cache.json")).text();
+  assert.notEqual(abaPayload1, abaPayload2, "Consecutive invalidateStatsCache calls must produce distinct R2 payloads (distinct MD5 ETags)");
+  const abaParsed2 = JSON.parse(abaPayload2);
+  assert.equal(abaParsed2.at, 0);
+  assert.ok(typeof abaParsed2.rev === "string" && abaParsed2.rev.length > 0, "Invalidation payload must include a non-empty rev nonce");
+
+  // [P1 Fuzzing] Long Chinese / escaped '%' search queries must NOT hit D1 LIKE pattern byte limit
+  const envLongQ = makeEnv();
+  const longChinese = "分布式共识算法实践指南".repeat(50); // >500 Chinese chars (>1500 UTF-8 bytes)
+  const matchPrefix = longChinese.slice(0, 100);
+  envLongQ.DB.sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, author_name, excerpt, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+    VALUES ('answer:lq1', 'answer', 'lq1', ?, '77001', ?, 'https://zhihu.com/q/77001/a/lq1', 'AuthLQ', ?, '', ?, 'hlq1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run(matchPrefix, matchPrefix, matchPrefix, matchPrefix);
+  envLongQ.DB.sqlite.prepare(`
+    INSERT INTO upvotes (content_pk, first_seen_at, last_seen_at, upvote_time)
+    VALUES ('answer:lq1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run();
+  const cLongRes = await callWorker(envLongQ, `/api/contents?q=${encodeURIComponent(longChinese)}`);
+  assert.equal(cLongRes.status, 200);
+  const cLongJson = await cLongRes.json();
+  assert.equal(cLongJson.data.length, 1, "500-char Chinese search on /api/contents must succeed and match truncated 100-char title via instr()");
+  const qLongRes = await callWorker(envLongQ, `/api/questions?q=${encodeURIComponent(longChinese)}`);
+  assert.equal(qLongRes.status, 200);
+  const qLongJson = await qLongRes.json();
+  assert.equal(qLongJson.data.length, 1, "500-char Chinese search on /api/questions must succeed via instr()");
+  const pctQuery = "%".repeat(100);
+  const cPctRes = await callWorker(envLongQ, `/api/contents?q=${encodeURIComponent(pctQuery)}`);
+  assert.equal(cPctRes.status, 200, "100 '%' chars must not trigger LIKE pattern too complex");
+  const searchClauseShort = dbMod.buildSubstringSearchClause(["c.title"], "Hello", 100);
+  assert.match(searchClauseShort.clause, /LIKE \? ESCAPE/i, "Short ASCII queries continue using LIKE");
+  const searchClauseLong = dbMod.buildSubstringSearchClause(["c.title"], longChinese, 100);
+  assert.match(searchClauseLong.clause, /instr\(lower\(c\.title\), \?\) > 0/i, "Long UTF-8 queries switch to instr(lower(...), ?)");
+  // Non-ASCII uppercase characters (e.g. É) must NOT be lowercased so JS param matches SQLite ASCII-only lower()
+  const nonAsciiLong = `ÉCOLE-${"分布式".repeat(20)}`;
+  const nonAsciiClause = dbMod.buildSubstringSearchClause(["c.title"], nonAsciiLong, 100);
+  assert.equal(
+    nonAsciiClause.params[0],
+    `École-${"分布式".repeat(20)}`,
+    "Long instr() query must fold only ASCII A-Z to match SQLite lower()"
+  );
+  envLongQ.DB.sqlite.prepare(`
+    INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, author_name, excerpt, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+    VALUES ('answer:lq2', 'answer', 'lq2', ?, '77002', ?, 'https://zhihu.com/q/77002/a/lq2', 'AuthLQ', ?, '', ?, 'hlq2', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+  `).run(nonAsciiLong, nonAsciiLong, nonAsciiLong, nonAsciiLong);
+  const nonAsciiRes = await callWorker(envLongQ, `/api/contents?q=${encodeURIComponent(nonAsciiLong)}`);
+  assert.equal(nonAsciiRes.status, 200);
+  const nonAsciiJson = await nonAsciiRes.json();
+  assert.equal(nonAsciiJson.data.length, 1, "Long query containing non-ASCII uppercase 'É' must match exact title in SQLite");
+
+  // [P2-1 + Sourcery r5116554896] /api/questions?page=1 cancels skipped R2ObjectBody stream WITHOUT calling text(), and rejects stale snapshot invalidated during obj.text()
+  const questionsMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "questions.ts"), workerOverrides));
+  const envQR2A = makeEnv();
+  let getInvTriggered = false;
+  let cancelledBodies = 0;
+  let textCalled = false;
+  let releaseGetA;
+  const origGetA = envQR2A.BUCKET.get.bind(envQR2A.BUCKET);
+  envQR2A.BUCKET.get = async key => {
+    if (key === "meta/questions_page1.json" && !getInvTriggered) {
+      getInvTriggered = true;
+      await new Promise(resolve => { releaseGetA = resolve; });
+      return {
+        body: { cancel: async () => { cancelledBodies++; } },
+        bodyUsed: false,
+        text: async () => {
+          textCalled = true;
+          throw new Error("Should not consume body after generation changed");
+        }
+      };
+    }
+    return origGetA(key);
+  };
+  const qReqA = callWorker(envQR2A, "/api/questions?page=1");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  await questionsMod.invalidateQuestionsPage1Cache(envQR2A);
+  releaseGetA?.();
+  const qRespA = await qReqA;
+  const qJsonA = await qRespA.json();
+  assert.equal(textCalled, false, "Pre-text() generation check must prevent calling obj.text()");
+  assert.equal(cancelledBodies, 1, "Skipped R2ObjectBody after concurrent invalidation must be cancelled");
+  assert.equal(qJsonA.total, 0);
+
+  const envQR2B = makeEnv();
+  let textInvTriggered = false;
+  let releaseTextB;
+  const origGetB = envQR2B.BUCKET.get.bind(envQR2B.BUCKET);
+  envQR2B.BUCKET.get = async key => {
+    if (key === "meta/questions_page1.json" && !textInvTriggered) {
+      textInvTriggered = true;
+      return {
+        body: { cancel: async () => {} },
+        bodyUsed: false,
+        text: async () => {
+          await new Promise(resolve => { releaseTextB = resolve; });
+          return JSON.stringify({ at: Date.now(), data: [{ question_id: "stale-b" }], total: 99 });
+        }
+      };
+    }
+    return origGetB(key);
+  };
+  const qReqB = callWorker(envQR2B, "/api/questions?page=1");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  await questionsMod.invalidateQuestionsPage1Cache(envQR2B);
+  releaseTextB?.();
+  const qRespB = await qReqB;
+  const qJsonB = await qRespB.json();
+  assert.equal(qJsonB.total, 0, "Snapshot invalidated during obj.text() must NOT be returned");
+  assert.equal((qJsonB.data || []).length, 0);
+  // Check cache-control header only if fresh recompute set it? Wait: fresh recompute calls setCacheHeader() in public mode.
+  // The critical invariant is stale parsed.data (total=99, stale-b) is NEVER returned!
+  assert.ok(!JSON.stringify(qJsonB).includes("stale-b"), "Stale question must never leak after invalidation during obj.text()");
 });

@@ -23,6 +23,7 @@ import {
 } from "./auth.js";
 import { getR2TextWithEdgeCache, resolveEdgeCacheOrigin, resolveEdgeCacheOrigins } from "../utils/r2-cache.js";
 import { invalidateQuestionsPage1Cache } from "./questions.js";
+import { invalidateStatsCache } from "./stats.js";
 import { invalidateRecommendCache } from "../services/recommend-feed.js";
 import { db } from "../db.js";
 import type { Bindings } from "../types.js";
@@ -252,6 +253,7 @@ contentRoutes.post("/:pk/delete", async c => {
       );
     }
     await invalidateQuestionsPage1Cache(c.env);
+    await invalidateStatsCache(c.env);
     invalidateRecommendCache(c.env);
     return c.json({
       ok: true,

@@ -1,4 +1,4 @@
-import { db } from "../db.js";
+import { buildSubstringSearchClause, db } from "../db.js";
 import { buildChangeStatement } from "./changes.js";
 import { hasOffloadedComments } from "./comments.js";
 import { ackCommentRefreshQueue } from "./refresh-queue.js";
@@ -690,13 +690,12 @@ export async function listContents(params: { type?: string; q?: string; author?:
   }
 
   if (params.q) {
-    // q 钳制：过长的关键词会让三字段 LIKE 撞 SQLite 的
-    // "LIKE or GLOB pattern too complex" 上限直接 500，截断到 100 字符
-    const q = params.q.slice(0, 100);
-    conditions.push(`(c.title LIKE ? ESCAPE '\\' OR c.question_title LIKE ? ESCAPE '\\' OR c.content_md LIKE ? ESCAPE '\\')`);
-    // 转义 LIKE 通配符：否则搜 "%" 会全表命中、"50%" 按 50* 通配匹配
-    const kw = `%${q.replace(/[\\%_]/g, m => "\\" + m)}%`;
-    values.push(kw, kw, kw);
+    // q 钳制并规避 D1 LIKE 模式字节上限（长中文/转义串自动切到 instr(lower(col), ?) > 0）
+    const search = buildSubstringSearchClause(["c.title", "c.question_title", "c.content_md"], params.q, 100);
+    if (search) {
+      conditions.push(search.clause);
+      values.push(...search.params);
+    }
   }
 
   const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -772,7 +771,12 @@ export async function deleteContentByPk(
   bucket?: R2Bucket,
   cacheOrigins?: string[],
   policy?: ExternalTargetUrlPolicy
-): Promise<{ deleted: boolean; notFound?: boolean; partialCleanup?: boolean; tooManyThreads?: boolean }> {
+): Promise<{
+  deleted: boolean;
+  notFound?: boolean;
+  partialCleanup?: boolean;
+  tooManyThreads?: boolean;
+}> {
   return withKeyLock(pk, () => withKeyLock(`comments:${pk}`, async () => {
     // 动态估算已消耗的 Workers 子请求数（覆盖 authorizeWrite + 初始 2 次 D1 查询），
     // 为免费版 50 子请求上限预留安全余量，避免大帖删完主库后清理外部库撞 Too many subrequests

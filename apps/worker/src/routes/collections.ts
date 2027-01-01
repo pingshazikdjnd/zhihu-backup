@@ -7,6 +7,7 @@ import {
 } from "../services/collections.js";
 import { authorizeWrite, denyWrite } from "./auth.js";
 import { invalidateQuestionsPage1Cache } from "./questions.js";
+import { invalidateStatsCache } from "./stats.js";
 import type { Bindings } from "../types.js";
 
 export const collectionRoutes = new Hono<{ Bindings: Bindings }>();
@@ -46,5 +47,6 @@ collectionRoutes.post("/:id/items/remove", async c => {
   const res = await removeCollectionItemManual(c.req.param("id"), sourceType, sourceId);
   if (res.notFound) return c.json({ error: "收藏条目不存在" }, 404);
   await invalidateQuestionsPage1Cache(c.env);
+  await invalidateStatsCache(c.env);
   return c.json({ ok: true, removed: res.removed });
 });

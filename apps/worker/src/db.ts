@@ -22,6 +22,44 @@ export const dbContext = {
  */
 export const FAV_JOIN_SQL = "LEFT JOIN (SELECT content_pk, COUNT(*) AS local_fav_count, MAX(first_seen_at) AS fav_added_at FROM collection_items WHERE is_removed = 0 GROUP BY content_pk) fav ON fav.content_pk = c.pk";
 
+const utf8Encoder = new TextEncoder();
+const MAX_LIKE_PATTERN_BYTES = 48;
+
+function clampCharsSafe(input: string, maxChars: number): string {
+  if (input.length <= maxChars) return input;
+  let end = maxChars;
+  const code = input.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return input.slice(0, end);
+}
+
+/**
+ * 构建安全的子串匹配 SQL 谓词：
+ * Cloudflare D1 对 SQLite LIKE 模式字节长度有硬上限（中文/转义字符很容易在 <=100 字符时超限报 500）。
+ * 转义后的 UTF-8 字节长度 <= 48 时走 LIKE；更长时自动切换为 instr(lower(col), ?) > 0，
+ * 无字节上限、无通配符复杂度且保留 ASCII 大小写不敏感匹配。
+ */
+export function buildSubstringSearchClause(
+  columns: string[],
+  rawQuery: string,
+  maxChars = 100
+): { clause: string; params: string[] } | null {
+  const q = clampCharsSafe(String(rawQuery ?? "").trim(), maxChars);
+  if (!q) return null;
+  const escaped = `%${q.replace(/[\\%_]/g, m => `\\${m}`)}%`;
+  if (utf8Encoder.encode(escaped).length <= MAX_LIKE_PATTERN_BYTES) {
+    return {
+      clause: `(${columns.map(col => `${col} LIKE ? ESCAPE '\\'`).join(" OR ")})`,
+      params: columns.map(() => escaped)
+    };
+  }
+  const lowerQ = q.replace(/[A-Z]+/g, s => s.toLowerCase());
+  return {
+    clause: `(${columns.map(col => `instr(lower(${col}), ?) > 0`).join(" OR ")})`,
+    params: columns.map(() => lowerQ)
+  };
+}
+
 function d1OrThrow() {
   const d1 = dbContext.getStore();
   if (!d1) throw new Error("DB context missing");

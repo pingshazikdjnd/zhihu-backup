@@ -54,6 +54,8 @@ export default function VirtualList<T>({
   endSentinelRef
 }: VirtualListProps<T>) {
   const active = items.length > threshold;
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLElement | null>(null);
   const heightsRef = useRef<Map<string, number>>(new Map());
@@ -61,6 +63,9 @@ export default function VirtualList<T>({
   const [measureVer, setMeasureVer] = useState(0);
   const rafMeasureRef = useRef(0);
   const pendingScrollDeltaRef = useRef(0);
+  const pendingHeightCommitRef = useRef(false);
+  const listEpochRef = useRef(0);
+  const prevKeysRef = useRef<string[]>([]);
   const getKeyRef = useRef(getKey);
   getKeyRef.current = getKey;
   const overscanRef = useRef(overscan);
@@ -72,14 +77,25 @@ export default function VirtualList<T>({
 
   const scheduleMeasureCommit = useCallback(() => {
     if (!rafMeasureRef.current) {
+      const scheduledEpoch = listEpochRef.current;
       rafMeasureRef.current = window.requestAnimationFrame(() => {
         rafMeasureRef.current = 0;
+        const shouldCommitHeights = pendingHeightCommitRef.current;
+        pendingHeightCommitRef.current = false;
         const deltaY = pendingScrollDeltaRef.current;
         pendingScrollDeltaRef.current = 0;
-        if (deltaY !== 0 && typeof window.scrollBy === "function") {
-          window.scrollBy(0, deltaY);
+        if (!activeRef.current) return;
+        // 即使列表已被替换/重排，仍提交已记录的新高度；仅丢弃旧列表的滚动补偿
+        if (scheduledEpoch === listEpochRef.current && deltaY !== 0 && typeof window.scrollBy === "function" && window.scrollY > 0) {
+          const root = rootRef.current;
+          const containerTop = root ? root.getBoundingClientRect().top + window.scrollY : 0;
+          if (window.scrollY > Math.max(0, containerTop)) {
+            window.scrollBy(0, deltaY);
+          }
         }
-        setMeasureVer(v => v + 1);
+        if (shouldCommitHeights || scheduledEpoch === listEpochRef.current) {
+          setMeasureVer(v => v + 1);
+        }
       });
     }
   }, []);
@@ -112,27 +128,54 @@ export default function VirtualList<T>({
       }
     }
     map.set(key, h);
+    pendingHeightCommitRef.current = true;
     scheduleMeasureCommit();
   }, [scheduleMeasureCommit]);
 
   // 计算每一项的累积位置（heights 更新或 items 变化时重算；getKey 通过 ref 读取避免内联回调抖动）
-  const { offsets, totalHeight } = useMemo(() => {
+  const { offsets, totalHeight, currentKeys } = useMemo(() => {
     const n = items.length;
     const out = new Array<number>(n + 1);
+    const keys = new Array<string>(n);
     const idxMap = new Map<string, number>();
     out[0] = 0;
     const map = heightsRef.current;
     const keyFn = getKeyRef.current;
     for (let i = 0; i < n; i++) {
       const k = keyFn(items[i], i);
+      keys[i] = k;
       idxMap.set(k, i);
       const h = map.get(k) ?? estimateHeight;
       out[i + 1] = out[i] + h;
     }
     indexByKeyRef.current = idxMap;
-    return { offsets: out, totalHeight: out[n] };
+    return { offsets: out, totalHeight: out[n], currentKeys: keys };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, estimateHeight, measureVer]);
+
+  // 同步检测完整前缀变化：替换/重排/失活时立即推进 listEpochRef，防止被动 effect 延后期间旧 rAF 误推新列表；
+  // 不可用 useMemo 缓存依赖可变 prevKeysRef.current 的结果，否则同一 currentKeys 重渲染会重复推进 epoch。
+  const prevKeys = prevKeysRef.current;
+  let isSameOrAppend = true;
+  if (prevKeys.length > 0) {
+    if (currentKeys.length < prevKeys.length) {
+      isSameOrAppend = false;
+    } else {
+      for (let i = 0; i < prevKeys.length; i++) {
+        if (currentKeys[i] !== prevKeys[i]) {
+          isSameOrAppend = false;
+          break;
+        }
+      }
+    }
+  }
+  const prevWasActiveRef = useRef(active);
+  if ((!active && prevWasActiveRef.current) || !isSameOrAppend) {
+    listEpochRef.current += 1;
+    pendingScrollDeltaRef.current = 0;
+  }
+  prevWasActiveRef.current = active;
+  prevKeysRef.current = currentKeys;
 
   offsetsRef.current = offsets;
   const itemsLenRef = useRef<number>(items.length);
@@ -182,8 +225,23 @@ export default function VirtualList<T>({
     };
   }, [active, computeRange]);
 
-  // 列表变更或测量高度更新时触发一次合并的视口重算
+  // 列表变更或失活时取消旧滚动补偿帧；若仍有待提交的新测量高度则保留一次高度提交，避免被清理逻辑吞掉
+  const handledEpochRef = useRef(listEpochRef.current);
   useEffect(() => {
+    if (!active || handledEpochRef.current !== listEpochRef.current) {
+      handledEpochRef.current = listEpochRef.current;
+      pendingScrollDeltaRef.current = 0;
+      if (rafMeasureRef.current) {
+        window.cancelAnimationFrame(rafMeasureRef.current);
+        rafMeasureRef.current = 0;
+      }
+      if (active && pendingHeightCommitRef.current) {
+        pendingHeightCommitRef.current = false;
+        setMeasureVer(v => v + 1);
+      } else if (!active) {
+        pendingHeightCommitRef.current = false;
+      }
+    }
     if (active) scheduleRangeUpdateRef.current();
   }, [active, items, measureVer]);
 
@@ -207,6 +265,7 @@ export default function VirtualList<T>({
         if (w > 0 && lastWidthRef.current > 0 && Math.abs(w - lastWidthRef.current) >= 4) {
           lastWidthRef.current = w;
           heightsRef.current.clear();
+          pendingScrollDeltaRef.current = 0;
           const listEl = listRef.current;
           if (listEl) {
             for (const el of Array.from(listEl.children) as HTMLElement[]) {
@@ -255,7 +314,11 @@ export default function VirtualList<T>({
 
   useEffect(() => {
     return () => {
-      if (rafMeasureRef.current) window.cancelAnimationFrame(rafMeasureRef.current);
+      pendingScrollDeltaRef.current = 0;
+      if (rafMeasureRef.current) {
+        window.cancelAnimationFrame(rafMeasureRef.current);
+        rafMeasureRef.current = 0;
+      }
     };
   }, []);
 
