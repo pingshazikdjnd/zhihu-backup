@@ -1236,17 +1236,21 @@ async function verifyCursorCandidates(
     const id = entry.row.id;
     const entrySortKey = rootSortKeyOf(entry.row);
     const others = (foundById.get(id) ?? []).filter(f => f.source.index !== entry.sourceIndex);
-    let outcome: "winner" | "defeated_copy" | "defeated_global" = "winner";
+    // 必须遍历全部竞争源找出全局最优活副本与最新墓碑再做分类：
+    // 3+ 源共存时若在第一个较旧的高排序键副本处提前 break 为 defeated_global，
+    // 会误把后续真正权威的更低排序键副本一并写入 emittedIds 而丢评论。
+    let bestLive: RootMergeEntry = entry;
+    let bestTomb: { ts: number; isActiveSource: boolean } | null = null;
     for (const other of others) {
       if (liveOnly && other.row.is_deleted === 1) {
         const tombTs = maxTimestampMs(other.row.deleted_at, other.row.last_seen_at);
-        const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
         if (
           tombTs !== null &&
-          (entryTs === null || tombTs > entryTs || (tombTs === entryTs && other.source.isActiveSource))
+          (!bestTomb ||
+            tombTs > bestTomb.ts ||
+            (tombTs === bestTomb.ts && other.source.isActiveSource && !bestTomb.isActiveSource))
         ) {
-          outcome = "defeated_global";
-          break;
+          bestTomb = { ts: tombTs, isActiveSource: other.source.isActiveSource };
         }
         continue;
       }
@@ -1263,16 +1267,28 @@ async function verifyCursorCandidates(
         isActiveSource: other.source.isActiveSource,
         sourceIndex: other.source.index
       };
-      if (pickPreferredRootRow(entry, otherEntry)) {
-        // 若更优副本的排序键严格低于当前旧副本（如取消置顶/点赞回落），它会在后续轮次或后续页出现：
-        // 只淘汰当前源的旧副本（defeated_copy），严禁把裸 id 加入 emittedIds 以免漏掉后续权威副本。
-        if (compareRootSortKeys(rootSortKeyOf(otherEntry.row), entrySortKey) < 0) {
-          outcome = "defeated_copy";
-        } else {
-          outcome = "defeated_global";
-          break;
-        }
+      if (pickPreferredRootRow(bestLive, otherEntry)) {
+        bestLive = otherEntry;
       }
+    }
+
+    let outcome: "winner" | "defeated_copy" | "defeated_global" = "winner";
+    if (bestTomb) {
+      const bestLiveTs = maxTimestampMs(bestLive.row.thread_synced_at ?? null, bestLive.row.last_seen_at ?? null);
+      if (
+        bestLiveTs === null ||
+        bestTomb.ts > bestLiveTs ||
+        (bestTomb.ts === bestLiveTs && bestTomb.isActiveSource)
+      ) {
+        outcome = "defeated_global";
+      }
+    }
+    if (outcome !== "defeated_global" && bestLive !== entry) {
+      // 若全局最优副本的排序键严格低于当前旧副本（如取消置顶/点赞回落），它会在后续轮次或后续页出现：
+      // 只淘汰当前源的旧副本（defeated_copy），严禁把裸 id 加入 emittedIds 以免漏掉后续权威副本。
+      outcome = compareRootSortKeys(rootSortKeyOf(bestLive.row), entrySortKey) < 0
+        ? "defeated_copy"
+        : "defeated_global";
     }
     verifiedWinnerCache.set(copyKeyOf(entry.sourceIndex, id), outcome);
   }
@@ -1802,9 +1818,12 @@ export async function getChildCommentsDetailed(
     }));
     if (offloadRes.failed || offloadRes.partialFailure) r2ReadFailed = true;
     const offloadTargets = offloadRes.targets;
+    // 排除处于写入熔断隔离期的目标：被隔离外库的写入已降级回主 R2，不可再当成唯一活跃源跳过主 R2 新鲜度比较
     const activeWriterTargets =
       offloadTargets.length > 0
-        ? await resolveActiveOffloadTargets(bucket, "comments").catch(() => [] as ExternalStorageTarget[])
+        ? await resolveActiveOffloadTargets(bucket, "comments", undefined, { excludeQuarantined: true }).catch(
+            () => [] as ExternalStorageTarget[]
+          )
         : [];
     const activeWriterIdSet = new Set(activeWriterTargets.map(t => t.id));
     const activeTargets = offloadTargets.filter(t => activeWriterIdSet.has(t.id));
@@ -1859,6 +1878,7 @@ export async function getChildCommentsDetailed(
     };
 
     let mainThreadMetaLoaded = false;
+    let mainThreadMetaFailed = false;
     let mainThreadHash = "";
     let mainThreadSyncedAt: string | null = null;
     const loadMainThreadMeta = async (): Promise<void> => {
@@ -1872,6 +1892,8 @@ export async function getChildCommentsDetailed(
         mainThreadHash = typeof row?.thread_hash === "string" ? row.thread_hash.trim() : "";
         mainThreadSyncedAt = typeof row?.synced_at === "string" ? row.synced_at.trim() || null : null;
       } catch {
+        mainThreadMetaFailed = true;
+        r2ReadFailed = true;
         mainThreadHash = "";
         mainThreadSyncedAt = null;
       }
@@ -1887,13 +1909,25 @@ export async function getChildCommentsDetailed(
         threadHash: mainThreadHash || undefined,
         cacheOrigin: opts?.cacheOrigin
       });
-      if (stored.status === "error") r2ReadFailed = true;
-      mainR2Blob = stored;
-      return stored;
+      if (stored.status === "error") {
+        r2ReadFailed = true;
+        mainR2Blob = stored;
+      } else if (stored.status === "ok") {
+        // 主 R2 历史/降级对象可能缺少 updatedAt 或早于主 D1 comment_threads.synced_at：
+        // 取二者最大值作为主 R2 快照新鲜度，与 readRemoteChildBlob 的 updated_at 语义对齐。
+        const storedMs = parseTimestampMs(stored.updatedAt) ?? -1;
+        const mainSyncedMs = parseTimestampMs(mainThreadSyncedAt) ?? -1;
+        const effectiveUpdatedAt = mainSyncedMs > storedMs ? mainThreadSyncedAt : stored.updatedAt;
+        mainR2Blob = { ...stored, updatedAt: effectiveUpdatedAt };
+      } else {
+        mainR2Blob = stored;
+      }
+      return mainR2Blob;
     };
 
-    // 1) 若当前存在真正活跃的外部写入目标，先查活跃目标 blob；
-    //    若主库 comment_threads.synced_at 严格更新（说明发生过降级回写主 R2），再拉主 R2 按 updatedAt 择新。
+    // 1) 若当前存在真正活跃（未熔断隔离）的外部写入目标，先查活跃目标 blob；
+    //    若主库 comment_threads.synced_at 严格更新或元数据查询失败，再拉主 R2 按 updatedAt 择新；
+    //    若活跃目标无 blob，则先探测活跃目标子评论行，避免被更旧的主 R2 / 归档快照遮蔽。
     if (activeTargets.length > 0) {
       const [activeBlob] = await Promise.all([
         probeGroupBlobs(activeTargets),
@@ -1902,7 +1936,7 @@ export async function getChildCommentsDetailed(
       if (activeBlob) {
         const activeMs = parseTimestampMs(activeBlob.updatedAt);
         const mainMs = parseTimestampMs(mainThreadSyncedAt);
-        if (mainMs !== null && (activeMs === null || mainMs > activeMs)) {
+        if (mainThreadMetaFailed || (mainMs !== null && (activeMs === null || mainMs > activeMs))) {
           const mainBlob = await readMainR2Blob();
           const winner = pickLatestBlob([mainBlob, activeBlob]);
           if (winner) {
@@ -1911,10 +1945,12 @@ export async function getChildCommentsDetailed(
         }
         return { data: normalizeChildrenImg(activeBlob.children), degraded: r2ReadFailed };
       }
+      const activeRows = await probeGroupRows(activeTargets);
+      if (activeRows) return { data: activeRows, degraded: r2ReadFailed };
     }
 
     // 2) 无活跃外写目标（如仅剩 archive 归档库、未达阈值 overflow 库或外库被熔断隔离），
-    //    或活跃外库未命中时：并发读取主 R2 与非活跃外库 blob，按 updatedAt 选择最新权威快照，
+    //    或活跃外库均无 blob/行时：并发读取主 R2 与非活跃外库 blob，按 updatedAt 选择最新权威快照，
     //    避免 archive/旧外库快照永久遮蔽主 R2 新写入或降级回写。
     const [mainBlob, inactiveBlob] = await Promise.all([
       readMainR2Blob(),
@@ -1932,9 +1968,7 @@ export async function getChildCommentsDetailed(
       };
     }
 
-    // 3) 各库均无楼中楼 blob 时，按活跃外库 -> 非活跃外库兜底扫描远程 comments 子评论行
-    const activeRows = await probeGroupRows(activeTargets);
-    if (activeRows) return { data: activeRows, degraded: r2ReadFailed };
+    // 3) 各库均无楼中楼 blob 时，兜底扫描非活跃外库远程 comments 子评论行
     const inactiveRows = await probeGroupRows(inactiveTargets);
     if (inactiveRows) return { data: inactiveRows, degraded: r2ReadFailed };
   }

@@ -10627,6 +10627,10 @@ test("Comments & external-storage audit fixes: sort=hot live_only probe, cursor 
       "P1: cursor pagination must preserve moved comment at its newer lower sort key"
     );
 
+    // P1 jumpOffset: seed 1060 Main D1 live roots (> MAX_MULTI_SOURCE_MERGE_ROWS=1000 so batchRows=1000)
+    // and Active Turso with 0 live roots + tombstones at jmp-1, jmp-2 (Round 1) and jmp-1010 (inside Round 2's
+    // skipRemaining=52 jump window). Without the tombstone guard, Round 2 would jumpOffset=52 straight past jmp-1010
+    // and return [jmp-1053, jmp-1054] instead of [jmp-1054, jmp-1055].
     await callWorker(
       env,
       "/ingest/content",
@@ -10638,32 +10642,44 @@ test("Comments & external-storage audit fixes: sort=hot live_only probe, cursor 
         contentHtml: "<p>Body 88002</p>"
       })
     );
-    for (let i = 1; i <= 6; i++) {
-      env.DB.sqlite
-        .prepare(
-          `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
-           VALUES (?, 'answer:88002', NULL, 'U', ?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 0, 0)`
-        )
-        .run(`jmp-${i}`, `Body ${i}`, 100 - i, `h-jmp-${i}`);
+    const insJumpMain = env.DB.sqlite.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+       VALUES (?, 'answer:88002', NULL, 'U', ?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 0, 0)`
+    );
+    env.DB.sqlite.exec("BEGIN");
+    for (let i = 1; i <= 1060; i++) {
+      insJumpMain.run(`jmp-${String(i).padStart(4, "0")}`, `Body ${i}`, 5000 - i, `h-jmp-${i}`);
     }
-    for (const deadId of ["jmp-1", "jmp-2"]) {
+    env.DB.sqlite.exec("COMMIT");
+    for (const deadId of ["jmp-0001", "jmp-0002", "jmp-1010"]) {
       remoteDb
         .prepare(
           `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, deleted_at, child_count)
-           VALUES (?, 'answer:88002', NULL, 'U', 'tomb', 99, 'h-tomb', '2026-01-01T00:00:00.000Z', '2026-01-03T00:00:00.000Z', 1, '2026-01-03T00:00:00.000Z', 0)`
+           VALUES (?, 'answer:88002', NULL, 'U', 'tomb', 4999, 'h-tomb', '2026-01-01T00:00:00.000Z', '2026-01-03T00:00:00.000Z', 1, '2026-01-03T00:00:00.000Z', 0)`
         )
         .run(deadId);
     }
     const jmpRes = await (
-      await callWorker(env, "/api/contents/answer%3A88002/root-comments?limit=2&offset=2&live_only=1")
+      await callWorker(env, "/api/contents/answer%3A88002/root-comments?limit=2&offset=1050&live_only=1")
     ).json();
     assert.deepEqual(
       (jmpRes.data || []).map(r => r.id),
-      ["jmp-5", "jmp-6"],
-      "P1: jumpOffset must not skip active-source tombstones under live_only=1"
+      ["jmp-1054", "jmp-1055"],
+      "P1: jumpOffset must not skip Round-2 active-source tombstones (jmp-1010) under live_only=1"
     );
 
     const envArch = makeEnv();
+    await callWorker(
+      envArch,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "88001",
+        title: "归档与主 R2 新鲜度测试",
+        sourceUrl: "https://www.zhihu.com/question/1/answer/88001",
+        contentHtml: "<p>Arch Body</p>"
+      })
+    );
     assert.equal(
       (await callWorker(
         envArch,
@@ -10682,20 +10698,26 @@ test("Comments & external-storage audit fixes: sort=hot live_only probe, cursor 
     remoteDb
       .prepare(
         `INSERT OR REPLACE INTO child_comment_blobs (root_id, content_pk, payload_json, complete, updated_at)
-         VALUES ('r-arch-1', 'answer:88001', ?, 1, '2026-01-01T00:00:00.000Z')`
+         VALUES ('r-arch-1', 'answer:88001', ?, 1, '2026-01-15T00:00:00.000Z')`
       )
       .run(
         JSON.stringify({
           complete: true,
-          updatedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-15T00:00:00.000Z",
           children: [{ id: "c-old", parent_comment_id: "r-arch-1", author_name: "Old", content_md: "Old archive reply", likes: 1, is_author: 0, is_deleted: 0 }]
         })
       );
+    // Main R2 payload omits updatedAt, while Main D1 comment_threads.synced_at is newer (2026-02-01) -> Main R2 must still win!
+    envArch.DB.sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO comment_threads (root_id, content_pk, r2_key, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at)
+         VALUES ('r-arch-1', 'answer:88001', 'childcomments/r-arch-1.json', 2, 1, 'th-arch-1', 'ih-arch-1', '[]', '2026-02-01T00:00:00.000Z')`
+      )
+      .run();
     await envArch.BUCKET.put(
       "childcomments/r-arch-1.json",
       JSON.stringify({
         complete: true,
-        updatedAt: "2026-02-01T00:00:00.000Z",
         children: [
           { id: "c-old", parent_comment_id: "r-arch-1", author_name: "Old", content_md: "Old archive reply", likes: 1, is_author: 0, is_deleted: 0 },
           { id: "c-new", parent_comment_id: "r-arch-1", author_name: "New", content_md: "New main R2 reply", likes: 2, is_author: 0, is_deleted: 0 }
@@ -10705,8 +10727,41 @@ test("Comments & external-storage audit fixes: sort=hot live_only probe, cursor 
     const childDetailed = await dbMod.dbContext.run(envArch.DB, () =>
       commentsMod.getChildCommentsDetailed(envArch.BUCKET, "r-arch-1", envArch.DB)
     );
-    assert.equal(childDetailed.data.length, 2, "Newer Main R2 child snapshot must beat older archive external shard");
+    assert.equal(childDetailed.data.length, 2, "Newer Main D1 synced_at + Main R2 child snapshot must beat older archive shard even without payload updatedAt");
     assert.equal(childDetailed.data[1].id, "c-new");
+
+    // Malformed Turso Hrana frame (type="ok" missing response/result) must throw instead of silently returning empty rows
+    const remoteSqlMod = await import(
+      await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "remote-sql.ts"), workerOverrides)
+    );
+    const prevFetchMal = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ results: [{ type: "ok" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    try {
+      await assert.rejects(
+        () =>
+          remoteSqlMod.executeRemoteSql(
+            {
+              id: "mal-1",
+              name: "Malformed",
+              provider: "turso",
+              endpointUrl: "https://malformed.turso.io",
+              authToken: "secret-tok-xyz",
+              syncScopes: ["comments"],
+              storageRole: "offload",
+              enabled: true
+            },
+            "SELECT 1"
+          ),
+        /格式异常/,
+        "Hrana ok frame without response.result must throw"
+      );
+    } finally {
+      globalThis.fetch = prevFetchMal;
+    }
   } finally {
     globalThis.fetch = origFetch;
     remoteDb.close();

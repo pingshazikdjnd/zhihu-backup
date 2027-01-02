@@ -381,16 +381,32 @@ export async function replaceCommentsByRootOffloaded(
   }
 
   const staleFastPathRootIds = new Set<string>();
+  let crossSourceFreshnessUncertain = Boolean(
+    otherReadableDiscovery.failed ||
+      otherReadableDiscovery.partialFailure ||
+      otherExternalTargets.length > healthyOtherTargets.length
+  );
   if (rawFastPathCandidates.length > 0 && (healthyOtherTargets.length > 0 || mainHasHistoryForContent)) {
     const freshnessMap = await fetchOtherSourceFreshness({
       contentPk: input.contentPk,
       rootIds: rawFastPathCandidates.map(c => c.rootId),
       mainDatabase: mainHasHistoryForContent ? env.DB : null,
       remoteTargets: healthyOtherTargets,
-      probeTimeoutMs: env.inactiveProbeTimeoutMs
+      probeTimeoutMs: env.inactiveProbeTimeoutMs,
+      onProbeFailure: () => {
+        crossSourceFreshnessUncertain = true;
+      }
     });
     for (const candidate of rawFastPathCandidates) {
       if (isCrossSourceCandidateStale(candidate.existingThread, freshnessMap.get(candidate.rootId))) {
+        staleFastPathRootIds.add(candidate.rootId);
+      }
+    }
+  }
+  // 跨源发现或新鲜度探测不完整时，严禁让非完整态（is_complete !== 1）线程走快路径跳过状态转换协调
+  if (crossSourceFreshnessUncertain && rawFastPathCandidates.length > 0) {
+    for (const candidate of rawFastPathCandidates) {
+      if (candidate.existingThread.is_complete !== 1) {
         staleFastPathRootIds.add(candidate.rootId);
       }
     }
