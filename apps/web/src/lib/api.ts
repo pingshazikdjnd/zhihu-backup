@@ -155,6 +155,11 @@ function createRequestAbort(external?: AbortSignal | null): RequestAbort {
 // 允许可见 ASCII 与内部空格（支持含空格密码短语），拒绝控制字符/换行/非 Latin1 字符
 const SAFE_HEADER_TOKEN_RE = /^[ \x21-\x7E]+$/;
 
+export function isSafeHeaderToken(value: string): boolean {
+  const trimmed = String(value || "").trim();
+  return Boolean(trimmed) && SAFE_HEADER_TOKEN_RE.test(trimmed);
+}
+
 function resolveWriteToken(): string {
   if (typeof window === "undefined") return "";
   try {
@@ -164,7 +169,7 @@ function resolveWriteToken(): string {
       ""
     ).trim();
     // Headers.set 只允许 ISO-8859-1 且禁止 CR/LF；粘贴到中文/emoji 时静默忽略，避免所有同源请求同步抛 TypeError
-    return raw && SAFE_HEADER_TOKEN_RE.test(raw) ? raw : "";
+    return isSafeHeaderToken(raw) ? raw : "";
   } catch {
     return "";
   }

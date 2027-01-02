@@ -3424,6 +3424,9 @@ test("Batch-2 web & gateway hardening: password-prompt dedup, sanitizeHtml backs
         [null, "Bearer my pass phrase 42"],
         "api() must ignore invalid stored tokens and attach trimmed valid tokens (including internal spaces)"
       );
+      assert.equal(apiMod.isSafeHeaderToken("my pass phrase 42"), true);
+      assert.equal(apiMod.isSafeHeaderToken("cafépass123"), false);
+      assert.equal(apiMod.isSafeHeaderToken("bad\npass"), false);
       await assert.rejects(
         () => apiMod.api("/api/auth/verify-token", { method: "POST", headers: { authorization: "Bearer 中文密码" } }),
         /非法字符/,

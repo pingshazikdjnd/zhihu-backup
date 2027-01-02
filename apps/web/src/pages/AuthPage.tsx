@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api } from "../lib/api.js";
+import { api, isSafeHeaderToken } from "../lib/api.js";
 import { clearAllStores, getStoreGeneration } from "../lib/store.js";
 import {
   ALL_CFG_SECTIONS,
@@ -129,13 +129,12 @@ export default function AuthPage() {
   };
 
   const handleFallbackKeyChange = (val: string) => {
-    dirtySectionsRef.current.add("ai");
+    // 备用 Key 保存在独立状态中，不把整个 ai 区段标脏，避免未完成首次配置加载时跳过服务端模型/URL 回填
     sectionRevRef.current.ai += 1;
     setFallbackKeyInput(val);
   };
 
   const handleClearFallbackKeyChange = (clear: boolean) => {
-    dirtySectionsRef.current.add("ai");
     sectionRevRef.current.ai += 1;
     setClearFallbackKey(clear);
   };
@@ -376,24 +375,35 @@ export default function AuthPage() {
     const curPwd = currentPwdInput.trim() || token.trim();
     if (needToken && !curPwd) return setPwdMsg({ type: "err", text: "请填写当前密码" });
     if (nextPwd.length < 8) return setPwdMsg({ type: "err", text: "新密码长度至少 8 位" });
+    if (!isSafeHeaderToken(nextPwd)) {
+      return setPwdMsg({ type: "err", text: "新密码仅支持 ASCII 可见字符（可含空格），请勿包含中文、emoji 或换行" });
+    }
 
     const gen = getStoreGeneration();
     setSavingPwd(true);
     setPwdMsg(null);
     try {
+      // 若历史保存的当前密码含非 ASCII 字符，不放进 Authorization 请求头（避免 Headers 校验报错），
+      // 仅通过 JSON 请求体 currentToken 认证，确保用户仍能将旧密码改回合法 ASCII 密码。
+      const authHeaderToken = isSafeHeaderToken(curPwd) ? curPwd : "";
       await api("/api/auth/write-token", {
         method: "POST",
-        headers: buildHeaders(curPwd),
+        headers: buildHeaders(authHeaderToken),
         body: JSON.stringify({ currentToken: curPwd, newToken: nextPwd })
       });
+      // 服务端已生效：在卸载检查之前先持久化新密码（保留 generation 检查防覆盖用户主动清除），
+      // 防止提交后立即切页导致本地残留旧密码。
+      const sameGen = getStoreGeneration() === gen;
+      if (sameGen) {
+        tokenRef.current = nextPwd;
+        safeSetStorage("cookie_write_token", nextPwd);
+      }
       if (!aliveRef.current) return;
       setCurrentPwdInput("");
       setNewPwdInput("");
       setNeedToken(true);
-      if (getStoreGeneration() === gen) {
-        tokenRef.current = nextPwd;
+      if (sameGen) {
         setToken(nextPwd);
-        safeSetStorage("cookie_write_token", nextPwd);
         setPwdMsg({ type: "ok", text: "新密码已保存生效，并已自动在本浏览器记住！" });
         load(false);
       } else {

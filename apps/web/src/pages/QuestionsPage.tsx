@@ -250,8 +250,10 @@ function QuestionDetail({ questionId }: { questionId: string }) {
   const [data, setData] = useState<any>(cached?.data || null);
   const [loadError, setLoadError] = useState("");
   const [retryKey, setRetryKey] = useState(0);
+  const staleRetryCountRef = useRef(0);
 
   useEffect(() => {
+    staleRetryCountRef.current = 0;
     const savedY = questionsStore.detailCache[questionId]?.scrollPosition || 0;
     let scrollTimer: ReturnType<typeof setTimeout> | null = null;
     if (savedY > 0) {
@@ -289,7 +291,17 @@ function QuestionDetail({ questionId }: { questionId: string }) {
     api<{ question: any; answers: any[] }>(`/api/questions/${encodeURIComponent(questionId)}`)
       .then(d => {
         if (!alive) return;
-        if (storeGen !== getStoreGeneration() || collGen !== getCollectionMutationGeneration()) return;
+        if (storeGen !== getStoreGeneration() || collGen !== getCollectionMutationGeneration()) {
+          // 请求在途期间其他页面变更了收藏/缓存代次：有界自动重拉最新数据，超限给出可重试错误，避免永久卡在骨架屏
+          if (staleRetryCountRef.current < 2) {
+            staleRetryCountRef.current += 1;
+            setRetryKey(k => k + 1);
+          } else {
+            setLoadError("页面数据已更新，请点击重试加载最新内容");
+          }
+          return;
+        }
+        staleRetryCountRef.current = 0;
         if (!d?.question) {
           setLoadError("问题不存在");
           return;
@@ -318,7 +330,7 @@ function QuestionDetail({ questionId }: { questionId: string }) {
           <button
             type="button"
             className="btn-primary"
-            onClick={() => { setLoadError(""); setRetryKey(k => k + 1); }}
+            onClick={() => { staleRetryCountRef.current = 0; setLoadError(""); setRetryKey(k => k + 1); }}
           >
             重试
           </button>
