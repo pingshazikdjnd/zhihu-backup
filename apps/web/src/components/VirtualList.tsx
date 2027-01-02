@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 type VirtualListProps<T> = {
   items: T[];
@@ -201,9 +203,13 @@ export default function VirtualList<T>({
   const [range, setRange] = useState<[number, number]>(() => [0, Math.min(items.length, 30)]);
   const scheduleRangeUpdateRef = useRef<() => void>(() => {});
 
-  // 稳定绑定 scroll / resize 监听器（不随 offsets/measureVer 反复卸载重绑）
-  useEffect(() => {
-    if (!active) return;
+  // 稳定绑定 scroll / resize 监听器（不随 offsets/measureVer 反复卸载重绑）；
+  // 使用 useLayoutEffect 在首帧绘制前同步计算真实窗口，避免 !active -> active 切换时闪白。
+  useIsomorphicLayoutEffect(() => {
+    if (!active) {
+      setRange(prev => (prev[0] === 0 && prev[1] === 0 ? prev : [0, 0]));
+      return;
+    }
     let rafId = 0;
     const update = () => {
       rafId = 0;

@@ -777,6 +777,7 @@ export async function fetchOtherSourceFreshness(opts: {
   mainDatabase?: D1Database | null;
   remoteTargets: ExternalStorageTarget[];
   probeTimeoutMs?: number;
+  onProbeFailure?: () => void;
 }): Promise<Map<string, CrossSourceRootFreshness>> {
   const out = new Map<string, CrossSourceRootFreshness>();
   const uniqueIds = Array.from(new Set(opts.rootIds.filter(Boolean)));
@@ -828,6 +829,7 @@ export async function fetchOtherSourceFreshness(opts: {
           }
         }
       } catch (err) {
+        opts.onProbeFailure?.();
         console.warn(`[comments] failed to probe main D1 freshness for pk=${opts.contentPk}:`, err);
       }
     })());
@@ -872,6 +874,7 @@ export async function fetchOtherSourceFreshness(opts: {
           }
         }
       } catch (err) {
+        opts.onProbeFailure?.();
         console.warn(`[comments] failed to probe cross-source freshness (${target.name || target.id}):`, err);
       }
     })());

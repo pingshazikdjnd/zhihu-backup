@@ -46,6 +46,7 @@ let cachedExternalTargets: {
   r2Etag: string | null | undefined;
   r2UpdatedMs: number;
   configVersion: string;
+  hasBucket: boolean;
 } | null = null;
 let lastExternalTargetsWriteMs = 0;
 let targetsCacheGeneration = 0;
@@ -193,7 +194,11 @@ export async function readExternalTargetsWithVersion(
   r2Corrupt: boolean;
   configVersion: string;
 }> {
-  if (cachedExternalTargets && Date.now() - cachedExternalTargets.at < EXTERNAL_TARGETS_CACHE_TTL_MS) {
+  if (
+    cachedExternalTargets &&
+    Date.now() - cachedExternalTargets.at < EXTERNAL_TARGETS_CACHE_TTL_MS &&
+    (!bucket || cachedExternalTargets.hasBucket)
+  ) {
     return {
       targets: cloneTargets(cachedExternalTargets.list),
       d1UpdatedAt: cachedExternalTargets.d1UpdatedAt,
@@ -340,7 +345,8 @@ export async function readExternalTargetsWithVersion(
         d1UpdatedAt,
         r2Etag,
         r2UpdatedMs,
-        configVersion
+        configVersion,
+        hasBucket: Boolean(bucket)
       };
     }
     return {
@@ -577,7 +583,8 @@ export async function saveExternalTargetsRaw(
     d1UpdatedAt: savedD1UpdatedAt,
     r2Etag: nextR2Etag,
     r2UpdatedMs: r2Ok ? writeMs : expectedR2Ms,
-    configVersion: computeExternalTargetsVersion(saved, savedD1UpdatedAt, nextR2Etag)
+    configVersion: computeExternalTargetsVersion(saved, savedD1UpdatedAt, nextR2Etag),
+    hasBucket: Boolean(bucket)
   };
 }
 

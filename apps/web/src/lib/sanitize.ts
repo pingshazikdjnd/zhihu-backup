@@ -45,11 +45,24 @@ if (!hookInstalled) {
     }
     if (node.tagName === "A") {
       const href = (node.getAttribute("href") || "").trim();
-      const isExternal = /^(https?:)?\/\//i.test(href);
+      // 拦截 WHATWG 会归一化为跨源导航的反斜杠协议相对链接（/\evil.com、\/evil.com、\\evil.com）
+      if (/^[\\/]{2}/.test(href) && !href.startsWith("//")) {
+        node.removeAttribute("href");
+      }
+      const safeHref = (node.getAttribute("href") || "").trim();
+      const isExternal =
+        /^(https?:)?\/\//i.test(safeHref) ||
+        (/^[a-z][a-z0-9+.-]*:/i.test(safeHref) && !/^mailto:/i.test(safeHref));
       if (isExternal) {
         node.setAttribute("target", "_blank");
+      } else {
+        const rawTarget = (node.getAttribute("target") || "").trim().toLowerCase();
+        if (rawTarget && rawTarget !== "_self" && rawTarget !== "_blank") {
+          node.removeAttribute("target");
+        }
       }
-      if (isExternal || node.getAttribute("target") === "_blank") {
+      const effectiveTarget = (node.getAttribute("target") || "").trim().toLowerCase();
+      if (isExternal || (effectiveTarget !== "" && effectiveTarget !== "_self")) {
         node.setAttribute("rel", "noopener noreferrer nofollow");
       }
     }

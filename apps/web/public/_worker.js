@@ -27,6 +27,24 @@ function withAssetSecurityHeaders(res, pathname) {
   });
 }
 
+function withApiSecurityHeaders(res) {
+  const headers = new Headers(res.headers);
+  if (!headers.has("x-content-type-options")) {
+    headers.set("x-content-type-options", "nosniff");
+  }
+  if (!headers.has("x-frame-options")) {
+    headers.set("x-frame-options", "DENY");
+  }
+  if (!headers.has("referrer-policy")) {
+    headers.set("referrer-policy", "strict-origin-when-cross-origin");
+  }
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers
+  });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -51,20 +69,22 @@ export default {
 
     if (isBackendRoute) {
       if (!env.API) {
-        return new Response(
-          JSON.stringify({
-            error: "service_binding_missing",
-            hint: "Pages 项目需绑定 Service Binding 名称 API → worker"
-          }),
-          {
-            status: 503,
-            headers: {
-              "content-type": "application/json; charset=utf-8"
+        return withApiSecurityHeaders(
+          new Response(
+            JSON.stringify({
+              error: "service_binding_missing",
+              hint: "Pages 项目需绑定 Service Binding 名称 API → worker"
+            }),
+            {
+              status: 503,
+              headers: {
+                "content-type": "application/json; charset=utf-8"
+              }
             }
-          }
+          )
         );
       }
-      return env.API.fetch(request);
+      return withApiSecurityHeaders(await env.API.fetch(request));
     }
 
     const res = await env.ASSETS.fetch(request);
