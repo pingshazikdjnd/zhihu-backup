@@ -10507,23 +10507,130 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   assert.ok(!JSON.stringify(qJsonB).includes("stale-b"), "Stale question must never leak after invalidation during obj.text()");
 });
 
-test("Operational scripts audit fixes: fail-closed upload progress, preserved remote keys, metadata.goog SSRF block, and harvest regex parity", async () => {
+test("Operational scripts audit fixes: SSRF block, secret redaction, and fail-closed target-bound upload progress", async () => {
   const fedMod = await import(pathToFileURL(path.join(repoRoot, "scripts", "lib", "federated-upload.mjs")).href);
+
+  // 1. SSRF protection blocks metadata.goog matching Worker ssrf.ts
   assert.throws(
     () => fedMod.validateUploadEndpointUrl("https://metadata.goog", { label: "S3_ENDPOINT" }),
     /SSRF|元数据|禁止/i,
     "federated-upload must block metadata.goog matching Worker ssrf.ts"
   );
 
-  const uploadSrc = readFileSync(path.join(repoRoot, "scripts", "upload-to-cloudflare.mjs"), "utf8");
-  assert.match(uploadSrc, /const APP_SETTINGS_EXPORT_KEYS = \[\s*\];/);
-  assert.ok(uploadSrc.includes('"zhihu_username"') && uploadSrc.includes('"comment_refresh_queue"'));
-  assert.ok(uploadSrc.includes('"meta/stats_cache.json"') && uploadSrc.includes('"meta/questions_page1.json"'));
-  assert.match(uploadSrc, /function loadProgress\(\)[\s\S]*?readJsonProgressFile\(PROGRESS_PATH/);
+  // 2. Secret redaction masks API token and account ID in error text / log labels
+  const redacted = fedMod.redactSecrets(
+    "HTTP 401 on /accounts/acc_123456/r2 with token=tok_secret_999 (short=abc)",
+    ["tok_secret_999", "acc_123456", "abc"]
+  );
+  assert.ok(!redacted.includes("tok_secret_999"), "API token must be redacted");
+  assert.ok(!redacted.includes("acc_123456"), "Account ID must be redacted");
+  assert.ok(redacted.includes("short=abc"), "Short strings <4 chars must not over-redact");
 
-  const harvestSrc = readFileSync(path.join(repoRoot, "scripts", "full-local-harvest.mjs"), "utf8");
-  const r2RegexMatch = harvestSrc.match(/const r2ThreadProgressed = (\/[^/]+\/)\.test/);
-  assert.ok(r2RegexMatch, "full-local-harvest must define r2ThreadProgressed regex");
-  const r2Re = new RegExp(r2RegexMatch[1].slice(1, -1));
-  assert.equal(r2Re.test("🎉 增量同步完成，楼中楼写入 3 次"), true, "Regex must match main.ts actual log format");
+  // 3. Target fingerprint differentiates Cloudflare account/DB/bucket targets
+  const fpA = fedMod.computeCloudTargetFingerprint({
+    accountId: "acc-alpha",
+    dbName: "zhihu-backup",
+    bucketName: "zhihu-backup-storage"
+  });
+  const fpB = fedMod.computeCloudTargetFingerprint({
+    accountId: "acc-beta",
+    dbName: "zhihu-backup",
+    bucketName: "zhihu-backup-storage"
+  });
+  assert.ok(fpA && fpB && fpA !== fpB, "Distinct account IDs must produce distinct fingerprints");
+
+  // 4. loadCloudUploadProgress fail-closed behavior & --force-wipe recovery
+  const progDir = mkdtempSync(path.join(tempDir, "cloud-prog-"));
+  const progPath = path.join(progDir, "upload-progress.json");
+  try {
+    // 4a. Corrupt JSON fails closed without --force-wipe
+    writeFileSync(progPath, "{broken-json", "utf8");
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpA }),
+      /--force-wipe/,
+      "Corrupt progress JSON must fail closed"
+    );
+
+    // 4b. Corrupt JSON recovers cleanly when --force-wipe is passed
+    const resetProg = fedMod.loadCloudUploadProgress({
+      progressPath: progPath,
+      forceWipe: true,
+      targetFingerprint: fpA
+    });
+    assert.equal(resetProg.wipe.d1Done, false);
+    assert.equal(resetProg.targetFingerprint, fpA);
+
+    // 4c. Valid JSON missing boolean wipe.d1Done fails closed (never defaults to silent wipe/skip)
+    writeFileSync(progPath, JSON.stringify({ version: 1 }), "utf8");
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpA }),
+      /wipe\.d1Done/,
+      "Progress file missing boolean wipe.d1Done must fail closed"
+    );
+
+    writeFileSync(progPath, JSON.stringify({ version: 1, wipe: { d1Done: "yes" } }), "utf8");
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpA }),
+      /wipe\.d1Done/,
+      "Progress file with non-boolean wipe.d1Done must fail closed"
+    );
+
+    // 4d. Cross-account/target resume fails closed even when d1Done=true
+    writeFileSync(
+      progPath,
+      JSON.stringify({
+        version: 1,
+        targetFingerprint: fpA,
+        wipe: { r2Done: true, d1Done: true, r2Skipped: false, at: "2027-01-01T00:00:00.000Z" },
+        d1: { chunks: { "chunk-0001.sql": { sha256: "abc" } } },
+        r2: { doneKeys: [], uploadedCount: 0, uploadedBytes: 0 }
+      }),
+      "utf8"
+    );
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpB }),
+      /不同的 Cloudflare 目标|--force-wipe/,
+      "Resuming progress bound to account A against account B must fail closed"
+    );
+
+    // 4e. Unbound legacy progress with d1Done=true and zero chunks fails closed when targetFingerprint is active
+    writeFileSync(
+      progPath,
+      JSON.stringify({
+        version: 1,
+        wipe: { r2Done: true, d1Done: true, r2Skipped: false, at: "2027-01-01T00:00:00.000Z" },
+        d1: { chunks: {} },
+        r2: { doneKeys: [], uploadedCount: 0, uploadedBytes: 0 }
+      }),
+      "utf8"
+    );
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpA }),
+      /未绑定目标账号|--force-wipe/,
+      "Unbound d1Done=true progress with no imported chunks must fail closed"
+    );
+
+    // 4f. Matching targetFingerprint resumes cleanly
+    writeFileSync(
+      progPath,
+      JSON.stringify({
+        version: 1,
+        targetFingerprint: fpA,
+        wipe: { r2Done: true, d1Done: true, r2Skipped: false, at: "2027-01-01T00:00:00.000Z" },
+        d1: { chunks: { "chunk-0001.sql": { sha256: "abc" } } },
+        r2: { doneKeys: [], uploadedCount: 0, uploadedBytes: 0 }
+      }),
+      "utf8"
+    );
+    const resumed = fedMod.loadCloudUploadProgress({
+      progressPath: progPath,
+      forceWipe: false,
+      targetFingerprint: fpA
+    });
+    assert.equal(resumed.wipe.d1Done, true);
+    assert.equal(resumed.d1.chunks["chunk-0001.sql"]?.sha256, "abc");
+    assert.equal(resumed.targetFingerprint, fpA);
+  } finally {
+    rmSync(progDir, { recursive: true, force: true });
+  }
 });

@@ -794,7 +794,10 @@ async function main() {
       if (!worker.external) return;
       try {
         const res = await fetch(`${worker.baseUrl}/api/health`, { signal: AbortSignal.timeout(2000) });
-        if (res.ok) return;
+        if (res.ok) {
+          secret = await resolveWorkerSecret(worker.baseUrl, creds.secrets);
+          return;
+        }
       } catch {}
       worker = null;
     }

@@ -53,10 +53,13 @@ import {
   MAX_FREE_CF_SHARDS,
   buildDryRunFollowUpCommands,
   buildWranglerError,
+  computeCloudTargetFingerprint,
   exportCommentShards,
+  loadCloudUploadProgress,
   planCommentShards,
   planRemoteR2ResumeListing,
   readJsonProgressFile,
+  redactSecrets,
   resolveBundleR2WipeScope,
   resolveS3DoneLogPath,
   resolveSkipDoneImageTasksOption,
@@ -1308,6 +1311,11 @@ if (opts.exportOnly) {
 const ACCOUNT_ID = process.env.CF_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT_ID || "";
 const API_TOKEN = process.env.CF_API_TOKEN || process.env.CLOUDFLARE_API_TOKEN || "";
 const HAS_API = !!(ACCOUNT_ID && API_TOKEN);
+const TARGET_FINGERPRINT = computeCloudTargetFingerprint({
+  accountId: ACCOUNT_ID,
+  dbName: DB_NAME,
+  bucketName: BUCKET_NAME
+});
 
 function findWrangler() {
   const candidates = [
@@ -1549,34 +1557,11 @@ async function listRemoteObjects(prefix = "") {
 }
 
 function loadProgress() {
-  if (!fs.existsSync(PROGRESS_PATH)) {
-    return {
-      version: 1,
-      startedAt: new Date().toISOString(),
-      updatedAt: null,
-      wipe: { r2Done: false, d1Done: false, r2Skipped: false, at: null },
-      d1: { chunks: {} },
-      r2: { doneKeys: [], uploadedCount: 0, uploadedBytes: 0 }
-    };
-  }
-  // 进度文件已存在但损坏/截断时必须 fail-closed 中止，绝不可静默回退为空状态——
-  // 否则 shouldWipe 会判定 d1Done=false 并自动触发远端 D1 + R2 全量清空！
-  const p = readJsonProgressFile(PROGRESS_PATH, {
-    resetFlag: "--force-wipe",
-    label: "上云断点进度文件"
+  return loadCloudUploadProgress({
+    progressPath: PROGRESS_PATH,
+    forceWipe: opts.forceWipe,
+    targetFingerprint: TARGET_FINGERPRINT
   });
-  return {
-    version: 1,
-    startedAt: p.startedAt || new Date().toISOString(),
-    updatedAt: p.updatedAt || null,
-    wipe: p.wipe || { r2Done: false, d1Done: false, r2Skipped: false, at: null },
-    d1: { chunks: p.d1?.chunks || {} },
-    r2: {
-      doneKeys: Array.isArray(p.r2?.doneKeys) ? p.r2.doneKeys : [],
-      uploadedCount: p.r2?.uploadedCount || 0,
-      uploadedBytes: p.r2?.uploadedBytes || 0
-    }
-  };
 }
 
 function sortChunkFileNamesNumeric(files) {
@@ -1977,6 +1962,7 @@ function saveProgress(force = false) {
   lastProgressSave = now;
 }
 
+let r2DoneLogFallbackWarned = false;
 function markR2Done(key, bytes, etag) {
   const identity = r2ProgressIdentity({ key, etag });
   if (!identity) {
@@ -1997,8 +1983,17 @@ function markR2Done(key, bytes, etag) {
   if (logLine) {
     try {
       fs.appendFileSync(R2_DONE_LOG, `${logLine}\n`);
-    } catch {
-      /* 日志写失败不影响进度 JSON（会周期性落盘） */
+    } catch (err) {
+      // 日志写失败时降级落盘 upload-progress.json（首次立即保存并告警，后续按 2.5s 节流），避免断点丢失
+      if (!r2DoneLogFallbackWarned) {
+        r2DoneLogFallbackWarned = true;
+        console.warn(
+          `  [WARN] 追加写入 ${R2_DONE_LOG} 失败（${err?.message || err}），将降级为节流写入 upload-progress.json`
+        );
+        saveProgress(true);
+      } else {
+        saveProgress(false);
+      }
     }
   }
   return true;
@@ -2069,6 +2064,7 @@ if (shouldWipe) {
 
   // 线上即将整体清空：之前的“已导入/已上传”续传记录全部失效，必须清零，
   // 否则步骤 B 会误跳过已记录分片，导致线上只剩空表。
+  progress.targetFingerprint = TARGET_FINGERPRINT;
   progress.d1.chunks = {};
   r2Done.clear();
   progress.r2.uploadedBytes = 0;

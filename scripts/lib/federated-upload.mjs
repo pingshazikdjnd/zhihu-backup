@@ -219,6 +219,92 @@ export function readJsonProgressFile(filePath, { resetFlag, label = "断点进�
   return parsed;
 }
 
+export function computeCloudTargetFingerprint({ accountId = "", dbName = "", bucketName = "" } = {}) {
+  const a = String(accountId || "").trim();
+  const d = String(dbName || "").trim();
+  const b = String(bucketName || "").trim();
+  if (!a && !d && !b) return "";
+  return crypto.createHash("sha256").update(`${a}|${d}|${b}`).digest("hex").slice(0, 16);
+}
+
+export function loadCloudUploadProgress({ progressPath, forceWipe = false, targetFingerprint = "" } = {}) {
+  const currentFp = String(targetFingerprint || "").trim();
+  const fresh = () => ({
+    version: 1,
+    startedAt: new Date().toISOString(),
+    updatedAt: null,
+    targetFingerprint: currentFp,
+    wipe: { r2Done: false, d1Done: false, r2Skipped: false, at: null },
+    d1: { chunks: {} },
+    r2: { doneKeys: [], uploadedCount: 0, uploadedBytes: 0 }
+  });
+
+  if (forceWipe || !fs.existsSync(progressPath)) {
+    return fresh();
+  }
+
+  // 进度文件已存在但损坏/截断/结构不合法时必须 fail-closed 中止，绝不可静默回退为空状态——
+  // 否则 shouldWipe 会误判 d1Done=false 触发远端全量清空，或误跳过目标校验！
+  const p = readJsonProgressFile(progressPath, {
+    resetFlag: "--force-wipe",
+    label: "上云断点进度文件"
+  });
+
+  if (!p.wipe || typeof p.wipe !== "object" || Array.isArray(p.wipe) || typeof p.wipe.d1Done !== "boolean") {
+    throw new Error(
+      `上云断点进度文件缺少合法的 wipe.d1Done 布尔状态（${progressPath}），拒绝推断清空/续传状态。` +
+        "请删除该文件或追加 --force-wipe 重新清空并上云。"
+    );
+  }
+  if (
+    p.d1 !== undefined &&
+    (!p.d1 ||
+      typeof p.d1 !== "object" ||
+      Array.isArray(p.d1) ||
+      (p.d1.chunks !== undefined && (!p.d1.chunks || typeof p.d1.chunks !== "object" || Array.isArray(p.d1.chunks))))
+  ) {
+    throw new Error(
+      `上云断点进度文件 d1.chunks 格式无效（${progressPath}）。请删除该文件或追加 --force-wipe 重置进度。`
+    );
+  }
+
+  const savedFp = typeof p.targetFingerprint === "string" ? p.targetFingerprint.trim() : "";
+  if (currentFp && savedFp && savedFp !== currentFp) {
+    throw new Error(
+      `上云断点进度文件（${progressPath}）绑定了不同的 Cloudflare 目标账号/库，拒绝跨目标续传。` +
+        "请确认 CF_ACCOUNT_ID / 数据库配置，或追加 --force-wipe 重新清空并上云。"
+    );
+  }
+
+  const chunks = p.d1?.chunks && typeof p.d1.chunks === "object" ? { ...p.d1.chunks } : {};
+  const doneKeys = Array.isArray(p.r2?.doneKeys) ? p.r2.doneKeys : [];
+  if (p.wipe.d1Done === true && !savedFp && currentFp && Object.keys(chunks).length === 0 && doneKeys.length === 0) {
+    throw new Error(
+      `上云断点进度文件（${progressPath}）记录了 d1Done=true 但未绑定目标账号且尚无任何导入进度，` +
+        "无法确认与当前 Cloudflare 目标一致，已中止。请追加 --force-wipe 重新清空并上云。"
+    );
+  }
+
+  return {
+    version: 1,
+    startedAt: typeof p.startedAt === "string" && p.startedAt ? p.startedAt : new Date().toISOString(),
+    updatedAt: typeof p.updatedAt === "string" ? p.updatedAt : null,
+    targetFingerprint: savedFp || currentFp,
+    wipe: {
+      r2Done: Boolean(p.wipe.r2Done),
+      d1Done: p.wipe.d1Done,
+      r2Skipped: Boolean(p.wipe.r2Skipped),
+      at: typeof p.wipe.at === "string" ? p.wipe.at : null
+    },
+    d1: { chunks },
+    r2: {
+      doneKeys,
+      uploadedCount: Number(p.r2?.uploadedCount) || 0,
+      uploadedBytes: Number(p.r2?.uploadedBytes) || 0
+    }
+  };
+}
+
 export function resolveSkipDoneImageTasksOption({ skipDoneFlag = false, includeDoneFlag = false, profile = "full" } = {}) {
   if (skipDoneFlag && includeDoneFlag) {
     throw new Error("--skip-done-image-tasks 与 --include-done-image-tasks 不能同时使用。");
