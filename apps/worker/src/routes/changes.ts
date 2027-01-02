@@ -40,14 +40,30 @@ changeRoutes.get("/", async c => {
       if (!/no such index/i.test(msg)) throw err;
     }
   }
+  if (onlyComments) {
+    // change_events.event_type 受 CHECK 约束固定为 comment.added / comment.updated / comment.deleted。
+    // 范围谓词 `event_type >= 'comment.' AND event_type < 'comment/'` 在复合索引 (event_type, created_at DESC)
+    // 上无法按 created_at 顺序扫描，会触发全量 comment.* 行的 TEMP B-TREE 排序；
+    // 拆成 3 路等值查询 UNION ALL，每路仅按索引流式取前 LIMIT 条，合并最多 3*limit 行。
+    const rows = await db.prepare(`
+      SELECT ${cols} FROM (
+        SELECT * FROM (SELECT ${cols} FROM change_events WHERE event_type = 'comment.added' ORDER BY created_at DESC LIMIT ?)
+        UNION ALL
+        SELECT * FROM (SELECT ${cols} FROM change_events WHERE event_type = 'comment.updated' ORDER BY created_at DESC LIMIT ?)
+        UNION ALL
+        SELECT * FROM (SELECT ${cols} FROM change_events WHERE event_type = 'comment.deleted' ORDER BY created_at DESC LIMIT ?)
+      )
+      ORDER BY created_at DESC
+      LIMIT ?
+    `).all(limit, limit, limit, limit);
+    setCacheHeader();
+    return c.json({ data: rows });
+  }
   let query = `SELECT ${cols} FROM change_events`;
   // 不返回 payload_json：评论事件会把整条原文（可到 10KB/条）存进 payload，
   // 500 条事件就是 5MB+ 的匿名响应放大面；前端也从不消费这个字段
   if (excludeComments) {
     query += ` WHERE event_type NOT LIKE 'comment.%'`;
-  } else if (onlyComments) {
-    // 使用二进制范围谓词替代大小写不敏感 LIKE 'comment.%'，可直接命中 idx_change_events_type_time
-    query += ` WHERE event_type >= 'comment.' AND event_type < 'comment/'`;
   }
   query += ` ORDER BY created_at DESC LIMIT ?`;
 

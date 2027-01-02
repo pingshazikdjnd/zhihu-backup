@@ -316,7 +316,7 @@ export function evictR2MemoryCache(r2Key: string): void {
  */
 export async function purgeR2EdgeCache(
   r2Key: string,
-  opts: { skipEdge?: boolean; cacheOrigin?: string; cacheOrigins?: string[] } = {}
+  opts: { skipEdge?: boolean; cacheOrigin?: string; cacheOrigins?: string[]; cacheVersion?: string } = {}
 ): Promise<void> {
   evictR2MemoryCache(r2Key);
   if (opts.skipEdge) return;
@@ -332,7 +332,7 @@ export async function purgeR2EdgeCache(
   }
   for (const origin of targetOrigins) {
     try {
-      await (edge as any).delete(edgeCacheUrl(r2Key, { cacheOrigin: origin }));
+      await (edge as any).delete(edgeCacheUrl(r2Key, { cacheVersion: opts.cacheVersion, cacheOrigin: origin }));
     } catch {
       // 缓存删除失败不应让写路径失败：最坏情况是缓存条目自然过期
     }
