@@ -106,6 +106,11 @@ function parseTursoExecuteResult(first: any, index: number, secret?: string): Re
   if (first.type === "error") {
     throw new Error(`Turso SQL 错误: ${redactSecret(JSON.stringify(first.error ?? first), secret).slice(0, 180)}`);
   }
+  if (first.type !== "ok" || (first.response && first.response.type !== "execute")) {
+    throw new Error(
+      `Turso 响应帧格式异常 (results[${index}].type=${String(first.type ?? "unknown")}): ${redactSecret(JSON.stringify(first), secret).slice(0, 180)}`
+    );
+  }
   const result = first.response?.result ?? {};
   const cols: Array<{ name?: string }> = Array.isArray(result.cols) ? result.cols : [];
   const rawRows: any[][] = Array.isArray(result.rows) ? result.rows : [];

@@ -371,7 +371,7 @@ export async function replaceCommentsByRootOffloaded(
           existingThread &&
           existingThread.incoming_hash === incomingHash &&
           existingThread.child_count >= childCount &&
-          existingThread.is_complete === 1 &&
+          (existingThread.is_complete === 1 || (!root.isChildrenComplete && (!isChildrenClosed || existingThread.is_complete === 2))) &&
           existingThread.thread_hash !== "";
         if (hitChild) {
           rawFastPathCandidates.push({ rootId: root.id, existingThread });
@@ -430,10 +430,11 @@ export async function replaceCommentsByRootOffloaded(
         ) && !staleFastPathRootIds.has(root.id);
     }
     const isTransitionRoot =
-      !existingThread ||
-      existingThread.is_complete !== 1 ||
-      staleFastPathRootIds.has(root.id) ||
-      (hasOtherSources && !willHitFastPath);
+      !willHitFastPath &&
+      (!existingThread ||
+        existingThread.is_complete !== 1 ||
+        staleFastPathRootIds.has(root.id) ||
+        hasOtherSources);
     if (isTransitionRoot) {
       transitionRootIds.add(root.id);
       transitionCandidateIds.push(root.id);

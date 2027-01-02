@@ -10506,3 +10506,209 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   // The critical invariant is stale parsed.data (total=99, stale-b) is NEVER returned!
   assert.ok(!JSON.stringify(qJsonB).includes("stale-b"), "Stale question must never leak after invalidation during obj.text()");
 });
+
+test("Comments & external-storage audit fixes: sort=hot live_only probe, cursor lower-sort-key move, jumpOffset tombstone guard, archive vs Main R2 child comments", async () => {
+  const commentsMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments.ts"), workerOverrides));
+  authMod.invalidateExternalTargetsCache();
+  authMod.invalidateMainCommentCountCache();
+  authMod.resetRemoteSchemaCache();
+  const env = makeEnv();
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "88001",
+      title: "多源评论审核回归测试",
+      sourceUrl: "https://www.zhihu.com/question/1/answer/88001",
+      contentHtml: "<p>Body 88001</p>"
+    })
+  );
+
+  const remoteDb = new Database(":memory:");
+  for (const sql of [
+    `CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, parent_comment_id TEXT, author_name TEXT, author_avatar TEXT, be_replied TEXT, content_md TEXT, img_url TEXT, time_text TEXT, location TEXT, likes INTEGER NOT NULL DEFAULT 0, is_author INTEGER NOT NULL DEFAULT 0, is_top INTEGER NOT NULL DEFAULT 0, is_featured INTEGER NOT NULL DEFAULT 0, comment_hash TEXT NOT NULL, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, is_deleted INTEGER NOT NULL DEFAULT 0, is_collapsed INTEGER NOT NULL DEFAULT 0, is_reviewing INTEGER NOT NULL DEFAULT 0, deleted_at TEXT, child_count INTEGER NOT NULL DEFAULT 0)`,
+    `CREATE TABLE IF NOT EXISTS comment_threads (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, r2_key TEXT NOT NULL, child_count INTEGER NOT NULL DEFAULT 0, is_complete INTEGER NOT NULL DEFAULT 0, thread_hash TEXT NOT NULL DEFAULT '', incoming_hash TEXT NOT NULL DEFAULT '', preview_json TEXT NOT NULL DEFAULT '[]', synced_at TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS child_comment_blobs (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, payload_json TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)`
+  ]) {
+    remoteDb.exec(sql);
+  }
+
+  const insMain = env.DB.sqlite.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+     VALUES (?, 'answer:88001', NULL, 'MainUser', ?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 0, 0)`
+  );
+  insMain.run("main-top-1000", "Main top root", 1000, "h-top");
+  insMain.run("moved-x", "Old high-like copy", 950, "h-moved-old");
+
+  const insRem = remoteDb.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+     VALUES (?, 'answer:88001', NULL, 'TursoUser', ?, ?, ?, '2026-01-02T00:00:00.000Z', '2026-01-02T00:00:00.000Z', 0, 0)`
+  );
+  for (let i = 0; i < 25; i++) {
+    insRem.run(`turso-r-${String(i).padStart(2, "0")}`, `Turso root ${i}`, 900 - i * 10, `h-tr-${i}`);
+  }
+  insRem.run("moved-x", "New lower-like authoritative copy", 700, "h-moved-new");
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://audit-comments.turso.io/v2/pipeline") || url.startsWith("https://audit-archive.turso.io/v2/pipeline")) {
+      const body = JSON.parse(String(init.body));
+      const results = (body.requests || []).map(r => {
+        if (r.type === "close") return { type: "ok", response: { type: "close" } };
+        const args = (r.stmt.args || []).map(a =>
+          a.type === "null" ? null : a.type === "integer" || a.type === "float" ? Number(a.value) : a.value
+        );
+        const stmt = remoteDb.prepare(r.stmt.sql);
+        if (stmt.reader) {
+          const cols = stmt.columns().map(c => ({ name: c.name }));
+          const rows = stmt.raw().all(...args).map(row =>
+            row.map(v =>
+              v === null || v === undefined
+                ? { type: "null" }
+                : typeof v === "number"
+                ? { type: Number.isInteger(v) ? "integer" : "float", value: String(v) }
+                : { type: "text", value: String(v) }
+            )
+          );
+          return { type: "ok", response: { type: "execute", result: { cols, rows } } };
+        }
+        const info = stmt.run(...args);
+        return { type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes } } };
+      });
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    assert.equal(
+      (await callWorker(
+        env,
+        "/api/auth/external-targets",
+        authJson("test-secret", {
+          name: "Audit-Comments-Offload",
+          provider: "turso",
+          endpointUrl: "https://audit-comments.turso.io",
+          authToken: "tok-audit",
+          storageRole: "offload",
+          syncScopes: ["comments"]
+        })
+      )).status,
+      200
+    );
+
+    const page1 = await (await callWorker(env, "/api/contents/answer%3A88001/root-comments?limit=20&offset=0&live_only=1")).json();
+    assert.equal(page1.data.length, 20, "P0: sort=hot live_only=1 must return full 20 rows, not empty page");
+    assert.equal(page1.data[0].id, "main-top-1000", "P0: leading inactive-source root must be probed and emitted first");
+    assert.equal(page1.hasMore, true);
+
+    const seenMoved = [];
+    const firstPage = await (await callWorker(env, "/api/contents/answer%3A88001/root-comments?limit=1&offset=0&live_only=1")).json();
+    assert.equal(firstPage.data[0].id, "main-top-1000");
+    assert.ok(firstPage.nextCursor, "Expected cursor for continuation");
+    let cur = firstPage.nextCursor;
+    for (let step = 0; step < 5 && cur; step++) {
+      const pg = await (
+        await callWorker(env, `/api/contents/answer%3A88001/root-comments?limit=15&cursor=${encodeURIComponent(cur)}&live_only=1`)
+      ).json();
+      for (const r of pg.data || []) {
+        if (r.id === "moved-x") seenMoved.push({ likes: r.likes, content: r.content_md });
+      }
+      cur = pg.nextCursor;
+    }
+    assert.deepEqual(
+      seenMoved,
+      [{ likes: 700, content: "New lower-like authoritative copy" }],
+      "P1: cursor pagination must preserve moved comment at its newer lower sort key"
+    );
+
+    await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "88002",
+        title: "jumpOffset 墓碑测试",
+        sourceUrl: "https://www.zhihu.com/question/1/answer/88002",
+        contentHtml: "<p>Body 88002</p>"
+      })
+    );
+    for (let i = 1; i <= 6; i++) {
+      env.DB.sqlite
+        .prepare(
+          `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+           VALUES (?, 'answer:88002', NULL, 'U', ?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 0, 0)`
+        )
+        .run(`jmp-${i}`, `Body ${i}`, 100 - i, `h-jmp-${i}`);
+    }
+    for (const deadId of ["jmp-1", "jmp-2"]) {
+      remoteDb
+        .prepare(
+          `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, deleted_at, child_count)
+           VALUES (?, 'answer:88002', NULL, 'U', 'tomb', 99, 'h-tomb', '2026-01-01T00:00:00.000Z', '2026-01-03T00:00:00.000Z', 1, '2026-01-03T00:00:00.000Z', 0)`
+        )
+        .run(deadId);
+    }
+    const jmpRes = await (
+      await callWorker(env, "/api/contents/answer%3A88002/root-comments?limit=2&offset=2&live_only=1")
+    ).json();
+    assert.deepEqual(
+      (jmpRes.data || []).map(r => r.id),
+      ["jmp-5", "jmp-6"],
+      "P1: jumpOffset must not skip active-source tombstones under live_only=1"
+    );
+
+    const envArch = makeEnv();
+    assert.equal(
+      (await callWorker(
+        envArch,
+        "/api/auth/external-targets",
+        authJson("test-secret", {
+          name: "Audit-Archive",
+          provider: "turso",
+          endpointUrl: "https://audit-archive.turso.io",
+          authToken: "tok-arch",
+          storageRole: "archive",
+          syncScopes: ["comments"]
+        })
+      )).status,
+      200
+    );
+    remoteDb
+      .prepare(
+        `INSERT OR REPLACE INTO child_comment_blobs (root_id, content_pk, payload_json, complete, updated_at)
+         VALUES ('r-arch-1', 'answer:88001', ?, 1, '2026-01-01T00:00:00.000Z')`
+      )
+      .run(
+        JSON.stringify({
+          complete: true,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          children: [{ id: "c-old", parent_comment_id: "r-arch-1", author_name: "Old", content_md: "Old archive reply", likes: 1, is_author: 0, is_deleted: 0 }]
+        })
+      );
+    await envArch.BUCKET.put(
+      "childcomments/r-arch-1.json",
+      JSON.stringify({
+        complete: true,
+        updatedAt: "2026-02-01T00:00:00.000Z",
+        children: [
+          { id: "c-old", parent_comment_id: "r-arch-1", author_name: "Old", content_md: "Old archive reply", likes: 1, is_author: 0, is_deleted: 0 },
+          { id: "c-new", parent_comment_id: "r-arch-1", author_name: "New", content_md: "New main R2 reply", likes: 2, is_author: 0, is_deleted: 0 }
+        ]
+      })
+    );
+    const childDetailed = await dbMod.dbContext.run(envArch.DB, () =>
+      commentsMod.getChildCommentsDetailed(envArch.BUCKET, "r-arch-1", envArch.DB)
+    );
+    assert.equal(childDetailed.data.length, 2, "Newer Main R2 child snapshot must beat older archive external shard");
+    assert.equal(childDetailed.data[1].id, "c-new");
+  } finally {
+    globalThis.fetch = origFetch;
+    remoteDb.close();
+  }
+});
