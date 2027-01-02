@@ -9773,33 +9773,25 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
     const onlyRes = await (await callWorker(envChg, "/api/changes?only_comments=true")).json();
     assert.equal(onlyRes.data.length, 1);
     assert.equal(onlyRes.data[0].event_type, "comment.added");
+    const capturedOnlySql = onlyChgSql.find(
+      s =>
+        s.includes("event_type = 'comment.added'") &&
+        s.includes("event_type = 'comment.updated'") &&
+        s.includes("event_type = 'comment.deleted'") &&
+        s.includes("UNION ALL")
+    );
     assert.ok(
-      onlyChgSql.some(
-        s =>
-          s.includes("event_type = 'comment.added'") &&
-          s.includes("event_type = 'comment.updated'") &&
-          s.includes("event_type = 'comment.deleted'") &&
-          s.includes("UNION ALL")
-      ),
+      capturedOnlySql,
       "only_comments=true must use 3-branch indexed equality UNION ALL to avoid TEMP B-TREE"
     );
     const onlyPlan = envChg.DB.sqlite
-      .prepare(
-        `EXPLAIN QUERY PLAN
-         SELECT id, event_type, entity_type, entity_pk, content_pk, summary, created_at FROM (
-           SELECT * FROM (SELECT id, event_type, entity_type, entity_pk, content_pk, summary, created_at FROM change_events WHERE event_type = 'comment.added' ORDER BY created_at DESC LIMIT 100)
-           UNION ALL
-           SELECT * FROM (SELECT id, event_type, entity_type, entity_pk, content_pk, summary, created_at FROM change_events WHERE event_type = 'comment.updated' ORDER BY created_at DESC LIMIT 100)
-           UNION ALL
-           SELECT * FROM (SELECT id, event_type, entity_type, entity_pk, content_pk, summary, created_at FROM change_events WHERE event_type = 'comment.deleted' ORDER BY created_at DESC LIMIT 100)
-         ) ORDER BY created_at DESC LIMIT 100`
-      )
-      .all()
+      .prepare(`EXPLAIN QUERY PLAN ${capturedOnlySql}`)
+      .all(100, 100, 100, 100)
       .map(r => String(r.detail || ""))
       .join("\n");
     assert.ok(
       onlyPlan.includes("idx_change_events_type_time"),
-      `only_comments UNION ALL must hit idx_change_events_type_time, got:\n${onlyPlan}`
+      `Captured only_comments SQL must hit idx_change_events_type_time, got:\n${onlyPlan}`
     );
     let timeoutCalls = 0;
     envChg.DB.prepare = sql => {
@@ -9979,6 +9971,7 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
     let notifyPutEntered;
     const putEntered = new Promise(resolve => { notifyPutEntered = resolve; });
     let putIntercepted = false;
+    let delayedPutResult = Symbol("pending");
     const origQPutRace = envQPutRace.BUCKET.put.bind(envQPutRace.BUCKET);
     envQPutRace.BUCKET.put = async (key, val, opts) => {
       let isSnapshotPut = false;
@@ -9993,6 +9986,8 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
         putIntercepted = true;
         notifyPutEntered?.();
         await new Promise(resolve => { releaseQPut = resolve; });
+        delayedPutResult = await origQPutRace(key, val, opts);
+        return delayedPutResult;
       }
       return origQPutRace(key, val, opts);
     };
@@ -10003,6 +9998,7 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
     await questionsRouteMod.invalidateQuestionsPage1Cache(envQPutRace);
     releaseQPut?.();
     const coldPageJson = await (await coldPageReq).json();
+    assert.equal(delayedPutResult, null, "Delayed stale snapshot put must be rejected by R2 ETag CAS (return null)");
     assert.equal(coldPageJson.total, 0, "Foreground request invalidated mid-put must retry and return post-delete total=0");
     const r2AfterLatePut = await envQPutRace.BUCKET.get("meta/questions_page1.json");
     const r2AfterLateParsed = r2AfterLatePut ? JSON.parse(await r2AfterLatePut.text()) : null;
@@ -10153,6 +10149,7 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
     let notifyCompPutEntered;
     const compPutEntered = new Promise(resolve => { notifyCompPutEntered = resolve; });
     let compPutHit = false;
+    let delayedCompPutResult = Symbol("pending");
     const origCompPut = envQCompRace.BUCKET.put.bind(envQCompRace.BUCKET);
     envQCompRace.BUCKET.put = async (key, val, opts) => {
       let isSnapshotPut = false;
@@ -10167,6 +10164,8 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
         compPutHit = true;
         notifyCompPutEntered?.();
         await new Promise(resolve => { releaseCompPut = resolve; });
+        delayedCompPutResult = await origCompPut(key, val, opts);
+        return delayedCompPutResult;
       }
       return origCompPut(key, val, opts);
     };
@@ -10185,6 +10184,7 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
     await questionsRouteMod.invalidateQuestionsPage1Cache(envQCompRace);
     releaseCompPut?.();
     const coldCompJson = await (await coldCompReq).json();
+    assert.equal(delayedCompPutResult, null, "Delayed pre-delete put must hit R2 ETag CAS conflict (return null)");
     assert.equal(coldCompJson.total, 0, "Stale put rejected by ETag CAS must retry and return post-delete total=0");
     const afterCompRead = await (await callWorker(envQCompRace, "/api/questions?page=1")).json();
     assert.equal(afterCompRead.total, 0, "ETag CAS tombstone must prevent resurrected stale data from sticking in R2 or memory");
@@ -10601,6 +10601,11 @@ test("Worker cache, lock & delete audit fixes: stats ?fresh=1 CAS, questions tom
     const tombParsed = JSON.parse(await tombObj.text());
     assert.equal(tombParsed.at, 0);
     assert.ok(typeof tombParsed.rev === "string" && tombParsed.rev.length > 0, "Tombstone must carry unique rev to prevent ETag ABA");
+    await questionsMod.invalidateQuestionsPage1Cache(envQCas);
+    const tombObj2 = await envQCas.BUCKET.get("meta/questions_page1.json");
+    const tombParsed2 = JSON.parse(await tombObj2.text());
+    assert.equal(tombParsed2.at, 0);
+    assert.notEqual(tombParsed2.rev, tombParsed.rev, "Repeated invalidation must mint a distinct rev to prevent ETag ABA");
   }
 
   // 3) withKeyLock recovers after lease expiration when previous holder hangs
@@ -10676,11 +10681,12 @@ test("Worker cache, lock & delete audit fixes: stats ?fresh=1 CAS, questions tom
     const failDel = await callWorker(envDel, "/api/contents/answer%3A88201/delete", authJson("test-secret", {}));
     assert.ok(failDel.status >= 500);
     const threadRow = envDel.DB.sqlite
-      .prepare(`SELECT r2_key, thread_hash, incoming_hash, is_complete FROM comment_threads WHERE root_id = 'r-del-1'`)
+      .prepare(`SELECT r2_key, thread_hash, incoming_hash, preview_json, is_complete FROM comment_threads WHERE root_id = 'r-del-1'`)
       .get();
     assert.equal(threadRow.r2_key, "childcomments/r-del-1.json");
     assert.equal(threadRow.thread_hash, "");
     assert.equal(threadRow.incoming_hash, "");
+    assert.equal(threadRow.preview_json, "[]");
     assert.equal(threadRow.is_complete, 0);
     assert.equal(
       await r2CacheMod.getR2TextWithEdgeCache(envDel.BUCKET, htmlKey, { skipEdge: true }),

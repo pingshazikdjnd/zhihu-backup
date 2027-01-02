@@ -791,6 +791,8 @@ export async function deleteContentByPk(
     ).all<{ version_hash: string }>(pk);
 
     const threadR2Keys: string[] = [];
+    const threadEdgePurgeEntries: Array<{ key: string; cacheVersion?: string }> = [];
+    const seenThreadEdgeEntries = new Set<string>();
     let lastRootId = "";
     let scannedThreads = 0;
     let lastBatchSize = 0;
@@ -800,14 +802,30 @@ export async function deleteContentByPk(
       usedSubrequests++;
       const batchRows = await db.prepare(
         lastRootId
-          ? `SELECT root_id, r2_key FROM comment_threads WHERE content_pk = ? AND root_id > ? ORDER BY root_id ASC LIMIT ?`
-          : `SELECT root_id, r2_key FROM comment_threads WHERE content_pk = ? ORDER BY root_id ASC LIMIT ?`
-      ).all<{ root_id: string; r2_key: string }>(...(lastRootId ? [pk, lastRootId, THREAD_PAGE_SIZE] : [pk, THREAD_PAGE_SIZE]));
+          ? `SELECT root_id, r2_key, thread_hash FROM comment_threads WHERE content_pk = ? AND root_id > ? ORDER BY root_id ASC LIMIT ?`
+          : `SELECT root_id, r2_key, thread_hash FROM comment_threads WHERE content_pk = ? ORDER BY root_id ASC LIMIT ?`
+      ).all<{ root_id: string; r2_key: string; thread_hash?: string | null }>(
+        ...(lastRootId ? [pk, lastRootId, THREAD_PAGE_SIZE] : [pk, THREAD_PAGE_SIZE])
+      );
       lastBatchSize = batchRows.length;
       if (batchRows.length === 0) break;
       scannedThreads += batchRows.length;
       for (const t of batchRows) {
-        if (t.r2_key) threadR2Keys.push(t.r2_key);
+        if (t.r2_key) {
+          threadR2Keys.push(t.r2_key);
+          if (!seenThreadEdgeEntries.has(t.r2_key)) {
+            seenThreadEdgeEntries.add(t.r2_key);
+            threadEdgePurgeEntries.push({ key: t.r2_key });
+          }
+          const ver = typeof t.thread_hash === "string" ? t.thread_hash.trim() : "";
+          if (ver) {
+            const verKey = `${t.r2_key}?v=${ver}`;
+            if (!seenThreadEdgeEntries.has(verKey)) {
+              seenThreadEdgeEntries.add(verKey);
+              threadEdgePurgeEntries.push({ key: t.r2_key, cacheVersion: ver });
+            }
+          }
+        }
       }
       lastRootId = batchRows[batchRows.length - 1].root_id;
       if (batchRows.length < THREAD_PAGE_SIZE) break;
@@ -847,7 +865,7 @@ export async function deleteContentByPk(
       if (threadR2Keys.length > 0) {
         phase1Stmts.push(
           db.prepare(
-            `UPDATE comment_threads SET thread_hash = '', incoming_hash = '', is_complete = 0 WHERE content_pk = ?`
+            `UPDATE comment_threads SET thread_hash = '', incoming_hash = '', preview_json = '[]', is_complete = 0 WHERE content_pk = ?`
           ).raw(pk)
         );
       }
@@ -1073,15 +1091,25 @@ export async function deleteContentByPk(
           );
         }
       }
-      if (threadR2Keys.length > 0 && remainingBudget >= perKeyCost) {
-        const uniqueThreadKeys = Array.from(new Set(threadR2Keys));
-        const allowedThreads = Math.min(uniqueThreadKeys.length, Math.floor(remainingBudget / perKeyCost));
+      if (threadEdgePurgeEntries.length > 0) {
+        const allowedThreads = Math.min(threadEdgePurgeEntries.length, Math.floor(remainingBudget / perKeyCost));
         if (allowedThreads > 0) {
           remainingBudget -= allowedThreads * perKeyCost;
           await Promise.allSettled(
-            uniqueThreadKeys
+            threadEdgePurgeEntries
               .slice(0, allowedThreads)
-              .map(k => purgeR2EdgeCache(k, { cacheOrigins: effectiveOrigins }))
+              .map(entry =>
+                purgeR2EdgeCache(entry.key, {
+                  cacheOrigins: effectiveOrigins,
+                  cacheVersion: entry.cacheVersion
+                })
+              )
+          );
+        }
+        if (allowedThreads < threadEdgePurgeEntries.length) {
+          partialCleanup = true;
+          console.warn(
+            `[deleteContentByPk] skipped ${threadEdgePurgeEntries.length - allowedThreads}/${threadEdgePurgeEntries.length} thread edge cache purge(s) for ${pk}: subrequest budget exceeded`
           );
         }
       }
