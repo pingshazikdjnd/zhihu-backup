@@ -1,5 +1,19 @@
 # web
 
+## 0.2.0
+
+### Minor Changes
+
+- feat(worker,web,storage): slim modules, unify UI design system, and add multi-cloud storage federation (1/4) (#23)
+- feat(storage,scripts,web): add archive role, multi-target rollover, CF D1 sharding, and federated upload (3/4) (#25)
+
+### Patch Changes
+
+- perf(db,worker,crawler): reduce write amplification, add Cron log pruning, and apply Migration 0010 (2/4) (#24)
+- fix(hardening): resolve post-merge audit P0-P2 and live verification findings (#28)
+- fix(web): harden VirtualList, sanitizer, gateway headers, password prompt & settings/questions (#32)
+- fix(worker,web): harden stats cache invalidation, questions R2 stream cleanup, and VirtualList scroll reset (#29)
+
 ## 0.1.6
 
 ### Patch Changes
