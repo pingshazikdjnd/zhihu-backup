@@ -119,6 +119,7 @@ function isZhihuImageUrl(url) {
     return false;
   }
   if (parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password || parsed.port) return false;
   const host = parsed.hostname.toLowerCase();
   return host === "zhimg.com" || host.endsWith(".zhimg.com");
 }

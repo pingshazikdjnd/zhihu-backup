@@ -331,6 +331,49 @@ function isPortFree(port) {
   });
 }
 
+function assertNoWorkerdRunning() {
+  if (process.platform === "win32") {
+    const out = execFileSync("tasklist", ["/FI", "IMAGENAME eq workerd.exe", "/NH"], {
+      encoding: "utf8"
+    });
+    if (/workerd\.exe/i.test(out)) {
+      throw new Error(
+        "检测到 workerd.exe 正在运行且 127.0.0.1:18787 不可复用，严禁再启动第二个 wrangler dev 并发写入同一 .wrangler/state 目录"
+      );
+    }
+    return;
+  }
+  try {
+    const out = execFileSync("pgrep", ["-x", "workerd"], { encoding: "utf8" });
+    if (out.trim()) {
+      throw new Error(
+        "检测到 workerd 正在运行且 127.0.0.1:18787 不可复用，严禁再启动第二个 wrangler dev 并发写入同一 .wrangler/state 目录"
+      );
+    }
+  } catch (err) {
+    if (err && err.status === 1) return;
+    throw err;
+  }
+}
+
+async function tryReuseRunningLocalWorker(baseUrl, secretCandidates) {
+  try {
+    const res = await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(2000) });
+    if (!res.ok) return null;
+  } catch {
+    return null;
+  }
+  try {
+    const matchedSecret = await resolveWorkerSecret(baseUrl, secretCandidates);
+    return {
+      worker: { proc: null, baseUrl, isDead: () => false, external: true },
+      secret: matchedSecret
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function pickWorkerPort(startPort) {
   for (let p = startPort; p < startPort + 20; p++) {
     if (await isPortFree(p)) return p;
@@ -747,7 +790,22 @@ async function main() {
   let secret = "";
 
   const ensureWorker = async () => {
-    if (worker && !worker.isDead()) return;
+    if (worker && !worker.isDead()) {
+      if (!worker.external) return;
+      try {
+        const res = await fetch(`${worker.baseUrl}/api/health`, { signal: AbortSignal.timeout(2000) });
+        if (res.ok) return;
+      } catch {}
+      worker = null;
+    }
+    const reused = await tryReuseRunningLocalWorker("http://127.0.0.1:18787", creds.secrets);
+    if (reused) {
+      worker = reused.worker;
+      secret = reused.secret;
+      log(`[worker] 复用已运行的本地 Worker (${worker.baseUrl})，账号=${creds.username}`);
+      return;
+    }
+    assertNoWorkerdRunning();
     const port = await pickWorkerPort(opts.preferredPort);
     log(`[worker] 正在端口 ${port} 启动单实例本地 Worker...`);
     try {
@@ -768,9 +826,11 @@ async function main() {
       log("[worker] 本地 Worker 已停止。");
     }
     if (worker) {
-      stopLocalWorker(worker.proc);
+      if (worker.proc) {
+        stopLocalWorker(worker.proc);
+        log("[worker] 本地 Worker 已停止。");
+      }
       worker = null;
-      log("[worker] 本地 Worker 已停止。");
     }
   };
 

@@ -292,6 +292,7 @@ const ALWAYS_BLOCKED_HOSTS = new Set([
   "::ffff:6464:64c8",
   "::ffff:100.100.100.200",
   "metadata.google.internal",
+  "metadata.goog",
   "metadata"
 ]);
 

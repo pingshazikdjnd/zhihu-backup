@@ -130,20 +130,22 @@ const WIPE_ORDER = [
   "contents"
 ];
 
-// app_settings 采用明确白名单（不是黑名单）：本地导出只允许带 sync_config 这一项运行态配置。
-// external_storage_targets / apify_last_run / upvotes_cursor / 各种锁以及未来新增的任何密钥，
-// 都不会因为「没想到要过滤」而进入 bundle；本地旧值也就无从覆盖线上运行态。
-const APP_SETTINGS_EXPORT_KEYS = ["sync_config"];
+// app_settings 采用明确白名单（默认空集）：线上运行态配置（sync_config / external_storage_targets /
+// zhihu_cookie / fallback_ai_api_key / cookie_write_token / zhihu_username / comment_refresh_queue /
+// 各类游标与锁）全部由线上侧维护，本地导出绝不把本地旧值回填覆盖线上运行态。
+const APP_SETTINGS_EXPORT_KEYS = [];
 
-// 清空线上 app_settings 时必须保留的键：线上登录凭据、上传口令、外部存储目标、
-// 同步策略、断点游标、Apify 运行态、AI 每日预算与分布式同步锁。
+// 清空线上 app_settings 时必须保留的键：线上登录凭据、上传口令、账号名、外部存储目标、
+// 同步策略、评论补采队列、断点游标、Apify 运行态、AI 每日预算与分布式同步锁。
 // 这些都属于「远端运行态」，清空后不能回填本地值，否则线上会立即失去登录态或锁状态。
 const APP_SETTINGS_PRESERVE_ON_WIPE = [
   "zhihu_cookie",
+  "zhihu_username",
   "fallback_ai_api_key",
   "cookie_write_token",
   "external_storage_targets",
   "sync_config",
+  "comment_refresh_queue",
   "upvotes_cursor",
   "apify_last_run",
   "ai_daily_neuron_budget",
@@ -163,16 +165,30 @@ const R2_PRESERVED_PREFIXES = [
   "meta/ai-budget/",
   "meta/ai-fail/"
 ];
+// 本地计算缓存对象：禁止从本地导出上传到线上（例如本地 280 万行 comments 的 stats_cache
+// 会污染线上 /api/stats 与 overflow 阈值判定）；但步骤 A2 清空远端旧缓存时仍允许删掉让线上重算。
+const R2_EXPORT_EXCLUDED_EXACT_KEYS = [
+  "meta/stats_cache.json",
+  "meta/questions_page1.json"
+];
 
 /**
  * R2 远端运行态保留规则（与 D1 APP_SETTINGS_PRESERVE_ON_WIPE 对齐）：
- * 保护线上外部存储密钥、同步配置及 AI 预算/冷却对象，上云清空时跳过删除，导出清单时同步排除。
+ * 保护线上外部存储密钥、同步配置及 AI 预算/冷却对象，上云清空时跳过删除。
  */
 function isPreservedRemoteR2Key(key) {
   const k = String(key || "");
   if (!k) return false;
   if (R2_PRESERVED_EXACT_KEYS.includes(k)) return true;
   return R2_PRESERVED_PREFIXES.some((prefix) => k.startsWith(prefix));
+}
+
+/** 导出/预检阶段需要排除的 R2 键：包含受保护的远端运行态对象 + 本地派生缓存对象 */
+function shouldExcludeR2KeyFromExport(key) {
+  const k = String(key || "");
+  if (!k) return false;
+  if (isPreservedRemoteR2Key(k)) return true;
+  return R2_EXPORT_EXCLUDED_EXACT_KEYS.includes(k);
 }
 
 // ---------------------------------------------------------------------------
@@ -472,9 +488,17 @@ function atomicWrite(file, content) {
   try {
     fs.renameSync(tmp, file);
   } catch (err) {
-    // Windows 上目标文件被占用时 rename 会失败：退化为直接覆盖
+    // Windows 上目标文件被占用时 rename 会失败：先保留 .bak 备份再退化为直接覆盖，
+    // 防止断电/中断截断进度文件后完全不可恢复
     try {
       fs.rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (fs.existsSync(file)) {
+        fs.copyFileSync(file, `${file}.bak`);
+      }
     } catch {
       /* ignore */
     }
@@ -539,9 +563,9 @@ function readR2Summary(db, prefixFilterSet = null) {
     skippedFilteredCount: 0
   };
   for (const row of rows) {
-    // 与 --export-only 清单口径一致：受保护的远端运行态对象不会被导出，
+    // 与 --export-only 清单口径一致：受保护的远端运行态对象与本地派生缓存不会被导出，
     // 预检也不得把它们计入待上传数量/容量/耗时。
-    if (isPreservedRemoteR2Key(row.key)) {
+    if (shouldExcludeR2KeyFromExport(row.key)) {
       summary.skippedPreservedCount += 1;
       continue;
     }
@@ -1122,7 +1146,7 @@ if (opts.exportOnly) {
   let manifestBytes = 0;
   const prefixSummary = {};
   for (const row of manifestRows) {
-    if (isPreservedRemoteR2Key(row.key)) {
+    if (shouldExcludeR2KeyFromExport(row.key)) {
       skippedPreservedR2 += 1;
       continue;
     }
@@ -1420,7 +1444,7 @@ async function cfApi(method, apiPath, { body, contentType, timeoutMs = 120000 } 
         throw err;
       }
       if (!res.ok) {
-        const text = await res.text().catch(() => "");
+        const text = redactSecrets(await res.text().catch(() => ""), [API_TOKEN, ACCOUNT_ID]);
         const err = new Error(`HTTP ${res.status}: ${text.slice(0, 400)}`);
         // 4xx（除 429）是权限/参数错误，重试没有意义
         err.fatal = res.status >= 400 && res.status < 500 && res.status !== 429;
@@ -1433,7 +1457,10 @@ async function cfApi(method, apiPath, { body, contentType, timeoutMs = 120000 } 
       const json = await res.json().catch(() => null);
       return json;
     },
-    { attempts: method === "DELETE" ? 3 : 4, label: `${method} ${apiPath.split("?")[0].slice(0, 80)}` }
+    {
+      attempts: method === "DELETE" ? 3 : 4,
+      label: `${method} ${redactSecrets(apiPath.split("?")[0], [API_TOKEN, ACCOUNT_ID]).slice(0, 80)}`
+    }
   );
 }
 
@@ -1522,18 +1549,7 @@ async function listRemoteObjects(prefix = "") {
 }
 
 function loadProgress() {
-  try {
-    const raw = fs.readFileSync(PROGRESS_PATH, "utf8");
-    const p = JSON.parse(raw);
-    return {
-      version: 1,
-      startedAt: p.startedAt || new Date().toISOString(),
-      updatedAt: p.updatedAt || null,
-      wipe: p.wipe || { r2Done: false, d1Done: false, r2Skipped: false, at: null },
-      d1: { chunks: p.d1?.chunks || {} },
-      r2: { doneKeys: Array.isArray(p.r2?.doneKeys) ? p.r2.doneKeys : [], uploadedCount: p.r2?.uploadedCount || 0, uploadedBytes: p.r2?.uploadedBytes || 0 }
-    };
-  } catch {
+  if (!fs.existsSync(PROGRESS_PATH)) {
     return {
       version: 1,
       startedAt: new Date().toISOString(),
@@ -1543,6 +1559,24 @@ function loadProgress() {
       r2: { doneKeys: [], uploadedCount: 0, uploadedBytes: 0 }
     };
   }
+  // 进度文件已存在但损坏/截断时必须 fail-closed 中止，绝不可静默回退为空状态——
+  // 否则 shouldWipe 会判定 d1Done=false 并自动触发远端 D1 + R2 全量清空！
+  const p = readJsonProgressFile(PROGRESS_PATH, {
+    resetFlag: "--force-wipe",
+    label: "上云断点进度文件"
+  });
+  return {
+    version: 1,
+    startedAt: p.startedAt || new Date().toISOString(),
+    updatedAt: p.updatedAt || null,
+    wipe: p.wipe || { r2Done: false, d1Done: false, r2Skipped: false, at: null },
+    d1: { chunks: p.d1?.chunks || {} },
+    r2: {
+      doneKeys: Array.isArray(p.r2?.doneKeys) ? p.r2.doneKeys : [],
+      uploadedCount: p.r2?.uploadedCount || 0,
+      uploadedBytes: p.r2?.uploadedBytes || 0
+    }
+  };
 }
 
 function sortChunkFileNamesNumeric(files) {
@@ -1606,7 +1640,7 @@ async function resolveTargetD1Identity(targetDbName) {
       if (page >= totalPages || list.length === 0) break;
     }
     throw new Error(
-      `在当前 Cloudflare 账号 (${ACCOUNT_ID}) 下找不到名为 ${targetDbName} 的 D1 数据库，请先确认创建无误。`
+      `在当前 Cloudflare 账号下找不到名为 ${targetDbName} 的 D1 数据库，请先确认创建无误。`
     );
   }
   try {
@@ -1838,7 +1872,7 @@ if (opts.uploadS3) {
       const manifestForS3 = [];
       const missingBlobs = [];
       for (const row of rows) {
-        if (isPreservedRemoteR2Key(row.key)) continue;
+        if (shouldExcludeR2KeyFromExport(row.key)) continue;
         const prefix = String(row.key || "").split("/")[0] || "";
         if (prefixSet.size > 0 && !prefixSet.has(prefix)) continue;
         const blobId = typeof row.blob_id === "string" ? row.blob_id.trim() : "";
@@ -2024,9 +2058,9 @@ console.log(`并发：R2 ${HAS_API ? CONCURRENCY : WRANGLER_CONCURRENCY}，模�
 console.log(`进度文件：${PROGRESS_PATH}`);
 console.log("");
 
-const anyImported =
-  Object.keys(progress.d1.chunks).length > 0 || r2Done.size > 0;
-const shouldWipe = opts.forceWipe || !progress.wipe?.d1Done || !anyImported;
+// 步骤 A3 完成后已落盘 progress.wipe.d1Done = true（此时 A2 也已完成或显式跳过），
+// 若首个 D1 分片导入中断不应重复触发整库清空。
+const shouldWipe = opts.forceWipe || !progress.wipe?.d1Done;
 let wipedR2InCurrentRun = false;
 
 // ---- 步骤 A：清空线上 ----
@@ -2309,7 +2343,8 @@ async function uploadOne(rec) {
       `     ${fmtInt(uploadedCount)} / ${fmtInt(todo.length)}（${pct}%）  ${fmtBytes(uploadedBytes)}  ${fmtBytes(speed)}/s`
     );
     lastLog = Date.now();
-    saveProgress();
+    // 步骤 C 已通过 O(1) 追加日志 R2_DONE_LOG 实时落盘每条对象进度，
+    // 不在此处每 3s 全量序列化 65MB+ 的 r2Done Set，改为在步骤结束与 SIGINT 时统一 saveProgress(true)。
   }
 }
 

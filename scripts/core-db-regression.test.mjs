@@ -10506,3 +10506,24 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   // The critical invariant is stale parsed.data (total=99, stale-b) is NEVER returned!
   assert.ok(!JSON.stringify(qJsonB).includes("stale-b"), "Stale question must never leak after invalidation during obj.text()");
 });
+
+test("Operational scripts audit fixes: fail-closed upload progress, preserved remote keys, metadata.goog SSRF block, and harvest regex parity", async () => {
+  const fedMod = await import(pathToFileURL(path.join(repoRoot, "scripts", "lib", "federated-upload.mjs")).href);
+  assert.throws(
+    () => fedMod.validateUploadEndpointUrl("https://metadata.goog", { label: "S3_ENDPOINT" }),
+    /SSRF|元数据|禁止/i,
+    "federated-upload must block metadata.goog matching Worker ssrf.ts"
+  );
+
+  const uploadSrc = readFileSync(path.join(repoRoot, "scripts", "upload-to-cloudflare.mjs"), "utf8");
+  assert.match(uploadSrc, /const APP_SETTINGS_EXPORT_KEYS = \[\s*\];/);
+  assert.ok(uploadSrc.includes('"zhihu_username"') && uploadSrc.includes('"comment_refresh_queue"'));
+  assert.ok(uploadSrc.includes('"meta/stats_cache.json"') && uploadSrc.includes('"meta/questions_page1.json"'));
+  assert.match(uploadSrc, /function loadProgress\(\)[\s\S]*?readJsonProgressFile\(PROGRESS_PATH/);
+
+  const harvestSrc = readFileSync(path.join(repoRoot, "scripts", "full-local-harvest.mjs"), "utf8");
+  const r2RegexMatch = harvestSrc.match(/const r2ThreadProgressed = (\/[^/]+\/)\.test/);
+  assert.ok(r2RegexMatch, "full-local-harvest must define r2ThreadProgressed regex");
+  const r2Re = new RegExp(r2RegexMatch[1].slice(1, -1));
+  assert.equal(r2Re.test("🎉 增量同步完成，楼中楼写入 3 次"), true, "Regex must match main.ts actual log format");
+});

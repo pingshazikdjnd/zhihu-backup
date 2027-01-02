@@ -178,13 +178,14 @@ function summarizeReconAnomalies(recon) {
     parseFailures: num(t.parseFailures),
     childCountMismatch: num(t.childCountMismatch)
   };
+  // childCountMismatch 为正常可观测信息（知乎删评/折叠或 hot 模式仅存预览均会导致 child_count > children.length），
+  // 保留在 threads.childCountMismatch 中供巡检参考，不计入阻断上云的致命异常总数。
   threads.total =
     threads.missing +
     threads.zeroSize +
     threads.blobMissing +
     threads.sizeMismatch +
-    threads.parseFailures +
-    threads.childCountMismatch;
+    threads.parseFailures;
   const childJsonSample = {
     missingBlob: num(c.missingBlob),
     parseFailures: num(c.parseFailures)
