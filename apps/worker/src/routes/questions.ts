@@ -12,9 +12,10 @@ const QUESTIONS_CLOCK_SKEW_MS = 60_000;
 const QUESTIONS_FRESH_COOLDOWN_MS = 15_000;
 const R2_QUESTIONS_PAGE1_KEY = "meta/questions_page1.json";
 
-type Page1Cache = { at: number; data: any[]; total: number; etag?: string | null };
+type Page1Cache = { at: number; startedAt?: number; data: any[]; total: number; etag?: string | null };
 type QuestionsDbState = {
   generation: number;
+  publishSeq: number;
   invalidatingCount: number;
   cached: Page1Cache | null;
   bgRefreshBusyUntil: number;
@@ -23,6 +24,7 @@ type QuestionsDbState = {
 const dbQuestionsStateMap = new WeakMap<object, QuestionsDbState>();
 const fallbackQuestionsState: QuestionsDbState = {
   generation: 0,
+  publishSeq: 0,
   invalidatingCount: 0,
   cached: null,
   bgRefreshBusyUntil: 0
@@ -33,7 +35,7 @@ function getQuestionsState(env: Bindings): QuestionsDbState {
   if (!key) return fallbackQuestionsState;
   let st = dbQuestionsStateMap.get(key);
   if (!st) {
-    st = { generation: 0, invalidatingCount: 0, cached: null, bgRefreshBusyUntil: 0 };
+    st = { generation: 0, publishSeq: 0, invalidatingCount: 0, cached: null, bgRefreshBusyUntil: 0 };
     dbQuestionsStateMap.set(key, st);
   }
   return st;
@@ -64,13 +66,18 @@ async function readQuestionsPage1FromR2Detailed(
     ) {
       return { entry: null, failed: false };
     }
-    const parsed = JSON.parse(raw) as { at?: number; data?: any[]; total?: number };
+    const parsed = JSON.parse(raw) as { at?: number; startedAt?: number; data?: any[]; total?: number };
     const at = Number(parsed?.at);
+    const startedAtRaw = Number(parsed?.startedAt);
+    const startedAt = Number.isFinite(startedAtRaw) && startedAtRaw > 0 ? startedAtRaw : undefined;
     if (!Array.isArray(parsed?.data) || !Number.isFinite(at)) {
       return { entry: null, failed: false };
     }
     const total = Number(parsed.total ?? parsed.data.length) || 0;
-    return { entry: { at, data: parsed.data, total, etag }, failed: false };
+    return {
+      entry: { at, ...(startedAt !== undefined ? { startedAt } : {}), data: parsed.data, total, etag },
+      failed: false
+    };
   } catch {
     if (obj && !obj.bodyUsed) {
       void obj.body?.cancel?.().catch?.(() => {});
@@ -88,6 +95,7 @@ export async function invalidateQuestionsPage1Cache(env?: Bindings): Promise<voi
   if (!env) return;
   const st = getQuestionsState(env);
   st.generation += 1;
+  st.publishSeq += 1;
   st.invalidatingCount += 1;
   st.cached = null;
   st.bgRefreshBusyUntil = 0;
@@ -101,12 +109,26 @@ export async function invalidateQuestionsPage1Cache(env?: Bindings): Promise<voi
         if (r2Read.failed) {
           r2Read = await readQuestionsPage1FromR2Detailed(env.BUCKET);
         }
-        if (r2Read.failed) break;
         const invRev =
           typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
             ? crypto.randomUUID()
             : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
         const payload = JSON.stringify({ at: 0, rev: invRev, data: [], total: 0 });
+        if (r2Read.failed) {
+          // 两次 R2 读取均失败时不直接放弃：兜底尝试无条件覆盖墓碑，防止旧快照复活已删除问题
+          try {
+            const putRes = await env.BUCKET.put(R2_QUESTIONS_PAGE1_KEY, payload, {
+              httpMetadata: { contentType: "application/json; charset=utf-8" }
+            });
+            if (putRes !== null) {
+              if (typeof (putRes as any)?.etag === "string") {
+                writtenEtag = (putRes as any).etag;
+              }
+              putOk = true;
+            }
+          } catch { /* best-effort */ }
+          break;
+        }
         const onlyIf = r2Read.entry?.etag
           ? { etagMatches: r2Read.entry.etag }
           : { etagDoesNotMatch: "*" };
@@ -128,6 +150,7 @@ export async function invalidateQuestionsPage1Cache(env?: Bindings): Promise<voi
     }
     if (st.generation === genBeforeLoop) {
       st.generation += 1;
+      st.publishSeq += 1;
       st.cached = env.BUCKET
         ? (putOk ? { at: 0, data: [], total: 0, etag: writtenEtag } : null)
         : null;
@@ -145,6 +168,7 @@ async function computeAndStoreQuestionsPage1(
 ): Promise<{ data: any[]; total: number }> {
   const state = getQuestionsState(env);
   const startGen = state.generation;
+  const startPublishSeq = state.publishSeq;
   const computeStartedAt = Date.now();
   let prevEntry = prevEntryHint ?? state.cached ?? null;
   let r2ReadFailed = false;
@@ -176,7 +200,7 @@ async function computeAndStoreQuestionsPage1(
         const onlyIf = expectedEtag ? { etagMatches: expectedEtag } : { etagDoesNotMatch: "*" };
         const putRes = await env.BUCKET.put(
           R2_QUESTIONS_PAGE1_KEY,
-          JSON.stringify({ at: now, data: rows, total }),
+          JSON.stringify({ at: now, startedAt: computeStartedAt, data: rows, total }),
           { httpMetadata: { contentType: "application/json; charset=utf-8" }, onlyIf }
         );
         if (putRes === null) {
@@ -208,23 +232,33 @@ async function computeAndStoreQuestionsPage1(
     if (state.generation === startGen && state.invalidatingCount === 0 && isStillStaleEntry) {
       if (latestR2.entry && latestR2.entry.at > 0) {
         const latestAge = Date.now() - latestR2.entry.at;
+        // ?fresh=1 仅当远端快照的查询起点 startedAt 不早于本次 computeStartedAt 时才采用
         const canAdoptLatest =
           latestAge >= -QUESTIONS_CLOCK_SKEW_MS &&
           latestAge < QUESTIONS_FRESH_MS &&
-          (!fresh || latestR2.entry.at >= computeStartedAt);
+          (!fresh || (latestR2.entry.startedAt !== undefined && latestR2.entry.startedAt >= computeStartedAt));
         if (canAdoptLatest) {
+          state.publishSeq += 1;
           state.cached = latestR2.entry;
           return { data: latestR2.entry.data, total: latestR2.entry.total };
         }
       }
+      state.publishSeq += 1;
       state.cached = latestR2.entry?.at === 0 ? latestR2.entry : null;
       if (retriesLeft > 0) {
         return computeAndStoreQuestionsPage1(env, latestR2.entry ?? null, retriesLeft - 1, fresh);
       }
     }
-  } else if (!casConflict && state.generation === startGen && state.invalidatingCount === 0) {
+  } else if (
+    !casConflict &&
+    state.generation === startGen &&
+    state.publishSeq === startPublishSeq &&
+    state.invalidatingCount === 0
+  ) {
+    state.publishSeq += 1;
     state.cached = {
       at: now,
+      startedAt: computeStartedAt,
       data: rows,
       total,
       etag: env.BUCKET ? (putSucceeded ? publishedEtag : undefined) : null
@@ -312,6 +346,7 @@ questionRoutes.get("/", async c => {
             rawAge < QUESTIONS_STALE_MS
           ) {
             const age = Math.max(0, rawAge);
+            state.publishSeq += 1;
             state.cached = r2Entry;
             if (age >= QUESTIONS_FRESH_MS) schedulePage1Refresh(c);
             setCacheHeader();

@@ -10699,4 +10699,80 @@ test("Worker cache, lock & delete audit fixes: stats ?fresh=1 CAS, questions tom
       "Deleted childcomments must be evicted from process memory cache immediately after bucket.delete"
     );
   }
+
+  // 5) CodeRabbit PR #31 regressions:
+  //    5a) Remote comment count failure keeps main comments_counted_at (6h throttle) and only retries remote via remote_comments_retry_at
+  //    5b) R2 put failure preserves fresher local comments_counted_at when refreshing ETag from older R2 snapshot
+  {
+    const envMeta = makeEnv();
+    envMeta.DB.sqlite
+      .prepare(
+        `INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, excerpt, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+         VALUES ('answer:88301', 'answer', '88301', 'Stats Throttle', 'https://www.zhihu.com/question/1/answer/88301', 'A', '', '', 'b', 'h', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`
+      )
+      .run();
+    envMeta.DB.sqlite
+      .prepare(
+        `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+         VALUES ('c-st-1', 'answer:88301', NULL, 'U', 'hi', 1, 'hc1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 0, 0)`
+      )
+      .run();
+    let mainCommentCountScans = 0;
+    const origPrepMeta = envMeta.DB.prepare.bind(envMeta.DB);
+    envMeta.DB.prepare = sql => {
+      if (/SELECT\s+count\(\*\)\s+as\s+c\s+FROM\s+comments\b/i.test(String(sql || ""))) {
+        mainCommentCountScans += 1;
+      }
+      return origPrepMeta(sql);
+    };
+    // Seed an old (7h) R2 snapshot and fail R2 put so local cache stores etag: undefined
+    await envMeta.BUCKET.put(
+      "meta/stats_cache.json",
+      JSON.stringify({
+        at: Date.now() - 7 * 60 * 60_000,
+        data: { total_comments: 1, main_total_comments: 1, comments_counted_at: Date.now() - 7 * 60 * 60_000 }
+      })
+    );
+    const origPutMeta = envMeta.BUCKET.put.bind(envMeta.BUCKET);
+    envMeta.BUCKET.put = async (key, value, opts) => {
+      if (key === "meta/stats_cache.json") throw new Error("injected R2 put outage");
+      return origPutMeta(key, value, opts);
+    };
+    const r1 = await (
+      await callWorker(envMeta, "/api/stats?fresh=1", { headers: { authorization: "Bearer test-secret" } })
+    ).json();
+    const r2 = await (
+      await callWorker(envMeta, "/api/stats?fresh=1", { headers: { authorization: "Bearer test-secret" } })
+    ).json();
+    assert.equal(r1.total_comments, 1);
+    assert.equal(r2.total_comments, 1);
+    assert.equal(
+      mainCommentCountScans,
+      1,
+      "Re-reading ETag from 7h-old R2 snapshot after put failure must preserve fresher local comments_counted_at (1 scan, not 2)"
+    );
+  }
+
+  //    5c) invalidateQuestionsPage1Cache writes unconditional tombstone fallback even when R2 get fails twice
+  {
+    const questionsMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "questions.ts"), workerOverrides));
+    const envQGetFail = makeEnv();
+    await envQGetFail.BUCKET.put(
+      "meta/questions_page1.json",
+      JSON.stringify({ at: Date.now(), startedAt: Date.now(), data: [{ question_id: "q-stale-getfail" }], total: 1 })
+    );
+    const origGet = envQGetFail.BUCKET.get.bind(envQGetFail.BUCKET);
+    let failGet = true;
+    envQGetFail.BUCKET.get = async key => {
+      if (key === "meta/questions_page1.json" && failGet) throw new Error("injected R2 get outage");
+      return origGet(key);
+    };
+    await questionsMod.invalidateQuestionsPage1Cache(envQGetFail);
+    failGet = false;
+    const afterObj = await envQGetFail.BUCKET.get("meta/questions_page1.json");
+    assert.ok(afterObj);
+    const afterParsed = JSON.parse(await afterObj.text());
+    assert.equal(afterParsed.at, 0, "Fallback tombstone must still overwrite stale R2 snapshot when R2 get fails twice");
+    assert.equal(afterParsed.total, 0);
+  }
 });

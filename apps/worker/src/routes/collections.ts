@@ -48,11 +48,10 @@ collectionRoutes.post("/:id/items/remove", async c => {
   }
   const res = await removeCollectionItemManual(c.req.param("id"), sourceType, sourceId);
   if (res.notFound) return c.json({ error: "收藏条目不存在" }, 404);
-  if (res.removed) {
-    await invalidateQuestionsPage1Cache(c.env);
-    await invalidateStatsCache(c.env);
-    invalidateRecommendCache(c.env);
-    invalidateFollowedUsersStatsCache();
-  }
+  // 对已存在条目（含幂等重复移除请求）均执行缓存失效，允许在首次 R2 失效失败或跨 isolate 时重试清理
+  await invalidateQuestionsPage1Cache(c.env);
+  await invalidateStatsCache(c.env);
+  invalidateRecommendCache(c.env);
+  invalidateFollowedUsersStatsCache();
   return c.json({ ok: true, removed: res.removed });
 });

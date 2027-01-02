@@ -97,8 +97,50 @@ export async function withKeyLock<T>(
     armLeaseTimer(key, state, token, leaseMs);
   } else {
     await new Promise<void>(resolve => {
-      state!.waiters.push({ token, leaseMs, resolve });
+      let settled = false;
+      let watchdog: ReturnType<typeof setTimeout> | null = null;
+      const clearWatchdog = () => {
+        if (watchdog !== null) {
+          clearTimeout(watchdog);
+          watchdog = null;
+        }
+      };
+      // 在等待方自身的请求上下文中挂载租约看门狗：即使持有者请求被 workerd 异常销毁并连带取消其定时器，
+      // 存活的等待方仍能在租约到期时主动回收并接管锁。
+      const scheduleWatchdog = () => {
+        clearWatchdog();
+        if (settled) return;
+        const delay = Math.max(1, state!.expiresAt - Date.now());
+        watchdog = setTimeout(() => {
+          watchdog = null;
+          if (settled) return;
+          if (state!.holder !== null && Date.now() >= state!.expiresAt) {
+            releaseKeyLock(key, state!, state!.holder);
+          }
+          if (!settled) {
+            scheduleWatchdog();
+          }
+        }, delay);
+        if (typeof (watchdog as any)?.unref === "function") {
+          (watchdog as any).unref();
+        }
+      };
+      state!.waiters.push({
+        token,
+        leaseMs,
+        resolve: () => {
+          if (settled) return;
+          settled = true;
+          clearWatchdog();
+          resolve();
+        }
+      });
+      scheduleWatchdog();
     });
+    // 交接完成后在新持有者自身请求上下文中重新挂接租约定时器，避免原释放方请求结束时取消定时器
+    if (state.holder === token) {
+      armLeaseTimer(key, state, token, Math.max(1, state.expiresAt - Date.now()));
+    }
   }
 
   try {
