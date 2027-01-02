@@ -257,22 +257,34 @@ export function readWranglerD1DatabaseId(wranglerTomlPath, dbName = "zhihu-backu
   return matched ? matched.id : "";
 }
 
-export function computeCloudTargetFingerprint({ accountId = "", dbName = "", dbId = "", bucketName = "" } = {}) {
+export function computeCloudAccountFingerprint(accountId = "") {
   const a = String(accountId || "").trim();
+  if (!a) return "";
+  return crypto.createHash("sha256").update(a).digest("hex").slice(0, 16);
+}
+
+export function computeCloudTargetFingerprint({ dbName = "", dbId = "", bucketName = "" } = {}) {
   const d = String(dbName || "").trim();
   const id = String(dbId || "").trim();
   const b = String(bucketName || "").trim();
-  if (!a && !d && !id && !b) return "";
-  return crypto.createHash("sha256").update(`${a}|${d}|${id}|${b}`).digest("hex").slice(0, 16);
+  if (!d && !id && !b) return "";
+  return crypto.createHash("sha256").update(`${d}|${id}|${b}`).digest("hex").slice(0, 16);
 }
 
-export function loadCloudUploadProgress({ progressPath, forceWipe = false, targetFingerprint = "" } = {}) {
+export function loadCloudUploadProgress({
+  progressPath,
+  forceWipe = false,
+  targetFingerprint = "",
+  accountId = ""
+} = {}) {
   const currentFp = String(targetFingerprint || "").trim();
+  const currentAccFp = computeCloudAccountFingerprint(accountId);
   const fresh = () => ({
     version: 1,
     startedAt: new Date().toISOString(),
     updatedAt: null,
     targetFingerprint: currentFp,
+    accountFingerprint: currentAccFp,
     wipe: { r2Done: false, d1Done: false, r2Skipped: false, at: null },
     d1: { chunks: {} },
     r2: { doneKeys: [], uploadedCount: 0, uploadedBytes: 0 }
@@ -331,8 +343,15 @@ export function loadCloudUploadProgress({ progressPath, forceWipe = false, targe
   const savedFp = typeof p.targetFingerprint === "string" ? p.targetFingerprint.trim() : "";
   if (currentFp && savedFp && savedFp !== currentFp) {
     throw new Error(
-      `上云断点进度文件（${progressPath}）绑定了不同的 Cloudflare 目标账号/库，拒绝跨目标续传。` +
-        "请确认 CF_ACCOUNT_ID / 数据库配置，或追加 --force-wipe 重新清空并上云。"
+      `上云断点进度文件（${progressPath}）绑定了不同的 Cloudflare 目标库/桶，拒绝跨目标续传。` +
+        "请确认 wrangler.toml 数据库配置，或追加 --force-wipe 重新清空并上云。"
+    );
+  }
+  const savedAccFp = typeof p.accountFingerprint === "string" ? p.accountFingerprint.trim() : "";
+  if (currentAccFp && savedAccFp && savedAccFp !== currentAccFp) {
+    throw new Error(
+      `上云断点进度文件（${progressPath}）绑定了不同的 Cloudflare 账号，拒绝跨账号续传。` +
+        "请确认 CF_ACCOUNT_ID 环境变量，或追加 --force-wipe 重新清空并上云。"
     );
   }
 
@@ -350,6 +369,7 @@ export function loadCloudUploadProgress({ progressPath, forceWipe = false, targe
     startedAt: typeof p.startedAt === "string" && p.startedAt ? p.startedAt : new Date().toISOString(),
     updatedAt: typeof p.updatedAt === "string" ? p.updatedAt : null,
     targetFingerprint: savedFp || currentFp,
+    accountFingerprint: savedAccFp || currentAccFp,
     wipe: {
       r2Done: Boolean(p.wipe.r2Done),
       d1Done: p.wipe.d1Done,

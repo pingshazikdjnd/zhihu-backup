@@ -41,12 +41,14 @@ const opts = {
   cooldownSeconds: 600,
   maxCooldowns: 200,
   preferredPort: 18789,
+  reuseWorker: false,
   resetProgress: false,
   help: false
 };
 
 for (const arg of process.argv.slice(2)) {
   if (arg === "--dry-run") opts.dryRun = true;
+  else if (arg === "--reuse-worker") opts.reuseWorker = true;
   else if (arg === "--reset-progress") opts.resetProgress = true;
   else if (arg === "--help" || arg === "-h") opts.help = true;
   else if (arg.startsWith("--batch-size=")) opts.batchSize = Math.max(1, Number(arg.slice(13)) || 200);
@@ -338,7 +340,8 @@ function assertNoWorkerdRunning() {
     });
     if (/workerd\.exe/i.test(out)) {
       throw new Error(
-        "检测到 workerd.exe 正在运行且 127.0.0.1:18787 不可复用，严禁再启动第二个 wrangler dev 并发写入同一 .wrangler/state 目录"
+        "检测到 workerd.exe 正在运行，严禁再启动第二个 wrangler dev 并发写入同一 .wrangler/state 目录；" +
+          "请先停止已有 Worker，或确认该实例指向当前仓库后显式追加 --reuse-worker"
       );
     }
     return;
@@ -347,7 +350,8 @@ function assertNoWorkerdRunning() {
     const out = execFileSync("pgrep", ["-x", "workerd"], { encoding: "utf8" });
     if (out.trim()) {
       throw new Error(
-        "检测到 workerd 正在运行且 127.0.0.1:18787 不可复用，严禁再启动第二个 wrangler dev 并发写入同一 .wrangler/state 目录"
+        "检测到 workerd 正在运行，严禁再启动第二个 wrangler dev 并发写入同一 .wrangler/state 目录；" +
+          "请先停止已有 Worker，或确认该实例指向当前仓库后显式追加 --reuse-worker"
       );
     }
   } catch (err) {
@@ -736,7 +740,7 @@ function releaseLock() {
 async function main() {
   if (opts.help) {
     console.log(
-      "用法: node scripts/run-comment-repair.mjs [--dry-run] [--batch-size=200] [--max=0] [--cooldown-seconds=600] [--max-cooldowns=200] [--port=18789] [--reset-progress]"
+      "用法: node scripts/run-comment-repair.mjs [--dry-run] [--batch-size=200] [--max=0] [--cooldown-seconds=600] [--max-cooldowns=200] [--port=18789] [--reuse-worker] [--reset-progress]"
     );
     return;
   }
@@ -802,12 +806,14 @@ async function main() {
       } catch {}
       worker = null;
     }
-    const reused = await tryReuseRunningLocalWorker("http://127.0.0.1:18787", creds.secrets);
-    if (reused) {
-      worker = reused.worker;
-      secret = reused.secret;
-      log(`[worker] 复用已运行的本地 Worker (${worker.baseUrl})，账号=${creds.username}`);
-      return;
+    if (opts.reuseWorker) {
+      const reused = await tryReuseRunningLocalWorker("http://127.0.0.1:18787", creds.secrets);
+      if (reused) {
+        worker = reused.worker;
+        secret = reused.secret;
+        log(`[worker] 已按 --reuse-worker 复用运行中的本地 Worker (${worker.baseUrl})，账号=${creds.username}`);
+        return;
+      }
     }
     assertNoWorkerdRunning();
     const port = await pickWorkerPort(opts.preferredPort);

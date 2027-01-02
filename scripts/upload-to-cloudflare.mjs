@@ -53,6 +53,7 @@ import {
   MAX_FREE_CF_SHARDS,
   buildDryRunFollowUpCommands,
   buildWranglerError,
+  computeCloudAccountFingerprint,
   computeCloudTargetFingerprint,
   exportCommentShards,
   loadCloudUploadProgress,
@@ -1314,11 +1315,11 @@ const API_TOKEN = process.env.CF_API_TOKEN || process.env.CLOUDFLARE_API_TOKEN |
 const HAS_API = !!(ACCOUNT_ID && API_TOKEN);
 const WRANGLER_DB_ID = readWranglerD1DatabaseId(path.join(WORKER_DIR, "wrangler.toml"), DB_NAME);
 const TARGET_FINGERPRINT = computeCloudTargetFingerprint({
-  accountId: ACCOUNT_ID,
   dbName: DB_NAME,
   dbId: WRANGLER_DB_ID,
   bucketName: BUCKET_NAME
 });
+const ACCOUNT_FINGERPRINT = computeCloudAccountFingerprint(ACCOUNT_ID);
 
 function findWrangler() {
   const candidates = [
@@ -1563,7 +1564,8 @@ function loadProgress() {
   return loadCloudUploadProgress({
     progressPath: PROGRESS_PATH,
     forceWipe: opts.forceWipe,
-    targetFingerprint: TARGET_FINGERPRINT
+    targetFingerprint: TARGET_FINGERPRINT,
+    accountId: ACCOUNT_ID
   });
 }
 
@@ -2068,6 +2070,7 @@ if (shouldWipe) {
   // 线上即将整体清空：之前的“已导入/已上传”续传记录全部失效，必须清零，
   // 否则步骤 B 会误跳过已记录分片，导致线上只剩空表。
   progress.targetFingerprint = TARGET_FINGERPRINT;
+  progress.accountFingerprint = ACCOUNT_FINGERPRINT;
   progress.d1.chunks = {};
   r2Done.clear();
   progress.r2.uploadedBytes = 0;

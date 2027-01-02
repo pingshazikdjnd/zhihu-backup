@@ -202,7 +202,7 @@ node scripts/verify-local-harvest.mjs --json
 
 ### 4.2 多模式打包与安全上云（[scripts/upload-to-cloudflare.mjs](../scripts/upload-to-cloudflare.mjs)）
 
-脚本支持 **4 种上云档位（`--profile`）**，均对 `app_settings` 执行**零本地配置回填（`APP_SETTINGS_EXPORT_KEYS = []`，不导出本地任何 `app_settings` 键）**，清空线上表时自动保留 11 项远端运行态键（`zhihu_cookie`、`zhihu_username`、`fallback_ai_api_key`、`cookie_write_token`、`external_storage_targets`、`sync_config`、`comment_refresh_queue`、`upvotes_cursor`、`apify_last_run`、`ai_daily_neuron_budget`、`sync_lock`），防止本地旧配置覆盖线上凭据、策略或锁（线上 `sync_config` 统一通过远端 Web 设置页或同步时显式 `--push-policy` 维护）：
+脚本支持 **4 种上云档位（`--profile`）**，均对 `app_settings` 执行**零本地配置回填（`APP_SETTINGS_EXPORT_KEYS = []`，不导出本地任何 `app_settings` 键）**，清空线上表时自动保留 11 项远端运行态键（`zhihu_cookie`、`zhihu_username`、`fallback_ai_api_key`、`cookie_write_token`、`external_storage_targets`、`sync_config`、`comment_refresh_queue`、`upvotes_cursor`、`apify_last_run`、`ai_daily_neuron_budget`、`sync_lock`），防止本地旧配置覆盖线上凭据、策略或锁（线上 `sync_config` 统一通过远端 Web 设置页维护；`full-local-harvest.mjs --push-policy` 仅写入本地 Worker，不会同步到远端）：
 
 | `--profile` | 适用人群 | 拆分逻辑 |
 |---|---|---|
