@@ -219,12 +219,51 @@ export function readJsonProgressFile(filePath, { resetFlag, label = "断点进�
   return parsed;
 }
 
-export function computeCloudTargetFingerprint({ accountId = "", dbName = "", bucketName = "" } = {}) {
+export function readWranglerD1DatabaseId(wranglerTomlPath, dbName = "zhihu-backup") {
+  if (!wranglerTomlPath || !fs.existsSync(wranglerTomlPath)) return "";
+  let raw = "";
+  try {
+    raw = fs.readFileSync(wranglerTomlPath, "utf8");
+  } catch {
+    return "";
+  }
+  const targetName = String(dbName || "").trim();
+  const blocks = [];
+  let current = null;
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (/^\[\[\s*d1_databases\s*\]\]/.test(line)) {
+      current = { name: "", id: "" };
+      blocks.push(current);
+      continue;
+    }
+    if (line.startsWith("[")) {
+      current = null;
+      continue;
+    }
+    if (!current) continue;
+    const nameMatch = /^database_name\s*=\s*["']([^"']+)["']/.exec(line);
+    if (nameMatch) {
+      current.name = nameMatch[1].trim();
+      continue;
+    }
+    const idMatch = /^database_id\s*=\s*["']([^"']+)["']/.exec(line);
+    if (idMatch) {
+      current.id = idMatch[1].trim();
+    }
+  }
+  const matched = blocks.find(b => b.name === targetName && b.id);
+  return matched ? matched.id : "";
+}
+
+export function computeCloudTargetFingerprint({ accountId = "", dbName = "", dbId = "", bucketName = "" } = {}) {
   const a = String(accountId || "").trim();
   const d = String(dbName || "").trim();
+  const id = String(dbId || "").trim();
   const b = String(bucketName || "").trim();
-  if (!a && !d && !b) return "";
-  return crypto.createHash("sha256").update(`${a}|${d}|${b}`).digest("hex").slice(0, 16);
+  if (!a && !d && !id && !b) return "";
+  return crypto.createHash("sha256").update(`${a}|${d}|${id}|${b}`).digest("hex").slice(0, 16);
 }
 
 export function loadCloudUploadProgress({ progressPath, forceWipe = false, targetFingerprint = "" } = {}) {
@@ -256,6 +295,16 @@ export function loadCloudUploadProgress({ progressPath, forceWipe = false, targe
         "请删除该文件或追加 --force-wipe 重新清空并上云。"
     );
   }
+  if (p.wipe.r2Done !== undefined && typeof p.wipe.r2Done !== "boolean") {
+    throw new Error(
+      `上云断点进度文件 wipe.r2Done 非布尔值（${progressPath}）。请删除该文件或追加 --force-wipe 重置进度。`
+    );
+  }
+  if (p.wipe.r2Skipped !== undefined && typeof p.wipe.r2Skipped !== "boolean") {
+    throw new Error(
+      `上云断点进度文件 wipe.r2Skipped 非布尔值（${progressPath}）。请删除该文件或追加 --force-wipe 重置进度。`
+    );
+  }
   if (
     p.d1 !== undefined &&
     (!p.d1 ||
@@ -265,6 +314,17 @@ export function loadCloudUploadProgress({ progressPath, forceWipe = false, targe
   ) {
     throw new Error(
       `上云断点进度文件 d1.chunks 格式无效（${progressPath}）。请删除该文件或追加 --force-wipe 重置进度。`
+    );
+  }
+  if (
+    p.r2 !== undefined &&
+    (!p.r2 ||
+      typeof p.r2 !== "object" ||
+      Array.isArray(p.r2) ||
+      (p.r2.doneKeys !== undefined && !Array.isArray(p.r2.doneKeys)))
+  ) {
+    throw new Error(
+      `上云断点进度文件 r2.doneKeys 格式无效（${progressPath}）。请删除该文件或追加 --force-wipe 重置进度。`
     );
   }
 

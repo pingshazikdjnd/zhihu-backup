@@ -59,6 +59,7 @@ import {
   planCommentShards,
   planRemoteR2ResumeListing,
   readJsonProgressFile,
+  readWranglerD1DatabaseId,
   redactSecrets,
   resolveBundleR2WipeScope,
   resolveS3DoneLogPath,
@@ -1311,9 +1312,11 @@ if (opts.exportOnly) {
 const ACCOUNT_ID = process.env.CF_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT_ID || "";
 const API_TOKEN = process.env.CF_API_TOKEN || process.env.CLOUDFLARE_API_TOKEN || "";
 const HAS_API = !!(ACCOUNT_ID && API_TOKEN);
+const WRANGLER_DB_ID = readWranglerD1DatabaseId(path.join(WORKER_DIR, "wrangler.toml"), DB_NAME);
 const TARGET_FINGERPRINT = computeCloudTargetFingerprint({
   accountId: ACCOUNT_ID,
   dbName: DB_NAME,
+  dbId: WRANGLER_DB_ID,
   bucketName: BUCKET_NAME
 });
 

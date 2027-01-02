@@ -10526,23 +10526,60 @@ test("Operational scripts audit fixes: SSRF block, secret redaction, and fail-cl
   assert.ok(!redacted.includes("acc_123456"), "Account ID must be redacted");
   assert.ok(redacted.includes("short=abc"), "Short strings <4 chars must not over-redact");
 
-  // 3. Target fingerprint differentiates Cloudflare account/DB/bucket targets
+  // 3. Target fingerprint differentiates Cloudflare account/DB/database_id/bucket targets (including wrangler-only mode)
   const fpA = fedMod.computeCloudTargetFingerprint({
     accountId: "acc-alpha",
     dbName: "zhihu-backup",
+    dbId: "db-uuid-1",
     bucketName: "zhihu-backup-storage"
   });
   const fpB = fedMod.computeCloudTargetFingerprint({
     accountId: "acc-beta",
     dbName: "zhihu-backup",
+    dbId: "db-uuid-1",
+    bucketName: "zhihu-backup-storage"
+  });
+  const fpWrangler1 = fedMod.computeCloudTargetFingerprint({
+    accountId: "",
+    dbName: "zhihu-backup",
+    dbId: "db-uuid-1",
+    bucketName: "zhihu-backup-storage"
+  });
+  const fpWrangler2 = fedMod.computeCloudTargetFingerprint({
+    accountId: "",
+    dbName: "zhihu-backup",
+    dbId: "db-uuid-2",
     bucketName: "zhihu-backup-storage"
   });
   assert.ok(fpA && fpB && fpA !== fpB, "Distinct account IDs must produce distinct fingerprints");
+  assert.ok(fpWrangler1 && fpWrangler2 && fpWrangler1 !== fpWrangler2, "Distinct wrangler database_ids must produce distinct fingerprints even without CF_ACCOUNT_ID");
 
-  // 4. loadCloudUploadProgress fail-closed behavior & --force-wipe recovery
+  // 4. loadCloudUploadProgress fail-closed behavior & --force-wipe recovery + wrangler.toml parser
   const progDir = mkdtempSync(path.join(tempDir, "cloud-prog-"));
   const progPath = path.join(progDir, "upload-progress.json");
   try {
+    const sampleToml = path.join(progDir, "wrangler.toml");
+    writeFileSync(
+      sampleToml,
+      [
+        '[[d1_databases]]',
+        'binding = "OTHER"',
+        'database_name = "other-db"',
+        'database_id = "0000-other"',
+        '',
+        '[[d1_databases]]',
+        'binding = "DB"',
+        'database_name = "zhihu-backup"',
+        'database_id = "1111-target-uuid"',
+        '',
+        '[vars]',
+        'database_id = "should-ignore"'
+      ].join("\n"),
+      "utf8"
+    );
+    assert.equal(fedMod.readWranglerD1DatabaseId(sampleToml, "zhihu-backup"), "1111-target-uuid");
+    assert.equal(fedMod.readWranglerD1DatabaseId(sampleToml, "missing-db"), "");
+
     // 4a. Corrupt JSON fails closed without --force-wipe
     writeFileSync(progPath, "{broken-json", "utf8");
     assert.throws(
@@ -10573,6 +10610,27 @@ test("Operational scripts audit fixes: SSRF block, secret redaction, and fail-cl
       () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpA }),
       /wipe\.d1Done/,
       "Progress file with non-boolean wipe.d1Done must fail closed"
+    );
+
+    writeFileSync(progPath, JSON.stringify({ version: 1, wipe: { d1Done: true, r2Done: "false" } }), "utf8");
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpA }),
+      /wipe\.r2Done/,
+      "Progress file with non-boolean wipe.r2Done must fail closed instead of coercing 'false' to true"
+    );
+
+    writeFileSync(progPath, JSON.stringify({ version: 1, wipe: { d1Done: true, r2Skipped: 1 } }), "utf8");
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpA }),
+      /wipe\.r2Skipped/,
+      "Progress file with non-boolean wipe.r2Skipped must fail closed"
+    );
+
+    writeFileSync(progPath, JSON.stringify({ version: 1, wipe: { d1Done: true }, r2: { doneKeys: "bad" } }), "utf8");
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpA }),
+      /r2\.doneKeys/,
+      "Progress file with non-array r2.doneKeys must fail closed"
     );
 
     // 4d. Cross-account/target resume fails closed even when d1Done=true
