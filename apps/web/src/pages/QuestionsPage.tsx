@@ -289,17 +289,16 @@ function QuestionDetail({ questionId }: { questionId: string }) {
     api<{ question: any; answers: any[] }>(`/api/questions/${encodeURIComponent(questionId)}`)
       .then(d => {
         if (!alive) return;
+        if (storeGen !== getStoreGeneration() || collGen !== getCollectionMutationGeneration()) return;
         if (!d?.question) {
           setLoadError("问题不存在");
           return;
         }
-        if (storeGen === getStoreGeneration() && collGen === getCollectionMutationGeneration()) {
-          questionsStore.detailCache[questionId] = {
-            data: d,
-            scrollPosition: questionsStore.detailCache[questionId]?.scrollPosition || 0,
-            fetchedAt: Date.now()
-          };
-        }
+        questionsStore.detailCache[questionId] = {
+          data: d,
+          scrollPosition: questionsStore.detailCache[questionId]?.scrollPosition || 0,
+          fetchedAt: Date.now()
+        };
         setData(d);
       })
       .catch((e: any) => {
@@ -336,6 +335,32 @@ function QuestionDetail({ questionId }: { questionId: string }) {
       <button type="button" className="back-fab" onClick={handleBack}>
         ← <span>返回</span>
       </button>
+
+      {loadError && (
+        <div
+          className="card"
+          role="alert"
+          style={{
+            marginBottom: 10,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+            color: "var(--zhihu-red)",
+            fontSize: 13
+          }}
+        >
+          <span>刷新最新内容失败（当前展示缓存数据）：{loadError}</span>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => { setLoadError(""); setRetryKey(k => k + 1); }}
+          >
+            重试刷新
+          </button>
+        </div>
+      )}
 
       <div className="card" style={{ marginBottom: 10 }}>
         <h1 className="question-title">{questionTitle}</h1>

@@ -920,6 +920,28 @@ export default function ExternalStorageCard({
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {targetsError && (
+              <div
+                role="alert"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  flexWrap: "wrap",
+                  padding: "10px 12px",
+                  border: "1px dashed var(--zhihu-border)",
+                  borderRadius: 8,
+                  color: "var(--zhihu-red)",
+                  fontSize: 13
+                }}
+              >
+                <span>刷新外部存储列表失败（当前展示缓存列表）：{targetsError}</span>
+                <button type="button" className="btn-ghost" onClick={onReloadTargets}>
+                  重试刷新
+                </button>
+              </div>
+            )}
             {targets.map(t => {
               const isTesting = Boolean(testingTargets[t.id]);
               const isMutating = mutatingTarget?.id === t.id;

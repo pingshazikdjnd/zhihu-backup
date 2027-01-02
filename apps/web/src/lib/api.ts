@@ -152,7 +152,8 @@ function createRequestAbort(external?: AbortSignal | null): RequestAbort {
  * 避免两个 key 各存一份、设置页改了密码但请求仍带旧口令的双源分裂。
  * 隐私模式 / 禁用 localStorage 时读取会抛错，静默忽略即可，不能影响正常请求。
  */
-const SAFE_HEADER_TOKEN_RE = /^[\x21-\x7E]+$/;
+// 允许可见 ASCII 与内部空格（支持含空格密码短语），拒绝控制字符/换行/非 Latin1 字符
+const SAFE_HEADER_TOKEN_RE = /^[ \x21-\x7E]+$/;
 
 function resolveWriteToken(): string {
   if (typeof window === "undefined") return "";
@@ -184,7 +185,16 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   }
 
   const requestOrigin = typeof window !== "undefined" ? window.location.origin : undefined;
-  const headers = new Headers(options?.headers);
+  let headers: Headers;
+  try {
+    headers = new Headers(options?.headers);
+  } catch {
+    throw new Error("请求头包含非法字符（例如操作密码中混入了中文、emoji 或换行），请仅使用 ASCII 可见字符");
+  }
+  const explicitAuth = headers.get("authorization");
+  if (explicitAuth !== null && !SAFE_HEADER_TOKEN_RE.test(explicitAuth.trim())) {
+    throw new Error("操作密码包含非法字符，请仅使用 ASCII 可见字符");
+  }
   // 调用方显式传了 Authorization 就尊重调用方；否则只对同源目标自动带设置页保存的操作口令。
   // API_BASE 显式指向其他源时绝不自动外发口令，避免第三方域名拿到本地管理凭据。
   if (
