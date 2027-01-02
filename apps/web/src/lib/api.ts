@@ -152,14 +152,18 @@ function createRequestAbort(external?: AbortSignal | null): RequestAbort {
  * 避免两个 key 各存一份、设置页改了密码但请求仍带旧口令的双源分裂。
  * 隐私模式 / 禁用 localStorage 时读取会抛错，静默忽略即可，不能影响正常请求。
  */
+const SAFE_HEADER_TOKEN_RE = /^[\x21-\x7E]+$/;
+
 function resolveWriteToken(): string {
   if (typeof window === "undefined") return "";
   try {
-    return (
+    const raw = (
       window.localStorage.getItem("cookie_write_token") ||
       window.localStorage.getItem("zhihu_write_token") ||
       ""
-    );
+    ).trim();
+    // Headers.set 只允许 ISO-8859-1 且禁止 CR/LF；粘贴到中文/emoji 时静默忽略，避免所有同源请求同步抛 TypeError
+    return raw && SAFE_HEADER_TOKEN_RE.test(raw) ? raw : "";
   } catch {
     return "";
   }

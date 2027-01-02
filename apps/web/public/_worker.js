@@ -27,6 +27,24 @@ function withAssetSecurityHeaders(res, pathname) {
   });
 }
 
+function withApiSecurityHeaders(res) {
+  const headers = new Headers(res.headers);
+  if (!headers.has("x-content-type-options")) {
+    headers.set("x-content-type-options", "nosniff");
+  }
+  if (!headers.has("x-frame-options")) {
+    headers.set("x-frame-options", "DENY");
+  }
+  if (!headers.has("referrer-policy")) {
+    headers.set("referrer-policy", "strict-origin-when-cross-origin");
+  }
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers
+  });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -59,12 +77,13 @@ export default {
           {
             status: 503,
             headers: {
-              "content-type": "application/json; charset=utf-8"
+              "content-type": "application/json; charset=utf-8",
+              "x-content-type-options": "nosniff"
             }
           }
         );
       }
-      return env.API.fetch(request);
+      return withApiSecurityHeaders(await env.API.fetch(request));
     }
 
     const res = await env.ASSETS.fetch(request);

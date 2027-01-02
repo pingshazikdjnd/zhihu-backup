@@ -3082,7 +3082,8 @@ export function useEffect(fn, deps) {
   const prev = effects[i];
   const dirty = !prev || !depsEqual(prev.deps, deps);
   effects[i] = { fn, deps, dirty, cleanup: prev?.cleanup };
-}`,
+}
+export const useLayoutEffect = useEffect;`,
     "utf8"
   );
   const jsxPath = path.join(vlTempDir, "jsx-runtime.mjs");
@@ -3339,5 +3340,133 @@ export const jsxs = jsx;`,
     if (prevRO === undefined) delete globalThis.ResizeObserver;
     else globalThis.ResizeObserver = prevRO;
     rmSync(vlTempDir, { recursive: true, force: true });
+  }
+});
+
+test("Batch-2 web & gateway hardening: password-prompt dedup, sanitizeHtml backslash/target, api non-ASCII token, _worker.js headers, CSP index.html, VirtualList CSS", async () => {
+  // 1) index.html zero inline <script> (CSP script-src 'self')
+  const indexHtml = readFileSync(path.join(repoRoot, "apps/web/index.html"), "utf8");
+  const scripts = [...indexHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  assert.ok(scripts.length > 0, "index.html should load module entrypoint");
+  for (const [, attrs, body] of scripts) {
+    assert.match(attrs, /\bsrc\s*=/i, "Every <script> in index.html must load via src= (zero inline scripts)");
+    assert.equal(body.trim(), "", "Inline script body must be empty");
+  }
+
+  // 2) VirtualList active root disables content-visibility: auto
+  const indexCss = readFileSync(path.join(repoRoot, "apps/web/src/index.css"), "utf8");
+  assert.match(
+    indexCss,
+    /\.virtual-list-root\s+\.virtual-list-item\s*>\s*\.card\s*\{[\s\S]*?content-visibility:\s*visible;[\s\S]*?contain-intrinsic-size:\s*none;/,
+    "Active VirtualList cards must override content-visibility to visible"
+  );
+
+  // 3) password-prompt.ts deduplicates concurrent requestWriteToken calls
+  const ppDir = mkdtempSync(path.join(os.tmpdir(), "zhihu-pp-test-"));
+  try {
+    const ppOut = ts.transpileModule(
+      readFileSync(path.join(repoRoot, "apps/web/src/lib/password-prompt.ts"), "utf8"),
+      { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+    ).outputText;
+    writeFileSync(path.join(ppDir, "password-prompt.mjs"), ppOut, "utf8");
+    const ppMod = await import(pathToFileURL(path.join(ppDir, "password-prompt.mjs")).href);
+    let handlerCalls = 0;
+    let releasePrompt;
+    const unregister = ppMod.registerPasswordPromptHandler(() => {
+      handlerCalls++;
+      return new Promise(resolve => { releasePrompt = resolve; });
+    });
+    const p1 = ppMod.requestWriteToken("msg1");
+    const p2 = ppMod.requestWriteToken("msg2");
+    assert.equal(handlerCalls, 1, "Concurrent requestWriteToken calls must share one prompt");
+    releasePrompt("secret-123");
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1, "secret-123");
+    assert.equal(r2, "secret-123");
+    // Subsequent call after settlement opens fresh prompt
+    const p3 = ppMod.requestWriteToken("msg3");
+    assert.equal(handlerCalls, 2);
+    releasePrompt(null);
+    assert.equal(await p3, null);
+    unregister();
+
+    // 4) api.ts ignores non-Latin1 / CR-LF localStorage token instead of throwing in Headers.set
+    const pagerOut = ts.transpileModule(
+      readFileSync(path.join(repoRoot, "apps/web/src/lib/root-comment-pager.ts"), "utf8"),
+      { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+    ).outputText;
+    writeFileSync(path.join(ppDir, "root-comment-pager.js"), pagerOut, "utf8");
+    const apiOut = ts.transpileModule(
+      readFileSync(path.join(repoRoot, "apps/web/src/lib/api.ts"), "utf8"),
+      { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+    ).outputText.replace(/import\.meta\.env/g, '({ DEV: false, VITE_API_BASE: "" })');
+    writeFileSync(path.join(ppDir, "api.mjs"), apiOut, "utf8");
+    const apiMod = await import(pathToFileURL(path.join(ppDir, "api.mjs")).href);
+    const prevWin = globalThis.window;
+    const prevFetch = globalThis.fetch;
+    const sentAuthHeaders = [];
+    globalThis.window = {
+      location: { origin: "https://archive.example" },
+      localStorage: {
+        getItem: k => (k === "cookie_write_token" ? "密码🔒bad\r\n" : null)
+      }
+    };
+    globalThis.fetch = async (_url, init) => {
+      sentAuthHeaders.push(new Headers(init?.headers).get("authorization"));
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    try {
+      const res = await apiMod.api("/api/health");
+      assert.equal(res.ok, true);
+      assert.deepEqual(sentAuthHeaders, [null], "Invalid non-ASCII token must be ignored without throwing TypeError");
+    } finally {
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+      globalThis.fetch = prevFetch;
+    }
+
+    // 5) _worker.js attaches default nosniff / DENY / referrer-policy on /api/* and 503
+    const workerMod = await import(pathToFileURL(path.join(repoRoot, "apps/web/public/_worker.js")).href);
+    const res503 = await workerMod.default.fetch(new Request("https://site.example/api/stats"), {});
+    assert.equal(res503.status, 503);
+    assert.equal(res503.headers.get("x-content-type-options"), "nosniff");
+    const resApi = await workerMod.default.fetch(new Request("https://site.example/api/stats"), {
+      API: {
+        fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } })
+      }
+    });
+    assert.equal(resApi.status, 200);
+    assert.equal(resApi.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(resApi.headers.get("x-frame-options"), "DENY");
+    assert.equal(resApi.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+
+    // 6) sanitizeHtml blocks backslash protocol-relative URLs and hardens named targets
+    writeFileSync(
+      path.join(ppDir, "dompurify-real.mjs"),
+      `import { createRequire } from "node:module";
+import path from "node:path";
+const req = createRequire(${JSON.stringify(path.join(repoRoot, "package.json"))});
+const createDOMPurify = req(req.resolve("dompurify", { paths: [${JSON.stringify(path.join(repoRoot, "apps/web"))}] }));
+const crawleePkg = req.resolve("crawlee/package.json", { paths: [${JSON.stringify(path.join(repoRoot, "apps/apify-crawler"))}] });
+const crawleeJsdomPkg = req.resolve("@crawlee/jsdom/package.json", { paths: [path.dirname(crawleePkg)] });
+const { JSDOM } = req(req.resolve("jsdom", { paths: [path.dirname(crawleeJsdomPkg)] }));
+const purify = createDOMPurify(new JSDOM("").window);
+export default purify;`,
+      "utf8"
+    );
+    const sanitizeSrc = readFileSync(path.join(repoRoot, "apps/web/src/lib/sanitize.ts"), "utf8");
+    const sanitizeOut = ts.transpileModule(sanitizeSrc, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+    }).outputText.replace(/from\s+"dompurify"/g, `from "./dompurify-real.mjs"`);
+    writeFileSync(path.join(ppDir, "sanitize.mjs"), sanitizeOut, "utf8");
+    const sanitizeMod = await import(pathToFileURL(path.join(ppDir, "sanitize.mjs")).href);
+    const outBackslash = sanitizeMod.sanitizeHtml(`<a href="/\\evil.com" target="win">click</a><a href="\\\\evil2.com">c2</a>`);
+    assert.ok(!outBackslash.includes("evil.com"), `Backslash URL href must be stripped, got: ${outBackslash}`);
+    assert.ok(!outBackslash.includes("evil2.com"), `Double-backslash URL href must be stripped, got: ${outBackslash}`);
+    assert.ok(!outBackslash.includes('target="win"'), `Named target must be stripped on non-external link, got: ${outBackslash}`);
+    const outExt = sanitizeMod.sanitizeHtml(`<a href="https://zhihu.com/question/1" target="named">ext</a>`);
+    assert.ok(outExt.includes('target="_blank"') && outExt.includes('rel="noopener noreferrer nofollow"'));
+  } finally {
+    rmSync(ppDir, { recursive: true, force: true });
   }
 });

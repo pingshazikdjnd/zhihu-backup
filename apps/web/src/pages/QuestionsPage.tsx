@@ -134,6 +134,9 @@ function QuestionList() {
 
   const handleRefresh = () => {
     questionsStore.fetchedAt = 0;
+    for (const k of Object.keys(questionsStore.detailCache)) {
+      delete questionsStore.detailCache[k];
+    }
     fetchPage(1, activeQ, true);
   };
 
@@ -273,13 +276,15 @@ function QuestionDetail({ questionId }: { questionId: string }) {
 
   useEffect(() => {
     const entry = questionsStore.detailCache[questionId];
-    if (entry?.data && retryKey === 0) {
+    if (entry?.data && isStoreFresh(entry.fetchedAt ?? 0) && retryKey === 0) {
       setData(entry.data);
       setLoadError("");
       return;
     }
     let alive = true;
-    setData(null);
+    const storeGen = getStoreGeneration();
+    const collGen = getCollectionMutationGeneration();
+    if (!entry?.data) setData(null);
     setLoadError("");
     api<{ question: any; answers: any[] }>(`/api/questions/${encodeURIComponent(questionId)}`)
       .then(d => {
@@ -288,10 +293,13 @@ function QuestionDetail({ questionId }: { questionId: string }) {
           setLoadError("问题不存在");
           return;
         }
-        questionsStore.detailCache[questionId] = {
-          data: d,
-          scrollPosition: questionsStore.detailCache[questionId]?.scrollPosition || 0
-        };
+        if (storeGen === getStoreGeneration() && collGen === getCollectionMutationGeneration()) {
+          questionsStore.detailCache[questionId] = {
+            data: d,
+            scrollPosition: questionsStore.detailCache[questionId]?.scrollPosition || 0,
+            fetchedAt: Date.now()
+          };
+        }
         setData(d);
       })
       .catch((e: any) => {

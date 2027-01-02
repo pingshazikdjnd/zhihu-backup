@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api.js";
+import { getStoreGeneration } from "../../lib/store.js";
 import {
   DEFAULT_OVERFLOW_THRESHOLD_ROWS,
   extractErrText,
@@ -17,6 +18,7 @@ import {
 type Props = {
   targets: ClientExternalStorageTarget[];
   loadingTargets: boolean;
+  targetsError?: string | null;
   needToken: boolean;
   token: string;
   buildHeaders: (reqToken?: string) => Record<string, string>;
@@ -48,6 +50,7 @@ const SCOPE_LABELS: Record<ExternalSyncScope, string> = {
 export default function ExternalStorageCard({
   targets,
   loadingTargets,
+  targetsError,
   needToken,
   token,
   buildHeaders,
@@ -56,6 +59,7 @@ export default function ExternalStorageCard({
   onReloadTargets,
   onReloadStatus
 }: Props) {
+  const aliveRef = useRef(true);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showTargetForm, setShowTargetForm] = useState(false);
   const [editingTargetId, setEditingTargetId] = useState<string | null>(null);
@@ -78,7 +82,7 @@ export default function ExternalStorageCard({
   const [savingTarget, setSavingTarget] = useState(false);
   const [testingTarget, setTestingTarget] = useState(false);
   const [targetActionMsg, setTargetActionMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
-  const [testingTargetId, setTestingTargetId] = useState<string | null>(null);
+  const [testingTargets, setTestingTargets] = useState<Record<string, boolean>>({});
   const [mutatingTarget, setMutatingTarget] = useState<{ id: string; action: "toggle" | "archive" | "delete" } | null>(null);
 
   const clearResetTimer = () => {
@@ -88,7 +92,13 @@ export default function ExternalStorageCard({
     }
   };
 
-  useEffect(() => clearResetTimer, []);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      clearResetTimer();
+    };
+  }, []);
 
   const resetTargetForm = () => {
     clearResetTimer();
@@ -176,6 +186,7 @@ export default function ExternalStorageCard({
 
     const isObjStorage = isObjectStorageProvider(targetProvider);
     const reqToken = token.trim();
+    const gen = getStoreGeneration();
     setSavingTarget(true);
     setTargetActionMsg(null);
     try {
@@ -188,7 +199,8 @@ export default function ExternalStorageCard({
           provider: targetProvider,
           endpointUrl: endpoint,
           databaseId: targetDatabaseId.trim() || undefined,
-          accessKeyId: isObjStorage ? (targetAccessKeyId.trim() || undefined) : undefined,
+          // 对象存储显式传 trim 后的字符串（含 ""），确保编辑清空 Access Key ID 时后端清除旧值而非沿用
+          accessKeyId: isObjStorage ? targetAccessKeyId.trim() : undefined,
           region: isObjStorage ? targetRegion.trim() : undefined,
           authToken: targetAuthToken.trim() || undefined,
           syncScopes: targetSyncScopes,
@@ -200,19 +212,22 @@ export default function ExternalStorageCard({
           enabled: targetEnabled
         })
       });
+      if (!aliveRef.current) return;
+      if (gen !== getStoreGeneration()) return;
       persistTokenIfUnchanged(reqToken);
       onTargetsMutated(res.targets || []);
       setTargetActionMsg({ type: "ok", text: "外部存储源保存成功！" });
       clearResetTimer();
       resetTimerRef.current = setTimeout(() => {
         resetTimerRef.current = null;
-        resetTargetForm();
+        if (aliveRef.current) resetTargetForm();
       }, 1000);
       onReloadStatus();
     } catch (e: any) {
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
       setTargetActionMsg({ type: "err", text: extractErrText(e, "保存外部存储源失败") });
     } finally {
-      setSavingTarget(false);
+      if (aliveRef.current) setSavingTarget(false);
     }
   };
 
@@ -227,8 +242,9 @@ export default function ExternalStorageCard({
       }
       return;
     }
+    const gen = getStoreGeneration();
     if (targetId) {
-      setTestingTargetId(targetId);
+      setTestingTargets(prev => ({ ...prev, [targetId]: true }));
     } else {
       setTestingTarget(true);
       setTargetActionMsg(null);
@@ -270,6 +286,7 @@ export default function ExternalStorageCard({
           body: JSON.stringify(reqBody)
         }
       );
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
       persistTokenIfUnchanged(reqToken);
 
       const msgText = `${res.ok ? "连接成功" : "连接失败"} (${res.latencyMs}ms): ${res.message}`;
@@ -280,12 +297,22 @@ export default function ExternalStorageCard({
         setTargetActionMsg({ type: res.ok ? "ok" : "err", text: msgText });
       }
     } catch (e: any) {
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
       const errText = extractErrText(e, "测试连接失败");
       if (targetId) alert("测试连接失败: " + errText);
       else setTargetActionMsg({ type: "err", text: errText });
     } finally {
-      if (targetId) setTestingTargetId(null);
-      else setTestingTarget(false);
+      if (!aliveRef.current) return;
+      if (targetId) {
+        setTestingTargets(prev => {
+          if (!prev[targetId]) return prev;
+          const next = { ...prev };
+          delete next[targetId];
+          return next;
+        });
+      } else {
+        setTestingTarget(false);
+      }
     }
   };
 
@@ -303,6 +330,7 @@ export default function ExternalStorageCard({
         return;
       }
     }
+    const gen = getStoreGeneration();
     setMutatingTarget({ id: t.id, action: "toggle" });
     try {
       const res = await api<{ ok: boolean; targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets", {
@@ -322,14 +350,16 @@ export default function ExternalStorageCard({
           enabled: nextEnabled
         })
       });
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
       persistTokenIfUnchanged(reqToken);
       onTargetsMutated(res.targets || []);
       if (editingTargetIdRef.current === t.id) setTargetEnabled(nextEnabled);
       onReloadStatus();
     } catch (e: any) {
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
       alert("切换失败: " + extractErrText(e, "未知错误"));
     } finally {
-      setMutatingTarget(prev => (prev?.id === t.id ? null : prev));
+      if (aliveRef.current) setMutatingTarget(prev => (prev?.id === t.id ? null : prev));
     }
   };
 
@@ -349,6 +379,7 @@ export default function ExternalStorageCard({
         return;
       }
     }
+    const gen = getStoreGeneration();
     setMutatingTarget({ id: t.id, action: "archive" });
     try {
       const res = await api<{ ok: boolean; targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets", {
@@ -368,6 +399,7 @@ export default function ExternalStorageCard({
           enabled: nextEnabled
         })
       });
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
       persistTokenIfUnchanged(reqToken);
       onTargetsMutated(res.targets || []);
       if (editingTargetIdRef.current === t.id) {
@@ -376,9 +408,10 @@ export default function ExternalStorageCard({
       }
       onReloadStatus();
     } catch (e: any) {
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
       alert("切换归档状态失败: " + extractErrText(e, "未知错误"));
     } finally {
-      setMutatingTarget(prev => (prev?.id === t.id ? null : prev));
+      if (aliveRef.current) setMutatingTarget(prev => (prev?.id === t.id ? null : prev));
     }
   };
 
@@ -391,6 +424,7 @@ export default function ExternalStorageCard({
         ? `确定删除外部存储源【${t.name}】吗？删除后将停止向其双写镜像。`
         : `确定删除外部存储源【${t.name}】吗？删除后网页将无法再透明回读已存入其中的历史数据（外部库里的文件不会被删，但需重新添加才能恢复读取）。`;
     if (!window.confirm(warnMsg)) return;
+    const gen = getStoreGeneration();
     setMutatingTarget({ id: t.id, action: "delete" });
     try {
       const res = await api<{ ok: boolean; targets: ClientExternalStorageTarget[] }>("/api/auth/external-targets/delete", {
@@ -398,14 +432,16 @@ export default function ExternalStorageCard({
         headers: buildHeaders(reqToken),
         body: JSON.stringify({ id: t.id })
       });
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
       persistTokenIfUnchanged(reqToken);
       onTargetsMutated(res.targets || []);
       if (editingTargetIdRef.current === t.id) resetTargetForm();
       onReloadStatus();
     } catch (e: any) {
+      if (!aliveRef.current || gen !== getStoreGeneration()) return;
       alert("删除失败: " + extractErrText(e, "未知错误"));
     } finally {
-      setMutatingTarget(prev => (prev?.id === t.id ? null : prev));
+      if (aliveRef.current) setMutatingTarget(prev => (prev?.id === t.id ? null : prev));
     }
   };
 
@@ -852,6 +888,23 @@ export default function ExternalStorageCard({
           <div style={{ textAlign: "center", padding: 20, color: "var(--zhihu-meta)", fontSize: 13 }}>
             加载外部存储列表中…
           </div>
+        ) : targetsError && targets.length === 0 ? (
+          <div
+            role="alert"
+            style={{
+              textAlign: "center",
+              padding: "20px 16px",
+              border: "1px dashed var(--zhihu-border)",
+              borderRadius: 8,
+              color: "var(--zhihu-red)",
+              fontSize: 13
+            }}
+          >
+            <div style={{ marginBottom: 10 }}>无法加载外部存储列表：{targetsError}</div>
+            <button type="button" className="btn-ghost" onClick={onReloadTargets}>
+              重试加载
+            </button>
+          </div>
         ) : targets.length === 0 ? (
           <div
             style={{
@@ -868,7 +921,7 @@ export default function ExternalStorageCard({
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             {targets.map(t => {
-              const isTesting = testingTargetId === t.id;
+              const isTesting = Boolean(testingTargets[t.id]);
               const isMutating = mutatingTarget?.id === t.id;
               const mutatingAction = isMutating ? mutatingTarget?.action : null;
               const pInfo = PROVIDER_META[t.provider] || { name: t.provider, tag: "外部存储" };

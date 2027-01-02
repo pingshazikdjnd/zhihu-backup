@@ -62,8 +62,14 @@ export default function AuthPage() {
 
   const [targets, setTargets] = useState<ClientExternalStorageTarget[]>([]);
   const [loadingTargets, setLoadingTargets] = useState(false);
+  const [targetsError, setTargetsError] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const statusRef = useRef<ZhihuStatus | null>(null);
+  statusRef.current = status;
 
-  const loadTargets = (opts?: { skipIfInFlight?: boolean }) => {
+  const loadTargets = (opts?: { skipIfInFlight?: boolean; isPoll?: boolean }) => {
+    // 私有读取模式下未填密码时跳过 8s 后台轮询，避免持续打 401
+    if (opts?.isPoll && statusRef.current?.readAuthRequired && !tokenRef.current.trim()) return;
     if (opts?.skipIfInFlight && targetsInFlightRef.current) return;
     const seq = ++targetsReqSeqRef.current;
     targetsInFlightRef.current = true;
@@ -72,8 +78,12 @@ export default function AuthPage() {
       .then(res => {
         if (!aliveRef.current || seq !== targetsReqSeqRef.current) return;
         setTargets(res.targets || []);
+        setTargetsError(null);
       })
-      .catch(() => {})
+      .catch((e: any) => {
+        if (!aliveRef.current || seq !== targetsReqSeqRef.current) return;
+        setTargetsError(extractErrText(e, "加载外部存储目标失败"));
+      })
       .finally(() => {
         if (aliveRef.current && seq === targetsReqSeqRef.current) {
           targetsInFlightRef.current = false;
@@ -82,7 +92,7 @@ export default function AuthPage() {
       });
   };
 
-  const load = (syncForm = false, opts?: { skipIfInFlight?: boolean }) => {
+  const load = (syncForm = false, opts?: { skipIfInFlight?: boolean; isPoll?: boolean }) => {
     loadTargets(opts);
     if (opts?.skipIfInFlight && statusInFlightRef.current) return;
     const seq = ++statusReqSeqRef.current;
@@ -91,6 +101,7 @@ export default function AuthPage() {
       .then(s => {
         if (!aliveRef.current || seq !== statusReqSeqRef.current) return;
         setStatus(s);
+        setStatusError(null);
         setNeedToken(!!s.writeTokenRequired);
         if (s.syncConfig && (!cfgInitRef.current || syncForm)) {
           const cleanSections = ALL_CFG_SECTIONS.filter(sec => !dirtySectionsRef.current.has(sec));
@@ -98,7 +109,10 @@ export default function AuthPage() {
           cfgInitRef.current = true;
         }
       })
-      .catch(() => {})
+      .catch((e: any) => {
+        if (!aliveRef.current || seq !== statusReqSeqRef.current) return;
+        setStatusError(extractErrText(e, "加载服务器状态失败"));
+      })
       .finally(() => {
         if (aliveRef.current && seq === statusReqSeqRef.current) {
           statusInFlightRef.current = false;
@@ -112,6 +126,18 @@ export default function AuthPage() {
       sectionRevRef.current[section] += 1;
     }
     setCfg(prev => ({ ...prev, ...patch }));
+  };
+
+  const handleFallbackKeyChange = (val: string) => {
+    dirtySectionsRef.current.add("ai");
+    sectionRevRef.current.ai += 1;
+    setFallbackKeyInput(val);
+  };
+
+  const handleClearFallbackKeyChange = (clear: boolean) => {
+    dirtySectionsRef.current.add("ai");
+    sectionRevRef.current.ai += 1;
+    setClearFallbackKey(clear);
   };
 
   const loadStats = () => {
@@ -129,7 +155,7 @@ export default function AuthPage() {
     loadStats();
     const t = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
-      load(false, { skipIfInFlight: true });
+      load(false, { skipIfInFlight: true, isPoll: true });
     }, 8000);
     return () => {
       aliveRef.current = false;
@@ -164,11 +190,12 @@ export default function AuthPage() {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${reqToken}` }
       });
+      if (!aliveRef.current) return;
       if (res?.ok) {
         if (persistTokenIfUnchanged(reqToken)) {
           setTokenMsg({ type: "ok", text: "密码验证通过，已在本浏览器记住操作密码。" });
           loadStats();
-          load(false);
+          load(true);
         } else {
           setTokenMsg({ type: "err", text: "验证期间密码输入已变更，请重新验证当前输入。" });
         }
@@ -176,9 +203,10 @@ export default function AuthPage() {
         setTokenMsg({ type: "err", text: "操作密码错误，请重新核对" });
       }
     } catch (e: any) {
+      if (!aliveRef.current) return;
       setTokenMsg({ type: "err", text: extractErrText(e, "操作密码错误，请重新核对") });
     } finally {
-      setVerifyingToken(false);
+      if (aliveRef.current) setVerifyingToken(false);
     }
   };
 
@@ -195,6 +223,8 @@ export default function AuthPage() {
     dirtySectionsRef.current.clear();
     setLoadingTargets(false);
     setTargets([]);
+    setTargetsError(null);
+    setStatusError(null);
     setStats(null);
     setStatus(null);
     setCfg(DEFAULT_CFG);
@@ -267,7 +297,7 @@ export default function AuthPage() {
       if (res.syncConfig) {
         setCfg(prev => mergeCleanSections(prev, res.syncConfig, unchangedRev ? [section] : []));
       }
-      if (section === "ai") {
+      if (section === "ai" && unchangedRev) {
         setFallbackKeyInput("");
         setClearFallbackKey(false);
       }
@@ -301,11 +331,13 @@ export default function AuthPage() {
         headers: buildHeaders(reqToken),
         body: JSON.stringify({ cookieString: value })
       });
+      if (!aliveRef.current) return;
       persistTokenIfUnchanged(reqToken);
       setMsg({ type: "ok", text: `已保存 ${r.cookieCount} 项 cookie，下次同步就会用它。` });
       setCookieInput("");
       load(false);
     } catch (e: any) {
+      if (!aliveRef.current) return;
       const m = String(e?.message || "");
       if (m.startsWith("401")) {
         setNeedToken(true);
@@ -314,7 +346,7 @@ export default function AuthPage() {
         setMsg({ type: "err", text: extractErrText(e, "保存失败") });
       }
     } finally {
-      setSaving(false);
+      if (aliveRef.current) setSaving(false);
     }
   };
 
@@ -327,13 +359,15 @@ export default function AuthPage() {
     setMsg(null);
     try {
       await api("/api/auth/zhihu-cookie/clear", { method: "POST", headers: buildHeaders(reqToken) });
+      if (!aliveRef.current) return;
       persistTokenIfUnchanged(reqToken);
       setMsg({ type: "ok", text: "已清除。" });
       load(false);
     } catch (e: any) {
+      if (!aliveRef.current) return;
       setMsg({ type: "err", text: extractErrText(e, "清除失败") });
     } finally {
-      setSaving(false);
+      if (aliveRef.current) setSaving(false);
     }
   };
 
@@ -352,6 +386,7 @@ export default function AuthPage() {
         headers: buildHeaders(curPwd),
         body: JSON.stringify({ currentToken: curPwd, newToken: nextPwd })
       });
+      if (!aliveRef.current) return;
       setCurrentPwdInput("");
       setNewPwdInput("");
       setNeedToken(true);
@@ -365,9 +400,10 @@ export default function AuthPage() {
         setPwdMsg({ type: "ok", text: "新密码已保存生效（提交期间已清除本地口令，本次未自动记住）。" });
       }
     } catch (e: any) {
+      if (!aliveRef.current) return;
       setPwdMsg({ type: "err", text: extractErrText(e, "修改密码失败") });
     } finally {
-      setSavingPwd(false);
+      if (aliveRef.current) setSavingPwd(false);
     }
   };
 
@@ -375,6 +411,7 @@ export default function AuthPage() {
     targetsReqSeqRef.current++;
     targetsInFlightRef.current = false;
     setLoadingTargets(false);
+    setTargetsError(null);
     setTargets(nextTargets);
   };
 
@@ -390,6 +427,27 @@ export default function AuthPage() {
           </p>
         </div>
       </div>
+
+      {statusError && (
+        <div
+          className="card"
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+            color: "var(--zhihu-red)",
+            fontSize: 13
+          }}
+        >
+          <span>服务器状态加载失败：{statusError}</span>
+          <button type="button" className="btn-ghost" onClick={() => load(true)}>
+            点击重试
+          </button>
+        </div>
+      )}
 
       <div className="stat-grid">
         <div className="stat-card">
@@ -545,13 +603,14 @@ export default function AuthPage() {
         clearFallbackKey={clearFallbackKey}
         onUpdateCfg={updateCfg}
         onSaveConfig={saveConfig}
-        onFallbackKeyChange={setFallbackKeyInput}
-        onClearFallbackKeyChange={setClearFallbackKey}
+        onFallbackKeyChange={handleFallbackKeyChange}
+        onClearFallbackKeyChange={handleClearFallbackKeyChange}
       />
 
       <ExternalStorageCard
         targets={targets}
         loadingTargets={loadingTargets}
+        targetsError={targetsError}
         needToken={needToken}
         token={token}
         buildHeaders={buildHeaders}
