@@ -115,7 +115,7 @@ function parseTursoExecuteResult(first: any, index: number, secret?: string): Re
     typeof first.response.result !== "object"
   ) {
     throw new Error(
-      `Turso 响应帧格式异常 (results[${index}].type=${String(first.type ?? "unknown")}): ${redactSecret(JSON.stringify(first), secret).slice(0, 180)}`
+      `Turso 响应帧格式异常 (results[${index}]): ${redactSecret(JSON.stringify(first), secret).slice(0, 180)}`
     );
   }
   const result = first.response.result;

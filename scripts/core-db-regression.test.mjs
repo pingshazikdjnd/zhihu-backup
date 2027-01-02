@@ -10730,7 +10730,45 @@ test("Comments & external-storage audit fixes: sort=hot live_only probe, cursor 
     assert.equal(childDetailed.data.length, 2, "Newer Main D1 synced_at + Main R2 child snapshot must beat older archive shard even without payload updatedAt");
     assert.equal(childDetailed.data[1].id, "c-new");
 
-    // Malformed Turso Hrana frame (type="ok" missing response/result) must throw instead of silently returning empty rows
+    // When Main R2 has its own valid older updatedAt (2026-01-01) while comment_threads.synced_at advanced to 2026-03-01
+    // (e.g., count-only metadata sync or failed R2 PUT), the newer external blob (2026-02-01) MUST still win!
+    remoteDb
+      .prepare(
+        `INSERT OR REPLACE INTO child_comment_blobs (root_id, content_pk, payload_json, complete, updated_at)
+         VALUES ('r-arch-2', 'answer:88001', ?, 1, '2026-02-01T00:00:00.000Z')`
+      )
+      .run(
+        JSON.stringify({
+          complete: true,
+          updatedAt: "2026-02-01T00:00:00.000Z",
+          children: [{ id: "c-ext-newer", parent_comment_id: "r-arch-2", author_name: "Ext", content_md: "Newer external reply", likes: 5, is_author: 0, is_deleted: 0 }]
+        })
+      );
+    envArch.DB.sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO comment_threads (root_id, content_pk, r2_key, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at)
+         VALUES ('r-arch-2', 'answer:88001', 'childcomments/r-arch-2.json', 1, 1, 'th-arch-2', 'ih-arch-2', '[]', '2026-03-01T00:00:00.000Z')`
+      )
+      .run();
+    await envArch.BUCKET.put(
+      "childcomments/r-arch-2.json",
+      JSON.stringify({
+        complete: true,
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        children: [{ id: "c-main-stale", parent_comment_id: "r-arch-2", author_name: "Main", content_md: "Stale main R2 reply", likes: 1, is_author: 0, is_deleted: 0 }]
+      })
+    );
+    const childDetailed2 = await dbMod.dbContext.run(envArch.DB, () =>
+      commentsMod.getChildCommentsDetailed(envArch.BUCKET, "r-arch-2", envArch.DB)
+    );
+    assert.equal(childDetailed2.data.length, 1);
+    assert.equal(
+      childDetailed2.data[0].id,
+      "c-ext-newer",
+      "Valid older Main R2 updatedAt must NOT be overridden by newer comment_threads.synced_at"
+    );
+
+    // Malformed Turso Hrana frame (type="ok" missing response/result, or type echoing authToken) must throw & redact authToken
     const remoteSqlMod = await import(
       await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "remote-sql.ts"), workerOverrides)
     );
@@ -10758,6 +10796,34 @@ test("Comments & external-storage audit fixes: sort=hot live_only probe, cursor 
           ),
         /格式异常/,
         "Hrana ok frame without response.result must throw"
+      );
+      globalThis.fetch = async () =>
+        new Response(JSON.stringify({ results: [{ type: "bad-secret-tok-xyz" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        });
+      await assert.rejects(
+        () =>
+          remoteSqlMod.executeRemoteSql(
+            {
+              id: "mal-2",
+              name: "MalformedSecret",
+              provider: "turso",
+              endpointUrl: "https://malformed.turso.io",
+              authToken: "secret-tok-xyz",
+              syncScopes: ["comments"],
+              storageRole: "offload",
+              enabled: true
+            },
+            "SELECT 1"
+          ),
+        err => {
+          const msg = err instanceof Error ? err.message : String(err);
+          assert.match(msg, /格式异常/);
+          assert.ok(!msg.includes("secret-tok-xyz"), `Error message leaked authToken: ${msg}`);
+          return true;
+        },
+        "Malformed Hrana frame error must redact authToken even when echoed in frame.type"
       );
     } finally {
       globalThis.fetch = prevFetchMal;

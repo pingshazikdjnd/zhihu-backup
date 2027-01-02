@@ -1913,11 +1913,10 @@ export async function getChildCommentsDetailed(
         r2ReadFailed = true;
         mainR2Blob = stored;
       } else if (stored.status === "ok") {
-        // 主 R2 历史/降级对象可能缺少 updatedAt 或早于主 D1 comment_threads.synced_at：
-        // 取二者最大值作为主 R2 快照新鲜度，与 readRemoteChildBlob 的 updated_at 语义对齐。
-        const storedMs = parseTimestampMs(stored.updatedAt) ?? -1;
-        const mainSyncedMs = parseTimestampMs(mainThreadSyncedAt) ?? -1;
-        const effectiveUpdatedAt = mainSyncedMs > storedMs ? mainThreadSyncedAt : stored.updatedAt;
+        // 优先信任主 R2 对象自身有效的 updatedAt；仅在历史/降级对象缺少有效 updatedAt 时
+        // 才回退到主 D1 comment_threads.synced_at，避免仅计数更新/R2 PUT 失败推进 synced_at 导致旧快照反超外库。
+        const storedMs = parseTimestampMs(stored.updatedAt);
+        const effectiveUpdatedAt = storedMs !== null ? stored.updatedAt : mainThreadSyncedAt;
         mainR2Blob = { ...stored, updatedAt: effectiveUpdatedAt };
       } else {
         mainR2Blob = stored;
