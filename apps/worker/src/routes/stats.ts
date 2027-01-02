@@ -137,14 +137,15 @@ export async function invalidateStatsCache(
 
   try {
     let dataToKeep: Record<string, unknown> | null = null;
-    let writtenEtag: string | null | undefined = st.cached?.etag;
+    let writtenEtag: string | undefined = undefined;
+    let putOk = false;
     const genBeforeLoop = st.generation;
 
     if (!env.BUCKET) {
       dataToKeep = mergeNewestCommentMeta(st.cached?.data ?? null, st.cached?.data, opts?.preserveCommentMetaFrom);
       st.cached = dataToKeep ? { at: 0, data: dataToKeep, etag: null } : null;
+      putOk = true;
     } else {
-      let putOk = false;
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         let r2Read = await readStatsFromR2Detailed(env.BUCKET);
@@ -162,7 +163,7 @@ export async function invalidateStatsCache(
           opts?.preserveCommentMetaFrom
         );
         st.cached = dataToKeep
-          ? { at: 0, data: dataToKeep, etag: r2Read.entry?.etag ?? st.cached?.etag ?? null }
+          ? { at: 0, data: dataToKeep, etag: r2Read.failed ? undefined : (r2Read.entry?.etag ?? undefined) }
           : null;
         if (!dataToKeep) {
           putOk = true;
@@ -201,9 +202,13 @@ export async function invalidateStatsCache(
       }
     }
     if (st.generation === genBeforeLoop) {
-      // R2 覆写等待期间若有并发读拿到旧快照，再次递增代次阻断旧快照回填内存
+      // R2 覆写等待期间若有并发读拿到旧快照，再次递增代次阻断旧快照回填内存；
+      // 仅当 R2 put 实际成功且返回 ETag 时才缓存 ETag，否则留 undefined 强制下次重读 R2，
+      // 绝不把未知状态误写成 null（null 表示对象不存在，会发送 etagDoesNotMatch:"*" 导致必然冲突）。
       st.generation += 1;
-      st.cached = dataToKeep ? { at: 0, data: dataToKeep, etag: writtenEtag ?? null } : null;
+      st.cached = dataToKeep
+        ? { at: 0, data: dataToKeep, etag: env.BUCKET ? (putOk ? writtenEtag : undefined) : null }
+        : null;
     }
   } finally {
     st.invalidatingCount = Math.max(0, st.invalidatingCount - 1);
@@ -214,9 +219,11 @@ async function computeAndStoreStatsInner(
   env: Bindings,
   state: DbStatsState,
   prevEntryHint?: StatsCacheEntry | null,
-  retriesLeft = 0
+  retriesLeft = 0,
+  fresh = false
 ): Promise<Record<string, unknown>> {
   const startGen = state.generation;
+  const computeStartedAt = Date.now();
   let owner = String(env?.ZHIHU_USERNAME || "").trim();
   if (!owner) {
     try {
@@ -329,6 +336,13 @@ async function computeAndStoreStatsInner(
         ? prevTotalComments
         : freshTotalComments);
 
+  const commentsCountedAt = reuseComments
+    ? Number(prev!.comments_counted_at)
+    : (remoteComments.failed
+        // 外库计数部分失败时回拨 5h55m，约 5 分钟后自动重试，避免把低估计数锁死 6 小时
+        ? Math.max(1, Date.now() - COMMENTS_RECOUNT_MS + 5 * 60_000)
+        : Date.now());
+
   const data = {
     total_contents: countAt(0),
     total_answers: countAt(1),
@@ -337,7 +351,7 @@ async function computeAndStoreStatsInner(
     total_upvotes: countAt(3),
     total_comments: totalComments,
     main_total_comments: mainCommentsCount,
-    comments_counted_at: reuseComments ? Number(prev!.comments_counted_at) : Date.now(),
+    comments_counted_at: commentsCountedAt,
     comments_max_rowid: countAt(8),
     total_collections: countAt(5),
     total_collection_items: countAt(6),
@@ -348,13 +362,14 @@ async function computeAndStoreStatsInner(
   // 若计算期间发生了本机删除/移出失效（generation 变化），禁止写回旧快照；前台请求最多重试 1 次避免返回旧计数
   if (state.generation !== startGen) {
     if (retriesLeft > 0) {
-      return computeAndStoreStatsInner(env, state, null, retriesLeft - 1);
+      return computeAndStoreStatsInner(env, state, null, retriesLeft - 1, fresh);
     }
     return data;
   }
 
   const now = Date.now();
-  let publishedEtag: string | null = null;
+  let publishedEtag: string | undefined = undefined;
+  let putSucceeded = false;
   let casConflict = false;
   if (env.BUCKET) {
     // 只有成功获知先前 ETag 状态时才发布到共享 R2，并用 onlyIf ETag CAS 阻止跨 isolate 迟到旧计算覆盖失效标记
@@ -368,23 +383,29 @@ async function computeAndStoreStatsInner(
         );
         if (putRes === null) {
           casConflict = true;
-        } else if (typeof (putRes as any)?.etag === "string") {
-          publishedEtag = (putRes as any).etag;
+        } else {
+          putSucceeded = true;
+          if (typeof (putRes as any)?.etag === "string") {
+            publishedEtag = (putRes as any).etag;
+          }
         }
       } catch { /* R2 缓存写入失败不影响接口返回 */ }
     }
-    // put 期间若发生本机失效，补偿覆写 at=0（绝不 delete，保留 comments_counted_at 等节流字段）
+    // put 期间若发生本机失效且本次旧写入实际落盘，补偿覆写 at=0（绝不 delete，保留 comments_counted_at 等节流字段）
     if (state.generation !== startGen) {
-      await invalidateStatsCache(env, { preserveCommentMetaFrom: data });
+      if (putSucceeded) {
+        await invalidateStatsCache(env, { preserveCommentMetaFrom: data });
+      }
       if (retriesLeft > 0) {
-        return computeAndStoreStatsInner(env, state, null, retriesLeft - 1);
+        return computeAndStoreStatsInner(env, state, null, retriesLeft - 1, fresh);
       }
       return data;
     }
   }
   if (casConflict && env.BUCKET && state.generation === startGen && state.invalidatingCount === 0) {
     // 条件写入冲突：仅废弃本次刷新使用的旧缓存版本（避免覆盖并发写入的新缓存），
-    // 并立即从 R2 拉取最新快照（若 R2 已是有效新快照则直接复用，不再重复用旧 ETag 刷新）
+    // 并立即从 R2 拉取最新快照；仅当 R2 快照确实新鲜（非 ?fresh=1 在 STATS_FRESH_MS 内，
+    // 或 ?fresh=1 且写入时间不早于本次计算起点）时才直接复用，严禁用数小时前的旧快照覆盖刚算出的新 D1 结果。
     const isStillStaleEntry =
       state.cached === prevEntry ||
       (state.cached !== null && expectedEtag !== undefined && state.cached.etag === expectedEtag);
@@ -392,18 +413,27 @@ async function computeAndStoreStatsInner(
     if (state.generation === startGen && state.invalidatingCount === 0 && isStillStaleEntry) {
       if (latestR2.entry && latestR2.entry.at > 0) {
         const latestAge = Date.now() - latestR2.entry.at;
-        if (latestAge >= -STATS_CLOCK_SKEW_MS && latestAge < STATS_STALE_MS) {
+        const canAdoptLatest =
+          latestAge >= -STATS_CLOCK_SKEW_MS &&
+          latestAge < STATS_FRESH_MS &&
+          (!fresh || latestR2.entry.at >= computeStartedAt);
+        if (canAdoptLatest) {
           state.cached = latestR2.entry;
           return latestR2.entry.data;
         }
       }
       state.cached = latestR2.entry?.at === 0 ? latestR2.entry : null;
       if (retriesLeft > 0) {
-        return computeAndStoreStatsInner(env, state, latestR2.entry ?? null, retriesLeft - 1);
+        return computeAndStoreStatsInner(env, state, latestR2.entry ?? null, retriesLeft - 1, fresh);
       }
     }
   } else if (!casConflict && state.generation === startGen && state.invalidatingCount === 0) {
-    state.cached = { at: now, data, etag: publishedEtag ?? expectedEtag ?? null };
+    // R2 put 被跳过/失败时绝不将未知 ETag 强转成 null（null 代表对象不存在，会令下次刷新必然 CAS 冲突）
+    state.cached = {
+      at: now,
+      data,
+      etag: env.BUCKET ? (putSucceeded ? publishedEtag : undefined) : null
+    };
   }
 
   return data;
@@ -412,11 +442,12 @@ async function computeAndStoreStatsInner(
 function computeAndStoreStats(
   env: Bindings,
   prevEntryHint?: StatsCacheEntry | null,
-  retriesLeft = 1
+  retriesLeft = 1,
+  fresh = false
 ): Promise<Record<string, unknown>> {
   const state = getStatsState(env);
   // 严禁跨请求共享未决 I/O Promise（workerd 会抛 Cannot perform I/O on behalf of a different request）
-  return computeAndStoreStatsInner(env, state, prevEntryHint, retriesLeft);
+  return computeAndStoreStatsInner(env, state, prevEntryHint, retriesLeft, fresh);
 }
 
 function scheduleBackgroundStatsRefresh(c: any): void {
@@ -427,7 +458,7 @@ function scheduleBackgroundStatsRefresh(c: any): void {
   const leaseUntil = now + STATS_BG_REFRESH_LEASE_MS;
   state.bgRefreshBusyUntil = leaseUntil;
   const promise = dbContext
-    .run(c.env.DB, () => computeAndStoreStatsInner(c.env, state))
+    .run(c.env.DB, () => computeAndStoreStatsInner(c.env, state, null, 1, false))
     .catch(() => {})
     .finally(() => {
       if (state.bgRefreshBusyUntil === leaseUntil) {
@@ -521,7 +552,7 @@ statsRoutes.get("/", async c => {
     state.publicFreshBusyUntil = freshLeaseUntil;
   }
   try {
-    const data = await computeAndStoreStats(c.env, r2EntryHint);
+    const data = await computeAndStoreStats(c.env, r2EntryHint, 1, fresh);
     setCacheHeader();
     return c.json(data);
   } finally {

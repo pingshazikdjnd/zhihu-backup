@@ -12,66 +12,223 @@ const QUESTIONS_CLOCK_SKEW_MS = 60_000;
 const QUESTIONS_FRESH_COOLDOWN_MS = 15_000;
 const R2_QUESTIONS_PAGE1_KEY = "meta/questions_page1.json";
 
-type Page1Cache = { at: number; data: any[]; total: number };
+type Page1Cache = { at: number; data: any[]; total: number; etag?: string | null };
 type QuestionsDbState = {
   generation: number;
+  invalidatingCount: number;
   cached: Page1Cache | null;
   bgRefreshBusyUntil: number;
 };
 
 const dbQuestionsStateMap = new WeakMap<object, QuestionsDbState>();
-const fallbackQuestionsState: QuestionsDbState = { generation: 0, cached: null, bgRefreshBusyUntil: 0 };
+const fallbackQuestionsState: QuestionsDbState = {
+  generation: 0,
+  invalidatingCount: 0,
+  cached: null,
+  bgRefreshBusyUntil: 0
+};
 
 function getQuestionsState(env: Bindings): QuestionsDbState {
   const key = env?.DB as object | undefined;
   if (!key) return fallbackQuestionsState;
   let st = dbQuestionsStateMap.get(key);
   if (!st) {
-    st = { generation: 0, cached: null, bgRefreshBusyUntil: 0 };
+    st = { generation: 0, invalidatingCount: 0, cached: null, bgRefreshBusyUntil: 0 };
     dbQuestionsStateMap.set(key, st);
   }
   return st;
 }
 
-/** 写操作（删除备份 / 移出收藏夹）成功后失效首页内存缓存与 R2 快照，并递增代次阻止在途旧计算回写 */
+async function readQuestionsPage1FromR2Detailed(
+  bucket?: R2Bucket,
+  state?: QuestionsDbState,
+  readStartGen?: number
+): Promise<{ entry: Page1Cache | null; failed: boolean }> {
+  if (!bucket) return { entry: null, failed: false };
+  let obj: any = null;
+  try {
+    obj = await bucket.get(R2_QUESTIONS_PAGE1_KEY);
+    if (!obj) return { entry: null, failed: false };
+    if (
+      state &&
+      ((readStartGen !== undefined && state.generation !== readStartGen) || state.invalidatingCount > 0)
+    ) {
+      void obj.body?.cancel?.().catch?.(() => {});
+      return { entry: null, failed: false };
+    }
+    const raw = await obj.text();
+    const etag = typeof obj.etag === "string" ? obj.etag : null;
+    if (
+      state &&
+      ((readStartGen !== undefined && state.generation !== readStartGen) || state.invalidatingCount > 0)
+    ) {
+      return { entry: null, failed: false };
+    }
+    const parsed = JSON.parse(raw) as { at?: number; data?: any[]; total?: number };
+    const at = Number(parsed?.at);
+    if (!Array.isArray(parsed?.data) || !Number.isFinite(at)) {
+      return { entry: null, failed: false };
+    }
+    const total = Number(parsed.total ?? parsed.data.length) || 0;
+    return { entry: { at, data: parsed.data, total, etag }, failed: false };
+  } catch {
+    if (obj && !obj.bodyUsed) {
+      void obj.body?.cancel?.().catch?.(() => {});
+    }
+    return { entry: null, failed: true };
+  }
+}
+
+/**
+ * 写操作（删除备份 / 移出收藏夹）成功后失效首页内存缓存与 R2 快照：
+ * 写入带唯一 rev 的 { at: 0 } 墓碑并采用 ETag CAS，阻止跨 isolate 迟到的旧快照复活已删条目，
+ * 同时通过 invalidatingCount 阻断同机并发读在失效期间回填旧缓存。
+ */
 export async function invalidateQuestionsPage1Cache(env?: Bindings): Promise<void> {
   if (!env) return;
   const st = getQuestionsState(env);
   st.generation += 1;
+  st.invalidatingCount += 1;
   st.cached = null;
   st.bgRefreshBusyUntil = 0;
-  if (env.BUCKET) {
-    await env.BUCKET.delete(R2_QUESTIONS_PAGE1_KEY).catch(() => {});
-    // R2 删除等待期间，并发读可能刚拿到未删完的旧快照并以新代次回填内存，
-    // 删除完成后再次递增代次并清空内存，彻底阻断旧快照回流。
-    st.generation += 1;
-    st.cached = null;
+  const genBeforeLoop = st.generation;
+  try {
+    let writtenEtag: string | undefined = undefined;
+    let putOk = false;
+    if (env.BUCKET) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let r2Read = await readQuestionsPage1FromR2Detailed(env.BUCKET);
+        if (r2Read.failed) {
+          r2Read = await readQuestionsPage1FromR2Detailed(env.BUCKET);
+        }
+        if (r2Read.failed) break;
+        const invRev =
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const payload = JSON.stringify({ at: 0, rev: invRev, data: [], total: 0 });
+        const onlyIf = r2Read.entry?.etag
+          ? { etagMatches: r2Read.entry.etag }
+          : { etagDoesNotMatch: "*" };
+        try {
+          const putRes = await env.BUCKET.put(R2_QUESTIONS_PAGE1_KEY, payload, {
+            httpMetadata: { contentType: "application/json; charset=utf-8" },
+            onlyIf
+          });
+          if (putRes === null) continue;
+          if (typeof (putRes as any)?.etag === "string") {
+            writtenEtag = (putRes as any).etag;
+          }
+          putOk = true;
+          break;
+        } catch { /* retry once */ }
+      }
+    } else {
+      putOk = true;
+    }
+    if (st.generation === genBeforeLoop) {
+      st.generation += 1;
+      st.cached = env.BUCKET
+        ? (putOk ? { at: 0, data: [], total: 0, etag: writtenEtag } : null)
+        : null;
+    }
+  } finally {
+    st.invalidatingCount = Math.max(0, st.invalidatingCount - 1);
   }
 }
 
-async function computeAndStoreQuestionsPage1(env: Bindings): Promise<{ data: any[]; total: number }> {
+async function computeAndStoreQuestionsPage1(
+  env: Bindings,
+  prevEntryHint?: Page1Cache | null,
+  retriesLeft = 1,
+  fresh = false
+): Promise<{ data: any[]; total: number }> {
   const state = getQuestionsState(env);
   const startGen = state.generation;
+  const computeStartedAt = Date.now();
+  let prevEntry = prevEntryHint ?? state.cached ?? null;
+  let r2ReadFailed = false;
+  if ((!prevEntry || prevEntry.etag === undefined) && env.BUCKET) {
+    const r2Read = await readQuestionsPage1FromR2Detailed(env.BUCKET);
+    r2ReadFailed = r2Read.failed;
+    if (r2Read.entry) prevEntry = r2Read.entry;
+  }
+  const expectedEtag: string | null | undefined = env.BUCKET
+    ? (r2ReadFailed ? undefined : (prevEntry?.etag ?? null))
+    : undefined;
+
   // 严禁跨请求共享未决 I/O Promise（workerd 跨请求 IoContext 隔离）
   const { rows, total } = await listQuestions({ page: 1, q: "" });
+  if (state.generation !== startGen) {
+    if (retriesLeft > 0) {
+      return computeAndStoreQuestionsPage1(env, null, retriesLeft - 1, fresh);
+    }
+    return { data: rows, total };
+  }
+
   const now = Date.now();
-  // 若计算期间发生了删除/移出失效（generation 变化），禁止把变更前旧快照写回内存或 R2
-  if (state.generation === startGen) {
-    state.cached = { at: now, data: rows, total };
-    if (env.BUCKET) {
+  let publishedEtag: string | undefined = undefined;
+  let putSucceeded = false;
+  let casConflict = false;
+  if (env.BUCKET) {
+    if (expectedEtag !== undefined) {
       try {
-        await env.BUCKET.put(
+        const onlyIf = expectedEtag ? { etagMatches: expectedEtag } : { etagDoesNotMatch: "*" };
+        const putRes = await env.BUCKET.put(
           R2_QUESTIONS_PAGE1_KEY,
           JSON.stringify({ at: now, data: rows, total }),
-          { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+          { httpMetadata: { contentType: "application/json; charset=utf-8" }, onlyIf }
         );
+        if (putRes === null) {
+          casConflict = true;
+        } else {
+          putSucceeded = true;
+          if (typeof (putRes as any)?.etag === "string") {
+            publishedEtag = (putRes as any).etag;
+          }
+        }
       } catch { /* ignore */ }
-      // put 期间若发生失效，晚完成的旧快照会覆盖并发删除结果；
-      // 必须走 invalidateQuestionsPage1Cache 在补偿删除前后都递增代次并清空内存，阻断并发读回填旧快照。
-      if (state.generation !== startGen) {
+    }
+    if (state.generation !== startGen) {
+      if (putSucceeded) {
         await invalidateQuestionsPage1Cache(env);
       }
+      if (retriesLeft > 0) {
+        return computeAndStoreQuestionsPage1(env, null, retriesLeft - 1, fresh);
+      }
+      return { data: rows, total };
     }
+  }
+
+  if (casConflict && env.BUCKET && state.generation === startGen && state.invalidatingCount === 0) {
+    const isStillStaleEntry =
+      state.cached === prevEntry ||
+      (state.cached !== null && expectedEtag !== undefined && state.cached.etag === expectedEtag);
+    const latestR2 = await readQuestionsPage1FromR2Detailed(env.BUCKET, state, startGen);
+    if (state.generation === startGen && state.invalidatingCount === 0 && isStillStaleEntry) {
+      if (latestR2.entry && latestR2.entry.at > 0) {
+        const latestAge = Date.now() - latestR2.entry.at;
+        const canAdoptLatest =
+          latestAge >= -QUESTIONS_CLOCK_SKEW_MS &&
+          latestAge < QUESTIONS_FRESH_MS &&
+          (!fresh || latestR2.entry.at >= computeStartedAt);
+        if (canAdoptLatest) {
+          state.cached = latestR2.entry;
+          return { data: latestR2.entry.data, total: latestR2.entry.total };
+        }
+      }
+      state.cached = latestR2.entry?.at === 0 ? latestR2.entry : null;
+      if (retriesLeft > 0) {
+        return computeAndStoreQuestionsPage1(env, latestR2.entry ?? null, retriesLeft - 1, fresh);
+      }
+    }
+  } else if (!casConflict && state.generation === startGen && state.invalidatingCount === 0) {
+    state.cached = {
+      at: now,
+      data: rows,
+      total,
+      etag: env.BUCKET ? (putSucceeded ? publishedEtag : undefined) : null
+    };
   }
   return { data: rows, total };
 }
@@ -81,12 +238,15 @@ function schedulePage1Refresh(c: any): void {
   const state = getQuestionsState(c.env);
   const now = Date.now();
   if (now < state.bgRefreshBusyUntil) return;
-  state.bgRefreshBusyUntil = now + QUESTIONS_BG_REFRESH_LEASE_MS;
+  const leaseUntil = now + QUESTIONS_BG_REFRESH_LEASE_MS;
+  state.bgRefreshBusyUntil = leaseUntil;
   const promise = dbContext
-    .run(c.env.DB, () => computeAndStoreQuestionsPage1(c.env))
+    .run(c.env.DB, () => computeAndStoreQuestionsPage1(c.env, null, 1, false))
     .catch(() => {})
     .finally(() => {
-      state.bgRefreshBusyUntil = 0;
+      if (state.bgRefreshBusyUntil === leaseUntil) {
+        state.bgRefreshBusyUntil = 0;
+      }
     });
   try {
     c.executionCtx?.waitUntil(promise);
@@ -113,7 +273,7 @@ questionRoutes.get("/", async c => {
     const now = Date.now();
     // 公开只读模式下对 ?fresh=1 增加短冷却节流，避免连点刷新或恶意爬虫反复击穿 2s+ 三表聚合与 R2 写入；
     // 私有鉴权模式（allowHttpCache === false）下的已认证 ?fresh=1 始终放行实时重算。
-    if (allowHttpCache && fresh && state.cached) {
+    if (allowHttpCache && fresh && state.invalidatingCount === 0 && state.cached && state.cached.at > 0) {
       const cachedRawAge = now - state.cached.at;
       if (
         (cachedRawAge >= -QUESTIONS_CLOCK_SKEW_MS && cachedRawAge < QUESTIONS_FRESH_COOLDOWN_MS) ||
@@ -123,8 +283,9 @@ questionRoutes.get("/", async c => {
         return c.json({ data: state.cached.data, total: state.cached.total });
       }
     }
-    if (!fresh) {
-      if (state.cached) {
+    let r2EntryHint: Page1Cache | null = null;
+    if (!fresh && state.invalidatingCount === 0) {
+      if (state.cached && state.cached.at > 0) {
         const rawAge = now - state.cached.at;
         if (rawAge >= -QUESTIONS_CLOCK_SKEW_MS && rawAge < QUESTIONS_FRESH_MS) {
           setCacheHeader();
@@ -138,43 +299,29 @@ questionRoutes.get("/", async c => {
       }
 
       if (c.env.BUCKET) {
-        let obj: any = null;
-        try {
-          const readStartGen = state.generation;
-          obj = await c.env.BUCKET.get(R2_QUESTIONS_PAGE1_KEY);
-          if (obj) {
-            if (state.generation !== readStartGen) {
-              // fire-and-forget 取消流：避免在 tee()/clone() 场景下 await cancel() 造成死锁
-              void obj.body?.cancel?.().catch?.(() => {});
-            } else {
-              const raw = await obj.text();
-              if (state.generation === readStartGen) {
-                const parsed = JSON.parse(raw) as { at?: number; data?: any[]; total?: number };
-                const at = Number(parsed?.at);
-                if (Array.isArray(parsed?.data) && Number.isFinite(at)) {
-                  // R2 读取完成后再取当前时间，并容忍跨节点 60s 内时钟轻微超前，防止误判刚写入的快照失效
-                  const rawAge = Date.now() - at;
-                  if (rawAge >= -QUESTIONS_CLOCK_SKEW_MS && rawAge < QUESTIONS_STALE_MS) {
-                    const age = Math.max(0, rawAge);
-                    const total = Number(parsed.total ?? parsed.data.length) || 0;
-                    state.cached = { at, data: parsed.data, total };
-                    if (age >= QUESTIONS_FRESH_MS) schedulePage1Refresh(c);
-                    setCacheHeader();
-                    return c.json({ data: parsed.data, total });
-                  }
-                }
-              }
-            }
-          }
-        } catch {
-          if (obj && !obj.bodyUsed) {
-            void obj.body?.cancel?.().catch?.(() => {});
+        const readStartGen = state.generation;
+        const { entry: r2Entry } = await readQuestionsPage1FromR2Detailed(c.env.BUCKET, state, readStartGen);
+        if (r2Entry) {
+          r2EntryHint = r2Entry;
+          const rawAge = Date.now() - r2Entry.at;
+          if (
+            state.generation === readStartGen &&
+            state.invalidatingCount === 0 &&
+            r2Entry.at > 0 &&
+            rawAge >= -QUESTIONS_CLOCK_SKEW_MS &&
+            rawAge < QUESTIONS_STALE_MS
+          ) {
+            const age = Math.max(0, rawAge);
+            state.cached = r2Entry;
+            if (age >= QUESTIONS_FRESH_MS) schedulePage1Refresh(c);
+            setCacheHeader();
+            return c.json({ data: r2Entry.data, total: r2Entry.total });
           }
         }
       }
     }
 
-    const result = await computeAndStoreQuestionsPage1(c.env);
+    const result = await computeAndStoreQuestionsPage1(c.env, r2EntryHint, 1, fresh);
     setCacheHeader();
     return c.json(result);
   }

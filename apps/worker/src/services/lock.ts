@@ -1,5 +1,5 @@
 /**
- * 按 key 的进程内串行化锁。
+ * 按 key 的进程内串行化互斥锁（带租约超时自动回收，避免跨请求直接串联原始 I/O Promise）。
  *
  * upsertContent / replaceComments / upsertCollectionSnapshot 都是
  * 「SELECT 在 batch 外、UPDATE 无版本条件」的读-比-写：并发同 pk 请求
@@ -7,18 +7,103 @@
  * 覆盖且全部响应 200 changed=true）。Workers 单 isolate 内并发请求
  * 共享模块状态，用它把同 key 的写串行化即可消除绝大多数竞态窗口
  * （跨 isolate 场景由 sync 防重入锁兜底——两个 run 并发本身已被挡）。
+ *
+ * 与旧实现直接把请求 B 挂在请求 A 的 raw Promise 链上不同，本实现使用显式
+ * FIFO 等待队列 + 有界租约（默认 45s，与 images.ts 槽位租约一致）：
+ * 若持有者因客户端断连 / Workers 墙钟或 CPU 终止而永不 settle，租约到期后
+ * 自动释放并唤醒下一个等待者，防止单 key 在 isolate 生命周期内永久死锁。
  */
-const tails = new Map<string, Promise<unknown>>();
+const DEFAULT_KEY_LOCK_LEASE_MS = 45_000;
 
-export async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const prev = tails.get(key) ?? Promise.resolve();
-  const run = prev.then(() => fn());
-  // 新尾链吞掉错误，后续排队者不会被前一个的失败卡死
-  const nextTail = run.catch(() => undefined);
-  tails.set(key, nextTail);
-  // 自己就是尾链时清理，避免 Map 随 key 无限增长
-  nextTail.finally(() => {
-    if (tails.get(key) === nextTail) tails.delete(key);
-  });
-  return run;
+interface KeyLockWaiter {
+  token: symbol;
+  leaseMs: number;
+  resolve: () => void;
+}
+
+interface KeyLockState {
+  holder: symbol | null;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  waiters: KeyLockWaiter[];
+}
+
+const lockStates = new Map<string, KeyLockState>();
+
+function armLeaseTimer(key: string, state: KeyLockState, token: symbol, leaseMs: number): void {
+  if (state.timer !== null) {
+    clearTimeout(state.timer);
+    state.timer = null;
+  }
+  const timer = setTimeout(() => {
+    if (state.holder === token) {
+      releaseKeyLock(key, state, token);
+    }
+  }, leaseMs);
+  if (typeof (timer as any)?.unref === "function") {
+    (timer as any).unref();
+  }
+  state.timer = timer;
+}
+
+function releaseKeyLock(key: string, state: KeyLockState, token: symbol): void {
+  if (state.holder !== token) return;
+  if (state.timer !== null) {
+    clearTimeout(state.timer);
+    state.timer = null;
+  }
+  const next = state.waiters.shift();
+  if (next) {
+    // 同步完成所有权交接，消除唤醒微任务间隙的插队竞态
+    state.holder = next.token;
+    state.expiresAt = Date.now() + next.leaseMs;
+    armLeaseTimer(key, state, next.token, next.leaseMs);
+    next.resolve();
+    return;
+  }
+  state.holder = null;
+  state.expiresAt = 0;
+  if (lockStates.get(key) === state) {
+    lockStates.delete(key);
+  }
+}
+
+export async function withKeyLock<T>(
+  key: string,
+  fn: () => Promise<T>,
+  opts?: { leaseMs?: number }
+): Promise<T> {
+  const leaseMs = Math.max(
+    1,
+    Number.isFinite(opts?.leaseMs) ? Math.trunc(opts!.leaseMs!) : DEFAULT_KEY_LOCK_LEASE_MS
+  );
+  const token = Symbol(key);
+  let state = lockStates.get(key);
+  if (!state) {
+    state = { holder: null, expiresAt: 0, timer: null, waiters: [] };
+    lockStates.set(key, state);
+  }
+
+  // 若定时器在极端调度下尚未触发但租约已过期，立即主动回收过期持有者
+  if (state.holder !== null && Date.now() >= state.expiresAt) {
+    releaseKeyLock(key, state, state.holder);
+    state = lockStates.get(key) ?? { holder: null, expiresAt: 0, timer: null, waiters: [] };
+    lockStates.set(key, state);
+  }
+
+  if (state.holder === null) {
+    state.holder = token;
+    state.expiresAt = Date.now() + leaseMs;
+    armLeaseTimer(key, state, token, leaseMs);
+  } else {
+    await new Promise<void>(resolve => {
+      state!.waiters.push({ token, leaseMs, resolve });
+    });
+  }
+
+  try {
+    return await fn();
+  } finally {
+    releaseKeyLock(key, state, token);
+  }
 }

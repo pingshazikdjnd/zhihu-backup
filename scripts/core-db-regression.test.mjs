@@ -9774,8 +9774,32 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
     assert.equal(onlyRes.data.length, 1);
     assert.equal(onlyRes.data[0].event_type, "comment.added");
     assert.ok(
-      onlyChgSql.some(s => s.includes("event_type >= 'comment.' AND event_type < 'comment/'")),
-      "only_comments=true must use index-friendly range predicate"
+      onlyChgSql.some(
+        s =>
+          s.includes("event_type = 'comment.added'") &&
+          s.includes("event_type = 'comment.updated'") &&
+          s.includes("event_type = 'comment.deleted'") &&
+          s.includes("UNION ALL")
+      ),
+      "only_comments=true must use 3-branch indexed equality UNION ALL to avoid TEMP B-TREE"
+    );
+    const onlyPlan = envChg.DB.sqlite
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT id, event_type, entity_type, entity_pk, content_pk, summary, created_at FROM (
+           SELECT * FROM (SELECT id, event_type, entity_type, entity_pk, content_pk, summary, created_at FROM change_events WHERE event_type = 'comment.added' ORDER BY created_at DESC LIMIT 100)
+           UNION ALL
+           SELECT * FROM (SELECT id, event_type, entity_type, entity_pk, content_pk, summary, created_at FROM change_events WHERE event_type = 'comment.updated' ORDER BY created_at DESC LIMIT 100)
+           UNION ALL
+           SELECT * FROM (SELECT id, event_type, entity_type, entity_pk, content_pk, summary, created_at FROM change_events WHERE event_type = 'comment.deleted' ORDER BY created_at DESC LIMIT 100)
+         ) ORDER BY created_at DESC LIMIT 100`
+      )
+      .all()
+      .map(r => String(r.detail || ""))
+      .join("\n");
+    assert.ok(
+      onlyPlan.includes("idx_change_events_type_time"),
+      `only_comments UNION ALL must hit idx_change_events_type_time, got:\n${onlyPlan}`
     );
     let timeoutCalls = 0;
     envChg.DB.prepare = sql => {
@@ -9919,46 +9943,73 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
       "meta/questions_page1.json",
       JSON.stringify({ at: Date.now(), data: [{ question_id: "q-stale", title: "Stale Q" }], total: 1 })
     );
-    let releaseQDel;
-    const origQRaceDel = envQRace.BUCKET.delete.bind(envQRace.BUCKET);
-    let delIntercepted = false;
-    envQRace.BUCKET.delete = async key => {
-      if (key === "meta/questions_page1.json" && !delIntercepted) {
-        delIntercepted = true;
-        await new Promise(resolve => { releaseQDel = resolve; });
+    let releaseQInv;
+    const origQRacePut = envQRace.BUCKET.put.bind(envQRace.BUCKET);
+    let invPutIntercepted = false;
+    envQRace.BUCKET.put = async (key, val, opts) => {
+      if (key === "meta/questions_page1.json" && !invPutIntercepted) {
+        invPutIntercepted = true;
+        await new Promise(resolve => { releaseQInv = resolve; });
       }
-      return origQRaceDel(key);
+      return origQRacePut(key, val, opts);
     };
     const invPromise = questionsRouteMod.invalidateQuestionsPage1Cache(envQRace);
     await new Promise(resolve => setTimeout(resolve, 5));
-    // Concurrent read while delete is still pending sees the old R2 object
+    // Concurrent read while invalidation tombstone put is pending must bypass stale R2 object (invalidatingCount > 0)
     const duringDelRes = await (await callWorker(envQRace, "/api/questions?page=1")).json();
-    assert.equal(duringDelRes.total, 1);
-    releaseQDel?.();
+    assert.equal(duringDelRes.total, 0, "In-flight invalidation must prevent concurrent reads from serving stale R2 snapshot");
+    releaseQInv?.();
     await invPromise;
-    // After invalidation completes, memory cache must be cleared again so next read recomputes from empty D1
+    // After invalidation completes, memory cache must stay invalidated so next read recomputes from empty D1
     const afterDelRes = await (await callWorker(envQRace, "/api/questions?page=1")).json();
-    assert.equal(afterDelRes.total, 0, "Post-delete cache re-invalidation must prevent stale R2 read from sticking in memory");
+    assert.equal(afterDelRes.total, 0, "Post-invalidation cache check must prevent stale R2 read from sticking in memory");
 
-    // Race (b): late BUCKET.put finishing after invalidateQuestionsPage1Cache must delete the resurrected R2 object
+    // Race (b): late BUCKET.put finishing after invalidateQuestionsPage1Cache must not resurrect pre-delete data in R2
     const envQPutRace = makeEnv();
+    envQPutRace.DB.sqlite
+      .prepare(
+        `INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, author_name, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+         VALUES ('answer:qrace-1', 'answer', 'qrace-1', 'Q Stale', 'q-race-1', 'Q Stale', 'https://zhihu.com/q/q-race-1/a/qrace-1', 'A', '', '', 'h', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`
+      )
+      .run();
+    envQPutRace.DB.sqlite
+      .prepare(`INSERT INTO upvotes (content_pk, upvote_time, first_seen_at, last_seen_at) VALUES ('answer:qrace-1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`)
+      .run();
     let releaseQPut;
+    let notifyPutEntered;
+    const putEntered = new Promise(resolve => { notifyPutEntered = resolve; });
     let putIntercepted = false;
     const origQPutRace = envQPutRace.BUCKET.put.bind(envQPutRace.BUCKET);
     envQPutRace.BUCKET.put = async (key, val, opts) => {
-      if (key === "meta/questions_page1.json" && !putIntercepted) {
+      let isSnapshotPut = false;
+      if (key === "meta/questions_page1.json") {
+        try {
+          isSnapshotPut = Number(JSON.parse(String(val))?.at) > 0;
+        } catch {
+          isSnapshotPut = false;
+        }
+      }
+      if (isSnapshotPut && !putIntercepted) {
         putIntercepted = true;
+        notifyPutEntered?.();
         await new Promise(resolve => { releaseQPut = resolve; });
       }
       return origQPutRace(key, val, opts);
     };
     const coldPageReq = callWorker(envQPutRace, "/api/questions?page=1");
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await putEntered;
+    envQPutRace.DB.sqlite.prepare(`DELETE FROM upvotes WHERE content_pk = 'answer:qrace-1'`).run();
+    envQPutRace.DB.sqlite.prepare(`DELETE FROM contents WHERE pk = 'answer:qrace-1'`).run();
     await questionsRouteMod.invalidateQuestionsPage1Cache(envQPutRace);
     releaseQPut?.();
-    await coldPageReq;
+    const coldPageJson = await (await coldPageReq).json();
+    assert.equal(coldPageJson.total, 0, "Foreground request invalidated mid-put must retry and return post-delete total=0");
     const r2AfterLatePut = await envQPutRace.BUCKET.get("meta/questions_page1.json");
-    assert.equal(r2AfterLatePut, null, "Late BUCKET.put after invalidation must clean up resurrected R2 snapshot");
+    const r2AfterLateParsed = r2AfterLatePut ? JSON.parse(await r2AfterLatePut.text()) : null;
+    assert.ok(
+      r2AfterLateParsed === null || (r2AfterLateParsed.total === 0 && !JSON.stringify(r2AfterLateParsed).includes("q-race-1")),
+      "Late BUCKET.put after invalidation must never resurrect deleted question q-race-1 in R2"
+    );
 
     // [CodeRabbit #7 & #8] recommend-feed: (a) single rescued category fills up to 450 when normal rows are absent; (b) in-flight pool/feed writeback skips stale cache after invalidateRecommendCache
     const recFeedMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "recommend-feed.ts"), workerOverrides));
@@ -10096,32 +10147,28 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
       globalThis.fetch = prevFetchForDeg;
     }
 
-    // [CodeRabbit #2 round-2] Compensating delete in computeAndStoreQuestionsPage1 must re-invalidate memory cache so concurrent GET during delete cannot stick stale data
+    // [CodeRabbit #2 round-2] ETag CAS + at=0 tombstone in computeAndStoreQuestionsPage1 rejects late pre-delete put so concurrent GET never sees resurrected stale data
     const envQCompRace = makeEnv();
     let releaseCompPut;
-    let releaseCompDel;
+    let notifyCompPutEntered;
+    const compPutEntered = new Promise(resolve => { notifyCompPutEntered = resolve; });
     let compPutHit = false;
-    let compDelCalls = 0;
-    let compDelSecondReady;
-    const compDelSecondEntered = new Promise(resolve => { compDelSecondReady = resolve; });
     const origCompPut = envQCompRace.BUCKET.put.bind(envQCompRace.BUCKET);
-    const origCompDel = envQCompRace.BUCKET.delete.bind(envQCompRace.BUCKET);
     envQCompRace.BUCKET.put = async (key, val, opts) => {
-      if (key === "meta/questions_page1.json" && !compPutHit) {
+      let isSnapshotPut = false;
+      if (key === "meta/questions_page1.json") {
+        try {
+          isSnapshotPut = Number(JSON.parse(String(val))?.at) > 0;
+        } catch {
+          isSnapshotPut = false;
+        }
+      }
+      if (isSnapshotPut && !compPutHit) {
         compPutHit = true;
+        notifyCompPutEntered?.();
         await new Promise(resolve => { releaseCompPut = resolve; });
       }
       return origCompPut(key, val, opts);
-    };
-    envQCompRace.BUCKET.delete = async key => {
-      if (key === "meta/questions_page1.json") {
-        compDelCalls++;
-        if (compDelCalls === 2) {
-          compDelSecondReady?.();
-          await new Promise(resolve => { releaseCompDel = resolve; });
-        }
-      }
-      return origCompDel(key);
     };
     envQCompRace.DB.sqlite.prepare(`
       INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, content_html, content_md, content_hash, first_seen_at, last_seen_at)
@@ -10132,19 +10179,15 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
       VALUES ('answer:qcomp', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
     `).run();
     const coldCompReq = callWorker(envQCompRace, "/api/questions?page=1");
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await compPutEntered;
     envQCompRace.DB.sqlite.prepare(`DELETE FROM upvotes WHERE content_pk = 'answer:qcomp'`).run();
     envQCompRace.DB.sqlite.prepare(`DELETE FROM contents WHERE pk = 'answer:qcomp'`).run();
     await questionsRouteMod.invalidateQuestionsPage1Cache(envQCompRace);
     releaseCompPut?.();
-    await compDelSecondEntered;
-    // During compensating delete, concurrent GET reads resurrected stale R2 object
-    const midCompRead = await (await callWorker(envQCompRace, "/api/questions?page=1")).json();
-    assert.equal(midCompRead.total, 1);
-    releaseCompDel?.();
-    await coldCompReq;
+    const coldCompJson = await (await coldCompReq).json();
+    assert.equal(coldCompJson.total, 0, "Stale put rejected by ETag CAS must retry and return post-delete total=0");
     const afterCompRead = await (await callWorker(envQCompRace, "/api/questions?page=1")).json();
-    assert.equal(afterCompRead.total, 0, "Compensating delete must invalidate memory cache so concurrent read during delete does not stick");
+    assert.equal(afterCompRead.total, 0, "ETag CAS tombstone must prevent resurrected stale data from sticking in R2 or memory");
 
     authMod.invalidateExternalTargetsCache();
   } finally {
@@ -10505,4 +10548,149 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   // Check cache-control header only if fresh recompute set it? Wait: fresh recompute calls setCacheHeader() in public mode.
   // The critical invariant is stale parsed.data (total=99, stale-b) is NEVER returned!
   assert.ok(!JSON.stringify(qJsonB).includes("stale-b"), "Stale question must never leak after invalidation during obj.text()");
+});
+
+test("Worker cache, lock & delete audit fixes: stats ?fresh=1 CAS, questions tombstone, withKeyLock lease, deleteContentByPk Phase-1 & memory eviction", async () => {
+  // 1) /api/stats?fresh=1 CAS conflict must NOT discard fresh D1 stats for >5m-old R2 snapshot
+  {
+    const envStats = makeEnv();
+    await callWorker(
+      envStats,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "88101",
+        title: "Stats CAS Fresh",
+        sourceUrl: "https://www.zhihu.com/question/1/answer/88101",
+        contentHtml: "<p>s1</p>"
+      })
+    );
+    const s1 = await (await callWorker(envStats, "/api/stats?fresh=1")).json();
+    assert.equal(s1.total_contents, 1);
+
+    await envStats.BUCKET.put(
+      "meta/stats_cache.json",
+      JSON.stringify({
+        at: Date.now() - 10 * 60_000,
+        data: { ...s1, total_contents: 1 }
+      })
+    );
+    envStats.DB.sqlite
+      .prepare(
+        `INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, excerpt, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+         VALUES ('answer:88102', 'answer', '88102', 'T2', 'https://www.zhihu.com/question/1/answer/88102', 'A', '', '', 's2', 'h2', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`
+      )
+      .run();
+    const sFresh = await (
+      await callWorker(envStats, "/api/stats?fresh=1", { headers: { authorization: "Bearer test-secret" } })
+    ).json();
+    assert.equal(sFresh.total_contents, 2, "P1: ?fresh=1 CAS conflict must retry/return fresh D1 count, not 10m-old R2 snapshot");
+  }
+
+  // 2) /api/questions CAS tombstone carries unique rev to prevent ETag ABA
+  {
+    const questionsMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "questions.ts"), workerOverrides));
+    const envQCas = makeEnv();
+    await envQCas.BUCKET.put(
+      "meta/questions_page1.json",
+      JSON.stringify({ at: Date.now() - 10 * 60_000, data: [{ question_id: "q-old" }], total: 1 })
+    );
+    await questionsMod.invalidateQuestionsPage1Cache(envQCas);
+    const tombObj = await envQCas.BUCKET.get("meta/questions_page1.json");
+    assert.ok(tombObj, "invalidateQuestionsPage1Cache must write at=0 tombstone to R2");
+    const tombParsed = JSON.parse(await tombObj.text());
+    assert.equal(tombParsed.at, 0);
+    assert.ok(typeof tombParsed.rev === "string" && tombParsed.rev.length > 0, "Tombstone must carry unique rev to prevent ETag ABA");
+  }
+
+  // 3) withKeyLock recovers after lease expiration when previous holder hangs
+  {
+    const lockMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "lock.ts"), workerOverrides));
+    let releaseHung;
+    const hungPromise = lockMod.withKeyLock(
+      "lease-test-key",
+      () => new Promise(resolve => { releaseHung = resolve; }),
+      { leaseMs: 35 }
+    );
+    const started = Date.now();
+    const secondResult = await lockMod.withKeyLock(
+      "lease-test-key",
+      async () => "recovered",
+      { leaseMs: 500 }
+    );
+    assert.equal(secondResult, "recovered");
+    assert.ok(Date.now() - started >= 20, "Second waiter must wait until first holder's lease expires");
+    releaseHung?.("late");
+    await hungPromise;
+  }
+
+  // 4) deleteContentByPk Phase-1 resets comment_threads hashes on D1 batch failure + evicts memory cache even when cacheOrigins=[]
+  {
+    const r2CacheMod = await import(await moduleUrlFor(path.join(workerSrc, "utils", "r2-cache.ts"), workerOverrides));
+    const envDel = makeEnv();
+    const ing = await (
+      await callWorker(
+        envDel,
+        "/ingest/content",
+        authJson("test-secret", {
+          sourceType: "answer",
+          sourceId: "88201",
+          title: "删帖 Phase-1 与内存缓存驱逐测试",
+          sourceUrl: "https://www.zhihu.com/question/1/answer/88201",
+          contentHtml: "<p>delete cache test body</p>"
+        })
+      )
+    ).json();
+    const cmDelRes = await callWorker(
+      envDel,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:88201",
+        partial: false,
+        allRootIds: ["r-del-1"],
+        roots: [
+          {
+            id: "r-del-1",
+            author: "A",
+            content: "root",
+            likes: 1,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [{ id: "c-del-1", parentId: "r-del-1", author: "B", content: "reply", likes: 0 }]
+          }
+        ]
+      })
+    );
+    assert.equal(cmDelRes.status, 200);
+    const htmlKey = `html/answer:88201/${ing.hash}`;
+    assert.ok(await r2CacheMod.getR2TextWithEdgeCache(envDel.BUCKET, htmlKey, { skipEdge: true }));
+    assert.ok(await r2CacheMod.getR2TextWithEdgeCache(envDel.BUCKET, "childcomments/r-del-1.json", { skipEdge: true }));
+
+    const origBatch = envDel.DB.batch.bind(envDel.DB);
+    let batchCount = 0;
+    envDel.DB.batch = async stmts => {
+      batchCount += 1;
+      if (batchCount === 2) throw new Error("injected phase-2 delete failure");
+      return origBatch(stmts);
+    };
+    const failDel = await callWorker(envDel, "/api/contents/answer%3A88201/delete", authJson("test-secret", {}));
+    assert.ok(failDel.status >= 500);
+    const threadRow = envDel.DB.sqlite
+      .prepare(`SELECT r2_key, thread_hash, incoming_hash, is_complete FROM comment_threads WHERE root_id = 'r-del-1'`)
+      .get();
+    assert.equal(threadRow.r2_key, "childcomments/r-del-1.json");
+    assert.equal(threadRow.thread_hash, "");
+    assert.equal(threadRow.incoming_hash, "");
+    assert.equal(threadRow.is_complete, 0);
+    assert.equal(
+      await r2CacheMod.getR2TextWithEdgeCache(envDel.BUCKET, htmlKey, { skipEdge: true }),
+      null,
+      "Deleted HTML must be evicted from process memory cache immediately after bucket.delete"
+    );
+    assert.equal(
+      await r2CacheMod.getR2TextWithEdgeCache(envDel.BUCKET, "childcomments/r-del-1.json", { skipEdge: true }),
+      null,
+      "Deleted childcomments must be evicted from process memory cache immediately after bucket.delete"
+    );
+  }
 });
