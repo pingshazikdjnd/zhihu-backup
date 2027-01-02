@@ -1,0 +1,440 @@
+name: Sync Release PR Version
+
+on:
+  # 仅处理同仓库 changeset-release/main 发版 PR；公开仓库默认限制 pull_request_target，
+  # 同仓库 pull_request 既支持 edited/synchronize，也能由 GitHub 自动隔离 fork PR 权限
+  pull_request:
+    types: [synchronize, edited]
+    branches:
+      - main
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  sync-version:
+    name: Sync Release PR Version
+    runs-on: ubuntu-latest
+    # 并发组声明在 job 级（而非 workflow 顶层），避免被 job if 跳过的无关评论或机器人事件抢占排队中的 /version 运行
+    concurrency:
+      group: sync-release-pr-version-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+    if: >-
+      !endsWith(github.actor, '[bot]') && (
+        (
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.ref == 'main' &&
+          github.event.pull_request.head.ref == 'changeset-release/main' &&
+          (
+            github.event.action == 'synchronize' ||
+            (github.event.action == 'edited' && github.event.changes.body != null)
+          )
+        ) || (
+          github.event_name == 'issue_comment' &&
+          github.event.issue.pull_request != null &&
+          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+          contains(github.event.comment.body, '/version')
+        )
+      )
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout default branch scripts
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+          sparse-checkout-cone-mode: false
+          path: _scripts
+
+      - name: Stage scripts outside workspace
+        run: |
+          rm -rf "$RUNNER_TEMP/release-scripts"
+          mkdir -p "$RUNNER_TEMP/release-scripts"
+          cp -R _scripts/.github/scripts/. "$RUNNER_TEMP/release-scripts/"
+          rm -rf _scripts
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve PR metadata and command
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action || '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          COMMENT_BODY: ${{ github.event.comment.body || '' }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+          SCRIPTS_DIR: ${{ runner.temp }}/release-scripts
+        run: |
+          node --input-type=module -e '
+            import { execFileSync, spawnSync } from "node:child_process";
+            import { appendFileSync, readFileSync } from "node:fs";
+            import path from "node:path";
+            import { pathToFileURL } from "node:url";
+
+            const scriptUrl = pathToFileURL(
+              path.join(process.env.SCRIPTS_DIR, "override-release-version.mjs"),
+            ).href;
+            const {
+              parseVersionCommand,
+              parseReleasePrBodyVersions,
+              detectReleasePrBodyTarget,
+            } = await import(scriptUrl);
+
+            const eventName = process.env.EVENT_NAME;
+            const eventAction = process.env.EVENT_ACTION;
+            const prNumber = process.env.PR_NUMBER;
+            const repo = process.env.REPO;
+            const actor = process.env.ACTOR;
+            const out = process.env.GITHUB_OUTPUT;
+            const write = (k, v) => appendFileSync(out, `${k}=${String(v ?? "").replace(/[\r\n]+/g, " ")}\n`);
+            const comment = (body) => {
+              execFileSync("gh", ["pr", "comment", prNumber, "--repo", repo, "--body", body], { stdio: "inherit" });
+            };
+            const checkWritePermission = (triggerLabel) => {
+              const res = spawnSync(
+                "gh",
+                ["api", `repos/${repo}/collaborators/${actor}/permission`, "--jq", ".permission"],
+                { encoding: "utf8" },
+              );
+              let permRaw = "";
+              if (res.status === 0) {
+                permRaw = (res.stdout || "").trim();
+              } else {
+                const errText = (
+                  res.stderr ||
+                  res.stdout ||
+                  (res.error ? res.error.message : "")
+                ).trim();
+                if (/\bHTTP 404\b|\b404\b/.test(errText)) {
+                  permRaw = "none";
+                } else {
+                  console.error(
+                    `::error::Failed to verify repository permission for ${actor}: ${errText || `exit code ${res.status}`}`,
+                  );
+                  process.exit(1);
+                }
+              }
+              if (!["admin", "maintain", "write"].includes(permRaw)) {
+                comment(`❌ 用户 \`${actor}\` 没有仓库写权限（当前权限：\`${permRaw || "none"}\`），无权通过 ${triggerLabel} 修改发版版本号。`);
+                write("should_run", "false");
+                process.exit(0);
+              }
+            };
+
+            let parsedCommand = null;
+            let bodyEditDetection = null;
+            let isBodyEditTrigger = false;
+            if (eventName === "issue_comment") {
+              parsedCommand = parseVersionCommand(process.env.COMMENT_BODY);
+              if (!parsedCommand.matched) {
+                write("should_run", "false");
+                process.exit(0);
+              }
+              checkWritePermission("`/version`");
+            } else if (eventName === "pull_request" && eventAction === "edited") {
+              const eventPayload = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+              if (!eventPayload.changes || !("body" in eventPayload.changes)) {
+                write("should_run", "false");
+                process.exit(0);
+              }
+              bodyEditDetection = detectReleasePrBodyTarget(
+                eventPayload.changes.body?.from ?? "",
+                eventPayload.pull_request?.body ?? "",
+              );
+              if (!bodyEditDetection.triggered) {
+                write("should_run", "false");
+                process.exit(0);
+              }
+              checkWritePermission("编辑 PR 描述版本号");
+              isBodyEditTrigger = true;
+            }
+
+            const rawPr = execFileSync(
+              "gh",
+              ["api", `repos/${repo}/pulls/${prNumber}`],
+              { encoding: "utf8" },
+            );
+            const pr = JSON.parse(rawPr);
+            const headRef = pr.head?.ref || "";
+            const baseRef = pr.base?.ref || "";
+            const headRepo = pr.head?.repo?.full_name || "";
+
+            if (pr.state !== "open") {
+              if (eventName === "issue_comment" || isBodyEditTrigger) {
+                comment("❌ 当前 PR 已关闭或已合并，无法修改发版版本号。");
+              }
+              write("should_run", "false");
+              process.exit(0);
+            }
+
+            if (
+              headRepo !== repo ||
+              baseRef !== "main" ||
+              headRef !== "changeset-release/main"
+            ) {
+              if (eventName === "issue_comment") {
+                comment("❌ `/version` 仅支持在指向 `main` 的 `changeset-release/main` 发版 PR 中使用。");
+              }
+              write("should_run", "false");
+              process.exit(0);
+            }
+
+            const liveBodyParsed = parseReleasePrBodyVersions(pr.body ?? "");
+            if (
+              isBodyEditTrigger &&
+              liveBodyParsed.signature !== bodyEditDetection.after.signature
+            ) {
+              console.log(
+                `PR description changed since this edit event (${bodyEditDetection.after.signature} -> ${liveBodyParsed.signature}); skipping stale edit event.`,
+              );
+              write("should_run", "false");
+              process.exit(0);
+            }
+
+            let targetVersion = "";
+            if (eventName === "issue_comment") {
+              if (parsedCommand.error) {
+                comment(`❌ 版本号命令无效：${parsedCommand.error}`);
+                write("should_run", "false");
+                process.exit(1);
+              }
+              targetVersion = parsedCommand.version;
+            } else if (isBodyEditTrigger) {
+              if (bodyEditDetection.error) {
+                comment(`❌ PR 描述中的版本号修改无效：${bodyEditDetection.error}`);
+                write("should_run", "false");
+                process.exit(1);
+              }
+              targetVersion = bodyEditDetection.version;
+            }
+
+            const initialBodyParsed = liveBodyParsed;
+
+            write("should_run", "true");
+            write("pr_number", prNumber);
+            write("head_ref", headRef);
+            write("base_ref", baseRef);
+            write("target_version", targetVersion);
+            write("is_body_edit", isBodyEditTrigger ? "true" : "false");
+            write("expected_body_found", initialBodyParsed.found ? "true" : "false");
+            write("expected_body_signature", initialBodyParsed.found ? initialBodyParsed.signature : "");
+          '
+
+      # 使用 GitHub App Token 推送同步提交，确保 PR 分支更新后自动触发 ci.yml 重新检查；
+      # 同时其提交者以 [bot] 结尾，会被本 workflow 顶层 !endsWith(github.actor, '[bot]') 过滤，不会死循环。
+      - name: Create GitHub App token
+        id: app-token
+        if: steps.meta.outputs.should_run == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout PR branch
+        if: steps.meta.outputs.should_run == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.head_ref }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Fetch base branch
+        if: steps.meta.outputs.should_run == 'true'
+        env:
+          BASE_REF: ${{ steps.meta.outputs.base_ref }}
+        run: git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+
+      - name: Override and sync release version
+        id: sync
+        if: steps.meta.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          BASE_REF: ${{ steps.meta.outputs.base_ref }}
+          TARGET_VERSION: ${{ steps.meta.outputs.target_version }}
+          SCRIPTS_DIR: ${{ runner.temp }}/release-scripts
+        run: |
+          set +e
+          if [ -n "$TARGET_VERSION" ]; then
+            ERR_OUT=$(node "$SCRIPTS_DIR/override-release-version.mjs" \
+              --target-version "$TARGET_VERSION" \
+              --base-ref "origin/$BASE_REF" 2>&1)
+          else
+            ERR_OUT=$(node "$SCRIPTS_DIR/override-release-version.mjs" \
+              --base-ref "origin/$BASE_REF" 2>&1)
+          fi
+          EXIT_CODE=$?
+          echo "$ERR_OUT"
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            CLEAN_MSG=$(printf '%s\n' "$ERR_OUT" | sed 's/^::error:://' | tail -n 5)
+            COMMENT_FILE="$RUNNER_TEMP/sync-error-comment.md"
+            {
+              printf '❌ 自动同步发版版本号失败：\n\n```text\n'
+              printf '%s\n' "$CLEAN_MSG"
+              printf '```\n'
+            } > "$COMMENT_FILE"
+            gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file "$COMMENT_FILE"
+            exit "$EXIT_CODE"
+          fi
+
+      - name: Commit and push synced version files
+        id: commit
+        if: steps.meta.outputs.should_run == 'true' && steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SLUG: ${{ steps.app-token.outputs.app-slug }}
+          HEAD_REF: ${{ steps.meta.outputs.head_ref }}
+          NEW_VERSION: ${{ steps.sync.outputs.version }}
+          CHANGED_FILES: ${{ steps.sync.outputs.changed_files }}
+        run: |
+          id=$(gh api "users/${SLUG}[bot]" --jq .id)
+          git config user.name "${SLUG}[bot]"
+          git config user.email "${id}+${SLUG}[bot]@users.noreply.github.com"
+          mapfile -t FILES_TO_ADD < <(printf '%s\n' "$CHANGED_FILES" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -v '^$')
+          if [ "${#FILES_TO_ADD[@]}" -eq 0 ]; then
+            echo "No managed files to add; skipping commit."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git add -- "${FILES_TO_ADD[@]}"
+          if git diff --cached --quiet; then
+            echo "No staged changes after adding managed files; skipping commit."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git commit -m "chore(release): sync version to ${NEW_VERSION}"
+          git push origin "HEAD:${HEAD_REF}"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      # 在发送结果评论之前先完成 PR 描述回写（含重试），避免评论失败阻断描述同步导致分支与描述不一致
+      - name: Sync PR description version headings
+        if: steps.meta.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          NEW_VERSION: ${{ steps.sync.outputs.version }}
+          EXPECTED_BODY_FOUND: ${{ steps.meta.outputs.expected_body_found }}
+          EXPECTED_BODY_SIGNATURE: ${{ steps.meta.outputs.expected_body_signature }}
+          SCRIPTS_DIR: ${{ runner.temp }}/release-scripts
+        run: |
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            import path from "node:path";
+            import { pathToFileURL } from "node:url";
+
+            const scriptUrl = pathToFileURL(
+              path.join(process.env.SCRIPTS_DIR, "override-release-version.mjs"),
+            ).href;
+            const { parseReleasePrBodyVersions, replaceReleasePrBodyVersions } = await import(scriptUrl);
+
+            const repo = process.env.REPO;
+            const prNumber = process.env.PR_NUMBER;
+            const newVersion = process.env.NEW_VERSION;
+            const expectedBodyFound = process.env.EXPECTED_BODY_FOUND === "true";
+            const expectedBodySignature = process.env.EXPECTED_BODY_SIGNATURE || "";
+            if (!newVersion) process.exit(0);
+
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            const maxAttempts = 3;
+            let lastErr = null;
+
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              try {
+                const rawPr = execFileSync(
+                  "gh",
+                  ["api", `repos/${repo}/pulls/${prNumber}`],
+                  { encoding: "utf8" },
+                );
+                const pr = JSON.parse(rawPr);
+                const liveBody = pr.body ?? "";
+                const liveParsed = parseReleasePrBodyVersions(liveBody);
+                if (!liveParsed.found) {
+                  console.log("No # Releases / ## <pkg>@... headings found in PR description; skipping update.");
+                  process.exit(0);
+                }
+                if (!expectedBodyFound || liveParsed.signature !== expectedBodySignature) {
+                  console.log(
+                    `PR description version headings changed during this run (${expectedBodyFound ? expectedBodySignature : "<none>"} -> ${liveParsed.signature}); skipping writeback to preserve newer edit.`,
+                  );
+                  process.exit(0);
+                }
+                const { content, replaced, found } = replaceReleasePrBodyVersions(
+                  liveBody,
+                  newVersion,
+                );
+                if (!found) {
+                  console.log("No # Releases / ## <pkg>@... headings found in PR description; skipping update.");
+                  process.exit(0);
+                }
+                if (!replaced) {
+                  console.log("PR description version headings already match target version.");
+                  process.exit(0);
+                }
+                execFileSync(
+                  "gh",
+                  ["api", "-X", "PATCH", `repos/${repo}/pulls/${prNumber}`, "--input", "-"],
+                  { input: JSON.stringify({ body: content }), stdio: ["pipe", "inherit", "inherit"] },
+                );
+                console.log(`Updated PR #${prNumber} description headings to ${newVersion}.`);
+                process.exit(0);
+              } catch (err) {
+                lastErr = err;
+                const msg = err instanceof Error ? err.message : String(err);
+                console.warn(`Attempt ${attempt}/${maxAttempts} to sync PR description failed: ${msg}`);
+                if (attempt < maxAttempts) {
+                  await sleep(attempt * 2000);
+                }
+              }
+            }
+
+            const finalMsg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+            console.error(`::error::Failed to sync PR description headings after ${maxAttempts} attempts: ${finalMsg}`);
+            process.exitCode = 1;
+          '
+
+      - name: Post synced result comment
+        if: steps.meta.outputs.should_run == 'true' && steps.commit.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          BASE_REF: ${{ steps.meta.outputs.base_ref }}
+          PREV_VERSION: ${{ steps.sync.outputs.previous_version }}
+          NEW_VERSION: ${{ steps.sync.outputs.version }}
+          CHANGED_FILES: ${{ steps.sync.outputs.changed_files }}
+        run: |
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body "✅ 已将发版 PR 全部包版本号同步为 \`${NEW_VERSION}\`（原 \`${PREV_VERSION}\`），并自动更新以下文件：
+
+          - ${CHANGED_FILES//, /$'\n'- }
+
+          > ⚠️ 合并本 PR 前请勿再向 \`${BASE_REF}\` 推送或合并其他 PR，否则 Changesets 机器人会重新覆盖本发版分支。"
+
+      - name: Confirm already synced on explicit trigger
+        if: >-
+          (github.event_name == 'issue_comment' || steps.meta.outputs.is_body_edit == 'true') &&
+          steps.meta.outputs.should_run == 'true' &&
+          steps.sync.outputs.changed == 'false'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          NEW_VERSION: ${{ steps.sync.outputs.version }}
+        run: |
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body "ℹ️ 当前发版 PR 的全部文件版本号均已为 \`${NEW_VERSION}\`，无需重复同步。"
