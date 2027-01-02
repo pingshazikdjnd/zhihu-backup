@@ -1,6 +1,6 @@
 # worker
 
-## 0.2.0
+## 0.1.7
 
 ### Minor Changes
 
@@ -18,7 +18,7 @@
 - fix(worker,web): harden stats cache invalidation, questions R2 stream cleanup, and VirtualList scroll reset (#29)
 - Updated dependencies
 - Updated dependencies
-  - shared@0.2.0
+  - shared@0.1.7
 
 ## 0.1.6
 
