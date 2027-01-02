@@ -42,7 +42,7 @@ jobs:
         run: pnpm --filter web build
 
       - name: Run regression tests
-        run: node --test scripts/*-regression.test.mjs
+        run: node --test scripts/*-regression.test.mjs .github/scripts/*.test.mjs
 
   # 端到端接口冒烟：起本地 Worker + 本地 D1，跑真实请求
   smoke:
