@@ -134,6 +134,9 @@ function QuestionList() {
 
   const handleRefresh = () => {
     questionsStore.fetchedAt = 0;
+    for (const k of Object.keys(questionsStore.detailCache)) {
+      delete questionsStore.detailCache[k];
+    }
     fetchPage(1, activeQ, true);
   };
 
@@ -247,8 +250,10 @@ function QuestionDetail({ questionId }: { questionId: string }) {
   const [data, setData] = useState<any>(cached?.data || null);
   const [loadError, setLoadError] = useState("");
   const [retryKey, setRetryKey] = useState(0);
+  const staleRetryCountRef = useRef(0);
 
   useEffect(() => {
+    staleRetryCountRef.current = 0;
     const savedY = questionsStore.detailCache[questionId]?.scrollPosition || 0;
     let scrollTimer: ReturnType<typeof setTimeout> | null = null;
     if (savedY > 0) {
@@ -273,24 +278,38 @@ function QuestionDetail({ questionId }: { questionId: string }) {
 
   useEffect(() => {
     const entry = questionsStore.detailCache[questionId];
-    if (entry?.data && retryKey === 0) {
+    if (entry?.data && isStoreFresh(entry.fetchedAt ?? 0) && retryKey === 0) {
       setData(entry.data);
       setLoadError("");
       return;
     }
     let alive = true;
-    setData(null);
+    const storeGen = getStoreGeneration();
+    const collGen = getCollectionMutationGeneration();
+    if (!entry?.data) setData(null);
     setLoadError("");
     api<{ question: any; answers: any[] }>(`/api/questions/${encodeURIComponent(questionId)}`)
       .then(d => {
         if (!alive) return;
+        if (storeGen !== getStoreGeneration() || collGen !== getCollectionMutationGeneration()) {
+          // 请求在途期间其他页面变更了收藏/缓存代次：有界自动重拉最新数据，超限给出可重试错误，避免永久卡在骨架屏
+          if (staleRetryCountRef.current < 2) {
+            staleRetryCountRef.current += 1;
+            setRetryKey(k => k + 1);
+          } else {
+            setLoadError("页面数据已更新，请点击重试加载最新内容");
+          }
+          return;
+        }
+        staleRetryCountRef.current = 0;
         if (!d?.question) {
           setLoadError("问题不存在");
           return;
         }
         questionsStore.detailCache[questionId] = {
           data: d,
-          scrollPosition: questionsStore.detailCache[questionId]?.scrollPosition || 0
+          scrollPosition: questionsStore.detailCache[questionId]?.scrollPosition || 0,
+          fetchedAt: Date.now()
         };
         setData(d);
       })
@@ -311,7 +330,7 @@ function QuestionDetail({ questionId }: { questionId: string }) {
           <button
             type="button"
             className="btn-primary"
-            onClick={() => { setLoadError(""); setRetryKey(k => k + 1); }}
+            onClick={() => { staleRetryCountRef.current = 0; setLoadError(""); setRetryKey(k => k + 1); }}
           >
             重试
           </button>
@@ -328,6 +347,32 @@ function QuestionDetail({ questionId }: { questionId: string }) {
       <button type="button" className="back-fab" onClick={handleBack}>
         ← <span>返回</span>
       </button>
+
+      {loadError && (
+        <div
+          className="card"
+          role="alert"
+          style={{
+            marginBottom: 10,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+            color: "var(--zhihu-red)",
+            fontSize: 13
+          }}
+        >
+          <span>刷新最新内容失败（当前展示缓存数据）：{loadError}</span>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => { setLoadError(""); setRetryKey(k => k + 1); }}
+          >
+            重试刷新
+          </button>
+        </div>
+      )}
 
       <div className="card" style={{ marginBottom: 10 }}>
         <h1 className="question-title">{questionTitle}</h1>

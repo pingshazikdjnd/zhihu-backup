@@ -3082,7 +3082,8 @@ export function useEffect(fn, deps) {
   const prev = effects[i];
   const dirty = !prev || !depsEqual(prev.deps, deps);
   effects[i] = { fn, deps, dirty, cleanup: prev?.cleanup };
-}`,
+}
+export const useLayoutEffect = useEffect;`,
     "utf8"
   );
   const jsxPath = path.join(vlTempDir, "jsx-runtime.mjs");
@@ -3339,5 +3340,148 @@ export const jsxs = jsx;`,
     if (prevRO === undefined) delete globalThis.ResizeObserver;
     else globalThis.ResizeObserver = prevRO;
     rmSync(vlTempDir, { recursive: true, force: true });
+  }
+});
+
+test("Batch-2 web & gateway hardening: password-prompt dedup, sanitizeHtml backslash/target, api token handling, _worker.js headers, CSP index.html", async () => {
+  const ppDir = mkdtempSync(path.join(os.tmpdir(), "zhihu-pp-test-"));
+  try {
+    // 1) index.html zero inline <script> verified via real JSDOM HTML parser (CSP script-src 'self')
+    const { createRequire } = await import("node:module");
+    const req = createRequire(path.join(repoRoot, "package.json"));
+    const crawleePkg = req.resolve("crawlee/package.json", { paths: [path.join(repoRoot, "apps/apify-crawler")] });
+    const crawleeJsdomPkg = req.resolve("@crawlee/jsdom/package.json", { paths: [path.dirname(crawleePkg)] });
+    const { JSDOM } = req(req.resolve("jsdom", { paths: [path.dirname(crawleeJsdomPkg)] }));
+    const indexDom = new JSDOM(readFileSync(path.join(repoRoot, "apps/web/index.html"), "utf8"));
+    const scriptEls = Array.from(indexDom.window.document.querySelectorAll("script"));
+    assert.ok(scriptEls.length > 0, "index.html should load module entrypoint");
+    for (const el of scriptEls) {
+      assert.ok(Boolean(el.getAttribute("src")), "Every <script> in index.html must load via src= (zero inline scripts)");
+      assert.equal((el.textContent || "").trim(), "", "Inline script body must be empty");
+    }
+
+    // 2) password-prompt.ts deduplicates concurrent requestWriteToken calls
+    const ppOut = ts.transpileModule(
+      readFileSync(path.join(repoRoot, "apps/web/src/lib/password-prompt.ts"), "utf8"),
+      { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+    ).outputText;
+    writeFileSync(path.join(ppDir, "password-prompt.mjs"), ppOut, "utf8");
+    const ppMod = await import(pathToFileURL(path.join(ppDir, "password-prompt.mjs")).href);
+    let handlerCalls = 0;
+    let releasePrompt;
+    const unregister = ppMod.registerPasswordPromptHandler(() => {
+      handlerCalls++;
+      return new Promise(resolve => { releasePrompt = resolve; });
+    });
+    const p1 = ppMod.requestWriteToken("msg1");
+    const p2 = ppMod.requestWriteToken("msg2");
+    assert.equal(handlerCalls, 1, "Concurrent requestWriteToken calls must share one prompt");
+    releasePrompt("secret-123");
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1, "secret-123");
+    assert.equal(r2, "secret-123");
+    // Subsequent call after settlement opens fresh prompt
+    const p3 = ppMod.requestWriteToken("msg3");
+    assert.equal(handlerCalls, 2);
+    releasePrompt(null);
+    assert.equal(await p3, null);
+    unregister();
+
+    // 3) api.ts: ignores invalid non-ASCII stored token, attaches valid passphrase (including internal spaces), and rejects invalid explicit Authorization cleanly
+    const pagerOut = ts.transpileModule(
+      readFileSync(path.join(repoRoot, "apps/web/src/lib/root-comment-pager.ts"), "utf8"),
+      { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+    ).outputText;
+    writeFileSync(path.join(ppDir, "root-comment-pager.js"), pagerOut, "utf8");
+    const apiOut = ts.transpileModule(
+      readFileSync(path.join(repoRoot, "apps/web/src/lib/api.ts"), "utf8"),
+      { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }
+    ).outputText.replace(/import\.meta\.env/g, '({ DEV: false, VITE_API_BASE: "" })');
+    writeFileSync(path.join(ppDir, "api.mjs"), apiOut, "utf8");
+    const apiMod = await import(pathToFileURL(path.join(ppDir, "api.mjs")).href);
+    const prevWin = globalThis.window;
+    const prevFetch = globalThis.fetch;
+    const sentAuthHeaders = [];
+    let storedTokenValue = "密码🔒bad\r\n";
+    globalThis.window = {
+      location: { origin: "https://archive.example" },
+      localStorage: {
+        getItem: k => (k === "cookie_write_token" ? storedTokenValue : null)
+      }
+    };
+    globalThis.fetch = async (_url, init) => {
+      sentAuthHeaders.push(new Headers(init?.headers).get("authorization"));
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    try {
+      const resInvalid = await apiMod.api("/api/health");
+      assert.equal(resInvalid.ok, true);
+      storedTokenValue = "  my pass phrase 42  ";
+      const resValid = await apiMod.api("/api/health");
+      assert.equal(resValid.ok, true);
+      assert.deepEqual(
+        sentAuthHeaders,
+        [null, "Bearer my pass phrase 42"],
+        "api() must ignore invalid stored tokens and attach trimmed valid tokens (including internal spaces)"
+      );
+      assert.equal(apiMod.isSafeHeaderToken("my pass phrase 42"), true);
+      assert.equal(apiMod.isSafeHeaderToken("cafépass123"), false);
+      assert.equal(apiMod.isSafeHeaderToken("bad\npass"), false);
+      await assert.rejects(
+        () => apiMod.api("/api/auth/verify-token", { method: "POST", headers: { authorization: "Bearer 中文密码" } }),
+        /非法字符/,
+        "Explicit non-ASCII Authorization header must throw readable validation error"
+      );
+    } finally {
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+      globalThis.fetch = prevFetch;
+    }
+
+    // 4) _worker.js attaches default nosniff / DENY / referrer-policy on /api/* and 503
+    const workerMod = await import(pathToFileURL(path.join(repoRoot, "apps/web/public/_worker.js")).href);
+    const res503 = await workerMod.default.fetch(new Request("https://site.example/api/stats"), {});
+    assert.equal(res503.status, 503);
+    assert.equal(res503.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(res503.headers.get("x-frame-options"), "DENY");
+    assert.equal(res503.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+    const resApi = await workerMod.default.fetch(new Request("https://site.example/api/stats"), {
+      API: {
+        fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } })
+      }
+    });
+    assert.equal(resApi.status, 200);
+    assert.equal(resApi.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(resApi.headers.get("x-frame-options"), "DENY");
+    assert.equal(resApi.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+
+    // 5) sanitizeHtml blocks backslash protocol-relative URLs and hardens named targets
+    writeFileSync(
+      path.join(ppDir, "dompurify-real.mjs"),
+      `import { createRequire } from "node:module";
+import path from "node:path";
+const req = createRequire(${JSON.stringify(path.join(repoRoot, "package.json"))});
+const createDOMPurify = req(req.resolve("dompurify", { paths: [${JSON.stringify(path.join(repoRoot, "apps/web"))}] }));
+const crawleePkg = req.resolve("crawlee/package.json", { paths: [${JSON.stringify(path.join(repoRoot, "apps/apify-crawler"))}] });
+const crawleeJsdomPkg = req.resolve("@crawlee/jsdom/package.json", { paths: [path.dirname(crawleePkg)] });
+const { JSDOM } = req(req.resolve("jsdom", { paths: [path.dirname(crawleeJsdomPkg)] }));
+const purify = createDOMPurify(new JSDOM("").window);
+export default purify;`,
+      "utf8"
+    );
+    const sanitizeSrc = readFileSync(path.join(repoRoot, "apps/web/src/lib/sanitize.ts"), "utf8");
+    const sanitizeOut = ts.transpileModule(sanitizeSrc, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
+    }).outputText.replace(/from\s+"dompurify"/g, `from "./dompurify-real.mjs"`);
+    writeFileSync(path.join(ppDir, "sanitize.mjs"), sanitizeOut, "utf8");
+    const sanitizeMod = await import(pathToFileURL(path.join(ppDir, "sanitize.mjs")).href);
+    const outBackslash = sanitizeMod.sanitizeHtml(`<a href="/\\evil.com" target="win">click</a><a href="\\\\evil2.com">c2</a>`);
+    assert.ok(!outBackslash.includes("evil.com"), `Backslash URL href must be stripped, got: ${outBackslash}`);
+    assert.ok(!outBackslash.includes("evil2.com"), `Double-backslash URL href must be stripped, got: ${outBackslash}`);
+    assert.ok(!outBackslash.includes('target="win"'), `Named target must be stripped on non-external link, got: ${outBackslash}`);
+    const outExt = sanitizeMod.sanitizeHtml(`<a href="https://zhihu.com/question/1" target="named">ext</a>`);
+    assert.ok(outExt.includes('target="_blank"') && outExt.includes('rel="noopener noreferrer nofollow"'));
+  } finally {
+    rmSync(ppDir, { recursive: true, force: true });
   }
 });

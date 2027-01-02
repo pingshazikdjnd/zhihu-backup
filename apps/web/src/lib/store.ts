@@ -155,7 +155,7 @@ export const questionsStore = {
   q: "",
   scrollPosition: 0,
   fetchedAt: 0,
-  detailCache: createBoundedCache<{ data: any; scrollPosition: number }>()
+  detailCache: createBoundedCache<{ data: any; scrollPosition: number; fetchedAt?: number }>()
 };
 
 export const followingStore = {

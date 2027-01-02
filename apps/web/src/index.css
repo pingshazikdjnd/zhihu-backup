@@ -1151,6 +1151,12 @@ a.stat-card:hover .stat-arrow {
   content-visibility: auto;
   contain-intrinsic-size: auto 156px;
 }
+/* 激活态虚拟列表由 JS 自行裁切窗口并用 ResizeObserver 实测高度，关闭 content-visibility
+   避免视口外 overscan 项被浏览器报成固定 156px 触发二次回流与滚动抖动 */
+.virtual-list-root .virtual-list-item > .card {
+  content-visibility: visible;
+  contain-intrinsic-size: none;
+}
 .virtual-list-root {
   position: relative;
   width: 100%;

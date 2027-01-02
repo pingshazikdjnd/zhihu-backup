@@ -223,6 +223,9 @@ authRoutes.post("/write-token", async c => {
   if (newToken.length < 8 || newToken.length > 128) {
     return c.json({ error: "新密码长度需在 8 到 128 个字符之间" }, 400);
   }
+  if (!/^[ \x21-\x7E]+$/.test(newToken)) {
+    return c.json({ error: "新密码仅支持 ASCII 可见字符（可含空格），请勿包含中文、emoji 或换行" }, 400);
+  }
 
   let activeTokenInfo: { token: string; source: WriteTokenSource };
   try {
