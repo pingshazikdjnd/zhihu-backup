@@ -10,10 +10,6 @@ on:
   issue_comment:
     types: [created]
 
-concurrency:
-  group: sync-release-pr-version-${{ github.event.pull_request.number || github.event.issue.number }}
-  cancel-in-progress: false
-
 permissions:
   contents: read
   pull-requests: read
@@ -22,6 +18,10 @@ jobs:
   sync-version:
     name: Sync Release PR Version
     runs-on: ubuntu-latest
+    # 并发组声明在 job 级（而非 workflow 顶层），避免被 job if 跳过的无关评论或机器人事件抢占排队中的 /version 运行
+    concurrency:
+      group: sync-release-pr-version-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
     if: >-
       !endsWith(github.actor, '[bot]') && (
         (
@@ -192,6 +192,18 @@ jobs:
               process.exit(0);
             }
 
+            const liveBodyParsed = parseReleasePrBodyVersions(pr.body ?? "");
+            if (
+              isBodyEditTrigger &&
+              liveBodyParsed.signature !== bodyEditDetection.after.signature
+            ) {
+              console.log(
+                `PR description changed since this edit event (${bodyEditDetection.after.signature} -> ${liveBodyParsed.signature}); skipping stale edit event.`,
+              );
+              write("should_run", "false");
+              process.exit(0);
+            }
+
             let targetVersion = "";
             if (eventName === "issue_comment") {
               if (parsedCommand.error) {
@@ -209,9 +221,7 @@ jobs:
               targetVersion = bodyEditDetection.version;
             }
 
-            const initialBodyParsed = isBodyEditTrigger
-              ? bodyEditDetection.after
-              : parseReleasePrBodyVersions(pr.body ?? "");
+            const initialBodyParsed = liveBodyParsed;
 
             write("should_run", "true");
             write("pr_number", prNumber);
@@ -284,15 +294,12 @@ jobs:
           fi
 
       - name: Commit and push synced version files
+        id: commit
         if: steps.meta.outputs.should_run == 'true' && steps.sync.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           SLUG: ${{ steps.app-token.outputs.app-slug }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
           HEAD_REF: ${{ steps.meta.outputs.head_ref }}
-          BASE_REF: ${{ steps.meta.outputs.base_ref }}
-          PREV_VERSION: ${{ steps.sync.outputs.previous_version }}
           NEW_VERSION: ${{ steps.sync.outputs.version }}
           CHANGED_FILES: ${{ steps.sync.outputs.changed_files }}
         run: |
@@ -302,21 +309,20 @@ jobs:
           mapfile -t FILES_TO_ADD < <(printf '%s\n' "$CHANGED_FILES" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -v '^$')
           if [ "${#FILES_TO_ADD[@]}" -eq 0 ]; then
             echo "No managed files to add; skipping commit."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git add -- "${FILES_TO_ADD[@]}"
           if git diff --cached --quiet; then
             echo "No staged changes after adding managed files; skipping commit."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git commit -m "chore(release): sync version to ${NEW_VERSION}"
           git push origin "HEAD:${HEAD_REF}"
-          gh pr comment "$PR_NUMBER" --repo "$REPO" --body "✅ 已将发版 PR 全部包版本号同步为 \`${NEW_VERSION}\`（原 \`${PREV_VERSION}\`），并自动更新以下文件：
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
 
-          - ${CHANGED_FILES//, /$'\n'- }
-
-          > ⚠️ 合并本 PR 前请勿再向 \`${BASE_REF}\` 推送或合并其他 PR，否则 Changesets 机器人会重新覆盖本发版分支。"
-
+      # 在发送结果评论之前先完成 PR 描述回写（含重试），避免评论失败阻断描述同步导致分支与描述不一致
       - name: Sync PR description version headings
         if: steps.meta.outputs.should_run == 'true'
         env:
@@ -345,49 +351,80 @@ jobs:
             const expectedBodySignature = process.env.EXPECTED_BODY_SIGNATURE || "";
             if (!newVersion) process.exit(0);
 
-            try {
-              const rawPr = execFileSync(
-                "gh",
-                ["api", `repos/${repo}/pulls/${prNumber}`],
-                { encoding: "utf8" },
-              );
-              const pr = JSON.parse(rawPr);
-              const liveBody = pr.body ?? "";
-              const liveParsed = parseReleasePrBodyVersions(liveBody);
-              if (!liveParsed.found) {
-                console.log("No # Releases / ## <pkg>@... headings found in PR description; skipping update.");
-                process.exit(0);
-              }
-              if (!expectedBodyFound || liveParsed.signature !== expectedBodySignature) {
-                console.log(
-                  `PR description version headings changed during this run (${expectedBodyFound ? expectedBodySignature : "<none>"} -> ${liveParsed.signature}); skipping writeback to preserve newer edit.`,
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            const maxAttempts = 3;
+            let lastErr = null;
+
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              try {
+                const rawPr = execFileSync(
+                  "gh",
+                  ["api", `repos/${repo}/pulls/${prNumber}`],
+                  { encoding: "utf8" },
                 );
+                const pr = JSON.parse(rawPr);
+                const liveBody = pr.body ?? "";
+                const liveParsed = parseReleasePrBodyVersions(liveBody);
+                if (!liveParsed.found) {
+                  console.log("No # Releases / ## <pkg>@... headings found in PR description; skipping update.");
+                  process.exit(0);
+                }
+                if (!expectedBodyFound || liveParsed.signature !== expectedBodySignature) {
+                  console.log(
+                    `PR description version headings changed during this run (${expectedBodyFound ? expectedBodySignature : "<none>"} -> ${liveParsed.signature}); skipping writeback to preserve newer edit.`,
+                  );
+                  process.exit(0);
+                }
+                const { content, replaced, found } = replaceReleasePrBodyVersions(
+                  liveBody,
+                  newVersion,
+                );
+                if (!found) {
+                  console.log("No # Releases / ## <pkg>@... headings found in PR description; skipping update.");
+                  process.exit(0);
+                }
+                if (!replaced) {
+                  console.log("PR description version headings already match target version.");
+                  process.exit(0);
+                }
+                execFileSync(
+                  "gh",
+                  ["api", "-X", "PATCH", `repos/${repo}/pulls/${prNumber}`, "--input", "-"],
+                  { input: JSON.stringify({ body: content }), stdio: ["pipe", "inherit", "inherit"] },
+                );
+                console.log(`Updated PR #${prNumber} description headings to ${newVersion}.`);
                 process.exit(0);
+              } catch (err) {
+                lastErr = err;
+                const msg = err instanceof Error ? err.message : String(err);
+                console.warn(`Attempt ${attempt}/${maxAttempts} to sync PR description failed: ${msg}`);
+                if (attempt < maxAttempts) {
+                  await sleep(attempt * 2000);
+                }
               }
-              const { content, replaced, found } = replaceReleasePrBodyVersions(
-                liveBody,
-                newVersion,
-              );
-              if (!found) {
-                console.log("No # Releases / ## <pkg>@... headings found in PR description; skipping update.");
-                process.exit(0);
-              }
-              if (!replaced) {
-                console.log("PR description version headings already match target version.");
-                process.exit(0);
-              }
-              execFileSync(
-                "gh",
-                ["api", "-X", "PATCH", `repos/${repo}/pulls/${prNumber}`, "--input", "-"],
-                { input: JSON.stringify({ body: content }), stdio: ["pipe", "inherit", "inherit"] },
-              );
-              console.log(`Updated PR #${prNumber} description headings to ${newVersion}.`);
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              console.error(`::error::Failed to sync PR description headings: ${msg}`);
-              process.exitCode = 1;
             }
+
+            const finalMsg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+            console.error(`::error::Failed to sync PR description headings after ${maxAttempts} attempts: ${finalMsg}`);
+            process.exitCode = 1;
           '
+
+      - name: Post synced result comment
+        if: steps.meta.outputs.should_run == 'true' && steps.commit.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          BASE_REF: ${{ steps.meta.outputs.base_ref }}
+          PREV_VERSION: ${{ steps.sync.outputs.previous_version }}
+          NEW_VERSION: ${{ steps.sync.outputs.version }}
+          CHANGED_FILES: ${{ steps.sync.outputs.changed_files }}
+        run: |
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body "✅ 已将发版 PR 全部包版本号同步为 \`${NEW_VERSION}\`（原 \`${PREV_VERSION}\`），并自动更新以下文件：
+
+          - ${CHANGED_FILES//, /$'\n'- }
+
+          > ⚠️ 合并本 PR 前请勿再向 \`${BASE_REF}\` 推送或合并其他 PR，否则 Changesets 机器人会重新覆盖本发版分支。"
 
       - name: Confirm already synced on explicit trigger
         if: >-

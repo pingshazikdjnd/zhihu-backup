@@ -224,6 +224,21 @@ export function detectReleasePrBodyTarget(
 ) {
   const before = parseReleasePrBodyVersions(beforeBody, { packageNames });
   const after = parseReleasePrBodyVersions(afterBody, { packageNames });
+  if (!before.found && !after.found) {
+    return { triggered: false, version: null, error: null, after };
+  }
+
+  for (const pkg of Object.keys(before.byPackage)) {
+    if (!(pkg in after.byPackage)) {
+      return {
+        triggered: true,
+        version: null,
+        error: `PR 描述中的 \`## ${pkg}@...\` 标题被删除或格式无效（请保持 \`## ${pkg}@x.y.z\` 且 \`@\` 两侧无空格），或改用 \`/version x.y.z\`。`,
+        after,
+      };
+    }
+  }
+
   if (!after.found) {
     return { triggered: false, version: null, error: null, after };
   }
@@ -401,6 +416,25 @@ export function collectChangelogVersions(markdown) {
   for (const { line } of iterLinesOutsideFence(lines)) {
     const m = line.match(VERSION_HEADING_RE);
     if (m) {
+      versions.add(m[1]);
+    }
+  }
+  return versions;
+}
+
+export function collectNonTopChangelogVersions(markdown) {
+  const versions = new Set();
+  if (typeof markdown !== "string") return versions;
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  let sawTop = false;
+
+  for (const { line } of iterLinesOutsideFence(lines)) {
+    const m = line.match(VERSION_HEADING_RE);
+    if (m) {
+      if (!sawTop) {
+        sawTop = true;
+        continue;
+      }
       versions.add(m[1]);
     }
   }
@@ -628,14 +662,16 @@ export function overrideReleaseVersion({
   const baseVersion =
     typeof basePkg.version === "string" ? basePkg.version.trim() : "";
 
-  const baseHistoricalVersions = new Set();
+  const historicalVersions = new Set();
   const updatedChangelogs = [];
   const topVersions = new Set();
 
   for (const pkg of FIXED_PACKAGES) {
     const changelogAbsPath = path.join(cwd, pkg.changelogPath);
     if (!existsSync(changelogAbsPath)) {
-      continue;
+      throw new Error(
+        `缺少固定子包变更日志 ${pkg.changelogPath}，无法安全同步版本号与校验历史版本冲突。`,
+      );
     }
     const headChangelog = readFileSync(changelogAbsPath, "utf8");
     const baseChangelog =
@@ -643,7 +679,10 @@ export function overrideReleaseVersion({
     const headTopVersion = findTopChangelogVersion(headChangelog);
     const baseTopVersion = findTopChangelogVersion(baseChangelog);
     for (const v of collectChangelogVersions(baseChangelog)) {
-      baseHistoricalVersions.add(v);
+      historicalVersions.add(v);
+    }
+    for (const v of collectNonTopChangelogVersions(headChangelog)) {
+      historicalVersions.add(v);
     }
     if (headTopVersion && headTopVersion !== baseTopVersion) {
       updatedChangelogs.push({
@@ -689,7 +728,7 @@ export function overrideReleaseVersion({
     );
   }
 
-  if (baseHistoricalVersions.has(finalVersion)) {
+  if (historicalVersions.has(finalVersion)) {
     throw new Error(
       `目标版本号 \`${finalVersion}\` 已存在于历史 CHANGELOG.md 记录中，不能复用历史版本号。`,
     );

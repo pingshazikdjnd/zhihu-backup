@@ -238,11 +238,19 @@ test("parseReleasePrBodyVersions, detectReleasePrBodyTarget, and replaceReleaseP
   const detectedNoop = detectReleasePrBodyTarget(sampleBody, editedProseOnly);
   assert.equal(detectedNoop.triggered, false);
 
-  // 非法格式（空版本 / 双 v / 多余参数）报错
-  for (const badHeading of ["## web@", "## web@v", "## web@vv0.2.1", "## web@0.2.1 extra"]) {
+  // 非法格式（空版本 / 双 v / 多余参数 / 空格破坏标题 / 删除已有包标题）均必须触发报错
+  for (const badHeading of [
+    "## web@",
+    "## web@v",
+    "## web@vv0.2.1",
+    "## web@0.2.1 extra",
+    "## web @0.1.7",
+    "## web 0.1.7",
+    "",
+  ]) {
     const det = detectReleasePrBodyTarget(sampleBody, sampleBody.replace("## web@0.2.0", badHeading));
-    assert.equal(det.triggered, true);
-    assert.ok(det.error, `expected error for ${badHeading}`);
+    assert.equal(det.triggered, true, `expected triggered for ${JSON.stringify(badHeading)}`);
+    assert.ok(det.error, `expected error for ${JSON.stringify(badHeading)}`);
   }
 
   // 统一回写 PR 描述：4 个包标题与 Updated dependencies 内部依赖行同步更新，代码块与 # Notes 保持不变
@@ -452,6 +460,37 @@ test("overrideReleaseVersion rejects downgrades, conflicting package.json edits,
         }),
       /已存在于历史 CHANGELOG\.md 记录中/,
     );
+
+    // PR 分支自身包含非顶部历史标题 0.8.8（即便基准分支没有）时也必须拒绝复用，防止产生重复标题
+    const headWebCl = readFileSync(path.join(dir, "apps/web/CHANGELOG.md"), "utf8");
+    writeFile(dir, "apps/web/CHANGELOG.md", `${headWebCl}\n## 0.8.8\n\n- fix: pr-only historical\n`);
+    assert.throws(
+      () =>
+        overrideReleaseVersion({
+          cwd: dir,
+          targetVersion: "0.8.8",
+          baseRef: "main",
+          skipRemoteTagCheck: true,
+          syncScriptPath: SYNC_SCRIPT,
+        }),
+      /已存在于历史 CHANGELOG\.md 记录中/,
+    );
+    writeFile(dir, "apps/web/CHANGELOG.md", headWebCl);
+
+    // 缺失任一固定子包 CHANGELOG.md 时必须显式报错，不能静默跳过
+    rmSync(path.join(dir, "packages/shared/CHANGELOG.md"));
+    assert.throws(
+      () =>
+        overrideReleaseVersion({
+          cwd: dir,
+          targetVersion: "0.2.1",
+          baseRef: "main",
+          skipRemoteTagCheck: true,
+          syncScriptPath: SYNC_SCRIPT,
+        }),
+      /缺少固定子包变更日志/,
+    );
+    git(dir, ["checkout", "--", "packages/shared/CHANGELOG.md"]);
 
     // 两个 package.json 被手工改成互不相同的新版本时应拒绝隐式同步
     writeFile(dir, "apps/web/package.json", JSON.stringify({ name: "web", version: "0.3.0" }, null, 2) + "\n");
