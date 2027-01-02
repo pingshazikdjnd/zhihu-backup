@@ -1277,7 +1277,7 @@ async function runStageWithCooldown(stage, ctx, progress) {
 
     // 进展统计：stats 取不到、或赞同断点前移、或纯楼中楼 R2 线程有写入时，均视为有真实进展
     const cursorMoved = isUpvotes && syncStateAfterOk && remainingCursor !== (ctx.upvotesCursor || null);
-    const r2ThreadProgressed = /楼中楼线程写入\s*[1-9]\d*\s*次/.test(String(tail || ""));
+    const r2ThreadProgressed = /楼中楼(?:线程)?写入\s*[1-9]\d*\s*次/.test(String(tail || ""));
     if (comparable) {
       if (grown.length > 0 || cursorMoved || r2ThreadProgressed) zeroGrowthStreak = 0;
       else zeroGrowthStreak++;

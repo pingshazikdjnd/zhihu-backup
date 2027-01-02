@@ -10550,6 +10550,224 @@ test("Post-PR28 hardening: stats skew/cooldown/invalidation (preserving 6h comme
   assert.ok(!JSON.stringify(qJsonB).includes("stale-b"), "Stale question must never leak after invalidation during obj.text()");
 });
 
+test("Operational scripts audit fixes: SSRF block, secret redaction, and fail-closed target-bound upload progress", async () => {
+  const fedMod = await import(pathToFileURL(path.join(repoRoot, "scripts", "lib", "federated-upload.mjs")).href);
+
+  // 1. SSRF protection blocks metadata.goog matching Worker ssrf.ts
+  assert.throws(
+    () => fedMod.validateUploadEndpointUrl("https://metadata.goog", { label: "S3_ENDPOINT" }),
+    /SSRF|元数据|禁止/i,
+    "federated-upload must block metadata.goog matching Worker ssrf.ts"
+  );
+
+  // 2. Secret redaction masks API token and account ID in error text / log labels
+  const redacted = fedMod.redactSecrets(
+    "HTTP 401 on /accounts/acc_123456/r2 with token=tok_secret_999 (short=abc)",
+    ["tok_secret_999", "acc_123456", "abc"]
+  );
+  assert.ok(!redacted.includes("tok_secret_999"), "API token must be redacted");
+  assert.ok(!redacted.includes("acc_123456"), "Account ID must be redacted");
+  assert.ok(redacted.includes("short=abc"), "Short strings <4 chars must not over-redact");
+
+  // 3. Target fingerprint binds DB/database_id/bucket independently of auth mode (Wrangler vs API),
+  //    while accountFingerprint separates distinct Cloudflare accounts when provided
+  const fpDb1 = fedMod.computeCloudTargetFingerprint({
+    dbName: "zhihu-backup",
+    dbId: "db-uuid-1",
+    bucketName: "zhihu-backup-storage"
+  });
+  const fpDb2 = fedMod.computeCloudTargetFingerprint({
+    dbName: "zhihu-backup",
+    dbId: "db-uuid-2",
+    bucketName: "zhihu-backup-storage"
+  });
+  const accFpA = fedMod.computeCloudAccountFingerprint("acc-alpha");
+  const accFpB = fedMod.computeCloudAccountFingerprint("acc-beta");
+  assert.ok(fpDb1 && fpDb2 && fpDb1 !== fpDb2, "Distinct wrangler database_ids must produce distinct target fingerprints");
+  assert.ok(accFpA && accFpB && accFpA !== accFpB, "Distinct account IDs must produce distinct account fingerprints");
+  assert.equal(fedMod.computeCloudAccountFingerprint(""), "");
+
+  // 4. loadCloudUploadProgress fail-closed behavior & --force-wipe recovery + wrangler.toml parser
+  const progDir = mkdtempSync(path.join(tempDir, "cloud-prog-"));
+  const progPath = path.join(progDir, "upload-progress.json");
+  try {
+    const sampleToml = path.join(progDir, "wrangler.toml");
+    writeFileSync(
+      sampleToml,
+      [
+        '[[d1_databases]]',
+        'binding = "OTHER"',
+        'database_name = "other-db"',
+        'database_id = "0000-other"',
+        '',
+        '[[d1_databases]]',
+        'binding = "DB"',
+        'database_name = "zhihu-backup"',
+        'database_id = "1111-target-uuid"',
+        '',
+        '[vars]',
+        'database_id = "should-ignore"'
+      ].join("\n"),
+      "utf8"
+    );
+    assert.equal(fedMod.readWranglerD1DatabaseId(sampleToml, "zhihu-backup"), "1111-target-uuid");
+    assert.equal(fedMod.readWranglerD1DatabaseId(sampleToml, "missing-db"), "");
+
+    // 4a. Corrupt JSON fails closed without --force-wipe
+    writeFileSync(progPath, "{broken-json", "utf8");
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpDb1, accountId: "acc-alpha" }),
+      /--force-wipe/,
+      "Corrupt progress JSON must fail closed"
+    );
+
+    // 4b. Corrupt JSON recovers cleanly when --force-wipe is passed
+    const resetProg = fedMod.loadCloudUploadProgress({
+      progressPath: progPath,
+      forceWipe: true,
+      targetFingerprint: fpDb1,
+      accountId: "acc-alpha"
+    });
+    assert.equal(resetProg.wipe.d1Done, false);
+    assert.equal(resetProg.targetFingerprint, fpDb1);
+    assert.equal(resetProg.accountFingerprint, accFpA);
+
+    // 4c. Valid JSON missing boolean wipe.d1Done fails closed (never defaults to silent wipe/skip)
+    writeFileSync(progPath, JSON.stringify({ version: 1 }), "utf8");
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpDb1, accountId: "acc-alpha" }),
+      /wipe\.d1Done/,
+      "Progress file missing boolean wipe.d1Done must fail closed"
+    );
+
+    writeFileSync(progPath, JSON.stringify({ version: 1, wipe: { d1Done: "yes" } }), "utf8");
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpDb1, accountId: "acc-alpha" }),
+      /wipe\.d1Done/,
+      "Progress file with non-boolean wipe.d1Done must fail closed"
+    );
+
+    writeFileSync(progPath, JSON.stringify({ version: 1, wipe: { d1Done: true, r2Done: "false" } }), "utf8");
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpDb1, accountId: "acc-alpha" }),
+      /wipe\.r2Done/,
+      "Progress file with non-boolean wipe.r2Done must fail closed instead of coercing 'false' to true"
+    );
+
+    writeFileSync(progPath, JSON.stringify({ version: 1, wipe: { d1Done: true, r2Skipped: 1 } }), "utf8");
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpDb1, accountId: "acc-alpha" }),
+      /wipe\.r2Skipped/,
+      "Progress file with non-boolean wipe.r2Skipped must fail closed"
+    );
+
+    writeFileSync(progPath, JSON.stringify({ version: 1, wipe: { d1Done: true }, r2: { doneKeys: "bad" } }), "utf8");
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpDb1, accountId: "acc-alpha" }),
+      /r2\.doneKeys/,
+      "Progress file with non-array r2.doneKeys must fail closed"
+    );
+
+    // 4d. Cross-account and cross-database_id resume both fail closed even when d1Done=true
+    writeFileSync(
+      progPath,
+      JSON.stringify({
+        version: 1,
+        targetFingerprint: fpDb1,
+        accountFingerprint: accFpA,
+        wipe: { r2Done: true, d1Done: true, r2Skipped: false, at: "2027-01-01T00:00:00.000Z" },
+        d1: { chunks: { "chunk-0001.sql": { sha256: "abc" } } },
+        r2: { doneKeys: [], uploadedCount: 0, uploadedBytes: 0 }
+      }),
+      "utf8"
+    );
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpDb1, accountId: "acc-beta" }),
+      /不同的 Cloudflare 账号|--force-wipe/,
+      "Resuming progress bound to account A against account B must fail closed"
+    );
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpDb2, accountId: "acc-alpha" }),
+      /不同的 Cloudflare 目标|--force-wipe/,
+      "Resuming progress bound to db-uuid-1 against db-uuid-2 must fail closed"
+    );
+
+    // 4e. Switching auth mode (Wrangler <-> API) for the SAME target resumes cleanly without forcing wipe
+    const apiToWrangler = fedMod.loadCloudUploadProgress({
+      progressPath: progPath,
+      forceWipe: false,
+      targetFingerprint: fpDb1,
+      accountId: ""
+    });
+    assert.equal(apiToWrangler.wipe.d1Done, true);
+    assert.equal(apiToWrangler.accountFingerprint, accFpA, "Switching API -> Wrangler must retain recorded account fingerprint");
+
+    writeFileSync(
+      progPath,
+      JSON.stringify({
+        version: 1,
+        targetFingerprint: fpDb1,
+        accountFingerprint: "",
+        wipe: { r2Done: false, d1Done: true, r2Skipped: true, at: "2027-01-01T00:00:00.000Z" },
+        d1: { chunks: { "chunk-0001.sql": { sha256: "abc" } } },
+        r2: { doneKeys: [], uploadedCount: 0, uploadedBytes: 0 }
+      }),
+      "utf8"
+    );
+    const wranglerToApi = fedMod.loadCloudUploadProgress({
+      progressPath: progPath,
+      forceWipe: false,
+      targetFingerprint: fpDb1,
+      accountId: "acc-alpha"
+    });
+    assert.equal(wranglerToApi.wipe.d1Done, true);
+    assert.equal(wranglerToApi.accountFingerprint, accFpA, "Upgrading Wrangler -> API mode must resume cleanly and backfill account fingerprint");
+
+    // 4f. Unbound legacy progress with d1Done=true and zero chunks fails closed when targetFingerprint is active
+    writeFileSync(
+      progPath,
+      JSON.stringify({
+        version: 1,
+        wipe: { r2Done: true, d1Done: true, r2Skipped: false, at: "2027-01-01T00:00:00.000Z" },
+        d1: { chunks: {} },
+        r2: { doneKeys: [], uploadedCount: 0, uploadedBytes: 0 }
+      }),
+      "utf8"
+    );
+    assert.throws(
+      () => fedMod.loadCloudUploadProgress({ progressPath: progPath, forceWipe: false, targetFingerprint: fpDb1, accountId: "acc-alpha" }),
+      /未绑定目标账号|--force-wipe/,
+      "Unbound d1Done=true progress with no imported chunks must fail closed"
+    );
+
+    // 4g. Matching targetFingerprint + account resumes cleanly
+    writeFileSync(
+      progPath,
+      JSON.stringify({
+        version: 1,
+        targetFingerprint: fpDb1,
+        accountFingerprint: accFpA,
+        wipe: { r2Done: true, d1Done: true, r2Skipped: false, at: "2027-01-01T00:00:00.000Z" },
+        d1: { chunks: { "chunk-0001.sql": { sha256: "abc" } } },
+        r2: { doneKeys: [], uploadedCount: 0, uploadedBytes: 0 }
+      }),
+      "utf8"
+    );
+    const resumed = fedMod.loadCloudUploadProgress({
+      progressPath: progPath,
+      forceWipe: false,
+      targetFingerprint: fpDb1,
+      accountId: "acc-alpha"
+    });
+    assert.equal(resumed.wipe.d1Done, true);
+    assert.equal(resumed.d1.chunks["chunk-0001.sql"]?.sha256, "abc");
+    assert.equal(resumed.targetFingerprint, fpDb1);
+    assert.equal(resumed.accountFingerprint, accFpA);
+  } finally {
+    rmSync(progDir, { recursive: true, force: true });
+  }
+});
+
 test("Worker cache, lock & delete audit fixes: stats ?fresh=1 CAS, questions tombstone, withKeyLock lease, deleteContentByPk Phase-1 & memory eviction", async () => {
   // 1) /api/stats?fresh=1 CAS conflict must NOT discard fresh D1 stats for >5m-old R2 snapshot
   {

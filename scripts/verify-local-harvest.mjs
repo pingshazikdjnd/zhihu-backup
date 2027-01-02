@@ -152,7 +152,7 @@ function sampleArray(arr, n) {
  *
  * 只统计真正检查过的对象：
  *   - html：missing / zeroSize / blobMissing / sizeMismatch
- *   - threads：missing / zeroSize / blobMissing / parseFailures / childCountMismatch
+ *   - threads：missing / zeroSize / blobMissing / parseFailures / childCountOverflow（childCountMismatch 仅作可观测参考）
  *   - childJsonSample：missingBlob / parseFailures
  * 未抓完的线程（child_count=0、thread_hash 为空、尚未进入 threadRows）不在检查范围，
  * 不能被当作损坏统计；missing 中可能混有刚写入、R2 PUT 尚未完成的在途对象，
@@ -176,15 +176,18 @@ function summarizeReconAnomalies(recon) {
     blobMissing: num(t.blobMissing),
     sizeMismatch: num(t.sizeMismatch),
     parseFailures: num(t.parseFailures),
+    childCountOverflow: num(t.childCountOverflow),
     childCountMismatch: num(t.childCountMismatch)
   };
+  // childCountMismatch（children.length < child_count）为正常可观测信息（知乎删评/折叠或 hot 模式仅存预览均会出现），
+  // 仅保留供巡检参考；childCountOverflow（children.length > child_count）表示计数下溢或对象错绑，计入致命异常。
   threads.total =
     threads.missing +
     threads.zeroSize +
     threads.blobMissing +
     threads.sizeMismatch +
     threads.parseFailures +
-    threads.childCountMismatch;
+    threads.childCountOverflow;
   const childJsonSample = {
     missingBlob: num(c.missingBlob),
     parseFailures: num(c.parseFailures)
@@ -502,6 +505,7 @@ const threadRecon = {
   sizeMismatch: 0,
   parseFailures: 0,
   sampled: 0,
+  childCountOverflow: 0,
   childCountMismatch: 0,
   missingSamples: [],
   parseFailureSamples: []
@@ -547,7 +551,11 @@ for (const row of threadSample) {
     const parsed = JSON.parse(readObjectText(obj));
     const children = Array.isArray(parsed) ? parsed : parsed?.children;
     if (!Array.isArray(children)) throw new Error("缺少 children 数组");
-    if (Number(row.child_count) !== children.length) threadRecon.childCountMismatch += 1;
+    const expectedCount = Number(row.child_count);
+    if (Number.isFinite(expectedCount)) {
+      if (children.length > expectedCount) threadRecon.childCountOverflow += 1;
+      else if (children.length < expectedCount) threadRecon.childCountMismatch += 1;
+    }
   } catch (err) {
     threadRecon.parseFailures += 1;
     if (threadRecon.parseFailureSamples.length < 8) {
@@ -897,7 +905,10 @@ if (threadRecon.missingSamples.length) {
 item(
   "随机抽样 50 个线程 JSON",
   `可解析 ${fmtInt(threadRecon.sampled - threadRecon.parseFailures)} / ${fmtInt(threadRecon.sampled)}`,
-  `child_count 与 children.length 不一致 ${fmtInt(threadRecon.childCountMismatch)} 个（删除评论会导致，属正常）`
+  `child_count > children.length ${fmtInt(threadRecon.childCountMismatch)} 个（删评/预览属正常）` +
+    (threadRecon.childCountOverflow > 0
+      ? `；异常溢出 children.length > child_count ${fmtInt(threadRecon.childCountOverflow)} 个`
+      : "")
 );
 if (threadRecon.parseFailures) {
   for (const s of threadRecon.parseFailureSamples) {
@@ -932,7 +943,7 @@ console.log("");
 if (reconCritical === 0) {
   console.log("  对账结论：已检查的正文与楼中楼对象全部落盘通过，可安全进入打包上云阶段。");
 } else {
-  console.log(`  对账结论：发现 ${fmtInt(reconCritical)} 个已检查异常（缺失 / 0 字节 / blob 缺失 / 尺寸不符 / 解析失败 / child_count 不一致），`);
+  console.log(`  对账结论：发现 ${fmtInt(reconCritical)} 个已检查异常（缺失 / 0 字节 / blob 缺失 / 尺寸不符 / 解析失败 / child_count 溢出），`);
   console.log("            属于损坏或数据不一致，当前状态不可用于打包上云。");
   if (reconSummary.inFlightHint > 0) {
     console.log(

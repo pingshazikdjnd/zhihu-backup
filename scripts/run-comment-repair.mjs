@@ -41,12 +41,14 @@ const opts = {
   cooldownSeconds: 600,
   maxCooldowns: 200,
   preferredPort: 18789,
+  reuseWorker: false,
   resetProgress: false,
   help: false
 };
 
 for (const arg of process.argv.slice(2)) {
   if (arg === "--dry-run") opts.dryRun = true;
+  else if (arg === "--reuse-worker") opts.reuseWorker = true;
   else if (arg === "--reset-progress") opts.resetProgress = true;
   else if (arg === "--help" || arg === "-h") opts.help = true;
   else if (arg.startsWith("--batch-size=")) opts.batchSize = Math.max(1, Number(arg.slice(13)) || 200);
@@ -329,6 +331,51 @@ function isPortFree(port) {
     srv.once("listening", () => srv.close(() => resolve(true)));
     srv.listen(port, "127.0.0.1");
   });
+}
+
+function assertNoWorkerdRunning() {
+  if (process.platform === "win32") {
+    const out = execFileSync("tasklist", ["/FI", "IMAGENAME eq workerd.exe", "/NH"], {
+      encoding: "utf8"
+    });
+    if (/workerd\.exe/i.test(out)) {
+      throw new Error(
+        "检测到 workerd.exe 正在运行，严禁再启动第二个 wrangler dev 并发写入同一 .wrangler/state 目录；" +
+          "请先停止已有 Worker，或确认该实例指向当前仓库后显式追加 --reuse-worker"
+      );
+    }
+    return;
+  }
+  try {
+    const out = execFileSync("pgrep", ["-x", "workerd"], { encoding: "utf8" });
+    if (out.trim()) {
+      throw new Error(
+        "检测到 workerd 正在运行，严禁再启动第二个 wrangler dev 并发写入同一 .wrangler/state 目录；" +
+          "请先停止已有 Worker，或确认该实例指向当前仓库后显式追加 --reuse-worker"
+      );
+    }
+  } catch (err) {
+    if (err && err.status === 1) return;
+    throw err;
+  }
+}
+
+async function tryReuseRunningLocalWorker(baseUrl, secretCandidates) {
+  try {
+    const res = await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(2000) });
+    if (!res.ok) return null;
+  } catch {
+    return null;
+  }
+  try {
+    const matchedSecret = await resolveWorkerSecret(baseUrl, secretCandidates);
+    return {
+      worker: { proc: null, baseUrl, isDead: () => false, external: true },
+      secret: matchedSecret
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function pickWorkerPort(startPort) {
@@ -693,7 +740,7 @@ function releaseLock() {
 async function main() {
   if (opts.help) {
     console.log(
-      "用法: node scripts/run-comment-repair.mjs [--dry-run] [--batch-size=200] [--max=0] [--cooldown-seconds=600] [--max-cooldowns=200] [--port=18789] [--reset-progress]"
+      "用法: node scripts/run-comment-repair.mjs [--dry-run] [--batch-size=200] [--max=0] [--cooldown-seconds=600] [--max-cooldowns=200] [--port=18789] [--reuse-worker] [--reset-progress]"
     );
     return;
   }
@@ -747,7 +794,28 @@ async function main() {
   let secret = "";
 
   const ensureWorker = async () => {
-    if (worker && !worker.isDead()) return;
+    if (worker && !worker.isDead()) {
+      if (!worker.external) return;
+      try {
+        const res = await fetch(`${worker.baseUrl}/api/health`, { signal: AbortSignal.timeout(2000) });
+        await res.body?.cancel?.().catch(() => {});
+        if (res.ok) {
+          secret = await resolveWorkerSecret(worker.baseUrl, creds.secrets);
+          return;
+        }
+      } catch {}
+      worker = null;
+    }
+    if (opts.reuseWorker) {
+      const reused = await tryReuseRunningLocalWorker("http://127.0.0.1:18787", creds.secrets);
+      if (reused) {
+        worker = reused.worker;
+        secret = reused.secret;
+        log(`[worker] 已按 --reuse-worker 复用运行中的本地 Worker (${worker.baseUrl})，账号=${creds.username}`);
+        return;
+      }
+    }
+    assertNoWorkerdRunning();
     const port = await pickWorkerPort(opts.preferredPort);
     log(`[worker] 正在端口 ${port} 启动单实例本地 Worker...`);
     try {
@@ -768,9 +836,11 @@ async function main() {
       log("[worker] 本地 Worker 已停止。");
     }
     if (worker) {
-      stopLocalWorker(worker.proc);
+      if (worker.proc) {
+        stopLocalWorker(worker.proc);
+        log("[worker] 本地 Worker 已停止。");
+      }
       worker = null;
-      log("[worker] 本地 Worker 已停止。");
     }
   };
 
