@@ -1,5 +1,25 @@
 # worker
 
+## 0.1.7
+
+### Minor Changes
+
+- feat(worker,web,storage): slim modules, unify UI design system, and add multi-cloud storage federation (1/4) (#23)
+- feat(storage,scripts,web): add archive role, multi-target rollover, CF D1 sharding, and federated upload (3/4) (#25)
+
+### Patch Changes
+
+- fix(worker): harden stats/questions CAS caches, key-lock leases, indexed queries & delete eviction (#31)
+- perf(db,worker,crawler): reduce write amplification, add Cron log pruning, and apply Migration 0010 (2/4) (#24)
+- fix(hardening): resolve post-merge audit P0-P2 and live verification findings (#28)
+- fix(web): harden VirtualList, sanitizer, gateway headers, password prompt & settings/questions (#32)
+- fix(comments,storage): harden multi-source comment paging, child-read fallback & Hrana checks (#30)
+- fix(scripts): fail-closed cloud upload progress, remote state protection & local script hardening (#33)
+- fix(worker,web): harden stats cache invalidation, questions R2 stream cleanup, and VirtualList scroll reset (#29)
+- Updated dependencies
+- Updated dependencies
+  - shared@0.1.7
+
 ## 0.1.6
 
 ### Patch Changes

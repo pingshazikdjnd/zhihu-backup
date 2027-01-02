@@ -1,5 +1,11 @@
 # apify-crawler
 
+## 0.1.7
+
+### Patch Changes
+
+- perf(db,worker,crawler): reduce write amplification, add Cron log pruning, and apply Migration 0010 (2/4) (#24)
+
 ## 0.1.6
 
 ### Patch Changes
