@@ -705,8 +705,12 @@ export async function listRootCommentsPage(
   let lastWatermark: RootSortKey | null = null;
   // 本次调用已消耗的子请求数：与主拉取共享 MULTI_SOURCE_MAX_SUBREQUESTS 护栏
   let subrequestsUsed = 0;
-  // 游标续扫路径的跨源权威副本校验结果（id -> 当前候选是否就是权威副本）
-  const verifiedWinnerCache = new Map<string, boolean>();
+  // 游标续扫路径的跨源权威副本校验结果（`${sourceIndex}:${id}` -> 校验结果）
+  // 区分 defeated_copy（另一源有排序键更低的新副本，仅淘汰当前源旧副本，保留后续轮次加载新副本）
+  // 与 defeated_global（已被墓碑软删或被排序键更高/相等副本覆盖，整个 id 不可再输出）。
+  const copyKeyOf = (sourceIndex: number, id: string): string => `${sourceIndex}:${id}`;
+  const verifiedWinnerCache = new Map<string, "winner" | "defeated_copy" | "defeated_global">();
+  const eliminatedCopyKeys = new Set<string>();
   // 非游标 live_only=1 路径的活跃源软删墓碑核验结果（id -> 是否确认存活）
   const liveVerifiedCache = new Map<string, boolean>();
 
@@ -736,8 +740,13 @@ export async function listRootCommentsPage(
     // 同 id 的副本，被跳过的区间里就可能混有跨源重复 id，OFFSET 直跳不再精确。
     let jumpOffset = 0;
     const only = pending.length === 1 ? pending[0] : null;
+    // live_only=1 且存在其他未故障活跃源时禁用单源直跳：即使该活跃源 live 行已耗尽（如仅含软删墓碑），
+    // 仍必须逐批核验主库/归档库行是否已被活跃源软删，否则 OFFSET 直跳会跳过墓碑校验导致错页/漏行。
+    const hasOtherActiveTombstoneSource =
+      liveOnly && only !== null && sources.some(s => s !== only && s.isActiveSource && !s.failed);
     if (
       !parsedCursor &&
+      !hasOtherActiveTombstoneSource &&
       only &&
       skipRemaining > only.buffer.length &&
       sources.every(s => s === only || (s.exhausted && s.buffer.length === 0)) &&
@@ -852,21 +861,28 @@ export async function listRootCommentsPage(
         const batch: RootMergeEntry[] = [];
         const maxBatch = Math.min(targetVerified, D1_MAX_SQL_PARAMS - 1);
         for (const entry of sorted) {
-          if (emittedIds.has(entry.row.id)) continue;
-          const cachedWinner = verifiedWinnerCache.get(entry.row.id);
-          if (cachedWinner === true) {
+          const ck = copyKeyOf(entry.sourceIndex, entry.row.id);
+          if (emittedIds.has(entry.row.id) || eliminatedCopyKeys.has(ck)) continue;
+          const cachedWinner = verifiedWinnerCache.get(ck);
+          if (cachedWinner === "winner") {
             verifiedWinners++;
             if (verifiedWinners >= targetVerified) break;
             continue;
           }
-          if (cachedWinner === false) {
+          if (cachedWinner === "defeated_global") {
             emittedIds.add(entry.row.id);
+            continue;
+          }
+          if (cachedWinner === "defeated_copy") {
+            eliminatedCopyKeys.add(ck);
             continue;
           }
           batch.push(entry);
           if (batch.length >= maxBatch) break;
         }
-        if (verifiedWinners >= targetVerified || batch.length === 0) break;
+        // 即使后续条目已凑够 targetVerified，只要前面还有待校验候选就必须先探完，
+        // 否则消费阶段在首条未校验条目处立即中断，返回空页且无游标。
+        if (batch.length === 0) break;
         const probeTargets = countAuthoritativeProbeTargets(sources, batch);
         if (subrequestsUsed + probeTargets > MULTI_SOURCE_MAX_SUBREQUESTS) {
           // 剩余子请求预算不足以继续校验：仅消费此前已校验通过的前缀，绝不发射未校验副本
@@ -888,8 +904,11 @@ export async function listRootCommentsPage(
           s.exhausted = true;
           anyRemoteFailed = true;
         }
-        for (const [id, isWinner] of verifiedWinnerCache) {
-          if (!isWinner) emittedIds.add(id);
+        for (const entry of batch) {
+          const ck = copyKeyOf(entry.sourceIndex, entry.row.id);
+          const status = verifiedWinnerCache.get(ck);
+          if (status === "defeated_global") emittedIds.add(entry.row.id);
+          else if (status === "defeated_copy") eliminatedCopyKeys.add(ck);
         }
       }
     } else if (liveOnly && sources.some(s => s.isActiveSource && !s.failed)) {
@@ -919,7 +938,9 @@ export async function listRootCommentsPage(
           batch.push(entry);
           if (batch.length >= maxBatch) break;
         }
-        if (confirmedLive >= targetVerified || batch.length === 0) break;
+        // 即使后排活跃源已凑满 confirmedLive >= targetVerified，只要前排非活跃源仍在 batch 中就必须先探完，
+        // 否则消费阶段会在索引 0 处因未核验直接 break，导致返回 { data: [], hasMore: false }。
+        if (batch.length === 0) break;
         const probeActiveTargets = currentActive.filter(as => batch.some(e => e.sourceIndex !== as.index));
         if (probeActiveTargets.length === 0) {
           for (const e of batch) liveVerifiedCache.set(e.row.id, true);
@@ -985,16 +1006,18 @@ export async function listRootCommentsPage(
     let lastEliminatedKey: RootSortKey | null = null;
     const requireNonCursorTombstoneCheck = parsedCursor === null && liveOnly && sources.some(s => s.isActiveSource && !s.failed);
     for (const entry of sorted) {
-      if (emittedIds.has(entry.row.id)) {
+      const ck = copyKeyOf(entry.sourceIndex, entry.row.id);
+      if (emittedIds.has(entry.row.id) || eliminatedCopyKeys.has(ck)) {
+        const cachedStatus = verifiedWinnerCache.get(ck);
         if (
           pageEntries.length === 0 &&
-          (verifiedWinnerCache.get(entry.row.id) === false || liveVerifiedCache.get(entry.row.id) === false)
+          (cachedStatus === "defeated_global" || cachedStatus === "defeated_copy" || liveVerifiedCache.get(entry.row.id) === false)
         ) {
           lastEliminatedKey = rootSortKeyOf(entry.row);
         }
         continue;
       }
-      if (parsedCursor !== null && verifiedWinnerCache.get(entry.row.id) !== true) {
+      if (parsedCursor !== null && verifiedWinnerCache.get(ck) !== "winner") {
         stoppedOnUnverified = true;
         scanGuardHit = true;
         break;
@@ -1037,7 +1060,9 @@ export async function listRootCommentsPage(
     }
 
     for (const s of sources) {
-      if (s.buffer.length > 0) s.buffer = s.buffer.filter(r => !emittedIds.has(r.id));
+      if (s.buffer.length > 0) {
+        s.buffer = s.buffer.filter(r => !emittedIds.has(r.id) && !eliminatedCopyKeys.has(copyKeyOf(s.index, r.id)));
+      }
     }
 
     if (stoppedOnUnverified || cursorVerifyExhausted || tombstoneVerifyExhausted) break;
@@ -1175,11 +1200,12 @@ async function verifyCursorCandidates(
   contentPk: string,
   liveOnly: boolean,
   batch: RootMergeEntry[],
-  verifiedWinnerCache: Map<string, boolean>
+  verifiedWinnerCache: Map<string, "winner" | "defeated_copy" | "defeated_global">
 ): Promise<RootMergeSource[]> {
+  const copyKeyOf = (sourceIndex: number, id: string): string => `${sourceIndex}:${id}`;
   const targets = selectAuthoritativeProbeTargets(sources, batch);
   if (targets.length === 0) {
-    for (const entry of batch) verifiedWinnerCache.set(entry.row.id, true);
+    for (const entry of batch) verifiedWinnerCache.set(copyKeyOf(entry.sourceIndex, entry.row.id), "winner");
     return [];
   }
   const ids = batch.map(e => e.row.id);
@@ -1208,18 +1234,23 @@ async function verifyCursorCandidates(
 
   for (const entry of batch) {
     const id = entry.row.id;
+    const entrySortKey = rootSortKeyOf(entry.row);
     const others = (foundById.get(id) ?? []).filter(f => f.source.index !== entry.sourceIndex);
-    let defeated = false;
+    // 必须遍历全部竞争源找出全局最优活副本与最新墓碑再做分类：
+    // 3+ 源共存时若在第一个较旧的高排序键副本处提前 break 为 defeated_global，
+    // 会误把后续真正权威的更低排序键副本一并写入 emittedIds 而丢评论。
+    let bestLive: RootMergeEntry = entry;
+    let bestTomb: { ts: number; isActiveSource: boolean } | null = null;
     for (const other of others) {
       if (liveOnly && other.row.is_deleted === 1) {
         const tombTs = maxTimestampMs(other.row.deleted_at, other.row.last_seen_at);
-        const entryTs = maxTimestampMs(entry.row.thread_synced_at ?? null, entry.row.last_seen_at ?? null);
         if (
           tombTs !== null &&
-          (entryTs === null || tombTs > entryTs || (tombTs === entryTs && other.source.isActiveSource))
+          (!bestTomb ||
+            tombTs > bestTomb.ts ||
+            (tombTs === bestTomb.ts && other.source.isActiveSource && !bestTomb.isActiveSource))
         ) {
-          defeated = true;
-          break;
+          bestTomb = { ts: tombTs, isActiveSource: other.source.isActiveSource };
         }
         continue;
       }
@@ -1236,12 +1267,30 @@ async function verifyCursorCandidates(
         isActiveSource: other.source.isActiveSource,
         sourceIndex: other.source.index
       };
-      if (pickPreferredRootRow(entry, otherEntry)) {
-        defeated = true;
-        break;
+      if (pickPreferredRootRow(bestLive, otherEntry)) {
+        bestLive = otherEntry;
       }
     }
-    verifiedWinnerCache.set(id, !defeated);
+
+    let outcome: "winner" | "defeated_copy" | "defeated_global" = "winner";
+    if (bestTomb) {
+      const bestLiveTs = maxTimestampMs(bestLive.row.thread_synced_at ?? null, bestLive.row.last_seen_at ?? null);
+      if (
+        bestLiveTs === null ||
+        bestTomb.ts > bestLiveTs ||
+        (bestTomb.ts === bestLiveTs && bestTomb.isActiveSource)
+      ) {
+        outcome = "defeated_global";
+      }
+    }
+    if (outcome !== "defeated_global" && bestLive !== entry) {
+      // 若全局最优副本的排序键严格低于当前旧副本（如取消置顶/点赞回落），它会在后续轮次或后续页出现：
+      // 只淘汰当前源的旧副本（defeated_copy），严禁把裸 id 加入 emittedIds 以免漏掉后续权威副本。
+      outcome = compareRootSortKeys(rootSortKeyOf(bestLive.row), entrySortKey) < 0
+        ? "defeated_copy"
+        : "defeated_global";
+    }
+    verifiedWinnerCache.set(copyKeyOf(entry.sourceIndex, id), outcome);
   }
   return failedSources;
 }
@@ -1769,10 +1818,26 @@ export async function getChildCommentsDetailed(
     }));
     if (offloadRes.failed || offloadRes.partialFailure) r2ReadFailed = true;
     const offloadTargets = offloadRes.targets;
-    const activeTargets = offloadTargets.filter(t => t.storageRole !== "archive");
-    const archiveTargets = offloadTargets.filter(t => t.storageRole === "archive");
+    // 排除处于写入熔断隔离期的目标：被隔离外库的写入已降级回主 R2，不可再当成唯一活跃源跳过主 R2 新鲜度比较
+    const activeWriterTargets =
+      offloadTargets.length > 0
+        ? await resolveActiveOffloadTargets(bucket, "comments", undefined, { excludeQuarantined: true }).catch(
+            () => [] as ExternalStorageTarget[]
+          )
+        : [];
+    const activeWriterIdSet = new Set(activeWriterTargets.map(t => t.id));
+    const activeTargets = offloadTargets.filter(t => activeWriterIdSet.has(t.id));
+    const inactiveTargets = offloadTargets.filter(t => !activeWriterIdSet.has(t.id));
 
-    const pickLatestBlob = (blobs: StoredChildThread[]): StoredChildThread | null => {
+    const normalizeChildrenImg = (children: ChildCommentRecord[]): ChildCommentRecord[] =>
+      children.map(child => ({
+        ...child,
+        img_url: child.img_url || child.img || ""
+      }));
+
+    const pickLatestBlob = (
+      blobs: StoredChildThread[]
+    ): Extract<StoredChildThread, { status: "ok" }> | null => {
       let best: { blob: Extract<StoredChildThread, { status: "ok" }>; ts: number; idx: number } | null = null;
       blobs.forEach((blob, idx) => {
         if (blob.status !== "ok" || (!blob.complete && blob.children.length === 0)) return;
@@ -1792,30 +1857,18 @@ export async function getChildCommentsDetailed(
       return best ? (best as { blob: Extract<StoredChildThread, { status: "ok" }> }).blob : null;
     };
 
-    const probeTargetGroup = async (group: ExternalStorageTarget[]): Promise<ChildCommentRecord[] | null> => {
+    const probeGroupBlobs = async (
+      group: ExternalStorageTarget[]
+    ): Promise<Extract<StoredChildThread, { status: "ok" }> | null> => {
       if (group.length === 0) return null;
-      if (group.length === 1) {
-        const target = group[0];
-        const blob = await readRemoteChildBlob(target, rootId);
-        if (blob.status === "ok" && (blob.complete || blob.children.length > 0)) {
-          return blob.children;
-        }
-        if (blob.status === "error") r2ReadFailed = true;
-        const rowRes = await readRemoteChildRows(target, rootId);
-        if (rowRes.status === "error") r2ReadFailed = true;
-        if (rowRes.children.length > 0) return rowRes.children;
-        return null;
-      }
-
-      // 多个可读外库共存时并发读 blob 并按 updated_at 选择最新权威副本（同时间戳优先 complete=true 及靠前顺序），
-      // 避免备库旧副本遮蔽主库新副本或反之。
       const blobs = await Promise.all(group.map(t => readRemoteChildBlob(t, rootId)));
       for (const blob of blobs) {
         if (blob.status === "error") r2ReadFailed = true;
       }
-      const winner = pickLatestBlob(blobs);
-      if (winner && winner.status === "ok") return winner.children;
+      return pickLatestBlob(blobs);
+    };
 
+    const probeGroupRows = async (group: ExternalStorageTarget[]): Promise<ChildCommentRecord[] | null> => {
       for (const target of group) {
         const rowRes = await readRemoteChildRows(target, rootId);
         if (rowRes.status === "error") r2ReadFailed = true;
@@ -1824,39 +1877,99 @@ export async function getChildCommentsDetailed(
       return null;
     };
 
-    const activeWinner = await probeTargetGroup(activeTargets);
-    if (activeWinner) return { data: activeWinner, degraded: r2ReadFailed };
-    const archiveWinner = await probeTargetGroup(archiveTargets);
-    if (archiveWinner) return { data: archiveWinner, degraded: r2ReadFailed };
-
-    let threadHash = "";
-    if (database) {
+    let mainThreadMetaLoaded = false;
+    let mainThreadMetaFailed = false;
+    let mainThreadHash = "";
+    let mainThreadSyncedAt: string | null = null;
+    const loadMainThreadMeta = async (): Promise<void> => {
+      if (mainThreadMetaLoaded) return;
+      mainThreadMetaLoaded = true;
+      if (!database) return;
       try {
         const row = await database.prepare(
-          `SELECT thread_hash FROM comment_threads WHERE root_id = ?`
-        ).bind(rootId).first<{ thread_hash?: string | null }>();
-        threadHash = typeof row?.thread_hash === "string" ? row.thread_hash.trim() : "";
+          `SELECT thread_hash, synced_at FROM comment_threads WHERE root_id = ?`
+        ).bind(rootId).first<{ thread_hash?: string | null; synced_at?: string | null }>();
+        mainThreadHash = typeof row?.thread_hash === "string" ? row.thread_hash.trim() : "";
+        mainThreadSyncedAt = typeof row?.synced_at === "string" ? row.synced_at.trim() || null : null;
       } catch {
-        threadHash = "";
+        mainThreadMetaFailed = true;
+        r2ReadFailed = true;
+        mainThreadHash = "";
+        mainThreadSyncedAt = null;
       }
+    };
+
+    let mainR2BlobLoaded = false;
+    let mainR2Blob: StoredChildThread = { status: "missing" };
+    const readMainR2Blob = async (): Promise<StoredChildThread> => {
+      if (mainR2BlobLoaded) return mainR2Blob;
+      mainR2BlobLoaded = true;
+      await loadMainThreadMeta();
+      const stored = await readStoredChildThread(bucket, rootId, {
+        threadHash: mainThreadHash || undefined,
+        cacheOrigin: opts?.cacheOrigin
+      });
+      if (stored.status === "error") {
+        r2ReadFailed = true;
+        mainR2Blob = stored;
+      } else if (stored.status === "ok") {
+        // 优先信任主 R2 对象自身有效的 updatedAt；仅在历史/降级对象缺少有效 updatedAt 时
+        // 才回退到主 D1 comment_threads.synced_at，避免仅计数更新/R2 PUT 失败推进 synced_at 导致旧快照反超外库。
+        const storedMs = parseTimestampMs(stored.updatedAt);
+        const effectiveUpdatedAt = storedMs !== null ? stored.updatedAt : mainThreadSyncedAt;
+        mainR2Blob = { ...stored, updatedAt: effectiveUpdatedAt };
+      } else {
+        mainR2Blob = stored;
+      }
+      return mainR2Blob;
+    };
+
+    // 1) 若当前存在真正活跃（未熔断隔离）的外部写入目标，先查活跃目标 blob；
+    //    若主库 comment_threads.synced_at 严格更新或元数据查询失败，再拉主 R2 按 updatedAt 择新；
+    //    若活跃目标无 blob，则先探测活跃目标子评论行，避免被更旧的主 R2 / 归档快照遮蔽。
+    if (activeTargets.length > 0) {
+      const [activeBlob] = await Promise.all([
+        probeGroupBlobs(activeTargets),
+        database ? loadMainThreadMeta() : Promise.resolve()
+      ]);
+      if (activeBlob) {
+        const activeMs = parseTimestampMs(activeBlob.updatedAt);
+        const mainMs = parseTimestampMs(mainThreadSyncedAt);
+        if (mainThreadMetaFailed || (mainMs !== null && (activeMs === null || mainMs > activeMs))) {
+          const mainBlob = await readMainR2Blob();
+          const winner = pickLatestBlob([mainBlob, activeBlob]);
+          if (winner) {
+            return { data: normalizeChildrenImg(winner.children), degraded: r2ReadFailed };
+          }
+        }
+        return { data: normalizeChildrenImg(activeBlob.children), degraded: r2ReadFailed };
+      }
+      const activeRows = await probeGroupRows(activeTargets);
+      if (activeRows) return { data: activeRows, degraded: r2ReadFailed };
     }
 
-    const stored = await readStoredChildThread(bucket, rootId, {
-      threadHash: threadHash || undefined,
-      cacheOrigin: opts?.cacheOrigin
-    });
-    if (stored.status === "ok" && (stored.complete || stored.children.length > 0)) {
-      // 历史 R2 对象可能只有 img 没有 img_url：两个字段都补齐，前端读任一都能取到图
+    // 2) 无活跃外写目标（如仅剩 archive 归档库、未达阈值 overflow 库或外库被熔断隔离），
+    //    或活跃外库均无 blob/行时：并发读取主 R2 与非活跃外库 blob，按 updatedAt 选择最新权威快照，
+    //    避免 archive/旧外库快照永久遮蔽主 R2 新写入或降级回写。
+    const [mainBlob, inactiveBlob] = await Promise.all([
+      readMainR2Blob(),
+      probeGroupBlobs(inactiveTargets)
+    ]);
+    const latestBlob = pickLatestBlob(
+      activeTargets.length === 0
+        ? [mainBlob, ...(inactiveBlob ? [inactiveBlob] : [])]
+        : [...(inactiveBlob ? [inactiveBlob] : []), mainBlob]
+    );
+    if (latestBlob) {
       return {
-        data: stored.children.map(child => ({
-          ...child,
-          img_url: child.img_url || child.img || ""
-        })),
-        // 外部库读取失败后回退到的主 R2 迁移前旧快照同样必须标 degraded 禁缓存
+        data: normalizeChildrenImg(latestBlob.children),
         degraded: r2ReadFailed
       };
     }
-    if (stored.status === "error") r2ReadFailed = true;
+
+    // 3) 各库均无楼中楼 blob 时，兜底扫描非活跃外库远程 comments 子评论行
+    const inactiveRows = await probeGroupRows(inactiveTargets);
+    if (inactiveRows) return { data: inactiveRows, degraded: r2ReadFailed };
   }
 
   if (!database) {

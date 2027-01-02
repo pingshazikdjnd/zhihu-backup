@@ -18,7 +18,7 @@ import { isAvatarUrlChanged, isSignificantCounterDelta } from "../utils/hash.js"
 import { withKeyLock } from "./lock.js";
 import { buildSearchText, computeContentHash, normalizeHtmlForHash, safeTruncate } from "shared";
 import type { IngestContentInput } from "shared";
-import { purgeR2EdgeCache } from "../utils/r2-cache.js";
+import { evictR2MemoryCache, purgeR2EdgeCache } from "../utils/r2-cache.js";
 
 export { computeContentHash, normalizeHtmlForHash };
 
@@ -707,7 +707,8 @@ export async function listContents(params: { type?: string; q?: string; author?:
 
   const orderBy =
     params.sort === "vote"
-      ? `c.voteup_count DESC, COALESCE(NULLIF(c.created_time, ''), NULLIF(c.updated_time, ''), '1970-01-01') DESC`
+      // 与迁移 0009 的 idx_contents_voteup_last_seen(voteup_count DESC, last_seen_at DESC) 完全对齐，避免全表 TEMP B-TREE 排序
+      ? `c.voteup_count DESC, c.last_seen_at DESC`
       : params.sort === "time" || params.author
       ? `COALESCE(NULLIF(c.created_time, ''), NULLIF(c.updated_time, ''), '1970-01-01') DESC, CAST(c.source_id AS INTEGER) DESC`
       : `c.last_seen_at DESC`;
@@ -790,6 +791,8 @@ export async function deleteContentByPk(
     ).all<{ version_hash: string }>(pk);
 
     const threadR2Keys: string[] = [];
+    const threadEdgePurgeEntries: Array<{ key: string; cacheVersion?: string }> = [];
+    const seenThreadEdgeEntries = new Set<string>();
     let lastRootId = "";
     let scannedThreads = 0;
     let lastBatchSize = 0;
@@ -799,14 +802,30 @@ export async function deleteContentByPk(
       usedSubrequests++;
       const batchRows = await db.prepare(
         lastRootId
-          ? `SELECT root_id, r2_key FROM comment_threads WHERE content_pk = ? AND root_id > ? ORDER BY root_id ASC LIMIT ?`
-          : `SELECT root_id, r2_key FROM comment_threads WHERE content_pk = ? ORDER BY root_id ASC LIMIT ?`
-      ).all<{ root_id: string; r2_key: string }>(...(lastRootId ? [pk, lastRootId, THREAD_PAGE_SIZE] : [pk, THREAD_PAGE_SIZE]));
+          ? `SELECT root_id, r2_key, thread_hash FROM comment_threads WHERE content_pk = ? AND root_id > ? ORDER BY root_id ASC LIMIT ?`
+          : `SELECT root_id, r2_key, thread_hash FROM comment_threads WHERE content_pk = ? ORDER BY root_id ASC LIMIT ?`
+      ).all<{ root_id: string; r2_key: string; thread_hash?: string | null }>(
+        ...(lastRootId ? [pk, lastRootId, THREAD_PAGE_SIZE] : [pk, THREAD_PAGE_SIZE])
+      );
       lastBatchSize = batchRows.length;
       if (batchRows.length === 0) break;
       scannedThreads += batchRows.length;
       for (const t of batchRows) {
-        if (t.r2_key) threadR2Keys.push(t.r2_key);
+        if (t.r2_key) {
+          threadR2Keys.push(t.r2_key);
+          if (!seenThreadEdgeEntries.has(t.r2_key)) {
+            seenThreadEdgeEntries.add(t.r2_key);
+            threadEdgePurgeEntries.push({ key: t.r2_key });
+          }
+          const ver = typeof t.thread_hash === "string" ? t.thread_hash.trim() : "";
+          if (ver) {
+            const verKey = `${t.r2_key}?v=${ver}`;
+            if (!seenThreadEdgeEntries.has(verKey)) {
+              seenThreadEdgeEntries.add(verKey);
+              threadEdgePurgeEntries.push({ key: t.r2_key, cacheVersion: ver });
+            }
+          }
+        }
       }
       lastRootId = batchRows[batchRows.length - 1].root_id;
       if (batchRows.length < THREAD_PAGE_SIZE) break;
@@ -831,15 +850,31 @@ export async function deleteContentByPk(
       if (v.version_hash) hashes.add(v.version_hash);
     }
 
-    // 两阶段安全删除：在删除主 R2 对象之前，先以 O(1) 主键更新将 D1 的 content_md 置空并把
-    // content_hash 标记为 `__deleting__:<rawHash>`。
-    // - 若后续 R2 删除或 D1 batch 失败且用户重试删除：可从前缀还原原 hash，不丢失任何待清理对象；
-    // - 若用户放弃重试删除：后续普通同步看到的 `has_body=0` 且 hash 不匹配，会自动触发重新抓取与 R2 补写。
+    // 两阶段安全删除：在删除主 R2 对象之前，先将 D1 的 content_md 置空并把
+    // content_hash 标记为 `__deleting__:<rawHash>`，同时重置 comment_threads 哈希/完成态（保留 r2_key）。
+    // - 若后续 R2 删除或 D1 batch 失败且用户重试删除：可从前缀还原原 hash 且保留全部 thread r2_key，不丢失待清理对象；
+    // - 若用户放弃重试删除：后续普通同步看到 `has_body=0` / hash 不匹配与 thread_hash 为空，会自动重新补写正文与楼中楼 R2。
     if (bucket) {
       const deletingHash = `${DELETING_CONTENT_HASH_PREFIX}${rawExistingHash}`;
+      const phase1Stmts: any[] = [];
       if (existing.content_hash !== deletingHash || existing.content_md) {
+        phase1Stmts.push(
+          db.prepare(`UPDATE contents SET content_md = '', content_hash = ? WHERE pk = ?`).raw(deletingHash, pk)
+        );
+      }
+      if (threadR2Keys.length > 0) {
+        phase1Stmts.push(
+          db.prepare(
+            `UPDATE comment_threads SET thread_hash = '', incoming_hash = '', preview_json = '[]', is_complete = 0 WHERE content_pk = ?`
+          ).raw(pk)
+        );
+      }
+      if (phase1Stmts.length === 1 && (existing.content_hash !== deletingHash || existing.content_md)) {
         usedSubrequests++;
         await db.prepare(`UPDATE contents SET content_md = '', content_hash = ? WHERE pk = ?`).run(deletingHash, pk);
+      } else if (phase1Stmts.length > 0) {
+        usedSubrequests++;
+        await db.batch(phase1Stmts);
       }
 
       const r2Keys: string[] = [`html/${pk}`, `md/${pk}`];
@@ -854,6 +889,9 @@ export async function deleteContentByPk(
         usedSubrequests++;
         const chunk = uniqueR2Keys.slice(i, i + 1000);
         await bucket.delete(chunk);
+        // 零子请求成本：主 R2 删除成功后立即驱逐进程内正文与楼中楼（含 ?v= 版本键）缓存，
+        // 即使后续 D1 batch 失败、子请求预算耗尽或本地 HTTP 无 cacheOrigins 也不会继续返回已删对象。
+        for (const k of chunk) evictR2MemoryCache(k);
       }
     }
 
@@ -1035,19 +1073,43 @@ export async function deleteContentByPk(
         });
       }
 
-      // 优先保障外部持久存储清理后，再用剩余子请求预算清理 R2 边缘缓存；预算不足时截断并标记 partialCleanup
-      if (cacheOrigins && cacheOrigins.length > 0 && urgentHtmlKeys.length > 0) {
-        const perKeyCost = cacheOrigins.length;
+      // 优先保障外部持久存储清理后，再用剩余子请求预算清理 R2 边缘缓存（cacheOrigins 为空时仍回落默认 EDGE_CACHE_ORIGIN）；
+      // 预算不足时截断并标记 partialCleanup。进程内内存缓存已在 bucket.delete 后无条件驱逐。
+      const effectiveOrigins = cacheOrigins && cacheOrigins.length > 0 ? cacheOrigins : undefined;
+      const perKeyCost = effectiveOrigins ? effectiveOrigins.length : 1;
+      if (urgentHtmlKeys.length > 0) {
         const allowedKeys = Math.min(urgentHtmlKeys.length, Math.floor(remainingBudget / perKeyCost));
         if (allowedKeys > 0) {
           remainingBudget -= allowedKeys * perKeyCost;
           const keysToPurge = urgentHtmlKeys.slice(0, allowedKeys);
-          await Promise.allSettled(keysToPurge.map(k => purgeR2EdgeCache(k, { cacheOrigins })));
+          await Promise.allSettled(keysToPurge.map(k => purgeR2EdgeCache(k, { cacheOrigins: effectiveOrigins })));
         }
         if (allowedKeys < urgentHtmlKeys.length) {
           partialCleanup = true;
           console.warn(
             `[deleteContentByPk] skipped ${urgentHtmlKeys.length - allowedKeys}/${urgentHtmlKeys.length} edge cache purge(s) for ${pk}: subrequest budget exceeded`
+          );
+        }
+      }
+      if (threadEdgePurgeEntries.length > 0) {
+        const allowedThreads = Math.min(threadEdgePurgeEntries.length, Math.floor(remainingBudget / perKeyCost));
+        if (allowedThreads > 0) {
+          remainingBudget -= allowedThreads * perKeyCost;
+          await Promise.allSettled(
+            threadEdgePurgeEntries
+              .slice(0, allowedThreads)
+              .map(entry =>
+                purgeR2EdgeCache(entry.key, {
+                  cacheOrigins: effectiveOrigins,
+                  cacheVersion: entry.cacheVersion
+                })
+              )
+          );
+        }
+        if (allowedThreads < threadEdgePurgeEntries.length) {
+          partialCleanup = true;
+          console.warn(
+            `[deleteContentByPk] skipped ${threadEdgePurgeEntries.length - allowedThreads}/${threadEdgePurgeEntries.length} thread edge cache purge(s) for ${pk}: subrequest budget exceeded`
           );
         }
       }

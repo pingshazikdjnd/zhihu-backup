@@ -223,6 +223,9 @@ authRoutes.post("/write-token", async c => {
   if (newToken.length < 8 || newToken.length > 128) {
     return c.json({ error: "新密码长度需在 8 到 128 个字符之间" }, 400);
   }
+  if (!/^[ \x21-\x7E]+$/.test(newToken)) {
+    return c.json({ error: "新密码仅支持 ASCII 可见字符（可含空格），请勿包含中文、emoji 或换行" }, 400);
+  }
 
   let activeTokenInfo: { token: string; source: WriteTokenSource };
   try {
@@ -467,9 +470,11 @@ authRoutes.post("/settings", async c => {
         if (!unchangedLegacy) return c.json({ error: urlError }, 400);
       }
 
-      const prevOrigin = originOf(existingDbBase || envBase);
+      // 未显式配置 DB/env baseUrl 时，getFallbackAiConfig 会回落到默认本地网关 http://127.0.0.1:8788/v1；
+      // 若此时 DB 已存旧 API Key，修改为其他 Origin 同样属于跨源切换，禁止沿用旧密钥。
+      const prevOrigin = originOf(existingDbBase || envBase || "http://127.0.0.1:8788/v1");
       const nextOrigin = parsedUrl ? parsedUrl.origin : "";
-      const originChanged = Boolean(nextOrigin && prevOrigin && nextOrigin !== prevOrigin);
+      const originChanged = Boolean(nextOrigin && (!prevOrigin || nextOrigin !== prevOrigin));
       const hasExistingDbKey = Boolean(currentCfg.hasFallbackAiKey);
       const hasEnvKey = Boolean(String(c.env.FALLBACK_AI_API_KEY || "").trim());
       if (originChanged && !rawIncomingKey && (hasExistingDbKey || (!existingDbBase && hasEnvKey))) {

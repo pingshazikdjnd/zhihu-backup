@@ -9773,9 +9773,25 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
     const onlyRes = await (await callWorker(envChg, "/api/changes?only_comments=true")).json();
     assert.equal(onlyRes.data.length, 1);
     assert.equal(onlyRes.data[0].event_type, "comment.added");
+    const capturedOnlySql = onlyChgSql.find(
+      s =>
+        s.includes("event_type = 'comment.added'") &&
+        s.includes("event_type = 'comment.updated'") &&
+        s.includes("event_type = 'comment.deleted'") &&
+        s.includes("UNION ALL")
+    );
     assert.ok(
-      onlyChgSql.some(s => s.includes("event_type >= 'comment.' AND event_type < 'comment/'")),
-      "only_comments=true must use index-friendly range predicate"
+      capturedOnlySql,
+      "only_comments=true must use 3-branch indexed equality UNION ALL to avoid TEMP B-TREE"
+    );
+    const onlyPlan = envChg.DB.sqlite
+      .prepare(`EXPLAIN QUERY PLAN ${capturedOnlySql}`)
+      .all(100, 100, 100, 100)
+      .map(r => String(r.detail || ""))
+      .join("\n");
+    assert.ok(
+      onlyPlan.includes("idx_change_events_type_time"),
+      `Captured only_comments SQL must hit idx_change_events_type_time, got:\n${onlyPlan}`
     );
     let timeoutCalls = 0;
     envChg.DB.prepare = sql => {
@@ -9919,46 +9935,77 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
       "meta/questions_page1.json",
       JSON.stringify({ at: Date.now(), data: [{ question_id: "q-stale", title: "Stale Q" }], total: 1 })
     );
-    let releaseQDel;
-    const origQRaceDel = envQRace.BUCKET.delete.bind(envQRace.BUCKET);
-    let delIntercepted = false;
-    envQRace.BUCKET.delete = async key => {
-      if (key === "meta/questions_page1.json" && !delIntercepted) {
-        delIntercepted = true;
-        await new Promise(resolve => { releaseQDel = resolve; });
+    let releaseQInv;
+    const origQRacePut = envQRace.BUCKET.put.bind(envQRace.BUCKET);
+    let invPutIntercepted = false;
+    envQRace.BUCKET.put = async (key, val, opts) => {
+      if (key === "meta/questions_page1.json" && !invPutIntercepted) {
+        invPutIntercepted = true;
+        await new Promise(resolve => { releaseQInv = resolve; });
       }
-      return origQRaceDel(key);
+      return origQRacePut(key, val, opts);
     };
     const invPromise = questionsRouteMod.invalidateQuestionsPage1Cache(envQRace);
     await new Promise(resolve => setTimeout(resolve, 5));
-    // Concurrent read while delete is still pending sees the old R2 object
+    // Concurrent read while invalidation tombstone put is pending must bypass stale R2 object (invalidatingCount > 0)
     const duringDelRes = await (await callWorker(envQRace, "/api/questions?page=1")).json();
-    assert.equal(duringDelRes.total, 1);
-    releaseQDel?.();
+    assert.equal(duringDelRes.total, 0, "In-flight invalidation must prevent concurrent reads from serving stale R2 snapshot");
+    releaseQInv?.();
     await invPromise;
-    // After invalidation completes, memory cache must be cleared again so next read recomputes from empty D1
+    // After invalidation completes, memory cache must stay invalidated so next read recomputes from empty D1
     const afterDelRes = await (await callWorker(envQRace, "/api/questions?page=1")).json();
-    assert.equal(afterDelRes.total, 0, "Post-delete cache re-invalidation must prevent stale R2 read from sticking in memory");
+    assert.equal(afterDelRes.total, 0, "Post-invalidation cache check must prevent stale R2 read from sticking in memory");
 
-    // Race (b): late BUCKET.put finishing after invalidateQuestionsPage1Cache must delete the resurrected R2 object
+    // Race (b): late BUCKET.put finishing after invalidateQuestionsPage1Cache must not resurrect pre-delete data in R2
     const envQPutRace = makeEnv();
+    envQPutRace.DB.sqlite
+      .prepare(
+        `INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, author_name, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+         VALUES ('answer:qrace-1', 'answer', 'qrace-1', 'Q Stale', 'q-race-1', 'Q Stale', 'https://zhihu.com/q/q-race-1/a/qrace-1', 'A', '', '', 'h', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`
+      )
+      .run();
+    envQPutRace.DB.sqlite
+      .prepare(`INSERT INTO upvotes (content_pk, upvote_time, first_seen_at, last_seen_at) VALUES ('answer:qrace-1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`)
+      .run();
     let releaseQPut;
+    let notifyPutEntered;
+    const putEntered = new Promise(resolve => { notifyPutEntered = resolve; });
     let putIntercepted = false;
+    let delayedPutResult = Symbol("pending");
     const origQPutRace = envQPutRace.BUCKET.put.bind(envQPutRace.BUCKET);
     envQPutRace.BUCKET.put = async (key, val, opts) => {
-      if (key === "meta/questions_page1.json" && !putIntercepted) {
+      let isSnapshotPut = false;
+      if (key === "meta/questions_page1.json") {
+        try {
+          isSnapshotPut = Number(JSON.parse(String(val))?.at) > 0;
+        } catch {
+          isSnapshotPut = false;
+        }
+      }
+      if (isSnapshotPut && !putIntercepted) {
         putIntercepted = true;
+        notifyPutEntered?.();
         await new Promise(resolve => { releaseQPut = resolve; });
+        delayedPutResult = await origQPutRace(key, val, opts);
+        return delayedPutResult;
       }
       return origQPutRace(key, val, opts);
     };
     const coldPageReq = callWorker(envQPutRace, "/api/questions?page=1");
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await putEntered;
+    envQPutRace.DB.sqlite.prepare(`DELETE FROM upvotes WHERE content_pk = 'answer:qrace-1'`).run();
+    envQPutRace.DB.sqlite.prepare(`DELETE FROM contents WHERE pk = 'answer:qrace-1'`).run();
     await questionsRouteMod.invalidateQuestionsPage1Cache(envQPutRace);
     releaseQPut?.();
-    await coldPageReq;
+    const coldPageJson = await (await coldPageReq).json();
+    assert.equal(delayedPutResult, null, "Delayed stale snapshot put must be rejected by R2 ETag CAS (return null)");
+    assert.equal(coldPageJson.total, 0, "Foreground request invalidated mid-put must retry and return post-delete total=0");
     const r2AfterLatePut = await envQPutRace.BUCKET.get("meta/questions_page1.json");
-    assert.equal(r2AfterLatePut, null, "Late BUCKET.put after invalidation must clean up resurrected R2 snapshot");
+    const r2AfterLateParsed = r2AfterLatePut ? JSON.parse(await r2AfterLatePut.text()) : null;
+    assert.ok(
+      r2AfterLateParsed === null || (r2AfterLateParsed.total === 0 && !JSON.stringify(r2AfterLateParsed).includes("q-race-1")),
+      "Late BUCKET.put after invalidation must never resurrect deleted question q-race-1 in R2"
+    );
 
     // [CodeRabbit #7 & #8] recommend-feed: (a) single rescued category fills up to 450 when normal rows are absent; (b) in-flight pool/feed writeback skips stale cache after invalidateRecommendCache
     const recFeedMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "recommend-feed.ts"), workerOverrides));
@@ -10096,32 +10143,31 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
       globalThis.fetch = prevFetchForDeg;
     }
 
-    // [CodeRabbit #2 round-2] Compensating delete in computeAndStoreQuestionsPage1 must re-invalidate memory cache so concurrent GET during delete cannot stick stale data
+    // [CodeRabbit #2 round-2] ETag CAS + at=0 tombstone in computeAndStoreQuestionsPage1 rejects late pre-delete put so concurrent GET never sees resurrected stale data
     const envQCompRace = makeEnv();
     let releaseCompPut;
-    let releaseCompDel;
+    let notifyCompPutEntered;
+    const compPutEntered = new Promise(resolve => { notifyCompPutEntered = resolve; });
     let compPutHit = false;
-    let compDelCalls = 0;
-    let compDelSecondReady;
-    const compDelSecondEntered = new Promise(resolve => { compDelSecondReady = resolve; });
+    let delayedCompPutResult = Symbol("pending");
     const origCompPut = envQCompRace.BUCKET.put.bind(envQCompRace.BUCKET);
-    const origCompDel = envQCompRace.BUCKET.delete.bind(envQCompRace.BUCKET);
     envQCompRace.BUCKET.put = async (key, val, opts) => {
-      if (key === "meta/questions_page1.json" && !compPutHit) {
-        compPutHit = true;
-        await new Promise(resolve => { releaseCompPut = resolve; });
-      }
-      return origCompPut(key, val, opts);
-    };
-    envQCompRace.BUCKET.delete = async key => {
+      let isSnapshotPut = false;
       if (key === "meta/questions_page1.json") {
-        compDelCalls++;
-        if (compDelCalls === 2) {
-          compDelSecondReady?.();
-          await new Promise(resolve => { releaseCompDel = resolve; });
+        try {
+          isSnapshotPut = Number(JSON.parse(String(val))?.at) > 0;
+        } catch {
+          isSnapshotPut = false;
         }
       }
-      return origCompDel(key);
+      if (isSnapshotPut && !compPutHit) {
+        compPutHit = true;
+        notifyCompPutEntered?.();
+        await new Promise(resolve => { releaseCompPut = resolve; });
+        delayedCompPutResult = await origCompPut(key, val, opts);
+        return delayedCompPutResult;
+      }
+      return origCompPut(key, val, opts);
     };
     envQCompRace.DB.sqlite.prepare(`
       INSERT INTO contents (pk, source_type, source_id, title, question_id, question_title, source_url, content_html, content_md, content_hash, first_seen_at, last_seen_at)
@@ -10132,19 +10178,16 @@ test("Post-merge hardening: P0-1 redaction, P1-1..4 recommend/changes/questions,
       VALUES ('answer:qcomp', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
     `).run();
     const coldCompReq = callWorker(envQCompRace, "/api/questions?page=1");
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await compPutEntered;
     envQCompRace.DB.sqlite.prepare(`DELETE FROM upvotes WHERE content_pk = 'answer:qcomp'`).run();
     envQCompRace.DB.sqlite.prepare(`DELETE FROM contents WHERE pk = 'answer:qcomp'`).run();
     await questionsRouteMod.invalidateQuestionsPage1Cache(envQCompRace);
     releaseCompPut?.();
-    await compDelSecondEntered;
-    // During compensating delete, concurrent GET reads resurrected stale R2 object
-    const midCompRead = await (await callWorker(envQCompRace, "/api/questions?page=1")).json();
-    assert.equal(midCompRead.total, 1);
-    releaseCompDel?.();
-    await coldCompReq;
+    const coldCompJson = await (await coldCompReq).json();
+    assert.equal(delayedCompPutResult, null, "Delayed pre-delete put must hit R2 ETag CAS conflict (return null)");
+    assert.equal(coldCompJson.total, 0, "Stale put rejected by ETag CAS must retry and return post-delete total=0");
     const afterCompRead = await (await callWorker(envQCompRace, "/api/questions?page=1")).json();
-    assert.equal(afterCompRead.total, 0, "Compensating delete must invalidate memory cache so concurrent read during delete does not stick");
+    assert.equal(afterCompRead.total, 0, "ETag CAS tombstone must prevent resurrected stale data from sticking in R2 or memory");
 
     authMod.invalidateExternalTargetsCache();
   } finally {
@@ -10722,5 +10765,559 @@ test("Operational scripts audit fixes: SSRF block, secret redaction, and fail-cl
     assert.equal(resumed.accountFingerprint, accFpA);
   } finally {
     rmSync(progDir, { recursive: true, force: true });
+  }
+});
+
+test("Worker cache, lock & delete audit fixes: stats ?fresh=1 CAS, questions tombstone, withKeyLock lease, deleteContentByPk Phase-1 & memory eviction", async () => {
+  // 1) /api/stats?fresh=1 CAS conflict must NOT discard fresh D1 stats for >5m-old R2 snapshot
+  {
+    const envStats = makeEnv();
+    await callWorker(
+      envStats,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "88101",
+        title: "Stats CAS Fresh",
+        sourceUrl: "https://www.zhihu.com/question/1/answer/88101",
+        contentHtml: "<p>s1</p>"
+      })
+    );
+    const s1 = await (await callWorker(envStats, "/api/stats?fresh=1")).json();
+    assert.equal(s1.total_contents, 1);
+
+    await envStats.BUCKET.put(
+      "meta/stats_cache.json",
+      JSON.stringify({
+        at: Date.now() - 10 * 60_000,
+        data: { ...s1, total_contents: 1 }
+      })
+    );
+    envStats.DB.sqlite
+      .prepare(
+        `INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, excerpt, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+         VALUES ('answer:88102', 'answer', '88102', 'T2', 'https://www.zhihu.com/question/1/answer/88102', 'A', '', '', 's2', 'h2', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`
+      )
+      .run();
+    const sFresh = await (
+      await callWorker(envStats, "/api/stats?fresh=1", { headers: { authorization: "Bearer test-secret" } })
+    ).json();
+    assert.equal(sFresh.total_contents, 2, "P1: ?fresh=1 CAS conflict must retry/return fresh D1 count, not 10m-old R2 snapshot");
+  }
+
+  // 2) /api/questions CAS tombstone carries unique rev to prevent ETag ABA
+  {
+    const questionsMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "questions.ts"), workerOverrides));
+    const envQCas = makeEnv();
+    await envQCas.BUCKET.put(
+      "meta/questions_page1.json",
+      JSON.stringify({ at: Date.now() - 10 * 60_000, data: [{ question_id: "q-old" }], total: 1 })
+    );
+    await questionsMod.invalidateQuestionsPage1Cache(envQCas);
+    const tombObj = await envQCas.BUCKET.get("meta/questions_page1.json");
+    assert.ok(tombObj, "invalidateQuestionsPage1Cache must write at=0 tombstone to R2");
+    const tombParsed = JSON.parse(await tombObj.text());
+    assert.equal(tombParsed.at, 0);
+    assert.ok(typeof tombParsed.rev === "string" && tombParsed.rev.length > 0, "Tombstone must carry unique rev to prevent ETag ABA");
+    await questionsMod.invalidateQuestionsPage1Cache(envQCas);
+    const tombObj2 = await envQCas.BUCKET.get("meta/questions_page1.json");
+    const tombParsed2 = JSON.parse(await tombObj2.text());
+    assert.equal(tombParsed2.at, 0);
+    assert.notEqual(tombParsed2.rev, tombParsed.rev, "Repeated invalidation must mint a distinct rev to prevent ETag ABA");
+  }
+
+  // 3) withKeyLock recovers after lease expiration when previous holder hangs
+  {
+    const lockMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "lock.ts"), workerOverrides));
+    let releaseHung;
+    const hungPromise = lockMod.withKeyLock(
+      "lease-test-key",
+      () => new Promise(resolve => { releaseHung = resolve; }),
+      { leaseMs: 35 }
+    );
+    const started = Date.now();
+    const secondResult = await lockMod.withKeyLock(
+      "lease-test-key",
+      async () => "recovered",
+      { leaseMs: 500 }
+    );
+    assert.equal(secondResult, "recovered");
+    assert.ok(Date.now() - started >= 20, "Second waiter must wait until first holder's lease expires");
+    releaseHung?.("late");
+    await hungPromise;
+  }
+
+  // 4) deleteContentByPk Phase-1 resets comment_threads hashes on D1 batch failure + evicts memory cache even when cacheOrigins=[]
+  {
+    const r2CacheMod = await import(await moduleUrlFor(path.join(workerSrc, "utils", "r2-cache.ts"), workerOverrides));
+    const envDel = makeEnv();
+    const ing = await (
+      await callWorker(
+        envDel,
+        "/ingest/content",
+        authJson("test-secret", {
+          sourceType: "answer",
+          sourceId: "88201",
+          title: "删帖 Phase-1 与内存缓存驱逐测试",
+          sourceUrl: "https://www.zhihu.com/question/1/answer/88201",
+          contentHtml: "<p>delete cache test body</p>"
+        })
+      )
+    ).json();
+    const cmDelRes = await callWorker(
+      envDel,
+      "/ingest/comments-by-root",
+      authJson("test-secret", {
+        contentPk: "answer:88201",
+        partial: false,
+        allRootIds: ["r-del-1"],
+        roots: [
+          {
+            id: "r-del-1",
+            author: "A",
+            content: "root",
+            likes: 1,
+            childCount: 1,
+            isChildrenComplete: true,
+            children: [{ id: "c-del-1", parentId: "r-del-1", author: "B", content: "reply", likes: 0 }]
+          }
+        ]
+      })
+    );
+    assert.equal(cmDelRes.status, 200);
+    const htmlKey = `html/answer:88201/${ing.hash}`;
+    assert.ok(await r2CacheMod.getR2TextWithEdgeCache(envDel.BUCKET, htmlKey, { skipEdge: true }));
+    assert.ok(await r2CacheMod.getR2TextWithEdgeCache(envDel.BUCKET, "childcomments/r-del-1.json", { skipEdge: true }));
+
+    const origBatch = envDel.DB.batch.bind(envDel.DB);
+    let batchCount = 0;
+    envDel.DB.batch = async stmts => {
+      batchCount += 1;
+      if (batchCount === 2) throw new Error("injected phase-2 delete failure");
+      return origBatch(stmts);
+    };
+    const failDel = await callWorker(envDel, "/api/contents/answer%3A88201/delete", authJson("test-secret", {}));
+    assert.ok(failDel.status >= 500);
+    const threadRow = envDel.DB.sqlite
+      .prepare(`SELECT r2_key, thread_hash, incoming_hash, preview_json, is_complete FROM comment_threads WHERE root_id = 'r-del-1'`)
+      .get();
+    assert.equal(threadRow.r2_key, "childcomments/r-del-1.json");
+    assert.equal(threadRow.thread_hash, "");
+    assert.equal(threadRow.incoming_hash, "");
+    assert.equal(threadRow.preview_json, "[]");
+    assert.equal(threadRow.is_complete, 0);
+    assert.equal(
+      await r2CacheMod.getR2TextWithEdgeCache(envDel.BUCKET, htmlKey, { skipEdge: true }),
+      null,
+      "Deleted HTML must be evicted from process memory cache immediately after bucket.delete"
+    );
+    assert.equal(
+      await r2CacheMod.getR2TextWithEdgeCache(envDel.BUCKET, "childcomments/r-del-1.json", { skipEdge: true }),
+      null,
+      "Deleted childcomments must be evicted from process memory cache immediately after bucket.delete"
+    );
+  }
+
+  // 5) CodeRabbit PR #31 regressions:
+  //    5a) Remote comment count failure keeps main comments_counted_at (6h throttle) and only retries remote via remote_comments_retry_at
+  //    5b) R2 put failure preserves fresher local comments_counted_at when refreshing ETag from older R2 snapshot
+  {
+    const envMeta = makeEnv();
+    envMeta.DB.sqlite
+      .prepare(
+        `INSERT INTO contents (pk, source_type, source_id, title, source_url, author_name, excerpt, content_html, content_md, content_hash, first_seen_at, last_seen_at)
+         VALUES ('answer:88301', 'answer', '88301', 'Stats Throttle', 'https://www.zhihu.com/question/1/answer/88301', 'A', '', '', 'b', 'h', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`
+      )
+      .run();
+    envMeta.DB.sqlite
+      .prepare(
+        `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+         VALUES ('c-st-1', 'answer:88301', NULL, 'U', 'hi', 1, 'hc1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 0, 0)`
+      )
+      .run();
+    let mainCommentCountScans = 0;
+    const origPrepMeta = envMeta.DB.prepare.bind(envMeta.DB);
+    envMeta.DB.prepare = sql => {
+      if (/SELECT\s+count\(\*\)\s+as\s+c\s+FROM\s+comments\b/i.test(String(sql || ""))) {
+        mainCommentCountScans += 1;
+      }
+      return origPrepMeta(sql);
+    };
+    // Seed an old (7h) R2 snapshot and fail R2 put so local cache stores etag: undefined
+    await envMeta.BUCKET.put(
+      "meta/stats_cache.json",
+      JSON.stringify({
+        at: Date.now() - 7 * 60 * 60_000,
+        data: { total_comments: 1, main_total_comments: 1, comments_counted_at: Date.now() - 7 * 60 * 60_000 }
+      })
+    );
+    const origPutMeta = envMeta.BUCKET.put.bind(envMeta.BUCKET);
+    envMeta.BUCKET.put = async (key, value, opts) => {
+      if (key === "meta/stats_cache.json") throw new Error("injected R2 put outage");
+      return origPutMeta(key, value, opts);
+    };
+    const r1 = await (
+      await callWorker(envMeta, "/api/stats?fresh=1", { headers: { authorization: "Bearer test-secret" } })
+    ).json();
+    const r2 = await (
+      await callWorker(envMeta, "/api/stats?fresh=1", { headers: { authorization: "Bearer test-secret" } })
+    ).json();
+    assert.equal(r1.total_comments, 1);
+    assert.equal(r2.total_comments, 1);
+    assert.equal(
+      mainCommentCountScans,
+      1,
+      "Re-reading ETag from 7h-old R2 snapshot after put failure must preserve fresher local comments_counted_at (1 scan, not 2)"
+    );
+  }
+
+  //    5c) invalidateQuestionsPage1Cache writes unconditional tombstone fallback even when R2 get fails twice
+  {
+    const questionsMod = await import(await moduleUrlFor(path.join(workerSrc, "routes", "questions.ts"), workerOverrides));
+    const envQGetFail = makeEnv();
+    await envQGetFail.BUCKET.put(
+      "meta/questions_page1.json",
+      JSON.stringify({ at: Date.now(), startedAt: Date.now(), data: [{ question_id: "q-stale-getfail" }], total: 1 })
+    );
+    const origGet = envQGetFail.BUCKET.get.bind(envQGetFail.BUCKET);
+    let failGet = true;
+    envQGetFail.BUCKET.get = async key => {
+      if (key === "meta/questions_page1.json" && failGet) throw new Error("injected R2 get outage");
+      return origGet(key);
+    };
+    await questionsMod.invalidateQuestionsPage1Cache(envQGetFail);
+    failGet = false;
+    const afterObj = await envQGetFail.BUCKET.get("meta/questions_page1.json");
+    assert.ok(afterObj);
+    const afterParsed = JSON.parse(await afterObj.text());
+    assert.equal(afterParsed.at, 0, "Fallback tombstone must still overwrite stale R2 snapshot when R2 get fails twice");
+    assert.equal(afterParsed.total, 0);
+  }
+});
+
+test("Comments & external-storage audit fixes: sort=hot live_only probe, cursor lower-sort-key move, jumpOffset tombstone guard, archive vs Main R2 child comments", async () => {
+  const commentsMod = await import(await moduleUrlFor(path.join(workerSrc, "services", "comments.ts"), workerOverrides));
+  authMod.invalidateExternalTargetsCache();
+  authMod.invalidateMainCommentCountCache();
+  authMod.resetRemoteSchemaCache();
+  const env = makeEnv();
+  await callWorker(
+    env,
+    "/ingest/content",
+    authJson("test-secret", {
+      sourceType: "answer",
+      sourceId: "88001",
+      title: "多源评论审核回归测试",
+      sourceUrl: "https://www.zhihu.com/question/1/answer/88001",
+      contentHtml: "<p>Body 88001</p>"
+    })
+  );
+
+  const remoteDb = new Database(":memory:");
+  for (const sql of [
+    `CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, parent_comment_id TEXT, author_name TEXT, author_avatar TEXT, be_replied TEXT, content_md TEXT, img_url TEXT, time_text TEXT, location TEXT, likes INTEGER NOT NULL DEFAULT 0, is_author INTEGER NOT NULL DEFAULT 0, is_top INTEGER NOT NULL DEFAULT 0, is_featured INTEGER NOT NULL DEFAULT 0, comment_hash TEXT NOT NULL, first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, is_deleted INTEGER NOT NULL DEFAULT 0, is_collapsed INTEGER NOT NULL DEFAULT 0, is_reviewing INTEGER NOT NULL DEFAULT 0, deleted_at TEXT, child_count INTEGER NOT NULL DEFAULT 0)`,
+    `CREATE TABLE IF NOT EXISTS comment_threads (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, r2_key TEXT NOT NULL, child_count INTEGER NOT NULL DEFAULT 0, is_complete INTEGER NOT NULL DEFAULT 0, thread_hash TEXT NOT NULL DEFAULT '', incoming_hash TEXT NOT NULL DEFAULT '', preview_json TEXT NOT NULL DEFAULT '[]', synced_at TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS child_comment_blobs (root_id TEXT PRIMARY KEY, content_pk TEXT NOT NULL, payload_json TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)`
+  ]) {
+    remoteDb.exec(sql);
+  }
+
+  const insMain = env.DB.sqlite.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+     VALUES (?, 'answer:88001', NULL, 'MainUser', ?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 0, 0)`
+  );
+  insMain.run("main-top-1000", "Main top root", 1000, "h-top");
+  insMain.run("moved-x", "Old high-like copy", 950, "h-moved-old");
+
+  const insRem = remoteDb.prepare(
+    `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+     VALUES (?, 'answer:88001', NULL, 'TursoUser', ?, ?, ?, '2026-01-02T00:00:00.000Z', '2026-01-02T00:00:00.000Z', 0, 0)`
+  );
+  for (let i = 0; i < 25; i++) {
+    insRem.run(`turso-r-${String(i).padStart(2, "0")}`, `Turso root ${i}`, 900 - i * 10, `h-tr-${i}`);
+  }
+  insRem.run("moved-x", "New lower-like authoritative copy", 700, "h-moved-new");
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://audit-comments.turso.io/v2/pipeline") || url.startsWith("https://audit-archive.turso.io/v2/pipeline")) {
+      const body = JSON.parse(String(init.body));
+      const results = (body.requests || []).map(r => {
+        if (r.type === "close") return { type: "ok", response: { type: "close" } };
+        const args = (r.stmt.args || []).map(a =>
+          a.type === "null" ? null : a.type === "integer" || a.type === "float" ? Number(a.value) : a.value
+        );
+        const stmt = remoteDb.prepare(r.stmt.sql);
+        if (stmt.reader) {
+          const cols = stmt.columns().map(c => ({ name: c.name }));
+          const rows = stmt.raw().all(...args).map(row =>
+            row.map(v =>
+              v === null || v === undefined
+                ? { type: "null" }
+                : typeof v === "number"
+                ? { type: Number.isInteger(v) ? "integer" : "float", value: String(v) }
+                : { type: "text", value: String(v) }
+            )
+          );
+          return { type: "ok", response: { type: "execute", result: { cols, rows } } };
+        }
+        const info = stmt.run(...args);
+        return { type: "ok", response: { type: "execute", result: { cols: [], rows: [], affected_row_count: info.changes } } };
+      });
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    }
+    return origFetch(input, init);
+  };
+
+  try {
+    assert.equal(
+      (await callWorker(
+        env,
+        "/api/auth/external-targets",
+        authJson("test-secret", {
+          name: "Audit-Comments-Offload",
+          provider: "turso",
+          endpointUrl: "https://audit-comments.turso.io",
+          authToken: "tok-audit",
+          storageRole: "offload",
+          syncScopes: ["comments"]
+        })
+      )).status,
+      200
+    );
+
+    const page1 = await (await callWorker(env, "/api/contents/answer%3A88001/root-comments?limit=20&offset=0&live_only=1")).json();
+    assert.equal(page1.data.length, 20, "P0: sort=hot live_only=1 must return full 20 rows, not empty page");
+    assert.equal(page1.data[0].id, "main-top-1000", "P0: leading inactive-source root must be probed and emitted first");
+    assert.equal(page1.hasMore, true);
+
+    const seenMoved = [];
+    const firstPage = await (await callWorker(env, "/api/contents/answer%3A88001/root-comments?limit=1&offset=0&live_only=1")).json();
+    assert.equal(firstPage.data[0].id, "main-top-1000");
+    assert.ok(firstPage.nextCursor, "Expected cursor for continuation");
+    let cur = firstPage.nextCursor;
+    for (let step = 0; step < 5 && cur; step++) {
+      const pg = await (
+        await callWorker(env, `/api/contents/answer%3A88001/root-comments?limit=15&cursor=${encodeURIComponent(cur)}&live_only=1`)
+      ).json();
+      for (const r of pg.data || []) {
+        if (r.id === "moved-x") seenMoved.push({ likes: r.likes, content: r.content_md });
+      }
+      cur = pg.nextCursor;
+    }
+    assert.deepEqual(
+      seenMoved,
+      [{ likes: 700, content: "New lower-like authoritative copy" }],
+      "P1: cursor pagination must preserve moved comment at its newer lower sort key"
+    );
+
+    // P1 jumpOffset: seed 1060 Main D1 live roots (> MAX_MULTI_SOURCE_MERGE_ROWS=1000 so batchRows=1000)
+    // and Active Turso with 0 live roots + tombstones at jmp-1, jmp-2 (Round 1) and jmp-1010 (inside Round 2's
+    // skipRemaining=52 jump window). Without the tombstone guard, Round 2 would jumpOffset=52 straight past jmp-1010
+    // and return [jmp-1053, jmp-1054] instead of [jmp-1054, jmp-1055].
+    await callWorker(
+      env,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "88002",
+        title: "jumpOffset 墓碑测试",
+        sourceUrl: "https://www.zhihu.com/question/1/answer/88002",
+        contentHtml: "<p>Body 88002</p>"
+      })
+    );
+    const insJumpMain = env.DB.sqlite.prepare(
+      `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, child_count)
+       VALUES (?, 'answer:88002', NULL, 'U', ?, ?, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 0, 0)`
+    );
+    env.DB.sqlite.exec("BEGIN");
+    for (let i = 1; i <= 1060; i++) {
+      insJumpMain.run(`jmp-${String(i).padStart(4, "0")}`, `Body ${i}`, 5000 - i, `h-jmp-${i}`);
+    }
+    env.DB.sqlite.exec("COMMIT");
+    for (const deadId of ["jmp-0001", "jmp-0002", "jmp-1010"]) {
+      remoteDb
+        .prepare(
+          `INSERT INTO comments (id, content_pk, parent_comment_id, author_name, content_md, likes, comment_hash, first_seen_at, last_seen_at, is_deleted, deleted_at, child_count)
+           VALUES (?, 'answer:88002', NULL, 'U', 'tomb', 4999, 'h-tomb', '2026-01-01T00:00:00.000Z', '2026-01-03T00:00:00.000Z', 1, '2026-01-03T00:00:00.000Z', 0)`
+        )
+        .run(deadId);
+    }
+    const jmpRes = await (
+      await callWorker(env, "/api/contents/answer%3A88002/root-comments?limit=2&offset=1050&live_only=1")
+    ).json();
+    assert.deepEqual(
+      (jmpRes.data || []).map(r => r.id),
+      ["jmp-1054", "jmp-1055"],
+      "P1: jumpOffset must not skip Round-2 active-source tombstones (jmp-1010) under live_only=1"
+    );
+
+    const envArch = makeEnv();
+    await callWorker(
+      envArch,
+      "/ingest/content",
+      authJson("test-secret", {
+        sourceType: "answer",
+        sourceId: "88001",
+        title: "归档与主 R2 新鲜度测试",
+        sourceUrl: "https://www.zhihu.com/question/1/answer/88001",
+        contentHtml: "<p>Arch Body</p>"
+      })
+    );
+    assert.equal(
+      (await callWorker(
+        envArch,
+        "/api/auth/external-targets",
+        authJson("test-secret", {
+          name: "Audit-Archive",
+          provider: "turso",
+          endpointUrl: "https://audit-archive.turso.io",
+          authToken: "tok-arch",
+          storageRole: "archive",
+          syncScopes: ["comments"]
+        })
+      )).status,
+      200
+    );
+    remoteDb
+      .prepare(
+        `INSERT OR REPLACE INTO child_comment_blobs (root_id, content_pk, payload_json, complete, updated_at)
+         VALUES ('r-arch-1', 'answer:88001', ?, 1, '2026-01-15T00:00:00.000Z')`
+      )
+      .run(
+        JSON.stringify({
+          complete: true,
+          updatedAt: "2026-01-15T00:00:00.000Z",
+          children: [{ id: "c-old", parent_comment_id: "r-arch-1", author_name: "Old", content_md: "Old archive reply", likes: 1, is_author: 0, is_deleted: 0 }]
+        })
+      );
+    // Main R2 payload omits updatedAt, while Main D1 comment_threads.synced_at is newer (2026-02-01) -> Main R2 must still win!
+    envArch.DB.sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO comment_threads (root_id, content_pk, r2_key, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at)
+         VALUES ('r-arch-1', 'answer:88001', 'childcomments/r-arch-1.json', 2, 1, 'th-arch-1', 'ih-arch-1', '[]', '2026-02-01T00:00:00.000Z')`
+      )
+      .run();
+    await envArch.BUCKET.put(
+      "childcomments/r-arch-1.json",
+      JSON.stringify({
+        complete: true,
+        children: [
+          { id: "c-old", parent_comment_id: "r-arch-1", author_name: "Old", content_md: "Old archive reply", likes: 1, is_author: 0, is_deleted: 0 },
+          { id: "c-new", parent_comment_id: "r-arch-1", author_name: "New", content_md: "New main R2 reply", likes: 2, is_author: 0, is_deleted: 0 }
+        ]
+      })
+    );
+    const childDetailed = await dbMod.dbContext.run(envArch.DB, () =>
+      commentsMod.getChildCommentsDetailed(envArch.BUCKET, "r-arch-1", envArch.DB)
+    );
+    assert.equal(childDetailed.data.length, 2, "Newer Main D1 synced_at + Main R2 child snapshot must beat older archive shard even without payload updatedAt");
+    assert.equal(childDetailed.data[1].id, "c-new");
+
+    // When Main R2 has its own valid older updatedAt (2026-01-01) while comment_threads.synced_at advanced to 2026-03-01
+    // (e.g., count-only metadata sync or failed R2 PUT), the newer external blob (2026-02-01) MUST still win!
+    remoteDb
+      .prepare(
+        `INSERT OR REPLACE INTO child_comment_blobs (root_id, content_pk, payload_json, complete, updated_at)
+         VALUES ('r-arch-2', 'answer:88001', ?, 1, '2026-02-01T00:00:00.000Z')`
+      )
+      .run(
+        JSON.stringify({
+          complete: true,
+          updatedAt: "2026-02-01T00:00:00.000Z",
+          children: [{ id: "c-ext-newer", parent_comment_id: "r-arch-2", author_name: "Ext", content_md: "Newer external reply", likes: 5, is_author: 0, is_deleted: 0 }]
+        })
+      );
+    envArch.DB.sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO comment_threads (root_id, content_pk, r2_key, child_count, is_complete, thread_hash, incoming_hash, preview_json, synced_at)
+         VALUES ('r-arch-2', 'answer:88001', 'childcomments/r-arch-2.json', 1, 1, 'th-arch-2', 'ih-arch-2', '[]', '2026-03-01T00:00:00.000Z')`
+      )
+      .run();
+    await envArch.BUCKET.put(
+      "childcomments/r-arch-2.json",
+      JSON.stringify({
+        complete: true,
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        children: [{ id: "c-main-stale", parent_comment_id: "r-arch-2", author_name: "Main", content_md: "Stale main R2 reply", likes: 1, is_author: 0, is_deleted: 0 }]
+      })
+    );
+    const childDetailed2 = await dbMod.dbContext.run(envArch.DB, () =>
+      commentsMod.getChildCommentsDetailed(envArch.BUCKET, "r-arch-2", envArch.DB)
+    );
+    assert.equal(childDetailed2.data.length, 1);
+    assert.equal(
+      childDetailed2.data[0].id,
+      "c-ext-newer",
+      "Valid older Main R2 updatedAt must NOT be overridden by newer comment_threads.synced_at"
+    );
+
+    // Malformed Turso Hrana frame (type="ok" missing response/result, or type echoing authToken) must throw & redact authToken
+    const remoteSqlMod = await import(
+      await moduleUrlFor(path.join(workerSrc, "services", "external-storage", "remote-sql.ts"), workerOverrides)
+    );
+    const prevFetchMal = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ results: [{ type: "ok" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    try {
+      await assert.rejects(
+        () =>
+          remoteSqlMod.executeRemoteSql(
+            {
+              id: "mal-1",
+              name: "Malformed",
+              provider: "turso",
+              endpointUrl: "https://malformed.turso.io",
+              authToken: "secret-tok-xyz",
+              syncScopes: ["comments"],
+              storageRole: "offload",
+              enabled: true
+            },
+            "SELECT 1"
+          ),
+        /格式异常/,
+        "Hrana ok frame without response.result must throw"
+      );
+      globalThis.fetch = async () =>
+        new Response(JSON.stringify({ results: [{ type: "bad-secret-tok-xyz" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        });
+      await assert.rejects(
+        () =>
+          remoteSqlMod.executeRemoteSql(
+            {
+              id: "mal-2",
+              name: "MalformedSecret",
+              provider: "turso",
+              endpointUrl: "https://malformed.turso.io",
+              authToken: "secret-tok-xyz",
+              syncScopes: ["comments"],
+              storageRole: "offload",
+              enabled: true
+            },
+            "SELECT 1"
+          ),
+        err => {
+          const msg = err instanceof Error ? err.message : String(err);
+          assert.match(msg, /格式异常/);
+          assert.ok(!msg.includes("secret-tok-xyz"), `Error message leaked authToken: ${msg}`);
+          return true;
+        },
+        "Malformed Hrana frame error must redact authToken even when echoed in frame.type"
+      );
+    } finally {
+      globalThis.fetch = prevFetchMal;
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    remoteDb.close();
   }
 });

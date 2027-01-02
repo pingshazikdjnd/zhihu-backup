@@ -18,14 +18,16 @@ const STATS_FRESH_COOLDOWN_MS = 15_000;
 const R2_STATS_CACHE_KEY = "meta/stats_cache.json";
 
 const COMMENTS_RECOUNT_MS = 6 * 60 * 60_000;
+const STATS_REMOTE_RETRY_MS = 5 * 60_000;
 const STATS_BG_REFRESH_LEASE_MS = 30_000;
 const STATS_REMOTE_COUNT_TIMEOUT_MS = 4_000;
 const STATS_REMOTE_COUNT_CONCURRENCY = 6;
 
-type StatsCacheEntry = { at: number; data: Record<string, unknown>; etag?: string | null };
+type StatsCacheEntry = { at: number; startedAt?: number; data: Record<string, unknown>; etag?: string | null };
 type ReadStatsResult = { entry: StatsCacheEntry | null; failed: boolean };
 type DbStatsState = {
   generation: number;
+  publishSeq: number;
   invalidatingCount: number;
   cached: StatsCacheEntry | null;
   bgRefreshBusyUntil: number;
@@ -35,6 +37,7 @@ type DbStatsState = {
 const dbStatsStateMap = new WeakMap<object, DbStatsState>();
 const fallbackStatsState: DbStatsState = {
   generation: 0,
+  publishSeq: 0,
   invalidatingCount: 0,
   cached: null,
   bgRefreshBusyUntil: 0,
@@ -48,6 +51,7 @@ function getStatsState(env: Bindings): DbStatsState {
   if (!st) {
     st = {
       generation: 0,
+      publishSeq: 0,
       invalidatingCount: 0,
       cached: null,
       bgRefreshBusyUntil: 0,
@@ -76,7 +80,8 @@ function mergeNewestCommentMeta(
         ...(out ?? {}),
         total_comments: src.total_comments,
         main_total_comments: src.main_total_comments,
-        comments_counted_at: srcCountedAt
+        comments_counted_at: srcCountedAt,
+        remote_comments_retry_at: src.remote_comments_retry_at ?? null
       };
     }
   }
@@ -102,11 +107,13 @@ async function readStatsFromR2Detailed(
     if (state && readStartGen !== undefined && state.generation !== readStartGen) {
       return { entry: null, failed: false };
     }
-    const parsed = JSON.parse(raw) as { at?: number; data?: Record<string, unknown> };
+    const parsed = JSON.parse(raw) as { at?: number; startedAt?: number; data?: Record<string, unknown> };
     const at = Number(parsed?.at);
+    const startedAtRaw = Number(parsed?.startedAt);
+    const startedAt = Number.isFinite(startedAtRaw) && startedAtRaw > 0 ? startedAtRaw : undefined;
     const etag = typeof obj.etag === "string" ? obj.etag : (typeof obj.httpEtag === "string" ? obj.httpEtag : null);
     if (parsed?.data && Number.isFinite(at)) {
-      return { entry: { at, data: parsed.data, etag }, failed: false };
+      return { entry: { at, ...(startedAt !== undefined ? { startedAt } : {}), data: parsed.data, etag }, failed: false };
     }
     return { entry: null, failed: false };
   } catch {
@@ -132,19 +139,21 @@ export async function invalidateStatsCache(
   if (!env) return;
   const st = getStatsState(env);
   st.generation += 1;
+  st.publishSeq += 1;
   st.invalidatingCount += 1;
   st.bgRefreshBusyUntil = 0;
 
   try {
     let dataToKeep: Record<string, unknown> | null = null;
-    let writtenEtag: string | null | undefined = st.cached?.etag;
+    let writtenEtag: string | undefined = undefined;
+    let putOk = false;
     const genBeforeLoop = st.generation;
 
     if (!env.BUCKET) {
       dataToKeep = mergeNewestCommentMeta(st.cached?.data ?? null, st.cached?.data, opts?.preserveCommentMetaFrom);
       st.cached = dataToKeep ? { at: 0, data: dataToKeep, etag: null } : null;
+      putOk = true;
     } else {
-      let putOk = false;
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         let r2Read = await readStatsFromR2Detailed(env.BUCKET);
@@ -162,7 +171,7 @@ export async function invalidateStatsCache(
           opts?.preserveCommentMetaFrom
         );
         st.cached = dataToKeep
-          ? { at: 0, data: dataToKeep, etag: r2Read.entry?.etag ?? st.cached?.etag ?? null }
+          ? { at: 0, data: dataToKeep, etag: r2Read.failed ? undefined : (r2Read.entry?.etag ?? undefined) }
           : null;
         if (!dataToKeep) {
           putOk = true;
@@ -201,9 +210,14 @@ export async function invalidateStatsCache(
       }
     }
     if (st.generation === genBeforeLoop) {
-      // R2 覆写等待期间若有并发读拿到旧快照，再次递增代次阻断旧快照回填内存
+      // R2 覆写等待期间若有并发读拿到旧快照，再次递增代次阻断旧快照回填内存；
+      // 仅当 R2 put 实际成功且返回 ETag 时才缓存 ETag，否则留 undefined 强制下次重读 R2，
+      // 绝不把未知状态误写成 null（null 表示对象不存在，会发送 etagDoesNotMatch:"*" 导致必然冲突）。
       st.generation += 1;
-      st.cached = dataToKeep ? { at: 0, data: dataToKeep, etag: writtenEtag ?? null } : null;
+      st.publishSeq += 1;
+      st.cached = dataToKeep
+        ? { at: 0, data: dataToKeep, etag: env.BUCKET ? (putOk ? writtenEtag : undefined) : null }
+        : null;
     }
   } finally {
     st.invalidatingCount = Math.max(0, st.invalidatingCount - 1);
@@ -214,9 +228,12 @@ async function computeAndStoreStatsInner(
   env: Bindings,
   state: DbStatsState,
   prevEntryHint?: StatsCacheEntry | null,
-  retriesLeft = 0
+  retriesLeft = 0,
+  fresh = false
 ): Promise<Record<string, unknown>> {
   const startGen = state.generation;
+  const startPublishSeq = state.publishSeq;
+  const computeStartedAt = Date.now();
   let owner = String(env?.ZHIHU_USERNAME || "").trim();
   if (!owner) {
     try {
@@ -227,30 +244,41 @@ async function computeAndStoreStatsInner(
     } catch { /* ignore */ }
   }
 
-  // 冷启动即使带 ?fresh=1 也先读取 R2 快照里的 comments_counted_at 与当前 ETag（供 CAS 防跨 isolate 覆盖失效）
+  // 冷启动即使带 ?fresh=1 也先读取 R2 快照里的 comments_counted_at 与当前 ETag（供 CAS 防跨 isolate 覆盖失效）；
+  // 若本地已有较新的 comments_counted_at（如上次 R2 put 失败导致 etag=undefined），保留本地较新评论计数元数据。
   let prevEntry = prevEntryHint ?? state.cached ?? null;
   let r2ReadFailed = false;
   if ((!prevEntry || prevEntry.etag === undefined) && env.BUCKET) {
     const r2Read = await readStatsFromR2Detailed(env.BUCKET);
     r2ReadFailed = r2Read.failed;
     if (r2Read.entry) {
-      prevEntry = r2Read.entry;
+      const mergedData = mergeNewestCommentMeta(r2Read.entry.data, prevEntry?.data);
+      prevEntry = mergedData ? { ...r2Read.entry, data: mergedData } : r2Read.entry;
     }
   }
   const expectedEtag: string | null | undefined = env.BUCKET
     ? (r2ReadFailed ? undefined : (prevEntry?.etag ?? null))
     : undefined;
   const prev = prevEntry?.data as
-    | { total_comments?: number; main_total_comments?: number; comments_counted_at?: number }
+    | {
+        total_comments?: number;
+        main_total_comments?: number;
+        comments_counted_at?: number;
+        remote_comments_retry_at?: number | null;
+      }
     | undefined;
   const commentAgeMs = prev && Number.isFinite(prev.comments_counted_at)
     ? Date.now() - Number(prev.comments_counted_at)
     : Infinity;
-  const reuseComments =
+  const reuseMainComments =
     !!prev &&
     Number(prev.total_comments) > 0 &&
     commentAgeMs >= -STATS_CLOCK_SKEW_MS &&
     commentAgeMs < COMMENTS_RECOUNT_MS;
+  const prevRemoteRetryAt = Number(prev?.remote_comments_retry_at);
+  const remoteRetryDue =
+    Number.isFinite(prevRemoteRetryAt) && prevRemoteRetryAt > 0 && Date.now() >= prevRemoteRetryAt;
+  const reuseRemoteComments = reuseMainComments && !remoteRetryDue;
   // 合并为单次 db.batch() 往返（原实现串行 9 次独立查询）
   const stmts = [
     db.prepare(`SELECT count(*) as c FROM contents WHERE is_deleted = 0`).raw(),
@@ -258,8 +286,8 @@ async function computeAndStoreStatsInner(
     db.prepare(`SELECT count(*) as c FROM contents WHERE source_type = 'article' AND is_deleted = 0`).raw(),
     db.prepare(`SELECT count(*) as c FROM upvotes`).raw(),
     // 评论表 280 万行，COUNT(*) 需全表扫描 ~3s 且会阻塞本地单线程 Worker；
-    // 6 小时内复用上次结果，仅到期才重算
-    reuseComments
+    // 6 小时内复用上次主库结果，远端外库重试到期时也不重扫主库
+    reuseMainComments
       ? db.prepare(`SELECT 0 as c`).raw()
       : db.prepare(`SELECT count(*) as c FROM comments`).raw(),
     db.prepare(`SELECT count(*) as c FROM collections`).raw(),
@@ -277,7 +305,7 @@ async function computeAndStoreStatsInner(
   }
 
   const countRemoteComments = async (): Promise<{ total: number; failed: boolean }> => {
-    if (reuseComments || !env.BUCKET) {
+    if (reuseRemoteComments || !env.BUCKET) {
       return { total: 0, failed: false };
     }
     const discovery = await listReadableCommentOffloadTargetsWithStatus(env.BUCKET).catch(() => ({
@@ -318,16 +346,25 @@ async function computeAndStoreStatsInner(
     countRemoteComments()
   ]);
   const countAt = (idx: number) => Number(results[idx]?.results?.[0]?.c ?? 0) || 0;
-  const mainCommentsCount = reuseComments
+  const mainCommentsCount = reuseMainComments
     ? Number(prev?.main_total_comments ?? prev?.total_comments) || 0
     : countAt(4);
   const freshTotalComments = mainCommentsCount + remoteComments.total;
   const prevTotalComments = Number(prev?.total_comments) || 0;
-  const totalComments = reuseComments
+  const totalComments = reuseRemoteComments
     ? prevTotalComments
     : (remoteComments.failed && prevTotalComments > freshTotalComments
         ? prevTotalComments
         : freshTotalComments);
+
+  // comments_counted_at 始终记录真实的主库全表计数时间（维持 6h 节流并供 store.ts 复用），
+  // 外部评论库失败时仅通过独立字段 remote_comments_retry_at 在 5 分钟后重查远端，不回拨主库计数时间。
+  const commentsCountedAt = reuseMainComments
+    ? Number(prev!.comments_counted_at)
+    : Date.now();
+  const remoteCommentsRetryAt = reuseRemoteComments
+    ? (Number.isFinite(prevRemoteRetryAt) && prevRemoteRetryAt > 0 ? prevRemoteRetryAt : null)
+    : (remoteComments.failed ? Date.now() + STATS_REMOTE_RETRY_MS : null);
 
   const data = {
     total_contents: countAt(0),
@@ -337,7 +374,8 @@ async function computeAndStoreStatsInner(
     total_upvotes: countAt(3),
     total_comments: totalComments,
     main_total_comments: mainCommentsCount,
-    comments_counted_at: reuseComments ? Number(prev!.comments_counted_at) : Date.now(),
+    comments_counted_at: commentsCountedAt,
+    remote_comments_retry_at: remoteCommentsRetryAt,
     comments_max_rowid: countAt(8),
     total_collections: countAt(5),
     total_collection_items: countAt(6),
@@ -348,13 +386,14 @@ async function computeAndStoreStatsInner(
   // 若计算期间发生了本机删除/移出失效（generation 变化），禁止写回旧快照；前台请求最多重试 1 次避免返回旧计数
   if (state.generation !== startGen) {
     if (retriesLeft > 0) {
-      return computeAndStoreStatsInner(env, state, null, retriesLeft - 1);
+      return computeAndStoreStatsInner(env, state, null, retriesLeft - 1, fresh);
     }
     return data;
   }
 
   const now = Date.now();
-  let publishedEtag: string | null = null;
+  let publishedEtag: string | undefined = undefined;
+  let putSucceeded = false;
   let casConflict = false;
   if (env.BUCKET) {
     // 只有成功获知先前 ETag 状态时才发布到共享 R2，并用 onlyIf ETag CAS 阻止跨 isolate 迟到旧计算覆盖失效标记
@@ -363,28 +402,34 @@ async function computeAndStoreStatsInner(
         const onlyIf = expectedEtag ? { etagMatches: expectedEtag } : { etagDoesNotMatch: "*" };
         const putRes = await env.BUCKET.put(
           R2_STATS_CACHE_KEY,
-          JSON.stringify({ at: now, data }),
+          JSON.stringify({ at: now, startedAt: computeStartedAt, data }),
           { httpMetadata: { contentType: "application/json; charset=utf-8" }, onlyIf }
         );
         if (putRes === null) {
           casConflict = true;
-        } else if (typeof (putRes as any)?.etag === "string") {
-          publishedEtag = (putRes as any).etag;
+        } else {
+          putSucceeded = true;
+          if (typeof (putRes as any)?.etag === "string") {
+            publishedEtag = (putRes as any).etag;
+          }
         }
       } catch { /* R2 缓存写入失败不影响接口返回 */ }
     }
-    // put 期间若发生本机失效，补偿覆写 at=0（绝不 delete，保留 comments_counted_at 等节流字段）
+    // put 期间若发生本机失效且本次旧写入实际落盘，补偿覆写 at=0（绝不 delete，保留 comments_counted_at 等节流字段）
     if (state.generation !== startGen) {
-      await invalidateStatsCache(env, { preserveCommentMetaFrom: data });
+      if (putSucceeded) {
+        await invalidateStatsCache(env, { preserveCommentMetaFrom: data });
+      }
       if (retriesLeft > 0) {
-        return computeAndStoreStatsInner(env, state, null, retriesLeft - 1);
+        return computeAndStoreStatsInner(env, state, null, retriesLeft - 1, fresh);
       }
       return data;
     }
   }
   if (casConflict && env.BUCKET && state.generation === startGen && state.invalidatingCount === 0) {
     // 条件写入冲突：仅废弃本次刷新使用的旧缓存版本（避免覆盖并发写入的新缓存），
-    // 并立即从 R2 拉取最新快照（若 R2 已是有效新快照则直接复用，不再重复用旧 ETag 刷新）
+    // 并立即从 R2 拉取最新快照；仅当 R2 快照确实新鲜（非 ?fresh=1 在 STATS_FRESH_MS 内，
+    // 或 ?fresh=1 且写入时间不早于本次计算起点）时才直接复用，严禁用数小时前的旧快照覆盖刚算出的新 D1 结果。
     const isStillStaleEntry =
       state.cached === prevEntry ||
       (state.cached !== null && expectedEtag !== undefined && state.cached.etag === expectedEtag);
@@ -392,18 +437,38 @@ async function computeAndStoreStatsInner(
     if (state.generation === startGen && state.invalidatingCount === 0 && isStillStaleEntry) {
       if (latestR2.entry && latestR2.entry.at > 0) {
         const latestAge = Date.now() - latestR2.entry.at;
-        if (latestAge >= -STATS_CLOCK_SKEW_MS && latestAge < STATS_STALE_MS) {
+        // ?fresh=1 仅在远端快照的查询起点 startedAt 不早于本次 computeStartedAt 时才采用，
+        // 避免更早读旧 D1、更晚写 R2 的慢请求用写入时间 at 冒充最新数据。
+        const canAdoptLatest =
+          latestAge >= -STATS_CLOCK_SKEW_MS &&
+          latestAge < STATS_FRESH_MS &&
+          (!fresh || (latestR2.entry.startedAt !== undefined && latestR2.entry.startedAt >= computeStartedAt));
+        if (canAdoptLatest) {
+          state.publishSeq += 1;
           state.cached = latestR2.entry;
           return latestR2.entry.data;
         }
       }
+      state.publishSeq += 1;
       state.cached = latestR2.entry?.at === 0 ? latestR2.entry : null;
       if (retriesLeft > 0) {
-        return computeAndStoreStatsInner(env, state, latestR2.entry ?? null, retriesLeft - 1);
+        return computeAndStoreStatsInner(env, state, latestR2.entry ?? null, retriesLeft - 1, fresh);
       }
     }
-  } else if (!casConflict && state.generation === startGen && state.invalidatingCount === 0) {
-    state.cached = { at: now, data, etag: publishedEtag ?? expectedEtag ?? null };
+  } else if (
+    !casConflict &&
+    state.generation === startGen &&
+    state.publishSeq === startPublishSeq &&
+    state.invalidatingCount === 0
+  ) {
+    // R2 put 被跳过/失败时绝不将未知 ETag 强转成 null（null 代表对象不存在，会令下次刷新必然 CAS 冲突）
+    state.publishSeq += 1;
+    state.cached = {
+      at: now,
+      startedAt: computeStartedAt,
+      data,
+      etag: env.BUCKET ? (putSucceeded ? publishedEtag : undefined) : null
+    };
   }
 
   return data;
@@ -412,11 +477,12 @@ async function computeAndStoreStatsInner(
 function computeAndStoreStats(
   env: Bindings,
   prevEntryHint?: StatsCacheEntry | null,
-  retriesLeft = 1
+  retriesLeft = 1,
+  fresh = false
 ): Promise<Record<string, unknown>> {
   const state = getStatsState(env);
   // 严禁跨请求共享未决 I/O Promise（workerd 会抛 Cannot perform I/O on behalf of a different request）
-  return computeAndStoreStatsInner(env, state, prevEntryHint, retriesLeft);
+  return computeAndStoreStatsInner(env, state, prevEntryHint, retriesLeft, fresh);
 }
 
 function scheduleBackgroundStatsRefresh(c: any): void {
@@ -427,7 +493,7 @@ function scheduleBackgroundStatsRefresh(c: any): void {
   const leaseUntil = now + STATS_BG_REFRESH_LEASE_MS;
   state.bgRefreshBusyUntil = leaseUntil;
   const promise = dbContext
-    .run(c.env.DB, () => computeAndStoreStatsInner(c.env, state))
+    .run(c.env.DB, () => computeAndStoreStatsInner(c.env, state, null, 1, false))
     .catch(() => {})
     .finally(() => {
       if (state.bgRefreshBusyUntil === leaseUntil) {
@@ -506,6 +572,7 @@ statsRoutes.get("/", async c => {
         rawAge < STATS_STALE_MS
       ) {
         const age = Math.max(0, rawAge);
+        state.publishSeq += 1;
         state.cached = r2Entry;
         if (age >= STATS_FRESH_MS) {
           scheduleBackgroundStatsRefresh(c);
@@ -521,7 +588,7 @@ statsRoutes.get("/", async c => {
     state.publicFreshBusyUntil = freshLeaseUntil;
   }
   try {
-    const data = await computeAndStoreStats(c.env, r2EntryHint);
+    const data = await computeAndStoreStats(c.env, r2EntryHint, 1, fresh);
     setCacheHeader();
     return c.json(data);
   } finally {

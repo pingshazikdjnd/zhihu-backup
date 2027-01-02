@@ -43,10 +43,12 @@ const followedAuthorStatsCache = new WeakMap<
     byName: Map<string, AuthorAggStat>;
   }
 >();
+const followedAuthorStatsGen = new WeakMap<object, number>();
 
 export function invalidateFollowedUsersStatsCache(): void {
   const store = dbContext.getStore();
   if (store && typeof store === "object") {
+    followedAuthorStatsGen.set(store, (followedAuthorStatsGen.get(store) ?? 0) + 1);
     followedAuthorStatsCache.delete(store);
   }
 }
@@ -517,6 +519,7 @@ export async function listFollowedUsers(
       authorStatsByToken = cached.byToken;
       authorStatsByName = cached.byName;
     } else {
+      const startStatsGen = dbStore && typeof dbStore === "object" ? (followedAuthorStatsGen.get(dbStore) ?? 0) : 0;
       try {
         const statRows = await db.prepare(`
           SELECT
@@ -559,7 +562,11 @@ export async function listFollowedUsers(
             });
           }
         }
-        if (dbStore && typeof dbStore === "object") {
+        if (
+          dbStore &&
+          typeof dbStore === "object" &&
+          (followedAuthorStatsGen.get(dbStore) ?? 0) === startStatsGen
+        ) {
           followedAuthorStatsCache.set(dbStore, {
             at: Date.now(),
             activeUsersKey: authorFilter.cacheKey,
